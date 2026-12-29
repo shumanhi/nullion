@@ -408,6 +408,14 @@ def create_recovery_app(*, checkpoint: Path = DEFAULT_CHECKPOINT, web_port: int 
 
     app = FastAPI(title="Nullion Recovery", telemetry={"logs": False})
 
+    from nullion.plugins.browser_plugin.own_pages import OWN_PAGE_HEADER
+
+    @app.middleware("http")
+    async def name_this_server(request, call_next):
+        response = await call_next(request)
+        response.headers[OWN_PAGE_HEADER] = "1"
+        return response
+
     @app.get("/health")
     async def health():
         return {"ok": True, "service": "nullion-recovery"}

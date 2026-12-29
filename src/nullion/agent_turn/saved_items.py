@@ -75,14 +75,14 @@ def _saved_items(principal_id, store, *, paused: bool) -> list[dict]:
     from nullion.connections import workspace_id_for_principal
     from nullion.crons import cron_display_fields, list_crons
     from nullion.reminders import format_reminder_due_at, reminder_timezone
-    from nullion.tools import _reminder_owner_workspace_id
+    from nullion.tools import reminder_owner_workspace_id
 
     workspace = workspace_id_for_principal(principal_id)
     items = [{"id": job.id, "name": job.name, "time": cron_display_fields(job)["schedule_description"]}
              for job in list_crons(workspace_id=workspace, refresh_next_runs=False) if bool(job.enabled) is not paused]
     read = getattr(store, "list_reminders", None)
     for row in read() if callable(read) and not paused else ():
-        if row.delivered_at is None and _reminder_owner_workspace_id(row.chat_id) == workspace:
+        if row.delivered_at is None and reminder_owner_workspace_id(row.chat_id) == workspace:
             due = row.due_at.astimezone(reminder_timezone(None))
             items.append({"id": row.task_id, "name": row.text, "time": format_reminder_due_at(row.due_at),
                           "clock": (due.hour, due.minute)})

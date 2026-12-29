@@ -443,9 +443,38 @@ def test_the_browser_helper_has_the_same_limit(method, arguments):
             return await operation
         with pytest.raises(_PressHeld) as held:
             await _action(page, NavigationStep(target=target, method=method, arguments=arguments), BrowserPolicy(), dispatch)
-        return held.value.held, await page.evaluate("window.sent")
-    held, sent = asyncio.run(on_page('<button id="x">Reservar ahora</button>', "/item", step))
-    assert held["control"] == "Reservar ahora" and sent == []
+        return held.value, await page.evaluate("window.sent")
+    refused, sent = asyncio.run(on_page('<button id="x">Reservar ahora</button>', "/item", step))
+    assert refused.held["control"] == "Reservar ahora" and "Escape" not in str(refused) and sent == []
+
+
+def test_the_browser_helper_closes_a_held_window_with_escape():
+    from nullion.plugins.browser_plugin.adaptive_browser import NavigationStep, _action, _PressHeld
+    from nullion.plugins.browser_plugin.browser_observation import CONTROL_DOM
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+
+    async def step(page):
+        await page.evaluate("() => document.addEventListener('keydown', e => { if (e.key === 'Escape') document.querySelector('#d').remove(); })")
+        target = await page.evaluate("() => {" + CONTROL_DOM + " return markControl(document.querySelector('#x')).id; }")
+
+        async def dispatch(operation):
+            return await operation
+
+        async def act(method, arguments):
+            await _action(page, NavigationStep(target=target, method=method, arguments=arguments), BrowserPolicy(), dispatch)
+        said = []
+        for method, arguments in (("click", []), ("press", ["Enter"])):
+            with pytest.raises(_PressHeld) as held:
+                await act(method, arguments)
+            said.append(str(held.value))
+        before = await page.evaluate("[window.sent.filter(kind => kind !== 'keydown').length, document.querySelectorAll('#d').length]")
+        await act("press", ["Escape"])
+        return said, before, await page.evaluate("[window.sent.filter(kind => kind !== 'keydown').length, document.querySelectorAll('#d').length]")
+    said, before, after = asyncio.run(on_page(
+        '<div id="d" role="dialog"><h2>Confirm your booking</h2><button id="x">Back</button></div>', "/item", step))
+    # The model reads the first 220 characters.
+    assert all("press Escape" in text[:220] for text in said), said
+    assert (before, after) == ([0, 1], [0, 0])
 
 
 OPEN, SIGN_IN = 'aria-expanded="true" aria-controls="p"', '<div id="p"><input value=""><input type="password"><input type="checkbox" checked>Sign in</div>'

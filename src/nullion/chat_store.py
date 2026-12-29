@@ -883,8 +883,13 @@ class ChatStore:
                 if metadata and metadata.get("live_notice_id") and latest_metadata:
                     previous_notice = (json.loads(latest_metadata) or {}).get("live_notice_id")
                     different_notice = bool(previous_notice and previous_notice != metadata["live_notice_id"])
+                # The same words sent again are a new question, with a request and an answer of its own.
+                request = metadata.get("runtime_turn_id") if role == "user" and metadata else None
+                asked_again = bool(request) and request != latest["runtime_turn_id"] and request != (
+                    (json.loads(latest_metadata) or {}).get("runtime_turn_id") if latest_metadata else None)
                 if (
                     latest["role"] == role
+                    and not asked_again
                     and (self._decrypt_text(latest["text"]) or "") == safe_text
                     and bool(latest["is_error"]) == bool(is_error)
                     and not different_notice
@@ -1104,7 +1109,8 @@ class ChatStore:
                             if not terminal_projection or _history_revision(created_at) <= _history_revision(projected_at):
                                 continue
                         if terminal_projection:
-                            conn.execute('UPDATE messages SET text=?,metadata=?,runtime_turn_id=?,created_at=? WHERE id=?',
+                            # It may take the place of a page's own error, such as a lost connection.
+                            conn.execute('UPDATE messages SET text=?,metadata=?,runtime_turn_id=?,created_at=?,is_error=0 WHERE id=?',
                                 (self._encrypt_text(safe_text), self._encrypt_text(json.dumps(metadata,
                                     separators=(',', ':'), sort_keys=True)), runtime_identity, created_at, existing['id']))
                             existing.update(metadata=metadata, runtime_turn_id=runtime_identity)

@@ -26,12 +26,12 @@ STATED_FACT_CHARS = 2000
 # Words found in this share of past questions, or of past replies, carry no topic.
 # This is measured from the person's own chats, so it works in any language.
 _COMMON_SHARE = 0.15
-_FAIRLY_COMMON_SHARE = 0.05
-_COMMON_REPLY_SHARE = 0.4
-_MIN_PAST_QUESTIONS = 20
+FAIRLY_COMMON_SHARE = 0.05
+COMMON_REPLY_SHARE = 0.4
+MIN_PAST_QUESTIONS = 20
 _CACHE_SECONDS = 600
 WordCounts = tuple[int, Counter, Counter]
-_NO_COUNTS: WordCounts = (0, Counter(), Counter())
+NO_COUNTS: WordCounts = (0, Counter(), Counter())
 _cache: dict[tuple[int, str], tuple[float, WordCounts]] = {}
 _cache_lock = threading.Lock()
 
@@ -51,7 +51,7 @@ def past_words(store, conversation_id: str | None) -> WordCounts:
     """Word counts of recent turns in this conversation, kept for ten minutes."""
     reader = getattr(store, "list_recent_conversation_events", None)
     if not conversation_id or not callable(reader):
-        return _NO_COUNTS
+        return NO_COUNTS
     key, now = (id(store), conversation_id), time.monotonic()
     with _cache_lock:
         saved = _cache.get(key)
@@ -62,7 +62,7 @@ def past_words(store, conversation_id: str | None) -> WordCounts:
         result = count_past_words(
             (str(event.get("user_message") or ""), str(event.get("assistant_reply") or "")) for event in events)
     except Exception:
-        return _NO_COUNTS
+        return NO_COUNTS
     with _cache_lock:
         if len(_cache) > 50:
             _cache.clear()
@@ -71,7 +71,7 @@ def past_words(store, conversation_id: str | None) -> WordCounts:
 
 
 def matching_facts(
-    entries: list[UserMemoryEntry], query: str, *, past: WordCounts = _NO_COUNTS,
+    entries: list[UserMemoryEntry], query: str, *, past: WordCounts = NO_COUNTS,
     limit: int = MAX_MATCHING_FACTS,
 ) -> list[UserMemoryEntry]:
     words = search_tokens(query)
@@ -82,12 +82,12 @@ def matching_facts(
     total, asked, replied = past
 
     def says_nothing(word: str) -> bool:
-        if total < _MIN_PAST_QUESTIONS:
+        if total < MIN_PAST_QUESTIONS:
             return in_facts[word] > max(3, len(entries) // 5)
         share = asked[word] / total
-        if replied[word] / total > _COMMON_REPLY_SHARE and in_facts[word] > 0:
+        if replied[word] / total > COMMON_REPLY_SHARE and in_facts[word] > 0:
             return True
-        return share > _COMMON_SHARE and in_facts[word] > 1 or share > _FAIRLY_COMMON_SHARE and in_facts[word] > 2
+        return share > _COMMON_SHARE and in_facts[word] > 1 or share > FAIRLY_COMMON_SHARE and in_facts[word] > 2
 
     words = [word for word in words if not says_nothing(word)]
     if not words:
@@ -135,7 +135,7 @@ def split_always_included(entries: list[UserMemoryEntry]) -> tuple[list[UserMemo
     return [*asked, *learned, *stated], rest
 
 
-def memory_for_question(entries: list[UserMemoryEntry], query: str, *, past: WordCounts = _NO_COUNTS) -> list[UserMemoryEntry]:
+def memory_for_question(entries: list[UserMemoryEntry], query: str, *, past: WordCounts = NO_COUNTS) -> list[UserMemoryEntry]:
     from nullion.builder_memory import _shown_in_prompts, select_memory_entries_for_prompt
 
     now = datetime.now(UTC)

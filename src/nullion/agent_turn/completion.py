@@ -164,23 +164,6 @@ def _render_scheduled_report_presentation(state, final_text):
     return state, rendered
 
 
-def offer_next_questions(reply, follow_up, results):
-    """Put the writer's optional menu below an answer: (reply, options). Only its options are numbered.
-
-    A question that Nullion needs answered comes first, because a number can mean only one menu.
-    """
-    from nullion.chat_text import render_choice_reply
-    from nullion.live_tracking_tools import pending_tracking_clarification
-    from nullion.markdown_tables import reserve_choice_numbers
-
-    if not isinstance(follow_up, dict) or pending_tracking_clarification(results):
-        return reply, ()
-    try:
-        return render_choice_reply(reserve_choice_numbers(reply), follow_up)
-    except ValueError:
-        return reply, ()  # Optional suggestions cannot veto the answer.
-
-
 def _finish_itemized_research(state, source_completed, *, reply=None, submitted=False, reviewed_items=None,
                               reached_call_limit=False, **failure):
     """Publish the committed items when tools or the writer reach a terminal result."""
@@ -218,19 +201,16 @@ def _finish_itemized_research(state, source_completed, *, reply=None, submitted=
         layout = state.get("itemized_layout") or {}
         # A draft menu can assume matches that did not qualify. Use the shared
         # partial-result continuation when no supported matches survived.
-        if (layout.get("follow_up")
+        if (layout.get("next_steps")
                 and (fulfilled or any(item.supports_follow_up for item in reviewed))
                 and not any(row.get("itemized", {}).get("exact_format_excerpt")
                             for row in checkpoint.outcomes.values())):
-            reply, options = offer_next_questions(reply, layout.get("follow_up"), receipts)
-            if options:
-                state = {
-                    **state,
-                    "response_presentation": {
-                        **(state.get("response_presentation") or {}),
-                        "numbered_choices": options,
-                    },
-                }
+            from nullion.next_steps import menu_below
+
+            state = {
+                **state,
+                "response_presentation": {**(state.get("response_presentation") or {}), "next_steps": menu_below(layout["next_steps"], reply)},
+            }
     return _complete_agent_turn(
         state,
         final_text=reply,
@@ -1620,6 +1600,32 @@ class _TurnCompletion:
             presentation["choice_scope_is_plain"] = only_public_reads_requested(self.state.get("tool_registry"))
         self.state = {**self.state, "response_presentation": presentation}
 
+    def _offer_next_steps(self):
+        """The one place that shows or saves a menu. It comes last, below every note, and never beside another choice."""
+        from nullion.next_steps import offer_next_steps, written_options
+
+        presentation = dict(self.state.get("response_presentation") or {})
+        menu = presentation.pop("next_steps", None)
+        same = self.completion_failure_reply == self.final_text
+        if (
+            not self.awaiting_input
+            and not presentation.get("numbered_choices")
+            and self.research_submission is None
+            and self.source_selection is None
+            and not self.suspended_for_approval
+            and not _agent_turn_was_cancelled(self.state)
+            and not _state_is_scheduled_task_run(self.state)
+        ):
+            # Options that the reply itself ends with come first. A second menu would take their numbers.
+            options = written_options(self.final_text)
+            if not options:
+                self.final_text, options = offer_next_steps(self.final_text, menu, self.state.get("tool_results") or ())
+            if options:
+                presentation["numbered_choices"] = options
+        if same:
+            self.completion_failure_reply = self.final_text
+        self.state = {**self.state, "response_presentation": presentation}
+
     def _publish(self):
         from nullion.request_outcomes import without_issued_references
 
@@ -1718,6 +1724,7 @@ class _TurnCompletion:
                     "manual_cron_independent_outcomes": True,
                 },
             }
+        self._offer_next_steps()
         if (
             (self.retain_verified_partial or self.research_fallback)
             # What a limit left is delivered without a question.

@@ -9,6 +9,8 @@ from threading import Thread
 
 import pytest
 
+from tests.e2e.local_page_check import answered_page_check
+
 pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason="Docker Chromium E2E")
 
 
@@ -97,6 +99,8 @@ def test_crawl4ai_uses_only_its_owned_tab_with_existing_login(tmp_path, monkeypa
 
     class Source(BaseHTTPRequestHandler):
         def do_GET(self):
+            if answered_page_check(self):
+                return
             requests.append(self.path)
             valid_session = self.headers.get("Cookie") == "session=fixture"
             if valid_session:

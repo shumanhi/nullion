@@ -138,7 +138,7 @@ def test_auth_persistence_reauth_and_cli_paths(tmp_path, monkeypatch, capsys) ->
 
     credentials_path = tmp_path / "credentials.json"
     monkeypatch.setattr(auth, "CREDENTIALS_PATH", credentials_path)
-    auth._save({"provider": "openai", "api_key": "sk-test"})
+    auth._save({"provider": "openai", "api_key": "sk-test"}, before={})
     assert auth.load_stored_credentials()["provider"] == "openai"
     assert auth.load_stored_credentials()["api_key"] == "sk-test"
 
@@ -156,7 +156,7 @@ def test_auth_persistence_reauth_and_cli_paths(tmp_path, monkeypatch, capsys) ->
             "model": "gpt-5.5",
         },
     )
-    auth._save({"provider": "codex", "model": "custom"})
+    auth._save({"provider": "codex", "model": "custom"}, before={})
     assert auth.reauthenticate_codex_oauth() == credentials_path.with_name("runtime.db")
     saved = auth.load_stored_credentials()
     assert saved["keys"]["codex"] == "access"

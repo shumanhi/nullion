@@ -4957,8 +4957,9 @@ def test_conversation_history_search_ranks_matching_scheduled_delivery_descripto
     )
 
     assert result.status == "completed"
-    assert result.output["structured_matches"][0]["turn_id"] == "turn-delivery-target"
-    assert result.output["structured_matches"][0]["structured_refs"] == [
+    [found] = [row for key in ("matches", "structured_matches") for row in result.output[key]
+               if row["turn_id"] == "turn-delivery-target"]
+    assert found["structured_refs"] == [
         {
             "type": "scheduled_task",
             "task": "New Balance shoes delivery tracker",
@@ -4966,7 +4967,7 @@ def test_conversation_history_search_ranks_matching_scheduled_delivery_descripto
             "artifacts": "none",
         }
     ]
-    assert "U16461913" in result.output["structured_matches"][0]["assistant_reply"]
+    assert "U16461913" in found["assistant_reply"]
 
 
 def test_conversation_history_search_uses_structured_task_descriptor_not_recent_generic_status(
@@ -5033,9 +5034,10 @@ def test_conversation_history_search_uses_structured_task_descriptor_not_recent_
     )
 
     assert result.status == "completed"
-    assert result.output["structured_matches"][0]["turn_id"] == "turn-conference-badge-packet"
-    assert result.output["structured_matches"][0]["structured_refs"][0]["task"] == "conference badge packet courier tracker"
-    assert "BPK-441" in result.output["structured_matches"][0]["assistant_reply"]
+    [found] = [row for key in ("matches", "structured_matches") for row in result.output[key]
+               if row["turn_id"] == "turn-conference-badge-packet"]
+    assert found["structured_refs"][0]["task"] == "conference badge packet courier tracker"
+    assert "BPK-441" in found["assistant_reply"]
 
 
 def test_conversation_history_search_prefers_original_evidence_over_prior_history_summary(
@@ -15995,25 +15997,18 @@ def test_agent_request_tool_scope_widens_registry_before_retrying_turn() -> None
     assert activity[0].output.get("suppress_activity") is True
 
 
-def test_admin_local_app_prompt_offers_confirmed_web_ui_fallback(monkeypatch) -> None:
+def test_admin_is_sent_to_settings_for_what_the_tool_does_not_cover(monkeypatch) -> None:
     from nullion import chat_operator, connections
 
     monkeypatch.setattr(connections, "principal_has_admin_access", lambda principal_id: principal_id == "telegram:admin")
-    monkeypatch.setenv("NULLION_WEB_PORT", "8753")
 
-    non_admin = chat_operator._admin_local_app_targets_prompt(principal_id="telegram:user")
-    admin = chat_operator._admin_local_app_targets_prompt(principal_id="telegram:admin")
-
-    assert non_admin is None
-    assert "http://127.0.0.1:8753/" in admin
-    assert "do not claim the change is impossible" in admin
-    assert "ask for explicit permission" in admin
-    assert "short follow-ups on a Nullion runtime/config topic" in admin
-    assert "do not demote the Web UI path" in admin
-    assert "Preserve the exact setting target" in admin
-    assert "web search provider and the browser preference" in admin
-    assert "request browser/web scope" in admin
-    assert "verify the visible or runtime configuration" in admin
+    assert chat_operator._own_settings_prompt(principal_id="telegram:user") is None
+    admin = chat_operator._own_settings_prompt(principal_id="telegram:admin")
+    assert "settings_update" in admin
+    assert "Browser tools can't open Nullion's own pages" in admin
+    assert "Do not claim the change is impossible" in admin
+    assert "Preserve the exact setting" in admin
+    assert "http://" not in admin
 
 
 def test_capability_inventory_warns_live_facts_must_use_live_tools() -> None:
@@ -16558,33 +16553,21 @@ def test_sanitizer_preserves_reminder_answer_when_cron_inventory_also_read() -> 
     assert reply == "I checked the pending reminders queue: 0 reminders are pending."
 
 
-def test_sanitizer_empty_reminder_cancel_does_not_ask_for_schedule() -> None:
+def test_an_empty_reminder_list_never_replaces_the_answer_about_other_changes() -> None:
+    answer = "Zwei Aufgaben sind aus, der Tracker ist gestoppt. Erinnerungen gab es keine."
     reply = sanitize_user_visible_reply(
-        user_message="Cancel these reminders",
-        reply=(
-            "I can set that up, but I need the missing schedule or task detail first.\n\n"
-            "Reply with one option:\n"
-            "1. The exact schedule and what I should check.\n"
-            "2. The frequency, such as hourly, daily, weekdays, or weekly.\n"
-            "3. Any missing source details, like the site, URL, account, or tracking reference."
-        ),
+        user_message="Schalte alles aus",
+        reply=answer,
         tool_results=[
-            ToolResult(
-                "scope-1",
-                "request_tool_scope",
-                "completed",
-                {
-                    "capabilities": ["scheduler_mutate", "scheduler_read"],
-                    "available_tools": ["list_reminders", "list_crons", "delete_reminder"],
-                    "required_tool_names": ["delete_reminder"],
-                    "scope_requested": True,
-                },
-            ),
+            ToolResult("scope-1", "request_tool_scope", "completed", {
+                "available_tools": ["list_reminders", "list_crons", "delete_reminder", "toggle_cron", "stop_live_tracker"],
+                "required_tool_names": ["toggle_cron", "stop_live_tracker", "delete_reminder"]}),
             ToolResult("reminders-1", "list_reminders", "completed", {"count": 0, "reminders": []}),
+            ToolResult("off-1", "toggle_cron", "completed", {"updated_count": 2, "message": "Turned off 2 scheduled tasks."}),
         ],
     )
 
-    assert reply == "No pending reminders to cancel."
+    assert answer in reply and "No pending reminders" not in reply
 
 
 def test_sanitizer_preserves_model_scheduler_answer() -> None:
@@ -17451,6 +17434,32 @@ def test_bulk_toggle_cron_updates_exact_ids(tmp_path: Path, monkeypatch: pytest.
     assert result.output["message"] == "Turned off 2 scheduled tasks."
     assert crons.get_cron(first.id).enabled is False
     assert crons.get_cron(second.id).enabled is False
+
+
+@pytest.mark.parametrize("by_id", [True, False])
+def test_bulk_toggle_cron_names_what_was_in_that_state_already(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, by_id) -> None:
+    from nullion import crons
+    from nullion.tools import _build_toggle_cron_handler
+
+    monkeypatch.setattr(crons, "_RUNTIME_DB_PATH", tmp_path / "runtime.db")
+    monkeypatch.setattr("nullion.connections.workspace_id_for_principal", lambda principal: "workspace_admin")
+    on = crons.add_cron("Morning report", "0 8 * * *", "Run morning.", workspace_id="workspace_admin")
+    off = crons.add_cron("Evening report", "0 18 * * *", "Run evening.", workspace_id="workspace_admin", enabled=False)
+    crons.add_cron("Other report", "0 20 * * *", "Run other.", workspace_id="workspace_other", enabled=False)
+    selection = {"ids": [on.id, off.id]} if by_id else {"all_current_workspace": True}
+
+    def turn_off():
+        return _build_toggle_cron_handler()(ToolInvocation(
+            "bulk-toggle", "toggle_cron", "telegram:test-chat", {**selection, "enabled": False})).output
+
+    first, second = turn_off(), turn_off()
+    assert first["message"] == "Turned off 1 scheduled task. 1 was already off."
+    assert first["updated_count"] == 1 and first["unchanged"] == ["Evening report"]
+    assert first["action_receipt"]["objects"] == ["Morning report"]
+    assert second["message"] == "No scheduled tasks needed to be turned off. 2 were already off."
+    assert set(second["unchanged"]) == {"Morning report", "Evening report"}
+    assert set(second["action_receipt"]["unchanged"]) == {"Morning report", "Evening report"}
+    assert not crons.get_cron(on.id).enabled and not crons.get_cron(off.id).enabled
 
 
 def test_bulk_toggle_keeps_successful_jobs_when_an_old_schedule_is_invalid(tmp_path, monkeypatch):

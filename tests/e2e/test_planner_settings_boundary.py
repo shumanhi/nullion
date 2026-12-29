@@ -17,7 +17,7 @@ def test_planner_setting_round_trips_without_changing_activity(tmp_path, monkeyp
     env_path = tmp_path / '.env'
     monkeypatch.setattr(web_app, '_find_env_path', lambda: env_path)
     monkeypatch.setattr(web_app, '_read_credentials_json', lambda: {})
-    monkeypatch.setattr(web_app, '_write_credentials_json', lambda value: None)
+    monkeypatch.setattr(web_app, '_write_credentials_json', lambda value, *, before: None)
     monkeypatch.setattr(auth, 'load_stored_credentials', lambda: {})
     monkeypatch.setenv('NULLION_ENV_FILE', str(env_path))
     monkeypatch.setenv('NULLION_TASK_PLANNER_FEED_MODE', 'task')

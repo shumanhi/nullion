@@ -1575,7 +1575,7 @@ def test_research_link_projection_removes_only_accidental_emphasis_around_bare_u
     assert reply.splitlines() == [f'- {url} — {title}', f'Actual path {actual_stars}', '', '-  — **確認中**']
 
 
-@pytest.mark.parametrize("answer", ["   ", "[確認](https://example.test/guess)"])
+@pytest.mark.parametrize("answer", ["   ", "[確認](https://example.test/guess)", "- [確認](https://example.test/guess)"])
 def test_research_answer_without_displayable_content_cannot_mark_outcomes_verified(answer):
     from nullion.request_outcomes import apply_research_answer
 
@@ -2440,7 +2440,11 @@ def test_implicit_listed_link_binding_requires_a_unique_current_receipt(case, bi
     reply = apply_research_answer({'answer': authored, 'outcome_updates': updates},
                                   checkpoint, results, None, lambda _: True)
     assert satisfied(checkpoint.outcomes) is binds
-    assert reply.count('(not opened)') == 1
+    if case == 'retained-only':
+        # No link of this request, so it goes with its mark. Only its words stay.
+        assert reply == 'Titular: Abrir'
+    else:
+        assert reply.count('(not opened)') == 1
     if binds:
         ref, = checkpoint.outcomes['links']['evidence']
         assert (ref['invocation_id'], ref['json_pointer'], ref['value']) == ('read', '/documents/0/links/0/url', link)

@@ -185,6 +185,37 @@ def owner(page, items, fields, others=()):
     return ANOTHER if all(answer == ANOTHER for answer in answers) else UNCLEAR
 
 
+def _whole_lines(text, place, words):
+    """Where this part of the page shows the words as lines of their own, or None. "Dune" is no line in "Dune 2"."""
+    part, wanted = text[slice(*place)], [line.split() for line in words.splitlines() if line.strip()]
+    lines, at = [], place[0]
+    for line in part.splitlines(keepends=True):
+        if line.strip():
+            lines.append((line.split(), at, at + len(line.rstrip())))
+        at += len(line)
+    return next(((lines[i][1], lines[i + len(wanted) - 1][2]) for i in range(len(lines) - len(wanted) + 1)
+                 if wanted and [line[0] for line in lines[i:i + len(wanted)]] == wanted), None)
+
+
+def shown_twice(page, text, name, items, fields, others=()):
+    """The answer for an item that the page names more than once, or None. Asked when ``owner`` does not settle it.
+
+    A quoted name stands wherever the page shows it. On a page about this item, its main heading is the item.
+    A page can also show one item in two lists, such as beside a map. What the item's own row shows too is its own.
+    """
+    subject = page["subject"]
+    if len(items) > 1:
+        if subject and subject[0] in items and text[slice(*subject[0])].split() == name.split():
+            return owner(page, [subject[0]], fields, others)
+        return None
+    if not (own := items and row_of(page, items[0])):
+        return None
+    copies = [(row_of(page, whole), _whole_lines(text, own, text[slice(*whole)])) for _, whole in fields]
+    if not copies or not all(beside and beside != own and place and _whole_lines(text, beside, name) for beside, place in copies):
+        return None
+    return owner(page, items, [(place, place) for _, place in copies], others)
+
+
 def names_another(page, place, spots):
     """Whether this place also holds a text that looks like the item's name and says something else.
 

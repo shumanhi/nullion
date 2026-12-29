@@ -7,6 +7,7 @@ from hypothesis import given, strategies as st
 from nullion.agent_turn.writer import _page_message
 from nullion.page_answer import PageEvidence
 from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END, UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
+from nullion.research_presentation import RESEARCH_LABELS
 from nullion.tools import ToolResult
 
 SITE = 'https://bibliothek.test/buch'
@@ -83,3 +84,80 @@ def test_the_newest_points_stay_and_the_rows_come_first():
     said = PageEvidence([_visit(*(f'Punkt {number}.' for number in range(12)))]).left_open_message()
     assert 'Punkt 11.' in said and 'Punkt 4.' in said and 'Punkt 3.' not in said
     assert said.index('come first') < said.index('Punkt 4.')
+
+
+def _doubtful_visit():
+    """Two branches and one detail that the page ties to neither of them."""
+    def row(index, label, value, **more):
+        return {'label': label, 'value': value, 'quote': value, 'source_id': 1, 'source_index': 0, 'source_url': SITE, 'captured_at': 1.0,
+                'native_observation_index': index, **more}
+
+    result = _visit(OPEN)
+    result.output['sources'][0]['captured_at'] = 1.0
+    result.output['observations'] = [
+        row(0, 'Zweigstelle', 'Nord', semantic_role='entity', item_state='item'),
+        row(1, 'Zweigstelle', 'Hafen', semantic_role='entity', item_state='item'),
+        row(2, 'Bestand', 'Im Regal 3 Exemplare', semantic_role='attribute', native_entity_index=1, item_state='confirmed'),
+        row(3, 'Ausgabe', 'Großdruck verfügbar', semantic_role='attribute', not_confirmed_for='Nord', item_state='doubted'),
+        # Its item was cut from a long report.
+        row(4, 'Leihfrist', 'Vier Wochen', semantic_role='attribute', native_entity_index=9, item_state='confirmed'),
+        row(5, '', 'Nur im Lesesaal', semantic_role='attribute', item_state='doubted'),
+        row(6, 'Magazin', '3 Exemplare', semantic_role='attribute', item_state='doubted')]
+    return result
+
+
+def test_a_doubted_detail_has_its_own_mark_and_the_rest_reads_without_a_doubt():
+    visit = _doubtful_visit()
+    plain_answer, a_list = (_packet(visit, itemized=itemized) for itemized in (False, True))
+    assert '(Ausgabe, seen with Nord) [P1-U1]' in plain_answer and '(Leihfrist) [P1-U2]' in plain_answer
+    assert '(Bestand of Hafen)\n' in plain_answer and 'not confirmed for' not in plain_answer
+    assert OPEN in plain_answer and '[P1-U3]\nNur im Lesesaal' in plain_answer
+    assert '(Ausgabe, not confirmed for Nord)' in a_list and '-U1' not in a_list
+
+
+@pytest.mark.parametrize('mark, quote, settled, marked, noted', [
+    ('P1', 'Im Regal 3 Exemplare', True, False, False), ('P1', 'Großdruck verfügbar', False, False, True),
+    ('P1-U1', 'Großdruck verfügbar', False, True, False), ('P1-u1', 'Großdruck verfügbar', False, True, False),
+    # The writer names the row, so a confirmed one with the same words doesn't count.
+    ('P1-U4', '3 Exemplare', False, True, False),
+    # A quote joined from a confirmed and a doubted row.
+    ('P1', 'Im Regal 3 Exemplare; Großdruck verfügbar', False, False, True), ('P1', 'Im Regal 3 Exemplare\nGroßdruck verfügbar', False, False, True),
+    # There is no such row. The page's own places decide.
+    ('P1-U9', 'Im Regal 3 Exemplare', True, False, False)])
+def test_the_reader_sees_the_doubt_once_and_it_settles_nothing(mark, quote, settled, marked, noted):
+    evidence, said = _submitted(f'In Hafen stehen Bücher. [P1] In Nord gibt es das. [{mark}] Ja, das gibt es. [{mark}]', {'o': (mark, quote)})
+    assert bool(said['outcome_updates']) is settled and bool(evidence.unproven) is noted
+    assert said['answer'].count(RESEARCH_LABELS['unsure']) == marked and 'P1' not in said['answer']
+
+
+def test_the_mark_of_one_row_does_not_stand_in_for_another():
+    evidence, said = _submitted('Großdruck in Nord. [P1] Vier Wochen Leihfrist. [P1-U2]',
+                                {'o': ('P1', 'Großdruck verfügbar'), 'frist': ('P1-U2', 'Vier Wochen')})
+    assert evidence.unproven == ['o'] and not said['outcome_updates']
+
+
+@pytest.mark.parametrize('sign', ['; ', '\n'])
+@pytest.mark.parametrize('at', [1, 2, 3])
+def test_words_of_a_confirmed_row_are_not_in_doubt_because_another_row_has_them_too(at, sign):
+    visit = _doubtful_visit()
+    item, _, stock, doubt, *_ = visit.output['observations']
+    rows = [item, {**stock, 'native_entity_index': 0}, {**stock, 'value': 'Verfügbar', 'quote': 'Verfügbar', 'native_entity_index': 0}]
+    rows.insert(at, {**doubt, 'value': 'Verfügbar', 'quote': 'Verfügbar'})
+    visit.output['observations'] = [{**row, 'native_observation_index': index} for index, row in enumerate(rows)]
+    pages = PageEvidence([visit])
+    assert len(set(pages.pages[0].worker.doubts.values())) == 1
+    assert pages.doubted_rows('P1', f'Im Regal 3 Exemplare{sign}Verfügbar') == set() and pages.doubted_rows('P1-U1', 'Verfügbar') == {'P1-U1'}
+
+
+def _submitted(answer, proofs):
+    from nullion.page_answer import prepare_prose
+
+    visit, name = _doubtful_visit(), 'present_research_answer'
+    outcomes = {key: {'id': key, 'kind': 'fact', 'required': True, 'status': 'pending', 'description': 'Zweigstellen'} for key in proofs}
+    tool = {'name': name, 'input_schema': {'type': 'object', 'properties': {}}}
+    evidence = PageEvidence([visit])
+    request = prepare_prose({'tools': [tool], 'messages': []}, tool, outcomes=outcomes, evidence=evidence, native={'visit': visit})
+    draft = {'answer': answer, 'outcomes': [{'id': key, 'complete': True, 'evidence': [{'page': page, 'quote': quote}]}
+                                            for key, (page, quote) in proofs.items()]}
+    reply = request.decode({'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'c', 'name': name, 'input': draft}]})
+    return evidence, reply['content'][0]['input']

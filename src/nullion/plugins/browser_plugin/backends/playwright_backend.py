@@ -30,6 +30,8 @@ from nullion.plugins.browser_plugin.backends.browser_controls import (
     _maybe_await,
     _selector_visible_editable_function,
 )
+from nullion.plugins.browser_plugin.browser_policy import BrowserPolicyViolation
+from nullion.plugins.browser_plugin.own_pages import NO_ANSWER_MESSAGE, tab_refusal
 from nullion.plugins.browser_plugin.browser_session import (
     BrowserScreenshotResult,
     auto_screenshot_uses_full_page,
@@ -393,7 +395,8 @@ class PlaywrightBackend(PageOperations):
             raise ValueError("Cannot move an open browser tab to another task's context")
         self._context_roots[child] = root
 
-    async def _get_page(self, session_id: str) -> "Page":
+    async def _get_page(self, session_id: str, *, leaving: bool = False) -> "Page":
+        """The tab for the next step. `leaving` says that the step opens a new address, whatever the tab shows now."""
         async with self._lock:
             if session_id not in self._pages:
                 root = self._context_roots.setdefault(session_id, session_id)
@@ -403,7 +406,18 @@ class PlaywrightBackend(PageOperations):
                     ctx = await browser.new_context(user_agent=_context_user_agent(browser.version))
                     self._contexts[root] = ctx
                 self._pages[session_id] = await ctx.new_page()
-        return self._pages[session_id]
+            page = self._pages[session_id]
+
+        async def address():
+            return str(getattr(page, "url", "") or "")
+
+        # The check can wait for a slow local page. It must not hold up other tabs.
+        if refusal := await tab_refusal(page, address):
+            if refusal != NO_ANSWER_MESSAGE:  # After a slow answer, the task's work in this tab stays.
+                await page.goto("about:blank")
+            if not leaving:
+                raise BrowserPolicyViolation(refusal)
+        return page
 
     # ── BrowserBackend protocol ───────────────────────────────────────────────
 
@@ -417,7 +431,7 @@ class PlaywrightBackend(PageOperations):
 
     async def navigate(self, session_id: str, url: str) -> str:
         from nullion.plugins.browser_plugin.browser_session import goto_with_settled_failure
-        page = await self._get_page(session_id)
+        page = await self._get_page(session_id, leaving=True)
         response = await goto_with_settled_failure(page, url)
         status = response.status if response else 0
         return f"Navigated to {url} (status {status})"

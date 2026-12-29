@@ -2229,7 +2229,8 @@ def _default_tool_schemas():
                     "type": "boolean",
                     "description": (
                         "Enable or disable every cron in the current workspace. Use only when the structured "
-                        "request applies to the whole current workspace."
+                        "request applies to the whole current workspace. The result also names the crons that were "
+                        "in that state already."
                     ),
                 },
                 "enabled": {"type": "boolean", "description": "True to enable the cron, false to disable it."},
@@ -4876,11 +4877,14 @@ def _action_receipt(
     delivery_required: bool = False,
     objects: list[str] | None = None,
     not_done: list[str] | None = None,
+    unchanged: list[str] | None = None,
 ) -> dict[str, object]:
-    """What was done. One action on several objects lists their names, and beside them what could not be done."""
+    """What was done. One action on several objects lists their names, and beside them what could not be done
+    and what was in the wanted state already."""
     return {
         **({"objects": objects} if objects else {}),
         **({"not_done": not_done} if not_done else {}),
+        **({"unchanged": unchanged} if unchanged else {}),
         "type": "action_receipt",
         **({"delivery_required": True} if delivery_required else {}),
         "action": action,
@@ -20490,7 +20494,7 @@ def _build_set_reminder_handler(runtime, *, default_chat_id: str | None) -> Tool
                 error="No chat_id available for reminder delivery.",
             )
 
-        workspace_denial = _cron_workspace_access_denial(invocation, _reminder_owner_workspace_id(chat_id))
+        workspace_denial = _cron_workspace_access_denial(invocation, reminder_owner_workspace_id(chat_id))
         if workspace_denial is not None:
             return workspace_denial
 
@@ -20554,7 +20558,7 @@ def _build_set_reminder_handler(runtime, *, default_chat_id: str | None) -> Tool
     return handler
 
 
-def _reminder_owner_workspace_id(chat_id: object) -> str:
+def reminder_owner_workspace_id(chat_id: object) -> str:
     from nullion.connections import workspace_id_for_principal
     target = str(chat_id or '').strip()
     # Legacy reminder destinations are unprefixed Telegram chat ids.
@@ -20588,7 +20592,7 @@ def _build_list_reminders_handler(runtime) -> ToolHandler:
                     "chat_id": r.chat_id,
                 }
                 for r in all_reminders
-                if r.delivered_at is None and _reminder_owner_workspace_id(r.chat_id) == workspace
+                if r.delivered_at is None and reminder_owner_workspace_id(r.chat_id) == workspace
             ]
             return ToolResult(
                 invocation_id=invocation.invocation_id,
@@ -20597,7 +20601,7 @@ def _build_list_reminders_handler(runtime) -> ToolHandler:
                 output={"reminders": pending, "count": len(pending), **only_target(pending, "task_id", "reminder", "cancel or change"),
                     **({"recent_changes": inventory_changes(
                         REMINDER_COLLECTION, runtime.checkpoint_path, invocation.arguments, names="reminders",
-                        visible=lambda row: _reminder_owner_workspace_id(row["chat_id"]) == workspace)}
+                        visible=lambda row: reminder_owner_workspace_id(row["chat_id"]) == workspace)}
                        if callable(getattr(runtime, "commit_reminder_change", None)) else {}),
                     "inventory_scope": {"scheduler_kind": "reminder", "coverage": "single_kind_only", "pending_only": True}},
             )
@@ -20650,7 +20654,7 @@ def _build_delete_reminder_handler(runtime) -> ToolHandler:
                     output={},
                     error=f"Reminder not found: {normalized_task_id}",
                 )
-            denial = _cron_workspace_access_denial(invocation, _reminder_owner_workspace_id(reminder.chat_id))
+            denial = _cron_workspace_access_denial(invocation, reminder_owner_workspace_id(reminder.chat_id))
             if denial is not None:
                 return denial
             commit = getattr(runtime, "commit_reminder_change", None)
@@ -20749,7 +20753,7 @@ def _build_update_reminder_handler(runtime) -> ToolHandler:
                 error=f"Reminder not found: {normalized_task_id}",
             )
 
-        denial = _cron_workspace_access_denial(invocation, _reminder_owner_workspace_id(reminder.chat_id))
+        denial = _cron_workspace_access_denial(invocation, reminder_owner_workspace_id(reminder.chat_id))
         if denial is not None:
             return denial
         text_arg = invocation.arguments.get("text")
@@ -21945,13 +21949,15 @@ def _build_toggle_cron_handler():
             )
         workspace_id = workspace_id_for_principal(invocation.principal_id)
         snapshots = {}
+        unchanged: list[str] = []
         single = not all_current_workspace and (bool(cron_id) or len(ids) == 1)
         if all_current_workspace:
             try:
-                snapshots = {job.id: job for job in list_crons(workspace_id=workspace_id,
-                    refresh_next_runs=False, require_readable=True) if job.enabled != enabled}
+                jobs = list_crons(workspace_id=workspace_id, refresh_next_runs=False, require_readable=True)
             except (sqlite3.Error, ValueError, RuntimeError, OSError):
                 return _scheduler_unreadable(invocation)
+            snapshots = {job.id: job for job in jobs if job.enabled != enabled}
+            unchanged = [job.name for job in jobs if job.enabled == enabled]
             target_ids = tuple(snapshots)
         else:
             target_ids = (cron_id,) if cron_id else ids
@@ -22019,7 +22025,8 @@ def _build_toggle_cron_handler():
                 continue
             if single:
                 state = "enabled" if enabled else "disabled"
-                toggle_message = f"{job.name} is now turned {'on' if enabled else 'off'}."
+                now = "now" if existing.enabled != job.enabled else "already"
+                toggle_message = f"{job.name} is {now} turned {'on' if enabled else 'off'}."
                 return ToolResult(
                     invocation_id=invocation.invocation_id,
                     tool_name=invocation.tool_name,
@@ -22055,6 +22062,8 @@ def _build_toggle_cron_handler():
             results.append({"id": job.id, "name": job.name, "workspace_id": job.workspace_id,
                             "enabled": job.enabled, "changed": existing.enabled != job.enabled,
                             "admin_cross_workspace": admin_cross_workspace})
+        changed = [str(item["name"]) for item in results if item["changed"]]
+        unchanged += [str(item["name"]) for item in results if not item["changed"]]
         if single and denied:
             return denied[0]
         if not_done and not results:
@@ -22071,10 +22080,12 @@ def _build_toggle_cron_handler():
                      "One or more cron jobs were not found.")
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", output, error=error)
         state = "on" if enabled else "off"
-        if not results:
+        if not changed:
             summary = f"No scheduled tasks needed to be turned {state}."
         else:
-            summary = f"Turned {state} {len(results)} scheduled task{'s' if len(results) != 1 else ''}."
+            summary = f"Turned {state} {len(changed)} scheduled task{'s' if len(changed) != 1 else ''}."
+        if unchanged:
+            summary += f" {len(unchanged)} {'was' if len(unchanged) == 1 else 'were'} already {state}."
         if not_done:
             summary += f" {len(not_done)} could not be turned {state}."
         return ToolResult(
@@ -22085,7 +22096,8 @@ def _build_toggle_cron_handler():
                 "ids": [str(item.get("id")) for item in results],
                 "results": results,
                 "enabled": enabled,
-                "updated_count": len(results),
+                "updated_count": len(changed),
+                "unchanged": unchanged,
                 **({"not_done": not_done, "missing_ids": missing_ids, "invalid_schedule_ids": invalid_schedule_ids,
                     "unconfirmed_ids": unreadable_ids} if not_done else {}),
                 "source_record_collections": [{"path": ["results"], "identity_fields": ["id"]}],
@@ -22095,7 +22107,9 @@ def _build_toggle_cron_handler():
                     action="updated",
                     object_type="cron",
                     summary=summary,
-                    objects=[str(item["name"]) for item in results],
+                    objects=changed,
+                    # The summary has the number. A long list of what stays as it is would bury the rest.
+                    unchanged=unchanged if len(unchanged) <= 10 else None,
                     # Without a name there is only the code it was asked for with, which says nothing to the reader.
                     not_done=[f"{'One task' if item['name'] == item['id'] else item['name']}: {item['reason']}"
                               for item in not_done],

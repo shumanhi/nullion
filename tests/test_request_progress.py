@@ -135,6 +135,15 @@ def test_completed_source_keeps_review_phase_while_primary_agent_prepares_respon
     assert events[-1]['text']=='Reviewing findings · 9 pages checked'
 
 
+def test_the_final_step_says_that_the_answer_is_being_written(monkeypatch):
+    from nullion.request_progress import RequestProgress
+    from nullion import preferences
+    monkeypatch.setattr(preferences, 'load_preferences', lambda: {'emoji_level':'none', 'markdown_style':'plain'})
+    events = []
+    RequestProgress(events.append).emit({'id':'phase-final-answer', 'status':'running'})
+    assert 'Writing your answer' in events[-1]['text']
+
+
 @pytest.mark.parametrize('has_file', [False, True])
 def test_terminal_preparation_label_is_generic_for_text_and_attachments(monkeypatch, has_file):
     from nullion.request_progress import RequestProgress

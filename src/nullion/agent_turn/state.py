@@ -202,8 +202,8 @@ def merge_itemized_layout(previous: dict, update: dict) -> dict:
     merged = {**previous, **update}
     if "captions" in previous or "captions" in update:
         merged["captions"] = {**previous.get("captions", {}), **update.get("captions", {})}
-    if previous.get("follow_up") == "user_opt_out":
-        merged["follow_up"] = "user_opt_out"
+    if previous.get("next_steps") == "user_opt_out":
+        merged["next_steps"] = "user_opt_out"
     return merged
 
 

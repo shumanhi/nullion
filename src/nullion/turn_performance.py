@@ -202,6 +202,12 @@ def with_performance(text: str, footer: str | None) -> str:
     return f"{text.rstrip()}\n\n{footer}" if text.strip() and footer else text
 
 
+def without_performance(text: str) -> str:
+    """The reply as it was written, without the line that `with_performance` put under it."""
+    body, line, footer = text.rstrip().rpartition("\n\n_Performance · ")
+    return body if line and footer.endswith("_") and "\n" not in footer else text
+
+
 @contextmanager
 def measured_turn(runtime, *, shown: bool, conversation_id, turn_id, earlier: TurnPerformance | None = None):
     """Measure all work for one reply and keep its total. Jobs keep theirs with the record of the run."""

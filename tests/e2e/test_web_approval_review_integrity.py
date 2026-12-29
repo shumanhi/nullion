@@ -91,7 +91,7 @@ def test_native_pending_approval_card_retains_scope_while_runtime_checkpoint_is_
             pw,browser,page,errors = _open_page(server.base_url,configure_page=configure)
             try:
                 if surface=='websocket':
-                    page.wait_for_function('ws && ws.readyState === WebSocket.OPEN')
+                    page.wait_for_function('() => ws && ws.readyState === WebSocket.OPEN')
                 page.locator('#user-input').fill(prompt)
                 page.locator('#send-btn').click()
                 card = page.locator('#messages .approval-bubble')

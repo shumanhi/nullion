@@ -290,8 +290,12 @@ _SCHEDULER_MUTATE_TOOLS = frozenset({
     "set_reminder",
     "update_reminder",
 })
+_NEW_JOB_TOOLS = frozenset({"create_cron", "set_reminder"})
+# What is done with jobs and reminders that exist already. How something new gets watched says nothing about them.
+_SAVED_JOB_ACTIONS = (_SCHEDULER_MUTATE_TOOLS - _NEW_JOB_TOOLS) | _SCHEDULER_RUN_TOOLS
+_SAVED_TRACKER_CHANGES = _LIVE_TRACKING_TOOLS - {"create_live_tracker", "list_live_trackers"}
 # What waits while the question how to track is open.
-TRACKING_SETUP_TOOLS = _LIVE_TRACKING_TOOLS | {"create_cron", "set_reminder"}
+TRACKING_SETUP_TOOLS = _LIVE_TRACKING_TOOLS | _NEW_JOB_TOOLS
 _SCHEDULER_TOOLS = frozenset(_SCHEDULER_READ_TOOLS | _SCHEDULER_RUN_TOOLS | _SCHEDULER_MUTATE_TOOLS)
 _SKILL_PACK_TOOLS = frozenset({"skill_pack_read"})
 _SKILL_PACK_CAPABILITY_TAGS = frozenset({"skill_pack"})
@@ -1067,6 +1071,14 @@ def _with_local_artifact_companion_tools(
     return tuple(dict.fromkeys(requested))
 
 
+def _new_tracking_mode(mode: str, tool_names: Iterable[str], tracking_answer: object) -> str:
+    names = set(tool_names)
+    # A reply in the user's own words to the tracking question is an answer without a picked mode.
+    only_saved = (names & _SAVED_TRACKER_CHANGES and "create_live_tracker" not in names
+                  and not (tracking_answer or {}).get("tracking_mode"))
+    return "unspecified" if mode == "live" and only_saved else mode
+
+
 def _scheduler_tools_with_required_read_scope(tool_names: Iterable[str]) -> tuple[str, ...]:
     requested = tuple(dict.fromkeys(str(tool_name or "").strip() for tool_name in tool_names if str(tool_name or "").strip()))
     requested_set = set(requested)
@@ -1278,6 +1290,11 @@ class TurnToolScopeDecision:
         if self.valid and self.scheduler_action in {"inspect", "run", "mutate"}:
             return tuple(dict.fromkeys(("inspect", self.scheduler_action)))
         return ()
+
+    @property
+    def new_tracking_mode(self) -> str:
+        """How something new gets watched. A plan that only changes a saved live tracker is live and leaves this open."""
+        return _new_tracking_mode(self.tracking_mode, self.requested_tool_names, self.tracking_answer)
 
     @property
     def allow_connector_tools(self) -> bool:
@@ -1563,8 +1580,8 @@ class ScopedTurnToolRegistry:
         tool_name = str(name or "").strip()
         if tool_name == _SCOPE_REQUEST_TOOL_NAME:
             return True
-        mode = self.turn_tool_scope_decision.tracking_mode
-        if mode in {"live", "clarify"} and tool_name in {"create_cron", "set_reminder"}:
+        mode = self.turn_tool_scope_decision.new_tracking_mode
+        if mode in {"live", "clarify"} and tool_name in _NEW_JOB_TOOLS:
             return False
         if mode in {"recurring", "clarify"} and tool_name == "create_live_tracker":
             return False
@@ -1835,6 +1852,8 @@ class ScopedTurnToolRegistry:
             spec = self._delegate.get_spec(tool_name)
         except KeyError:
             return False
+        if tool_name in _LIVE_TRACKING_TOOLS:
+            return True  # One request can change jobs, reminders and trackers together.
         formats = set(spec.produced_artifact_extensions)
         if formats and formats.issubset(set(excluded_extensions)):
             return False
@@ -2905,7 +2924,7 @@ class ScopedTurnToolRegistry:
         settled, evidence = self.turn_tool_scope_decision, self._evidence
         quote = " ".join(str(quote or "").split()).casefold()
         return (mode in {"live", "recurring"} and settled.tracking_answer is None
-                and settled.tracking_mode not in {"live", "recurring"}
+                and settled.new_tracking_mode not in {"live", "recurring"}
                 and {name for name in names if not self._only_reads(name)}.intersection(
                     _LIVE_TRACKING_TOOLS | _SCHEDULER_MUTATE_TOOLS) <= {"create_live_tracker", "create_cron"}
                 and not (quote and any(quote in " ".join(text.split()).casefold()
@@ -3085,7 +3104,7 @@ class ScopedTurnToolRegistry:
                     error='The current request requires original source artifacts, not newly generated replacements.'), self
             scope_arguments['source_artifact_delivery_requested'] = True
             scope_arguments['source_artifact_request_evidence'] = existing_capture.source_artifact_request_evidence
-        mode = scope_arguments.get("tracking_mode", self.turn_tool_scope_decision.tracking_mode)
+        mode = scope_arguments.get("tracking_mode", self.turn_tool_scope_decision.new_tracking_mode)
         if mode not in {"unspecified", "live", "recurring", "clarify"}:
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {"reason":"invalid_tracking_mode"}), self
         answer = self.turn_tool_scope_decision.tracking_answer
@@ -3146,6 +3165,16 @@ class ScopedTurnToolRegistry:
         # A selected live mutation does establish that operation's resource kind.
         if mode == "unspecified" and requested_names.intersection(_LIVE_TRACKING_TOOLS - {'list_live_trackers'}):
             mode = "live"
+        prior = self.turn_tool_scope_decision
+        new_mode = _new_tracking_mode(mode, requested_names, answer)
+        # A change of a saved tracker named with a new job waits for that job. A plan of its own opens it now.
+        waits_for_job = (requested_names & _SAVED_TRACKER_CHANGES - set(prior.requested_tool_names)
+                         if "create_cron" in requested_names and new_mode != "live" else set())
+        if waits_for_job:
+            mode = scope_arguments["tracking_mode"] = new_mode
+            requested_names -= waits_for_job
+            for key in ("tool_names", "required_tool_names"):
+                scope_arguments[key] = [name for name in scope_arguments.get(key) or () if name not in waits_for_job]
         # The parts that only need a read are answered before the user chooses
         # a monitoring mode. Never widen a clarification to a write.
         # A plan can call tracking settled although the user never said how long or when. The answer comes first then too.
@@ -3202,23 +3231,33 @@ class ScopedTurnToolRegistry:
             widened = self._amended_scope(tool_scope_decision=decision)
             return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
                 **tracking_mode_clarification(), "tracking_mode":"clarify", "available_tools":[], "suppress_activity":True}), widened
-        if mode == "live" and self.turn_tool_scope_decision.scheduler_action != "none":
-            # An explicit temporary-observation plan supersedes stale recurring
-            # action obligations retained from the preceding context.
-            prior = self.turn_tool_scope_decision
-            cleared = replace(prior, scheduler_action="none", scheduler_effect_actions=(),
-                requested_tool_names=tuple(n for n in prior.requested_tool_names if n not in _SCHEDULER_TOOLS),
-                required_tool_names=tuple(n for n in prior.required_tool_names if n not in _SCHEDULER_TOOLS))
+        saved_job_actions = bool(requested_names.intersection(_SAVED_JOB_ACTIONS))
+        watches_live = _new_tracking_mode(mode, requested_names, answer) == "live"
+        if watches_live and prior.scheduler_action != "none":
+            # A plan for a live tracker replaces the new job that an earlier plan of this request chose.
+            # What that plan does with saved jobs and reminders stays.
+            keeps_jobs = saved_job_actions or bool(_SAVED_JOB_ACTIONS.intersection(prior.required_tool_names))
+            dropped = _NEW_JOB_TOOLS if keeps_jobs else _SCHEDULER_TOOLS
+            cleared = replace(prior, **({} if keeps_jobs else {"scheduler_action": "none", "scheduler_effect_actions": ()}),
+                requested_tool_names=tuple(n for n in prior.requested_tool_names if n not in dropped),
+                required_tool_names=tuple(n for n in prior.required_tool_names if n not in dropped))
+        else:
+            cleared = prior
+        if cleared != prior:
             scope_arguments["tracking_mode"] = "live"
             reset = self._amended_scope(tool_scope_decision=cleared)
             return reset.apply_scope_request(ToolInvocation(invocation.invocation_id, invocation.tool_name,
                 invocation.principal_id, scope_arguments, capsule_id=invocation.capsule_id,
                 flow_context=invocation.flow_context))
         if mode == "live":
-            scope_arguments["capabilities"] = [c for c in scope_arguments.get("capabilities", ()) if c not in {"scheduler_mutate","scheduler_run"}] + ["live_tracking"]
-            scope_arguments.pop("scheduler_action", None)
+            scope_arguments["capabilities"] = [*scope_arguments.get("capabilities", ()), "live_tracking"]
+        if watches_live:
+            if not saved_job_actions:
+                scope_arguments["capabilities"] = [
+                    c for c in scope_arguments["capabilities"] if c not in {"scheduler_mutate", "scheduler_run"}]
+                scope_arguments.pop("scheduler_action", None)
             for key in ("tool_names", "required_tool_names"):
-                scope_arguments[key] = [n for n in scope_arguments.get(key, ()) if n not in {"create_cron","set_reminder"}]
+                scope_arguments[key] = [n for n in scope_arguments.get(key, ()) if n not in _NEW_JOB_TOOLS]
         allowed_actions = self.turn_tool_scope_decision.allowed_scheduler_actions
         capabilities = set(scope_arguments.get("capabilities") or ())
         names = set(scope_arguments.get("tool_names") or ()).union(scope_arguments.get("required_tool_names") or ())
@@ -3718,7 +3757,10 @@ class ScopedTurnToolRegistry:
             # Tools named for the coming job are open, but nothing has to be done with them now.
             needed_now = set(scope_arguments.get("required_tool_names") or ()) if answers_beside_change else set()
             required_tool_names = tuple(name for name in required_tool_names
-                if name in _SCHEDULER_TOOLS or name in needed_now)
+                if name in _SCHEDULER_TOOLS or name in needed_now
+                # The new text of an edited job can hold a tracker change for later.
+                or name in _SAVED_TRACKER_CHANGES and "update_cron" not in _explicit_scope_tool_names(scope_arguments)
+                or name == "create_live_tracker" and watches_live)
         scheduler_action = existing.scheduler_action
         if "scheduler_mutate" in capabilities:
             scheduler_action = "mutate"
@@ -4205,6 +4247,9 @@ class ScopedTurnToolRegistry:
                         if source_selection_required
                         else (
                         "Tool scope updated. Continue the same user request using the newly available tools."
+                        + (f" {', '.join(sorted(waits_for_job))}: closed, because a change named with a new job waits for "
+                           "that job. If the user wants it done now, request it in a plan without create_cron."
+                           if waits_for_job else "")
                         if tool_names
                         else (
                             "Typed connector tools require connector_app_ids. Call request_tool_scope again "

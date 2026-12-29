@@ -111,17 +111,13 @@ def _encrypted_sample(db_path: Path) -> str | None:
 
 
 class CredentialsUnreadable(KeyStorageError, InvalidToken):
-    """The saved row exists, but the current key does not open it."""
+    """Saved keys may exist, but they can't be read now, or the current key does not open them."""
 
 
 def require_readable_credentials(db_path: Path | None = None) -> None:
     """Tell a sign-in that cannot be opened from one that was never saved."""
-    target = _credentials_db_path() if db_path is None else db_path
-    try:
-        saved = _encrypted_sample(target)
-    except sqlite3.Error as exc:
-        raise CredentialsUnreadable(f"The saved keys and sign-ins could not be read: {exc}") from exc
-    if saved is not None and EncryptedCredentialRow(target, saved).decrypt() is None:
+    row = encrypted_credential_row(_credentials_db_path() if db_path is None else db_path)
+    if row is not None and row.decrypt() is None:
         raise CredentialsUnreadable("The saved keys and sign-ins can't be opened with the current key. "
                                     "Nothing was changed. Put the old key back, or sign in again.")
 
@@ -387,7 +383,43 @@ def update_credentials(path: Path, change) -> None:
     _merge_encrypted_row(target, apply)
 
 
-def save_encrypted_credentials(creds: dict[str, Any], *, db_path: str | Path | None = None) -> Path:
+def _apply_changes(current: dict[str, Any], before: Mapping[str, Any], after: Mapping[str, Any]) -> dict[str, Any]:
+    """Put what changed between ``before`` and ``after`` into ``current``, at every depth."""
+    for name in before.keys() - after.keys():
+        current.pop(name, None)
+    for name, value in after.items():
+        if name in before and before[name] == value:
+            continue
+        if isinstance(value, dict) and isinstance(current.get(name), dict):
+            earlier = before.get(name)
+            value = _apply_changes(dict(current[name]), earlier if isinstance(earlier, dict) else {}, value)
+        current[name] = value
+    return current
+
+
+# These single values belong to the provider that is in use.
+_ACTIVE_PROVIDER_FIELDS = ("provider", "api_key", "model", "base_url")
+
+
+def _merged_save(current: dict[str, Any], before: Mapping[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """The saved credentials with our changes. The values of the active provider never mix two providers."""
+    chosen = after if after.get("provider") != before.get("provider") else current
+    whole = chosen is after or current.get("provider") != before.get("provider")
+    active = {name: chosen[name] for name in _ACTIVE_PROVIDER_FIELDS if name in chosen}
+    merged = _apply_changes(dict(current), before, after)
+    if whole:
+        merged = {name: value for name, value in merged.items() if name not in _ACTIVE_PROVIDER_FIELDS} | active
+    return merged
+
+
+def save_encrypted_credentials(
+    creds: dict[str, Any], *, before: Mapping[str, Any] | None = None, db_path: str | Path | None = None,
+) -> Path:
+    """Save ``creds``. With ``before``, as they were read, only the changes are saved.
+
+    Something else can have saved another key since that read, and it must stay. If both chose another provider,
+    the later choice counts.
+    """
     target = Path(db_path).expanduser() if db_path is not None else _credentials_db_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     cipher = _cipher_for(target)
@@ -395,6 +427,9 @@ def save_encrypted_credentials(creds: dict[str, Any], *, db_path: str | Path | N
         conn.executescript(_DDL)
         conn.execute("BEGIN IMMEDIATE")
         _set_aside_unreadable_row(conn, cipher)
+        if before is not None:
+            row = conn.execute("SELECT payload FROM encrypted_credentials WHERE credential_id = ?", (_ROW_ID,)).fetchone()
+            creds = _merged_save(_decode_payload(cipher, row), before, creds) if row is not None else creds
         _store_payload(conn, cipher, creds)
     from nullion.runtime_config import forget_loaded_credentials
 
@@ -417,18 +452,12 @@ class EncryptedCredentialRow:
 
 
 def encrypted_credential_row(db_path: Path) -> EncryptedCredentialRow | None:
-    if not db_path.exists():
-        return None
+    """The saved row, or None when nothing was saved. A read that fails, as on a busy database, is an error."""
     try:
-        with sqlite_connection(
-            db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10,
-        ) as conn:
-            row = conn.execute(
-                "SELECT payload FROM encrypted_credentials WHERE credential_id = ?", (_ROW_ID,),
-            ).fetchone()
-    except sqlite3.Error:
-        return None
-    return EncryptedCredentialRow(db_path, row[0]) if row else None
+        payload = _encrypted_sample(db_path)
+    except sqlite3.Error as exc:
+        raise CredentialsUnreadable(f"The saved keys and sign-ins could not be read: {exc}") from exc
+    return EncryptedCredentialRow(db_path, payload) if payload is not None else None
 
 
 def load_encrypted_credentials(*, db_path: str | Path | None = None) -> dict[str, Any] | None:
@@ -439,10 +468,10 @@ def load_encrypted_credentials(*, db_path: str | Path | None = None) -> dict[str
 
 def read_other_install_credentials(home: Path) -> dict[str, Any] | None:
     """The saved credentials of another Nullion on this computer. None of its saved data, keys or settings change."""
-    row = encrypted_credential_row(home / "runtime.db")
-    if row is None:
-        return None
     try:
+        row = encrypted_credential_row(home / "runtime.db")
+        if row is None:
+            return None
         key = read_fernet_key(home / "credentials.key", storage=saved_key_storage(home),
                               keychain_service=KEYCHAIN_SERVICE, keychain_account=KEYCHAIN_ACCOUNT)
         return _decode_payload(Fernet(key), (row.payload,)) if key else None

@@ -75,7 +75,7 @@ def test_one_request_terminal_event_preserves_other_request_progress(tmp_path, m
         pw, browser, page, errors = _open_page(server.base_url, configure_page=configure)
         try:
             if terminal.startswith('websocket_'):
-                page.wait_for_function('ws && ws.readyState === WebSocket.OPEN')
+                page.wait_for_function('() => ws && ws.readyState === WebSocket.OPEN')
             page.locator('#user-input').fill('保存されている結果を確認してください。')
             page.locator('#send-btn').click()
             first = page.locator('#messages .status-bubble').last.get_attribute('data-turn-id')
@@ -114,7 +114,7 @@ def test_one_request_terminal_event_preserves_other_request_progress(tmp_path, m
             if terminal == 'http_network_failure':
                 # The final HTTP response is held at the transport boundary.
                 # Only the exact stored terminal reply can retire this turn.
-                page.wait_for_function('typeof window.releaseFinalHttp === "function"')
+                page.wait_for_function('() => typeof window.releaseFinalHttp === "function"')
                 page.evaluate('window.releaseFinalHttp()')
                 expect(page.locator('.bubble').filter(has_text='Résultat conservé : 17.')).to_have_count(1)
             assert not errors

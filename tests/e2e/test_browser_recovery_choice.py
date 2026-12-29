@@ -6,6 +6,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from tests.e2e.local_page_check import answered_page_check
+
 pytestmark = pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E') != '1', reason='Docker E2E')
 
 
@@ -78,6 +80,7 @@ def test_recovery_waits_for_numeric_choice_and_keeps_other_tasks_configured(tmp_
     visits = []
     class Site(BaseHTTPRequestHandler):
         def do_GET(self):
+            if answered_page_check(self): return
             visits.append(self.headers.get('Cookie', ''))
             self.send_response(200); self.end_headers()
             self.wfile.write(b'<h1>Public result: 37</h1><p>This public listing is available without an account. The measured result is 37 and was read from this source page. No sign-in, booking, purchase or other account action is required to inspect this information.</p>')

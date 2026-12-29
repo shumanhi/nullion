@@ -178,6 +178,7 @@ def _safe_prompt_section_label(role: str, text: str, index: int) -> str:
         ("Web delivery contract", "delivery_contract"),
         ("Chat delivery contract", "delivery_contract"),
         ("Known user memory", "memory_context"),
+        ("Trackers, scheduled jobs and reminders", "known_items"),
         ("Builder route hints", "builder_route_hints"),
         ("Recent tool context", "recent_tool_context"),
         ("Workspace", "workspace_context"),

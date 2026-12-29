@@ -44,6 +44,8 @@ class PublicationRequest(NamedTuple):
 
     options: dict
     decode: Callable[[object], object]
+    # The words of finished paragraphs that can be shown while the rest is written, or None if they need the whole answer.
+    preview: Callable[[str, str], str | None] | None = None
 
 
 def prepare_cited_sections(options, definition, *, passages, source_ref, outcomes, diagnostics=None, batch=False) -> PublicationRequest:
@@ -283,14 +285,14 @@ class _PublicationSubmission(TypedDict):
     search_queries: NotRequired[_SearchBatch[_ReceivedSearch]]
 
 
-def publication_submission_schema(outcomes, *, captions, follow_up, destination_checks, outcome_updates, headline):
+def publication_submission_schema(outcomes, *, captions, destination_checks, outcome_updates, headline):
     from nullion.page_answer import items_schema
 
     schema = deepcopy(_publication_schema(_PublicationSubmission))
     properties = schema['properties']
     properties['items']['items'] = items_schema(outcomes)
     properties['search_queries']['items']['properties']['outcome'] = {'enum': list(outcomes)}
-    properties.update(captions=captions, follow_up=follow_up, destination_checks=destination_checks,
+    properties.update(captions=captions, destination_checks=destination_checks,
                       outcome_updates=outcome_updates, headline=headline)
     return schema
 
@@ -394,18 +396,6 @@ def submitted_draft(response, name, properties, *, merge=False):
                 draft.setdefault(key, []).extend(entries)
             elif key == 'headline' and key in properties and isinstance(entries, str):
                 draft.setdefault(key, entries)
-            elif key == 'follow_up' and key in properties:
-                if isinstance(draft.get(key), str):
-                    continue
-                if isinstance(entries, dict):
-                    from nullion.chat_text import PresentUserChoices
-                    try:
-                        PresentUserChoices.model_validate(entries).user_message()
-                    except ValueError:
-                        continue
-                    draft.setdefault(key, entries)
-                elif Draft202012Validator(properties[key]).is_valid(entries):
-                    draft[key] = entries
             elif key == 'captions' and isinstance(entries, dict) and key in properties:
                 draft.setdefault(key, {}).update(valid_publication_fields(entries, properties[key]['properties']))
     return draft, decoded[0], 'normalized'

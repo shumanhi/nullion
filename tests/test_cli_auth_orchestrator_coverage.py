@@ -178,7 +178,7 @@ def test_auth_api_key_save_reauth_and_cli_token_helpers(tmp_path, monkeypatch, c
     monkeypatch.setattr(auth, "_codex_device_code_oauth", lambda: ("access", "refresh"))
     creds = auth.codex_oauth_credentials()
     assert creds["provider"] == "codex"
-    auth._save({"provider": "openai", "model": "old", "keys": {"openai": "sk"}})
+    auth._save({"provider": "openai", "model": "old", "keys": {"openai": "sk"}}, before=auth.load_stored_credentials())
     assert auth.load_stored_credentials()["provider"] == "openai"
     path = auth.reauthenticate_codex_oauth()
     saved = auth.load_stored_credentials()
@@ -201,5 +201,5 @@ def test_saved_credentials_are_read_back_at_once(monkeypatch, tmp_path):
     monkeypatch.setattr(auth, "CREDENTIALS_PATH", tmp_path / "credentials.json")
     monkeypatch.setattr(runtime_config, "_file_signature", lambda path: None)
     for model in ("one", "two"):
-        auth._save({"provider": "openai", "model": model})
+        auth._save({"provider": "openai", "model": model}, before=auth.load_stored_credentials() or {})
         assert auth.load_stored_credentials()["model"] == model

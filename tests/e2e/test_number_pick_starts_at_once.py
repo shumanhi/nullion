@@ -76,7 +76,7 @@ def chat(tmp_path, monkeypatch):
                     'outcomes': [{'id': 'found', 'complete': True, 'evidence': [{'page': 'P1', 'quote': rows[0]}]},
                                  *([{'id': 'hours', 'complete': False, 'evidence': [],
                                      'still_open': f'{still_open}: steht dort nicht.'}] if still_open else [])],
-                    **({'follow_up': {'question': 'Was passt besser?', 'options': MENUS[page]}} if menu else {})})
+                    **({'next_steps': {'question': 'Was passt besser?', 'options': MENUS[page]}} if menu else {})})
 
             self.script = script
             related, self.related = self.related, {'relationship': 'separate'}
@@ -182,7 +182,7 @@ def test_a_pick_answers_from_the_earlier_page_without_a_separate_decision(chat, 
         assert 'Kugel' in reply['text'], reply
         assert len(chat.new) == 1 and 'Marktplatz 2' in seen(chat.new[0])
         assert 'Structured prior tool output names' not in seen(chat.new[0])
-        assert 'end it with a question about what the person could want next' in str(chat.new[0]['system'])
+        assert 'end it with one short question and two to four distinct options' in str(chat.new[0]['system'])
         if number == '2' and len(samples) == 1:
             assert (MENUS['https://tee.test/'][1] if menu else 'Kugel, Marktplatz 2') in seen(chat.new[0])
     assert chat.decisions == 0 and len(chat.reads) == 1
@@ -201,10 +201,10 @@ def test_a_pick_plans_a_new_page_in_its_first_step_and_gets_the_answer_form(chat
                     {'id': 'seats', 'kind': 'fact', 'description': 'Sitzplätze', 'required': True}]})
         # The form with page marks and the menu, as for a first question. Only the new page counts as read now.
         form, = (tool for tool in options['tools'] if tool['name'] == FORM)
-        assert 'follow_up' in form['input_schema']['required']
+        assert 'next_steps' in form['input_schema']['required']
         return call(FORM, {'headline': 'Perle', 'answer': 'Perle hat zwölf Sitzplätze. [P1]', 'outcomes': [
             {'id': 'seats', 'complete': True, 'evidence': [{'page': 'P1', 'quote': 'Perle hat zwölf Sitzplätze'}]}],
-            'follow_up': {'question': 'Was noch?', 'options': ['Preise', 'Wege']}})
+            'next_steps': {'question': 'Was noch?', 'options': ['Preise', 'Wege']}})
 
     chat.script = script
     assert 'zwölf Sitzplätze' in chat.ask('1')['text']
@@ -331,7 +331,7 @@ def test_an_open_part_is_remembered_across_another_question_until_a_page_answers
                         {'id': goal, 'kind': 'fact', 'description': goal, 'required': True}]})
             return call(FORM, {'headline': 'Perle', 'answer': f'{quote}. [P1]', 'outcomes': [
                 {'id': goal, 'complete': True, 'evidence': [{'page': 'P1', 'quote': quote}]}],
-                'follow_up': {'question': 'Was noch?', 'options': ['Preise', 'Wege']}})
+                'next_steps': {'question': 'Was noch?', 'options': ['Preise', 'Wege']}})
         return script
 
     def ask(words, page, goal, quote):

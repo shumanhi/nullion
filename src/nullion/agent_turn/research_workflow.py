@@ -272,7 +272,7 @@ def _route_research(
         and not _agent_turn_was_cancelled(turn.state)
     ):
         try:
-            provider.progress({"id": "phase-final-answer", "label": "Preparing your answer", "status": "running"})
+            provider.progress({"id": "phase-final-answer", "label": "Writing your answer", "status": "running"})
         except Exception:
             logger.debug("Final answer progress callback failed", exc_info=True)
     if turn.budget is not None:

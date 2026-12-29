@@ -5291,7 +5291,7 @@ def test_suspended_turn_config_feature_and_credentials_helpers(monkeypatch, tmp_
 
     creds_path = tmp_path / "credentials.json"
     monkeypatch.setattr(web_app, "_CREDENTIALS_PATH", creds_path)
-    web_app._write_credentials_json({"provider": "codex"})
+    web_app._write_credentials_json({"provider": "codex"}, before={})
     assert web_app._read_credentials_json() == {"provider": "codex"}
     creds_path.write_text("{bad", encoding="utf-8")
     assert web_app._read_credentials_json() == {"provider": "codex"}

@@ -289,3 +289,50 @@ def test_empty_table_rows_are_only_a_gap():
     text = f"Quotes\n{gap}Name\tPrice\tChange\nAcme\t12\t1\n{gap}Bolt\t7\t2\nNext line"
     (start, end), = table_blocks(text)
     assert text[start:end].startswith("Quotes") and text[start:end].endswith("Bolt\t7\t2\n")
+
+
+def test_one_result_that_cannot_be_taken_apart_stays_as_one_piece(results, monkeypatch, caplog):
+    from nullion import request_sources as module
+    places = module._places
+
+    def odd(result, output):
+        yield from places(result, output)
+        if result.invocation_id == 'two':
+            float(output['messages'][0]['output']['message']['subject'])
+
+    monkeypatch.setattr(module, '_places', odd)
+    sources = request_sources(results)
+    assert [source.kind for source in sources] == ['page', 'table', 'result', 'result']
+    assert '14. Januar 2027' in text_of(inspect(results, {'id': sources[2].id}))
+    assert text_of(inspect(results, {'search': 'Stromrechnung'}))
+    # The message of this error quotes the mail.
+    assert 'ValueError at' in caplog.text and 'in odd' in caplog.text and 'Stromrechnung' not in caplog.text
+
+
+def test_one_odd_mail_leaves_the_others_as_they_are(results, monkeypatch):
+    from nullion import request_sources as module
+    places = module._mail_places
+
+    def odd(message, pointer):
+        return places({}, pointer) if message['id'] == 'a' else places(message, pointer)
+
+    whole = request_sources(results)
+    monkeypatch.setattr(module, '_mail_places', odd)
+    sources = request_sources(results)
+    assert [source.kind for source in sources] == ['page', 'table', 'mail', 'mail', 'result']
+    assert sources[3] == whole[3]
+    assert '14. Januar 2027' in text_of(inspect(results, {'id': sources[2].id}))
+
+
+def test_a_result_whose_secrets_cannot_be_found_is_not_shown(results, monkeypatch):
+    from nullion import redaction
+    redact = redaction.redact_value
+    monkeypatch.setattr(redaction, 'redact_value', lambda value: 1 // 0 if isinstance(value, dict) and 'messages' in value else redact(value))
+    assert [source.kind for source in request_sources(results)] == ['page', 'table', 'result']
+
+
+def test_a_text_whose_tables_cannot_be_found_is_still_a_source(results, monkeypatch, caplog):
+    from nullion import request_sources as module
+    monkeypatch.setattr(module, '_table_blocks', lambda text: 1 // 0)
+    assert [source.kind for source in request_sources(results)] == ['page', 'mail', 'mail', 'result']
+    assert 'ZeroDivisionError' in caplog.text

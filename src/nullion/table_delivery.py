@@ -57,7 +57,9 @@ _pending_offers: dict[tuple[int, TableDeliveryScope, str], tuple[Event, str]] = 
 
 def table_choice_prompt(answer) -> str:
     noun = "row" if answer.row_count == 1 else "rows"
-    paragraphs = [f"The results table has {answer.row_count} {noun}. How would you like to see it?"]
+    # What the answer says before its table stays. Only the table waits for a choice.
+    paragraphs = [answer.introduction] if answer.introduction else []
+    paragraphs.append(f"The results table has {answer.row_count} {noun}. How would you like to see it?")
     if answer.first_row_preview:
         paragraphs.append(f"Preview: {answer.first_row_preview}")
     paragraphs.extend((

@@ -160,3 +160,27 @@ def test_chat_table_preserves_adjacent_prose_with_pipes():
 
     raw = "| Name | Value |\n| --- | --- |\n| A | B |\nKeep X | or Y | and Z."
     assert make_markdown_tables_chat_readable(raw) == "- A: B\nKeep X | or Y | and Z."
+
+
+def test_a_long_message_is_split_between_lines_and_never_inside_a_price():
+    from nullion.telegram_formatting import telegram_text_units
+
+    items = [f"{number}. **Tarif {number}**\n" + "\n".join(
+        f"Preis: **${number}.50** im [Bus](https://example.org/{number}/{field}), gültig ab Tag {field}." for field in range(4))
+        for number in range(1, 40)]
+    source = "\n\n".join(items)
+    whole, options = format_telegram_text(source)
+    chunks = format_telegram_chunks(source, limit=1000)
+    parts = [visible(text, opts) for text, opts in chunks]
+    assert "".join(parts) == visible(whole, options)
+    assert all(telegram_text_units(text) <= 1000 for text, _ in chunks)
+    assert all(part.endswith("\n\n") for part in parts[:-1])  # Every item stands in one message.
+    assert len(chunks) <= 2 * len(whole) / 1000 + 1
+
+
+def test_a_paragraph_longer_than_half_a_message_is_split_between_its_lines():
+    lines = [f"Zeile {number} kostet ${number}.50 am Tag" for number in range(60)]
+    source = "Kurz.\n\n" + "\n".join(lines)
+    parts = [visible(text, opts) for text, opts in format_telegram_chunks(source, limit=600)]
+    assert "".join(parts) == source
+    assert parts[0].startswith("Kurz.\n\nZeile 0 ") and all(part.endswith("Tag\n") for part in parts[:-1])

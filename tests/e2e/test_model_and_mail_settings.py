@@ -25,7 +25,7 @@ def test_disconnect_removes_only_the_chatgpt_sign_in(tmp_path, monkeypatch):
     web_app, (app, _runtime, _registry) = _setup(tmp_path, monkeypatch)
     web_app._write_credentials_json({
         "provider": "codex", "api_key": "access", "refresh_token": "ref", "model": "gpt-a",
-        "keys": {"codex": "access", "openai": "sk-kept"}, "models": {"codex": "gpt-a, gpt-b"}})
+        "keys": {"codex": "access", "openai": "sk-kept"}, "models": {"codex": "gpt-a, gpt-b"}}, before={})
     with TestClient(app) as client:
         reply = client.post("/api/config/oauth/disconnect", json={"provider": "codex"}).json()
     assert reply["ok"] is True and reply["removed"]
@@ -57,7 +57,7 @@ def test_picking_a_model_in_the_header_keeps_the_other_saved_models(tmp_path, mo
     web_app, (app, _runtime, _registry) = _setup(tmp_path, monkeypatch)
     web_app._write_credentials_json({
         "provider": "openai", "api_key": "sk-e2e", "model": "gpt-a", "keys": {"openai": "sk-e2e"},
-        "models": {"openai": "gpt-a, gpt-b, gpt-c"}})
+        "models": {"openai": "gpt-a, gpt-b, gpt-c"}}, before={})
     posted = {}
 
     def save(route):

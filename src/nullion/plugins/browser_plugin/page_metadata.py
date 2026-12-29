@@ -445,8 +445,3 @@ def article_publication_date(page_url, claims):
         stamp = datetime.fromisoformat(value) if len(value) > 10 else None
         days.add(stamp.astimezone(timezone.utc).date() if stamp and stamp.tzinfo else day)
     return _scalar(values[0]) if len(days) == 1 else None
-
-
-def captured_page_metadata(markup, page_url):
-    """Return attributes attached to the captured URL, without following links."""
-    return captured_page_evidence(markup, page_url)[0]

@@ -26,7 +26,9 @@ _MATCH_CONTEXT_PREVIOUS_TURNS = 4
 _MATCH_CONTEXT_FOLLOWING_TURNS = 1
 _MAX_STRUCTURED_REFERENCES = 8
 _LATEST_TURNS_WITHOUT_MATCH = 12
-_URL_RE = re.compile(r"https?://[^\s<>()\[\]{}\"']+")
+# An address may hold brackets of its own, as in /Berlin_(Film). An unpaired one ends it.
+_URL_RE = re.compile(r"https?://(?:[^\s<>()\[\]{}\"']|\([^\s<>()\[\]{}\"']*\))+")
+_ADDRESS_ENDS = r"(?![\w/#%&=+~@$(-]|[.,;:!?][\w/?&=]|\s*(?:…|\.\.\.))"
 _SCHEDULED_TASK_DELIVERY_CONTEXT_RE = re.compile(
     r"^\[Scheduled task delivery context\]\s*task=(?P<task>[^;\n]+)"
     r"(?:;\s*channel=(?P<channel>[^;\n]+))?"
@@ -134,13 +136,27 @@ def _snippet(value: object, *, max_chars: int = _MAX_SNIPPET_CHARS) -> str:
 
 
 def _normalized_url(raw_url: str) -> str | None:
-    text = str(raw_url or "").strip().rstrip(".,;:!?)]}")
+    text = str(raw_url or "").strip().rstrip(".,;:!?")
     if not text:
         return None
     parsed = urlparse(text)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return None
     return text
+
+
+def addresses_in(text: object) -> list[str]:
+    """The web addresses of a text, each once and whole."""
+    return list(dict.fromkeys(filter(None, map(_normalized_url, _URL_RE.findall(str(text or ""))))))
+
+
+def without_addresses(text: object) -> str:
+    return _URL_RE.sub(" ", str(text or ""))
+
+
+def _shown_links(full_text: object, shown: str) -> list[str]:
+    """The addresses of a saved text that this part of it shows whole. A cut one leads somewhere else."""
+    return [url for url in addresses_in(full_text) if re.search(re.escape(url) + _ADDRESS_ENDS, shown)]
 
 
 def _structured_references_from_text(text: object) -> list[dict[str, object]]:
@@ -394,6 +410,11 @@ def _event_record(event: dict[str, object], *, index: int) -> dict[str, object]:
     }
     if excerpt := event.get("_history_search_excerpt"):
         record["relevant_reply_excerpt"] = _snippet(excerpt, max_chars=300)
+    shown_links = [*_shown_links(event.get("user_message"), record["user_message"]),
+                   *_shown_links(event.get("assistant_reply"), record["assistant_reply"]),
+                   *_shown_links(event.get("assistant_reply"), record.get("relevant_reply_excerpt", ""))]
+    if shown_links:
+        record["shown_links"] = list(dict.fromkeys(shown_links))
     if _event_discovery_only(event):
         record["evidence_kind"] = "search_candidates_only"
         record["assistant_reply"] = "Search candidates were returned; no document delivery was verified."
@@ -474,6 +495,7 @@ def compact_history_search_output(output: dict[str, object], *, max_chars: int =
         compact = deepcopy(output)
         record = compact["matches"][0] if compact.get("matches") else None
         if record:
+            record.pop("shown_links", None)
             record.pop("tool_evidence", None)
             def encoded_size():
                 return len(json.dumps(compact, ensure_ascii=False, default=str))
@@ -506,6 +528,7 @@ def compact_history_search_output(output: dict[str, object], *, max_chars: int =
             if not isinstance(record, dict):
                 continue
             value = dict(record)
+            value.pop("shown_links", None)  # They stand in the texts. Only the check of the answer needs the list.
             if isinstance(value.get("tool_names"), list):
                 value["tool_names"] = value["tool_names"][-12:]
             # Tool payloads and artifact references already have authoritative
@@ -529,14 +552,23 @@ def compact_history_search_output(output: dict[str, object], *, max_chars: int =
         return len(json.dumps(compact, ensure_ascii=False, sort_keys=True, default=str))
     while size() > max_chars - 300 and len(compact.get("latest_turns", ())) > 1:
         compact["latest_turns"].pop(0)
-    while size() > max_chars - 300:
-        removable = [key for key in original_counts if len(compact[key]) > 1]
-        if not removable:
+    # A turn keeps its place with a short text and its references before any is
+    # left out, because the one that was asked for can rank last.
+    for record in [*reversed(compact["structured_matches"][1:]), *reversed(compact["matches"][1:])]:
+        if size() <= max_chars - 300:
             break
-        # Trim lower ranked records, never generic string representations of
-        # the best document references.
-        longest = max(removable, key=lambda key: len(json.dumps(compact[key], ensure_ascii=False)))
-        compact[longest].pop()
+        if len(str(record.get("assistant_reply") or "")) > 200:
+            record["assistant_reply"] = _snippet(record["assistant_reply"], max_chars=200)
+            record["assistant_reply_truncated"] = True
+        # The names of the tools are in tool_names already. A source handle is not.
+        record["tool_evidence"] = [item for item in record.get("tool_evidence", ()) if "source_inventory" in item]
+        if not record["tool_evidence"]:
+            del record["tool_evidence"]
+    # Trim lower ranked records, supplemental ones first, never generic string
+    # representations of the best document references.
+    for key in ("structured_matches", "matches"):
+        while size() > max_chars - 300 and len(compact[key]) > 1:
+            compact[key].pop()
     for key in original_counts:
         for record in compact[key]:
             for refs in ("artifact_refs", "structured_refs"):
@@ -733,15 +765,22 @@ def _dedupe_history_events(
 ) -> list[dict[str, object]]:
     ordered = sorted((dict(item) for item in events if isinstance(item, dict)),
                      key=lambda item: _parse_created_at(item.get("created_at")))
+    from nullion.turn_performance import without_performance
+
     def content_key(event):
+        # The saved chat keeps the reply as it was sent, with the line about time and tokens.
         return (str(event.get("conversation_id") or ""),
                 " ".join(str(event.get("user_message") or "").split()),
-                " ".join(str(event.get("assistant_reply") or "").split()))
+                " ".join(without_performance(str(event.get("assistant_reply") or "")).split()))
+
+    def second(event):
+        # The saved chat keeps whole seconds.
+        return _parse_created_at(event.get("created_at")).replace(microsecond=0)
     runtime_turn_ids = {
         (str(event.get("conversation_id") or ""), str(event["turn_id"]))
         for event in ordered if event.get("source") != "chat_history" and event.get("turn_id")
     }
-    runtime_timestamps = {(content_key(event), _parse_created_at(event.get("created_at")))
+    runtime_timestamps = {(content_key(event), second(event))
                           for event in ordered if event.get("source") != "chat_history"}
     selected = {}
     for event in ordered:
@@ -749,7 +788,7 @@ def _dedupe_history_events(
         if event.get("source") == "chat_history" and (
             (content[0], str(event.get("turn_id") or "")) in runtime_turn_ids
             or (str(event.get("turn_id") or "").startswith("chat-store:")
-                and (content, _parse_created_at(event.get("created_at"))) in runtime_timestamps)
+                and (content, second(event)) in runtime_timestamps)
         ):
             continue  # Runtime records retain the authoritative turn and tool identities.
         identity = (content[0], str(event.get("turn_id") or event.get("created_at") or ""), *content[1:])
@@ -1171,6 +1210,8 @@ def _chat_history_search_result(
         end = min(len(body),start+size)
         record.update(assistant_reply=body[start:end], assistant_reply_truncated=start>0 or end<len(body),
             reply_window={"start_char":start,"end_char":end,"total_chars":len(body),"next_start_char":end if end<len(body) else None})
+        record["shown_links"] = [*_shown_links(event.get("user_message"), record["user_message"]),
+                                 *_shown_links(body, body[start:end] + ("…" if end < len(body) else ""))]
         return ToolResult(invocation.invocation_id,invocation.tool_name,"completed",{
             "result_kind":"conversation_history_read", "conversation_id":conversation_id,"workspace_id":workspace_id,
             "selected_turn_id":read_turn_id,"matches":[record],"structured_matches":[],"match_count":1,
@@ -1196,12 +1237,13 @@ def _chat_history_search_result(
                                            for ref in _event_artifact_refs(event)), reverse=True)
         structured_selected = []
     # Structured references are supplemental evidence. Keep plain direct
-    # matches too; only drop unrelated surrounding context when a structured
-    # candidate is present, so its tool payload cannot contaminate the answer.
+    # matches too; only drop surrounding context when a structured candidate
+    # is present, so its tool payload cannot contaminate the answer. Each turn
+    # is listed once, so that a repeated one takes no room from another match.
     if query and structured_selected:
-        structured_identities = {_history_event_identity(event) for event in structured_selected}
-        selected = [event for event in selected if not event.get("_history_context")
-                    or _history_event_identity(event) in structured_identities]
+        selected = [event for event in selected if not event.get("_history_context")]
+        direct = {_history_event_identity(event) for event in selected}
+        structured_selected = [event for event in structured_selected if _history_event_identity(event) not in direct]
     records = [_event_record(event, index=index) for index, event in enumerate(selected, start=1)]
     structured_records = [
         _event_record(event, index=index)

@@ -640,7 +640,7 @@ def _opened_page_urls(tool_results: list[Any]) -> frozenset[str]:
         else:
             continue
         for url in found:
-            if isinstance(url, str) and _page_can_be_saved(url):
+            if isinstance(url, str) and page_can_be_saved(url):
                 pages.add(url)
     return frozenset(pages)
 
@@ -679,7 +679,7 @@ def _public_host(host: str) -> bool:
         return "." in host and not host.endswith(_LOCAL_HOST_ENDINGS)
 
 
-def _page_can_be_saved(url: str) -> bool:
+def page_can_be_saved(url: str) -> bool:
     """Whether the exact address holds nothing private. A trimmed address can lead elsewhere, so it is all or nothing."""
     from urllib.parse import parse_qsl, unquote, urlsplit
     from nullion.search_coverage import public_source_url, source_authentication_url

@@ -210,3 +210,126 @@ def test_only_the_same_pick_shows_its_open_card_again(parent, message, newer, st
         found = choices.repeated_choice_card(store, 'web:選択', parent, message)
     same = message in ('1', '１') and (parent in ('question', 'picked') or parent is None and not newer)
     assert found == (state if same else (None, False))
+
+
+_SAVED_CHANGES = ['toggle_cron', 'update_cron', 'delete_cron', 'update_reminder', 'delete_reminder',
+                  'stop_live_tracker', 'update_live_tracker', 'delete_live_tracker']
+_INVENTORIES = ['list_crons', 'list_reminders', 'list_live_trackers']
+
+
+def _scheduling_scope(**decision):
+    base = ToolRegistry()
+    for name in [*_SAVED_CHANGES, *_INVENTORIES, 'create_cron', 'set_reminder', 'run_cron', 'create_live_tracker',
+                 'resume_live_tracker', 'email_send']:
+        read = name in _INVENTORIES
+        base.register(ToolSpec(name, name, ToolRiskLevel.LOW,
+            ToolSideEffectClass.READ if read else ToolSideEffectClass.WRITE, False, 2,
+            capability_tags=('live_tracking' if 'live_tracker' in name else 'scheduler',
+                             *(('scheduler_inventory',) if read else ()))),
+            lambda inv: pytest.fail('No execution during planning'))
+    return ScopedTurnToolRegistry(base, evidence=TurnToolEvidence(),
+        **({'tool_scope_decision': TurnToolScopeDecision(valid=True, **decision)} if decision else {}))
+
+
+def _plan(scoped, *names, mode=None):
+    """Plan these tools the way the model does, with the capabilities that belong to them."""
+    jobs = [name for name in names if 'live_tracker' not in name and name != 'run_cron']
+    action = 'mutate' if jobs else 'run' if 'run_cron' in names else None
+    trackers = [name for name in names if 'live_tracker' in name]
+    # A plan that only names a list of jobs beside a tracker change declares reading jobs, which a later plan cannot widen.
+    lists = (['list_crons', 'list_reminders'] if action else []) + (['list_live_trackers'] if trackers else [])
+    return scoped.apply_scope_request(ToolInvocation('scope', 'request_tool_scope', 'web:a', {
+        'tool_names': [*lists, *names], 'required_tool_names': list(names),
+        'capabilities': ([f'scheduler_{action}'] if action else [])
+                        + (['live_tracking'] if trackers else []),
+        **({'scheduler_action': action} if action else {}), **({'tracking_mode': mode} if mode else {})}))
+
+
+@given(st.lists(st.sampled_from(_SAVED_CHANGES), min_size=1, unique=True),
+       st.sampled_from([None, 'unspecified', 'live']), st.integers(0, 8))
+def test_any_mix_of_saved_jobs_reminders_and_trackers_changes_in_one_plan_or_two(changes, mode, cut):
+    scoped = _scheduling_scope()
+    for names in filter(None, (changes[:cut], changes[cut:])):
+        result, scoped = _plan(scoped, *names, mode=mode)
+        assert result.status == 'completed', result
+        assert not set(names).intersection(result.output.get('unavailable_required_tool_names') or ())
+    decision = scoped.turn_tool_scope_decision
+    # A tracker change beside an edited job may be meant for that job, so it is open and not required.
+    waits = {name for names in (changes[:cut], changes[cut:]) if 'update_cron' in names
+             for name in names if 'live_tracker' in name}
+    assert all(scoped.can_invoke_tool(name) for name in changes)
+    assert set(changes) - waits <= set(decision.required_tool_names)
+    # What no plan names stays closed.
+    for name in {'email_send', 'delete_cron', 'delete_reminder', 'delete_live_tracker'} - set(changes):
+        assert not scoped.can_invoke_tool(name)
+
+
+@pytest.mark.parametrize('mode', [None, 'live', 'recurring'])
+@pytest.mark.parametrize('change', ['stop_live_tracker', 'update_live_tracker', 'resume_live_tracker', 'delete_live_tracker'])
+def test_a_tracker_change_named_with_a_new_job_waits_for_that_job(change, mode):
+    result, scoped = _plan(_scheduling_scope(), 'create_cron', change, mode=mode)
+    assert result.status == 'completed', result
+    assert scoped.can_invoke_tool('create_cron') and not scoped.can_invoke_tool(change)
+    assert scoped.turn_tool_scope_decision.required_tool_names == ('create_cron',)
+    # The model learns what is closed and how to open it.
+    assert change in result.output['message'] and 'without create_cron' in result.output['message']
+    # A plan of its own says that it is meant for now. The new job stays.
+    result, scoped = _plan(scoped, change, mode=mode)
+    assert result.status == 'completed' and scoped.can_invoke_tool(change)
+    assert scoped.can_invoke_tool('create_cron')
+
+
+@pytest.mark.parametrize('first,second', [
+    ('stop_live_tracker', 'set_reminder'), ('set_reminder', 'stop_live_tracker'),
+    ('stop_live_tracker', 'create_cron'), ('create_cron', 'stop_live_tracker')])
+def test_a_new_job_or_reminder_and_a_tracker_change_stay_in_either_order(first, second):
+    result, scoped = _plan(_scheduling_scope(), first)
+    assert result.status == 'completed', result
+    result, scoped = _plan(scoped, second)
+    assert result.status == 'completed', result
+    assert scoped.can_invoke_tool(first) and scoped.can_invoke_tool(second)
+    assert {first, second} <= set(scoped.turn_tool_scope_decision.required_tool_names)
+
+
+@pytest.mark.parametrize('other', ['set_reminder', 'run_cron'])
+@pytest.mark.parametrize('mode', [None, 'live'])
+@pytest.mark.parametrize('answer', [None, {}])  # {} is a reply in the user's own words to the tracking question.
+def test_a_reminder_or_a_start_beside_a_tracker_change_stays(other, mode, answer):
+    result, scoped = _plan(_scheduling_scope(tracking_answer=answer), other, 'stop_live_tracker', mode=mode)
+    assert result.status == 'completed', result
+    assert scoped.can_invoke_tool(other) and scoped.can_invoke_tool('stop_live_tracker')
+    assert 'waits for' not in result.output['message']
+
+
+def test_stopping_a_tracker_does_not_settle_how_a_new_one_watches():
+    _, scoped = _plan(_scheduling_scope(), 'stop_live_tracker')
+    assert scoped._tracking_details_missing('live', ['create_live_tracker'], None)
+    _, scoped = _plan(_scheduling_scope(tracking_mode='live'), 'list_live_trackers')
+    assert not scoped._tracking_details_missing('live', ['create_live_tracker'], None)
+
+
+def test_changing_a_saved_tracker_still_prepares_its_reading():
+    _, scoped = _plan(_scheduling_scope(), 'create_cron')
+    _, scoped = _plan(scoped, 'update_live_tracker')
+    assert scoped.turn_tool_scope_decision.tracking_mode == 'live' and scoped.can_invoke_tool('create_cron')
+
+
+def test_a_new_live_tracker_replaces_only_the_new_job_planned_before():
+    _, scoped = _plan(_scheduling_scope(), 'create_cron', 'toggle_cron')
+    result, scoped = _plan(scoped, 'create_live_tracker', mode='live')
+    assert result.status == 'completed', result
+    assert scoped.can_invoke_tool('create_live_tracker') and scoped.can_invoke_tool('toggle_cron')
+    assert not scoped.can_invoke_tool('create_cron')
+    assert 'create_cron' not in scoped.turn_tool_scope_decision.required_tool_names
+
+
+def test_a_recurring_job_does_not_require_the_live_tracker_that_is_closed_beside_it():
+    result, scoped = _plan(_scheduling_scope(), 'create_cron', 'create_live_tracker', mode='recurring')
+    assert result.status == 'completed' and not scoped.can_invoke_tool('create_live_tracker')
+    assert scoped.turn_tool_scope_decision.required_tool_names == ('create_cron',)
+
+
+def test_a_live_plan_cannot_add_a_job_change_the_request_did_not_declare():
+    scoped = _scheduling_scope(scheduler_action='inspect', scheduler_effect_actions=('inspect',))
+    result, still = _plan(scoped, 'toggle_cron', 'stop_live_tracker', mode='live')
+    assert result.status == 'denied' and not still.can_invoke_tool('toggle_cron')

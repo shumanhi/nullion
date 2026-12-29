@@ -16,7 +16,6 @@ from nullion.agent_turn.completion import (
     _complete_agent_turn,
     _complete_empty_answer,
     _finish_itemized_research,
-    offer_next_questions,
 )
 from nullion.agent_turn.destinations import (
     _bounded_inspection_targets_read,
@@ -61,6 +60,7 @@ from nullion.agent_turn.writer import (
     _retained_research_failure,
     answer_stands_alone,
 )
+from nullion.next_steps import menu_below
 from nullion.research_budget import ROUND_LOOKED_UP, ROUND_PLANNED
 from nullion.public_reading import only_reads_public_pages, reads_public_pages
 from nullion.research_item_review import RankingCoverage
@@ -780,7 +780,8 @@ class _ResearchReply:
         # A terminal response can finish inside this node, before LangGraph
         # applies its update. Use the graph reducer for that same snapshot.
         self.layout = merge_itemized_layout(self.layout, {
-            key: self.proposal[key] for key in ("headline", "captions", "follow_up") if self.proposal.get(key)
+            **{key: self.proposal[key] for key in ("headline", "captions") if self.proposal.get(key)},
+            **({"next_steps": self.attempt.next_steps} if self.attempt.next_steps else {}),
         })
         self._record(
             "conversation.research_items_verified",
@@ -950,12 +951,9 @@ class _ResearchReply:
             if pages.search_only:
                 notes.append("A number above comes only from a search summary. I couldn’t confirm it on a page.")
             self.answer = "\n\n".join([self.answer, *notes])
-            self.answer, self.parsed.choices = offer_next_questions(self.answer, pages.follow_up, self.prepared.turn.results)
             self._accept_answer()
             return None
-        # The same menu as below a finished answer. Without one, completion offers to keep looking.
-        self.partial_reply, self.parsed.choices = offer_next_questions(
-            "\n\n".join([self.answer, *notes]), pages.follow_up, self.prepared.turn.results)
+        self.partial_reply = "\n\n".join([self.answer, *notes])
         self.findings = {self.answer: []}
         return self._publish_partial()
 
@@ -1186,6 +1184,7 @@ class _ResearchReply:
             items = [f"- {_one_line(fact)}" for fact in self.findings if not _already_said(fact, reply)]
             items += [f"- {fact}" for fact in unconfirmed]
             reply = "\n\n".join(filter(None, (reply, "\n".join(items))))
+        self.attempt.next_steps = menu_below(self.attempt.next_steps, reply)
         self.parsed.content = [{"type": "text", "text": reply}] if self.parsed.accepted else []
         self.parsed.stop_reason = "end_turn"
 
@@ -1518,7 +1517,7 @@ class _ResearchReply:
                 **self._progress(),
                 "research_answer_applied": True,
                 **({"response_presentation": {**(turn.state.get("response_presentation") or {}),
-                                              "numbered_choices": self.parsed.choices}} if self.parsed.choices else {}),
+                                              "next_steps": menu_below(self.attempt.next_steps, self.partial_reply)}} if self.attempt.next_steps else {}),
             },
             final_text=self.partial_reply,
             response_fulfilled=False,
@@ -1806,11 +1805,11 @@ def _model_result(
                                     and not any(isinstance(block, Mapping) and block.get("type") == "tool_use"
                                                 for block in parsed.content)
                                     and not (isinstance(completion, Mapping) and completion.get("status") == "incomplete")),
-        **({"response_presentation": {
+        "response_presentation": {
             **(turn.state.get("response_presentation") or {}),
-            **({"numbered_choices": parsed.choices} if parsed.accepted and parsed.choices else {}),
-            **({"unconfirmed_findings": True} if parsed.unconfirmed else {})}}
-           if parsed.accepted and parsed.choices or parsed.unconfirmed else {}),
+            # Always written, so the menu of an earlier draft never stands below another answer.
+            "next_steps": attempt.next_steps if parsed.accepted else None,
+            **({"unconfirmed_findings": True} if parsed.unconfirmed else {})},
         "research_final_closed_tools": tuple(sorted(final_closed_tools)),
         "content": parsed.content,
         "thinking_parts": thinking_parts,

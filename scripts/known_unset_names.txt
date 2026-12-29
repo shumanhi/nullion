@@ -34,11 +34,6 @@ model_clients.py _invoke: thinking_parts
 model_clients.py _invoke: tool_blocks
 model_clients.py _model_history: current
 page_answer.py _hours_weekdays: last
-plugins/browser_plugin/adaptive_browser.py run_adaptive_browser_task: asked
-plugins/browser_plugin/adaptive_browser.py run_adaptive_browser_task: choice
-plugins/browser_plugin/adaptive_browser.py run_adaptive_browser_task: earlier_click
-plugins/browser_plugin/adaptive_browser.py run_adaptive_browser_task: mark_ends
-plugins/browser_plugin/adaptive_browser.py run_adaptive_browser_task: request
 plugins/browser_plugin/browser_choice.py _pick: remaining
 plugins/browser_plugin/browser_reads.py read: capture
 plugins/browser_plugin/browser_reads.py read: data

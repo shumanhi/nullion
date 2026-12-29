@@ -3010,7 +3010,7 @@ def research_answer_definition(checkpoint, *, account_reads=False, max_findings=
     evidence_item = updates['items']['properties']['evidence']['items']
     itemized = {key: row['itemized'] for key, row in outcomes.items() if row.get('itemized')}
     from nullion.llama_research_writer import destination_checks_schema, publication_submission_schema
-    from nullion.page_answer import HEADLINE_FIELD, follow_up_field
+    from nullion.page_answer import HEADLINE_FIELD
 
     destination_checks = destination_checks_schema()
     if itemized:
@@ -3023,8 +3023,7 @@ def research_answer_definition(checkpoint, *, account_reads=False, max_findings=
                 captions={'type': 'object', 'additionalProperties': False,
                     'description': 'For replies in another language, translate all interface labels. No facts or links.',
                     'properties': {key: {'type': 'string', 'minLength': 1, 'maxLength': 72, 'description': text}
-                                   for key, text in RESEARCH_LABELS.items()}},
-                follow_up=follow_up_field())}
+                                   for key, text in RESEARCH_LABELS.items()}})}
 
     account_facts = account_reads and kinds <= {'fact', 'computation', 'read_coverage'}
     definition = {'name': RESEARCH_ANSWER_TOOL,
@@ -6365,6 +6364,14 @@ def _publication_source_urls(results, source_completed, ledger, referenced):
     linked = set()
     html_captures = []
     for result in results:
+        if (result.tool_name == 'chat_history_search' and result.status == 'completed'
+                and isinstance(result.output, Mapping)):
+            # A link from the person's own saved chat may be given again. It is listed there, and nobody opened it now.
+            for record in (row for section in ('matches', 'structured_matches')
+                           for row in result.output.get(section) or () if isinstance(row, Mapping)):
+                urls = [ref.get('url') for ref in record.get('structured_refs') or () if isinstance(ref, Mapping)]
+                linked.update(url for url in (*urls, *(record.get('shown_links') or ())) if public_source_url(url))
+            continue
         if result.tool_name in _PAGE_IDENTITY_TOOLS:
             opened.update(_observed_receipt_urls(result))
             continue
@@ -6401,6 +6408,10 @@ def _publication_source_urls(results, source_completed, ledger, referenced):
 _NAMES_ITS_LINE = re.compile(r'[ \t]*(?:\|(?:[ \t]*\d+[ \t]*\|)?[ \t]*|[-*•][ \t]+|\d+[.)][ \t]+|#{1,6}[ \t]+)[*_]*')
 # After these a sentence has ended, so the link that follows only says where it comes from.
 _ENDS_SENTENCE = tuple('.!?…。！？;)]')
+# The end of a line, a table cell or a bracket. A link there only says where the words before it come from,
+_ENDS_PART = re.compile(r'[ \t]*(?:$|[\n|)\]）】])')
+# unless they lead up to it.
+_LEADS_TO_LINK = re.compile(r'[:：–—-][*_]*[ \t]*$')
 # Chat apps turn these into links of their own.
 _HAS_ADDRESS = re.compile(r'://|[\w-]\.[^\W\d_]{2,}(?![\w-])')
 
@@ -6439,7 +6450,10 @@ def ground_research_links(answer, results, source_completed, ledger=None, *, pre
         for shown, requested in (requested_addresses(row.output) if isinstance(row.output, Mapping) else {}).items():
             asked.update({requested: requested, shown: requested})
 
-    def render(original, label, *, already_qualified=False, names_thing=False):
+    def is_plain(label):
+        return redact_text(label) == label and not set(label).intersection('[]<>\\')
+
+    def render(original, label, words, *, already_qualified=False):
         url = unescape(original.rstrip('.,'))
         suffix = original[len(original.rstrip('.,')):]
         if public_source_url(url) is None or (url_allowed is not None and not url_allowed(url)):
@@ -6450,44 +6464,54 @@ def ground_research_links(answer, results, source_completed, ledger=None, *, pre
             site = urljoin(url, '/')
             allowed = url_allowed is None or url_allowed(site)
             return _render_listed_link(site, already_qualified=already_qualified) if allowed else None, suffix
-        label = ' '.join(unescape(label or '').split())
-        plain = redact_text(label) == label and not set(label).intersection('[]<>\\')
 
         def named(source):
             # Without its name the line or the sentence would only show the site. As text it makes no claim about the page.
             site = ''.join(filter(str.isalnum, urlsplit(url).hostname or ''))
-            keep = (names_thing and label and plain and not _HAS_ADDRESS.search(label)
-                    and ''.join(filter(str.isalnum, label.casefold())) not in site)
-            return f'{label} ({source})' if keep and source else source
+            keep = words and ''.join(filter(str.isalnum, words.casefold())) not in site
+            return f'{words} ({source})' if keep and source else source
 
         if _url(url) and url in opened:
             if not label:
                 return original, ''
-            if plain and _titled_as(label, opened_labels.get(url, ())):
+            if is_plain(label) and _titled_as(label, opened_labels.get(url, ())):
                 return render_research_source_link(url, label), suffix
             return named(render_research_source_link(url)), suffix
         if _url(url) and url in known:
             # A list can name a link like another site, and that name stays out.
-            if label and (already_qualified or plain and not _HAS_ADDRESS.search(label)
+            if label and (already_qualified or is_plain(label) and not _HAS_ADDRESS.search(label)
                           and label.casefold() in listed_names.get(url, ())):
                 # The status says that nobody read the page, so its name, or the one that a list gives it, claims nothing.
                 return render_research_source_link(url, label) + ('' if already_qualified else _LISTED_LINK_STATUS), suffix
             return named(_render_listed_link(url, already_qualified=already_qualified)), suffix
         return None, suffix
 
-    parts, offset = [], 0
+    parts, offset, removed = [], 0, '\0'
     for start, end, original, label in matches:
         qualified = answer.startswith(_LISTED_LINK_STATUS, end)
         before = answer[answer.rfind('\n', 0, start) + 1:start]
-        words = before.rstrip()
-        in_sentence = any(map(str.isalnum, words)) and not words.endswith(_ENDS_SENTENCE)
-        link, suffix = render(original, label, already_qualified=qualified,
-                              names_thing=in_sentence or _NAMES_ITS_LINE.fullmatch(before) is not None)
-        parts.extend((answer[offset:start], link or '', suffix))
+        text = before.rstrip()
+        in_sentence = any(map(str.isalnum, text)) and not text.endswith(_ENDS_SENTENCE)
+        names_line = _NAMES_ITS_LINE.fullmatch(before) is not None
+        label = ' '.join(unescape(label or '').split())
+        words = label if (in_sentence or names_line) and is_plain(label) and not _HAS_ADDRESS.search(label) else ''
+        link, suffix = render(original, label, words, already_qualified=qualified)
+        if link is None:
+            # The link goes. Its words stay where they name the line or its sentence needs them.
+            end += len(_LISTED_LINK_STATUS) if qualified else 0
+            needed = names_line or _LEADS_TO_LINK.search(before) or not _ENDS_PART.match(answer, end)
+            link = f'{removed}{words}{removed}' if words and needed else ''
+        parts.extend((answer[offset:start], link, suffix))
         offset = end
     parts.append(answer[offset:])
-    rewritten = ''.join(parts)
-    return '\n'.join(line for line in rewritten.split('\n') if line.strip() not in {'-', '*', '•'}).strip()
+    lines = []
+    for line in ''.join(parts).split('\n'):
+        if removed in line:
+            # Words of removed links alone are no answer.
+            others = re.sub(f'{removed}[^{removed}]*{removed}', '', line)
+            line = line.replace(removed, '') if any(map(str.isalnum, others)) else others
+        lines.append(line)
+    return '\n'.join(line for line in lines if line.strip() not in {'-', '*', '•'}).strip()
 
 
 def unfinished_event_outcomes(event, *, original_request=None,

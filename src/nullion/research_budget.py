@@ -168,6 +168,8 @@ class ResearchBudget:
     most_steps: int | None = None
     answers_past_limit: int = 0
     finishing: bool = False
+    # A part of the answer was shown while it was written. Only the final message replaces it.
+    answer_shown: bool = False
     lock: object = field(default_factory=threading.RLock, repr=False)
 
     def configure(self, registry, decision=None):

@@ -34,6 +34,7 @@ def _reopen_after_each_close(tmp_path,monkeypatch,record_property,surface,explic
     from nullion.preferences import save_preferences
     from nullion.tools import ToolRegistry
     from nullion.web_app import create_app
+    from tests.e2e.local_page_check import answered_page_check
     from tests.e2e.test_quoted_reply_review_and_cleanup import isolate,text,call
     from tests.e2e.test_web_surface_contracts import _free_port
     from tests.workflow_provider_protocol import workflow_provider_reply
@@ -41,6 +42,7 @@ def _reopen_after_each_close(tmp_path,monkeypatch,record_property,surface,explic
     cookies=[]
     class Source(BaseHTTPRequestHandler):
         def do_GET(self):
+            if answered_page_check(self):return
             cookies.append(self.headers.get('Cookie',''))
             self.send_response(200);self.end_headers()
             self.wfile.write(b'<main>Saved profile value: 37</main>')

@@ -407,3 +407,15 @@ def test_concurrent_terminal_saves_and_runtime_import_are_idempotent(chat_store)
     messages=chat_store.load_messages('web:parallel')
     assert [(m['role'],m['text']) for m in messages if m['role']=='bot']==[('bot','Final caption')]
     assert len([m for m in messages if m['role']=='user'])==1
+
+
+def test_the_same_words_asked_again_are_a_second_question(chat_store: ChatStore) -> None:
+    def ask(request):
+        return chat_store.save_message("web:one", "user", "Wie spät?", metadata={"runtime_turn_id": request} if request else None)
+
+    first = ask("turn:1")
+    assert ask("turn:1") == first
+    second = ask("turn:2")
+    assert second != first and ask("turn:2") == second
+    assert ask(None) == second  # A surface that names no request keeps its old rule.
+    assert chat_store.message_count("web:one") == 2

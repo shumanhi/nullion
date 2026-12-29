@@ -71,7 +71,8 @@ def test_a_plain_answer_has_one_headline_and_options_by_number(tmp_path, monkeyp
                         {'id': 'shops', 'kind': 'fact', 'description': 'Teeläden', 'required': True}]})
             if len(requests) <= answered:
                 form, = (tool for tool in options['tools'] if tool['name'] == 'present_research_answer')
-                assert 'follow_up' in form['input_schema']['required']
+                # The question how to track needs an answer first, so nobody asks for a second menu.
+                assert ('next_steps' in form['input_schema']['required']) is not tracked
                 if partial and len(requests) == 2:
                     assert 'open_first' in form['input_schema']['properties']
                     return call('present_research_answer', {'open_first': ['P1-1'], 'answer': '', 'outcomes': [
@@ -81,7 +82,7 @@ def test_a_plain_answer_has_one_headline_and_options_by_number(tmp_path, monkeyp
                     'answer': '**🧋 Teeläden nahe der Lindenstraße**\n\n1. **[Perle](P1-1)**, Lindenstraße 5 [P1]\n2. **Kugel**, Marktplatz 2 [P1]' + ('\n\nDie Öffnungszeiten stehen dort nicht.' if partial else ''),
                     'outcomes': [{'id': 'shops', 'complete': not partial, 'evidence': [{'page': 'P1', 'quote': 'Perle, Lindenstraße 5'}],
                                   **({'still_open': 'Die Öffnungszeiten stehen dort nicht.'} if partial else {})}],
-                    **({'follow_up': {'question': 'Was passt besser?', 'options': OPTIONS}} if offered else {})})
+                    **({'next_steps': {'question': 'Was passt besser?', 'options': OPTIONS}} if offered and not tracked else {})})
             return text('Perle hat Sitzplätze.\n\nWas noch?\n\n1. Preise vergleichen\n2. Den Weg zeigen')
 
     with TestClient(create_app(runtime, AgentOrchestrator(model_client=Model()), registry)) as client:
@@ -107,10 +108,12 @@ def test_a_plain_answer_has_one_headline_and_options_by_number(tmp_path, monkeyp
             ask('2')
             assert OPTIONS[1] in json.dumps(requests[answered]['messages'], ensure_ascii=False, default=str)
             # A reply from the earlier page has no form. Its instructions ask for the menu, and its numbers work too.
-            assert 'end it with a question about what the person could want next' in str(requests[answered]['system'])
+            assert 'end it with one short question and two to four distinct options' in str(requests[answered]['system'])
+            turn = runtime.store.list_recent_conversation_events('web:operator:tee', event_type='conversation.chat_turn', limit=1)[-1]
+            assert list(turn['numbered_choices']) == ['Preise vergleichen', 'Den Weg zeigen'], turn
             seen = len(requests)
             ask('1')
-            assert 'Selected option 1:\\nPreise vergleichen' in json.dumps(requests[seen]['messages'], ensure_ascii=False, default=str)
+            assert 'numbered-option selection 1:\\nPreise vergleichen' in json.dumps(requests[seen]['messages'], ensure_ascii=False, default=str)
             # After an answer from pages nobody asks for the scope first, and the menu is still asked for.
             assert not [at for at in decisions if at >= answered], decisions
         else:

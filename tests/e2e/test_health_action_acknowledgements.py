@@ -208,6 +208,8 @@ def test_web_ui_resolution_notice_keeps_doctor_context(tmp_path, monkeypatch):
     with _UvicornThread(app, _free_port()) as server:
         playwright, browser, page, errors = _open_page(server.base_url)
         try:
+            # Loading the saved chat replaces everything in it, so the notice has to come after that.
+            page.wait_for_function('() => _chatSaveEnabled')
             page.evaluate('refreshDashboard()')
             page.locator('#attention-chip').click()
             expect(page.locator('#attention-body .control-card')).to_have_count(1)

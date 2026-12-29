@@ -2913,7 +2913,7 @@ async def test_playwright_backend_page_methods_and_shutdown() -> None:
     playwright = AsyncContext()
     backend._playwright = playwright
     backend._lock = asyncio.Lock()
-    backend._get_page = lambda session_id: asyncio.sleep(0, result=page)  # type: ignore[method-assign]
+    backend._get_page = lambda session_id, **_: asyncio.sleep(0, result=page)  # type: ignore[method-assign]
     assert await backend.navigate("s", "https://example.com") == "Navigated to https://example.com (status 201)"
     await backend.click("s", "#go")
     await backend.type_text("s", "input", "abc")
@@ -7280,7 +7280,7 @@ async def test_cdp_backend_page_methods_screenshot_and_shutdown() -> None:
     playwright = AsyncContext()
     backend._playwright = playwright
     backend._lock = asyncio.Lock()
-    backend._get_page = lambda session_id: asyncio.sleep(0, result=page)  # type: ignore[method-assign]
+    backend._get_page = lambda session_id, **_: asyncio.sleep(0, result=page)  # type: ignore[method-assign]
     assert await backend.navigate("s", "https://example.com") == "Navigated to https://example.com (status 0) — visible in your browser"
     await backend.click("s", "#go")
     await backend.type_text("s", "input", "abc")

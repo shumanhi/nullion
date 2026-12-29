@@ -200,6 +200,8 @@ class _ModelAttempt:
     preferred_links: Any = None
     started: float = 0.0
     response: dict = field(default_factory=dict)
+    # The menu that came with the answer form. It is shown only below a finished answer.
+    next_steps: Any = None
 
 
 @dataclass(slots=True)
@@ -208,7 +210,6 @@ class _ModelAnswer:
     stop_reason: str | None = None
     errors: list = field(default_factory=list)
     accepted: bool = False
-    choices: tuple = ()
     unconfirmed: bool = False
 
 

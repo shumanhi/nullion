@@ -11,7 +11,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
+import traceback
 from typing import NamedTuple
+
+logger = logging.getLogger(__name__)
 
 # As much of a source as one search shows, and the places it shows in one source before another one gets its turn.
 SEARCH_CHARS = 6_000
@@ -59,8 +63,23 @@ def _written(value):
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
+def or_else(read, instead, *, what):
+    """What `read` makes of one piece, or `instead` when that fails. One odd page never costs the whole answer or job."""
+    try:
+        return read()
+    except Exception as error:
+        # Without the error's own message, because that can quote the page or mail.
+        logger.warning("%s could not be read. The rest goes on without it. %s at\n%s", what, type(error).__name__,
+                       "".join(traceback.format_tb(error.__traceback__)))
+        return instead
+
+
 def table_blocks(text):
     """The (start, end) of every table that a text writes in rows, with the line above it."""
+    return or_else(lambda: _table_blocks(text), [], what="The tables of a text")
+
+
+def _table_blocks(text):
     blocks, first, last, rows, above, offset = [], None, 0, 0, 0, 0
     for line in [*text.splitlines(keepends=True), ""]:
         # A row of empty cells is only a gap, also before the first row with words.
@@ -78,29 +97,41 @@ def table_blocks(text):
     return blocks
 
 
+def _mail_places(message, pointer):
+    from nullion.source_context_projection import email_body_field
+
+    field = email_body_field(message)
+    title = " · ".join(str(message[key]) for key in ("subject", "from", "sender", "date") if isinstance(message.get(key), str))
+    yield "M", "mail", title, f"{pointer}/{field}", message[field], ""
+    if isinstance(message.get("links"), list) and message["links"]:
+        yield "L", "links", title, f"{pointer}/links", message["links"], ""
+
+
+def _page_places(document, pointer, url_field):
+    url = document.get(url_field) if isinstance(document.get(url_field), str) else ""
+    title = next((document[key] for key in ("title", "observed_title", "heading") if isinstance(document.get(key), str)), "") or url
+    texts = [key for key in ("text", "observed_text") if isinstance(document.get(key), str) and document[key].strip()]
+    for key in texts[:1]:
+        yield "P", "page", title, f"{pointer}/{key}", document[key], url
+    table = document.get("table_text")
+    if isinstance(table, str) and table.strip() and not any(table in document[key] for key in texts[:1]):
+        yield "T", "table", title, f"{pointer}/table_text", table, url
+
+
 def _places(result, output):
     """(letter, kind, title, pointer, value, url) of each source in one completed receipt."""
-    from nullion.source_context_projection import email_body_field, native_document_rows, native_mail_messages
+    from nullion.source_context_projection import native_document_rows, native_mail_messages
 
     if result.tool_name == "email_read":
         for prefix, native in native_mail_messages(output):
             message = native["message"]
-            field = email_body_field(message)
-            title = " · ".join(str(message[key]) for key in ("subject", "from", "sender", "date") if isinstance(message.get(key), str))
-            yield "M", "mail", title, f"{prefix}/message/{field}", message[field], ""
-            if isinstance(message.get("links"), list) and message["links"]:
-                yield "L", "links", title, f"{prefix}/message/links", message["links"], ""
+            yield from or_else(lambda: list(_mail_places(message, f"{prefix}/message")),
+                               [("M", "mail", "", f"{prefix}/message", message, "")], what="A mail")
         return
     if documents := native_document_rows(output, include_siblings=True):
         for pointer, document, url_field, _ in documents:
-            url = document.get(url_field) if isinstance(document.get(url_field), str) else ""
-            title = next((document[key] for key in ("title", "observed_title", "heading") if isinstance(document.get(key), str)), "") or url
-            texts = [key for key in ("text", "observed_text") if isinstance(document.get(key), str) and document[key].strip()]
-            for key in texts[:1]:
-                yield "P", "page", title, f"{pointer}/{key}", document[key], url
-            table = document.get("table_text")
-            if isinstance(table, str) and table.strip() and not any(table in document[key] for key in texts[:1]):
-                yield "T", "table", title, f"{pointer}/table_text", table, url
+            yield from or_else(lambda: list(_page_places(document, pointer, url_field)),
+                               [("P", "page", "", pointer, document, "")], what="A page")
         return
     url = next((output[key] for key in ("page_url", "url") if isinstance(output.get(key), str)), "")
     title = next((output[key] for key in ("title", "filename", "path", "query") if isinstance(output.get(key), str) and output[key].strip()), "")
@@ -146,8 +177,14 @@ def request_sources(results, *, redacted=None):
         if result.tool_name in {INSPECT_TOOL, "request_tool_scope"} or not _read_something(result):
             continue
         if result.invocation_id not in redacted:
-            redacted[result.invocation_id] = redact_value(result.output)
-        for letter, kind, title, pointer, value, url in _places(result, redacted[result.invocation_id]):
+            if (safe := or_else(lambda: redact_value(result.output), None, what=f"A result of {result.tool_name}")) is None:
+                continue  # Never the raw result instead.
+            redacted[result.invocation_id] = safe
+        output = redacted[result.invocation_id]
+        # As one piece it can still be searched and opened.
+        whole = [("R", "result", result.tool_name, "", output, "")]
+        for letter, kind, title, pointer, value, url in or_else(
+                lambda: list(_places(result, output)), whole, what=f"A result of {result.tool_name}"):
             text, title = _written(value), " ".join(title.split())
             identity = source_id(letter, result.invocation_id, pointer)
             found.setdefault(identity, Source(identity, kind, title, result.invocation_id, pointer, text, 0, url))

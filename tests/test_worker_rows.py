@@ -61,12 +61,12 @@ def test_rooms_that_differ_in_one_word_keep_their_own_prices(price, kept):
 
 
 def checked(result, name, text, quote, *others):
-    """How a fact of a browser worker's result comes out: 'proven', 'unclear' or why it is refused."""
+    """How a fact of a browser worker's result comes out: 'proven', 'unclear' or why it is doubted or refused."""
     from nullion.page_answer import _ItemCheck
 
     proof = _ItemCheck(PageEvidence([result]), {result.invocation_id: result}, name, TODAY, 'America/New_York', (name, *others)).prove(
         {'field': 'x', 'text': text, 'page': 'P1', 'quote': quote})
-    return proof if isinstance(proof, str) else 'unclear' if proof.fact.get('unclear') else 'proven'
+    return proof if isinstance(proof, str) else proof.doubt or ('unclear' if proof.fact.get('unclear') else 'proven')
 
 
 def test_a_longer_name_is_another_item():
@@ -163,3 +163,24 @@ def test_a_choice_of_a_menu_that_nobody_chose_is_not_shown():
     result = _with_filter('2 Zimmer', control_state=menu)
     assert checked(result, 'Haus A', '2 Zimmer', '2 Zimmer') == 'proven'
     assert checked(result, 'Haus A', '3 Zimmer', '3 Zimmer') == 'quote_not_on_page'
+
+
+def test_an_item_that_a_visit_reported_stays_if_none_of_its_details_is_settled():
+    """A hotel was dropped from the list because its price and its rating both had only a mark."""
+    result = worked(('entity', 'Hotel Adler'), ('attribute', '$251', 0), ('entity', 'Hotel Krone'), ('attribute', '$180', 2), ('attribute', '$199'))
+    krone, unknown = (answer(plan({**PRICE, 'required': True}), [item(name, ('price', '$251', 'P1', '$251'))], result) for name in ('Hotel Krone', 'Hotel Linde'))
+    assert [(row.unverified_discovery_lead, row.eligible) for row in krone] == [(False, False)]
+    assert not unknown
+
+
+@pytest.mark.parametrize(('text', 'kept'), [
+    ('$253 plus $39.14 Steuer, zusammen $292.14', True), ('$253, zusammen $292.14', False), ('$292.14', False),
+    ('$253 plus $39.14 Steuer, zusammen $300', False), ('$253 plus $40 Steuer, zusammen $293', False)])
+def test_a_total_is_right_if_the_visit_gives_the_parts_that_it_names(text, kept):
+    """A page can write the same currency in two ways."""
+    price = '$253\n2 Nächte\nOhne: US$ 39.14 Steuer'
+    result = worked(('entity', 'Hotel Adler'), ('attribute', price, 0), ('attribute', 'Mit Garten', 0), ('entity', 'Hotel Krone'), ('attribute', '$180', 3))
+    facts = [('price', text, 'P1', price), ('note', 'Mit Garten', 'P1', 'Mit Garten')]
+    adler, = answer(plan(PRICE, NOTE), [item('Hotel Adler', *facts)], result)
+    assert shown(adler, 'Preis') == (text if kept else None)
+    assert not any(shown(row, 'Preis') for row in answer(plan(PRICE, NOTE), [item('Hotel Krone', *facts)], result))

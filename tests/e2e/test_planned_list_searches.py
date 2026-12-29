@@ -61,7 +61,7 @@ def test_a_writer_that_ignores_an_unread_time_confirms_nothing(tmp_path, monkeyp
     # Every place is still shown, with what its page says. The answer says that the time was not confirmed,
     # above the list or beside each place.
     assert ("**I couldn’t confirm this on the page:** Quand" in replies[0]
-            or replies[0].count("I couldn’t confirm this on the page") >= 2), replies[0]
+            or replies[0].count(" ‡") >= 2 and "‡ I couldn’t confirm this on the page" in replies[0]), replies[0]
 
 
 def ask(tmp_path, monkeypatch, queries, pages, open_list, more=(), unread=None, said=None, replies=None):

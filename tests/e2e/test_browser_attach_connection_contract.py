@@ -26,7 +26,7 @@ def test_saved_explicit_endpoint_and_backend_resolution_agree(tmp_path, monkeypa
     monkeypatch.setattr(web_app, '_find_env_path', lambda: env_path)
     monkeypatch.setattr(web_app, '_read_credentials_json', lambda: dict(saved))
     monkeypatch.setattr(auth, 'load_stored_credentials', lambda: dict(saved))
-    def save(credentials):
+    def save(credentials, *, before):
         saved.clear()
         saved.update(credentials)
     monkeypatch.setattr(web_app, '_write_credentials_json', save)

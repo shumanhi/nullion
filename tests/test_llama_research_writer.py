@@ -10,7 +10,7 @@ from nullion.request_outcomes import research_answer_definition
 def _shortlist(items):
     from nullion.research_presentation import RESEARCH_LABELS
 
-    return {"items": items, "follow_up": {"question": "次は？", "options": ["比較", "詳細"]}, "captions": dict(RESEARCH_LABELS)}
+    return {"items": items, "captions": dict(RESEARCH_LABELS)}
 
 
 def test_research_writer_preserves_discovery_tool_submission():

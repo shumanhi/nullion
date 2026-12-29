@@ -156,3 +156,24 @@ def test_supported_extension_choices_are_machine_readable(input_text):
     from nullion.table_delivery import table_delivery_selection
     assert table_delivery_selection(input_text) == input_text[1:]
     assert table_delivery_selection(f"/table {input_text}") == input_text[1:]
+
+
+_ROWS = "| 項目 | 値 |\n|---|---|\n" + "\n".join(f"| A{number} | {number} |" for number in range(30))
+
+
+@pytest.mark.parametrize(("before", "kept"), [
+    ("## Überblick\n\nDas **Haus** ist [offen](https://example.org/a).\n\n", ("Überblick", "Das **Haus** ist", "https://example.org/a")),
+    ("Erstens.\n\n1. Eins\n2. Zwei\n\nDanach.\n\n", ("Erstens.",)),
+    ("Kurz.\n\n" + "Wort " * 700 + "\n\n", ("Kurz.",)),
+    ("", ()),
+])
+def test_the_format_question_keeps_the_text_above_the_table(before, kept):
+    from nullion.table_delivery import table_choice_prompt
+    from nullion.table_presentation import inspect_table_answer
+
+    table = inspect_table_answer(before + _ROWS + "\n\nNach der Tabelle.")
+    prompt = table_choice_prompt(table)
+    head, question = prompt.split("The results table has 30 rows.")
+    assert all(words in head for words in kept) and bool(head) is bool(kept)
+    assert not any(words in head for words in ("Eins", "Danach", "Wort", "A1", "Nach der"))
+    assert "1. Show the rows in chat" in question and len(prompt) < 3500

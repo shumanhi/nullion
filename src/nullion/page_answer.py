@@ -172,27 +172,8 @@ HEADLINE_FIELD = {'type': 'string', 'minLength': 1, 'maxLength': 90, 'descriptio
     'Plain words without emoji, Markdown or links.')}
 
 
-def follow_up_field():
-    """What the reader could ask next, as a numbered menu below the answer."""
-    from nullion.chat_text import present_user_choices_definition
-
-    return {'anyOf': [present_user_choices_definition()['input_schema'], {'enum': ['user_opt_out']}], 'description': (
-        'Return a question and two or three distinct options in the answer language, even for partial results. '
-        'Do not assert counts or findings in the question or choices. Only use user_opt_out if suggestions were disabled or declined.')}
-
-
-_FOLLOW_UP_RULE = 'Always give follow_up a question with options, also for a short or partial answer.'
-
-
-def _follow_up_state(draft, valid, suggestions):
-    """What became of the writer's menu, for the timing record. It holds none of its text."""
-    menu = draft.get('follow_up')
-    return ('disabled' if not suggestions else 'omitted' if 'follow_up' not in draft else 'null' if menu is None
-            else 'malformed' if 'follow_up' not in valid else menu if isinstance(menu, str) else 'submitted')
-
-
 def prepare_items(options, definition, *, outcomes, evidence, native, diagnostics=None, lookup_route='search',
-                  suggestions=True, headline=True, search_only=False, review=False, ask_first=()):
+                  headline=True, search_only=False, review=False, ask_first=()):
     """Offer the form and read the submission back. The caller alone talks to the provider.
 
     With "link" in ``ask_first`` the writer can first name the linked pages that state what is open, instead of writing the list twice.
@@ -204,7 +185,6 @@ def prepare_items(options, definition, *, outcomes, evidence, native, diagnostic
 
     itemized = {key: row for key, row in outcomes.items() if row.get('itemized')}
     properties = definition['input_schema']['properties']
-    suggestions = suggestions and not any(row['itemized'].get('exact_format_excerpt') for row in itemized.values())
     lookup = search_only or review
     updates = evidence is not None and any(not row.get('itemized') for row in outcomes.values())
 
@@ -221,7 +201,7 @@ def prepare_items(options, definition, *, outcomes, evidence, native, diagnostic
         if lookup:
             tool = offer_pending_destinations(tool, definition['name'], outcomes)
         schema = tool['input_schema']
-        hidden = {*(() if lookup else ('destination_checks', 'search_queries')), *(() if suggestions else ('follow_up',)),
+        hidden = {*(() if lookup else ('destination_checks', 'search_queries')),
                   *(() if updates else ('outcome_updates',)),
                   *(() if headline else ('headline',)),
                   # The labels are in English already.
@@ -231,7 +211,7 @@ def prepare_items(options, definition, *, outcomes, evidence, native, diagnostic
             fields['outcome_updates'] = _updates_schema(fields['outcome_updates'])
         if asks:
             fields = {'open_first': properties['open_first'], **fields}
-        required = [*(['open_first'] if asks else ()), *schema.get('required', ()), *(['headline'] if 'headline' in fields and not lookup else ()), *(['follow_up'] if 'follow_up' in fields and not lookup else ())]
+        required = [*(['open_first'] if asks else ()), *schema.get('required', ()), *(['headline'] if 'headline' in fields and not lookup else ())]
         return {**tool, 'input_schema': {**schema, 'properties': fields, 'required': list(dict.fromkeys(required))}}
 
     tools = [offered(tool) for tool in options['tools']]
@@ -245,8 +225,6 @@ def prepare_items(options, definition, *, outcomes, evidence, native, diagnostic
         base = '' if names <= {definition['name'], INSPECT_TOOL} else str(options.get('system') or '') + '\n\n'
         instruction = base + WRITING_RULES + '\n' + RECENCY_EVIDENCE_GUIDANCE
     if not lookup:
-        if suggestions:
-            instruction += '\n' + _FOLLOW_UP_RULE
         instruction += '\n' + language_rule(outcomes) + unread_limits_rule(outcomes)
         if answer_language(outcomes) != 'English':
             instruction += ' The default labels are English. For another language translate every caption key.'
@@ -275,16 +253,12 @@ def prepare_items(options, definition, *, outcomes, evidence, native, diagnostic
             diagnostics['writer_chars'] = _written_chars(draft, evidence, properties)
         if search_only:
             draft = {key: draft[key] for key in ('destination_checks', 'search_queries') if key in draft}
-        if not suggestions:
-            draft.pop('follow_up', None)
         rows = draft.get('outcome_updates')
         if evidence is not None and isinstance(rows, list):
             draft['outcome_updates'] = [
                 _bound_update(row, evidence, native, link=outcomes.get(row.get('id'), {}).get('kind') in _LINK_KINDS)
                 for row in rows if isinstance(row, dict)]
         fields = valid_publication_fields({key: value for key, value in draft.items() if key != 'items'}, properties)
-        if diagnostics is not None and not lookup:
-            diagnostics['writer_follow_up'] = _follow_up_state(draft, fields, suggestions)
         return publication(response, definition['name'], submission,
                            {**fields, 'items': readable_items(draft.get('items'), itemized, diagnostics)})
 
@@ -338,11 +312,11 @@ def _bound_update(row, evidence, native, *, link=False):
 # --- A question without a list ---------------------------------------------------------------
 
 _LINK_KINDS = frozenset({'source_link', 'listed_link'})
-_PAGE_MARK = re.compile(r'P\d+(?:-\d+)?', re.I)
-# [P3], [P1, P4] or [label](P3). The writer marks where a statement comes from and the runtime puts the link there.
+_PAGE_MARK = re.compile(r'P\d+(?:-U?\d+)?', re.I)
+# [P3], [P1, P4], [P2-U1] for a doubted row, or [label](P3). The writer marks where a statement comes from and the runtime puts the link there.
 _PAGE_CITATION = re.compile(
-    r'\[(?P<label>[^\[\]\n]+)\]\((?P<target>P\d+(?:-\d+)?)\)'
-    r'|[ \t]{0,3}[\[【](?P<marks>(?:[^\[\]【】\n\w]{0,3}(?:\w{1,6}[ \t])?P\d+(?:-\d+)?){1,12})[ .]?[\]】](?!\()', re.I)
+    r'\[(?P<label>[^\[\]\n]+)\]\((?P<target>P\d+(?:-U?\d+)?)\)'
+    r'|[ \t]{0,3}[\[【](?P<marks>(?:[^\[\]【】\n\w]{0,3}(?:\w{1,6}[ \t])?P\d+(?:-U?\d+)?){1,12})[ .]?[\]】](?!\()', re.I)
 
 _LIST_ENTRY = re.compile(r'\s*(?:[-*•+]|\d{1,3}[.)])\s+(?=\S)')
 
@@ -388,6 +362,13 @@ PROSE_RULES = (
 )
 
 
+_DOUBT_RULE = (
+    '\nSome rows of a website have a mark of their own, such as [P2-U1]. The website shows such a row, but doesn’t say clearly what it belongs to. '
+    'Give it as what the website shows and put its own mark behind it instead of the page’s. The reader then sees there that it isn’t confirmed, so '
+    'say no such thing yourself. It is no reason to doubt or leave out any other row.'
+)
+
+
 _FORECAST_RULE = (
     '\nThe weather service’s forecast is in daily_forecasts and counts like a page. To prove an outcome with it, give its evidence_ref as '
     'the page, without a quote. It has no page mark, so call it the forecast for its place and date in your own words.'
@@ -415,7 +396,7 @@ _FIRST = (
     'Decide this before you write. Each request takes several seconds, so ask only for a part that the person asked for and that the '
     'shown pages do not answer. The request says what was asked, with what it refers to in the chat and the person’s saved wishes. '
     'A detail or distinction that only the plan adds is no reason to ask: give it if the pages have it. Never ask for a second source, more detail or a closer place than the request needs. ')
-_THEN = 'Then leave answer empty and outcomes and follow_up without entries: you get the pages and write the answer once, from everything. '
+_THEN = 'Then leave answer empty and outcomes and next_steps without entries: you get the pages and write the answer once, from everything. '
 _OPEN_FIRST = (
     _FIRST + 'If the shown pages leave a requested part open and a shown link most likely leads to the page that '
     'states it, directly or through one more page, such as the timetable or price list that an official page links to, give the ids of up to three such links, such as '
@@ -446,11 +427,12 @@ _LINK_BEFORE_SITE = ' Empty too while a shown link that was not opened yet can l
 _HEADING_LINE = re.compile(r'\s*(?:(?P<level>#{1,6})\s+(?P<marked>.*?\S)\s*#*|[^\w*•-]*\*\*(?P<bold>(?:(?!\*\*).)+)\*\*[ :：]*)\s*')
 
 
-def prepare_prose(options, definition, *, outcomes, evidence, native, diagnostics=None, headline=True, suggestions=True, ask_first=()):
+def prepare_prose(options, definition, *, outcomes, evidence, native, diagnostics=None, headline=True, ask_first=(), early=False):
     """Offer a written answer with page marks and read it back. The caller alone talks to the provider.
 
     ``ask_first`` holds what the writer can still ask for before it writes: "link" for linked pages, "search" for one
     round of searches and "site" for using the one website of the request. Nothing is read again because of a written answer.
+    With ``early``, finished paragraphs can be shown before the form is complete, so the headline comes before the answer.
     """
     from nullion.agent_turn.receipts import _model_response_text
     from nullion.chat_text import UserMessage, render_user_message
@@ -459,7 +441,6 @@ def prepare_prose(options, definition, *, outcomes, evidence, native, diagnostic
     from nullion.reasoning_guidance import RECENCY_EVIDENCE_GUIDANCE
     from nullion.retained_work_context import INSPECT_TOOL
     from nullion.search_coverage import is_results_page
-    from nullion.wide_tables import split_values
 
     row = _inline_schema(TypeAdapter(ProseOutcome))
     row['properties']['id'] = {'enum': list(outcomes)}
@@ -483,18 +464,30 @@ def prepare_prose(options, definition, *, outcomes, evidence, native, diagnostic
     if headline:
         form['input_schema']['properties']['headline'] = {**HEADLINE_FIELD, 'description': HEADLINE_FIELD['description'] + (
             ' Leave it out if the answer is only a sentence or two. The answer itself doesn’t repeat it.')}
-    if suggestions:
-        menu = follow_up_field()
-        form['input_schema']['properties']['follow_up'] = {**menu, 'description': menu['description'] + ' The answer itself offers nothing further.'}
-        form['input_schema']['required'].append('follow_up')
+        if early:
+            fields = form['input_schema']['properties']
+            form['input_schema']['properties'] = {**{key: fields[key] for key in (*asks, 'headline')}, **fields}
     tools = [form if tool['name'] == definition['name'] else tool for tool in options['tools']]
     names = {tool['name'] for tool in tools}
     base = '' if names <= {definition['name'], INSPECT_TOOL} else str(options.get('system') or '') + '\n\n'
-    instruction = base + PROSE_RULES + '\n' + (_FOLLOW_UP_RULE + '\n' if suggestions else '') + language_rule(outcomes) + unread_limits_rule(outcomes) + '\n' + RECENCY_EVIDENCE_GUIDANCE
+    instruction = base + PROSE_RULES + '\n' + language_rule(outcomes) + unread_limits_rule(outcomes) + '\n' + RECENCY_EVIDENCE_GUIDANCE
     if evidence.forecast_references:
         instruction += _FORECAST_RULE
+    if any(page.worker and page.worker.doubts for page in evidence.pages):
+        instruction += _DOUBT_RULE
     if INSPECT_TOOL in names:
         instruction += _INSPECT_RULE
+    checks = _AnswerChecks(evidence)
+
+    def with_headline(title, answer):
+        if headline and isinstance(title, str) and (title := usable_headline(title)):
+            title, answer = _one_headline(title, answer)
+            return render_user_message(UserMessage(title=title, kind='research')) + '\n\n' + answer
+        return answer
+
+    def preview(text, title):
+        words = None if any(checks.open_points(text)) else _plain_words(text)
+        return with_headline(title, words) if words else None
 
     def decode(response):
         draft, submission, state = submitted_draft(response, definition['name'], form['input_schema']['properties'])
@@ -524,10 +517,6 @@ def prepare_prose(options, definition, *, outcomes, evidence, native, diagnostic
         if diagnostics is not None:
             diagnostics['writer_chars'] = _written_chars(draft, evidence, form['input_schema']['properties'])
         updates, evidence.unproven, evidence.still_open = {}, [], {}
-        evidence.follow_up = draft.get('follow_up') if suggestions else None
-        if diagnostics is not None:
-            diagnostics['writer_follow_up'] = _follow_up_state(
-                draft, valid_publication_fields(draft, form['input_schema']['properties']), suggestions)
         for proposed in draft.get('outcomes') if isinstance(draft.get('outcomes'), list) else ():
             try:
                 proposed = ProseOutcome.model_validate(proposed)
@@ -539,27 +528,61 @@ def prepare_prose(options, definition, *, outcomes, evidence, native, diagnostic
                 if unsaid := _unsaid(proposed.still_open, answer):
                     evidence.still_open[proposed.id] = unsaid
                 continue
+            if doubted := [*filter(None, (evidence.doubted_rows(proof.page, proof.quote) for proof in proposed.evidence))]:
+                # It settles nothing. If the writer left out the mark of such a row, the reader still learns of the doubt.
+                marked = {mark.upper() for mark in _PAGE_MARK.findall(answer)}
+                if not all(rows & marked for rows in doubted):
+                    evidence.unproven.append(proposed.id)
+                continue
             link = outcomes[proposed.id]['kind'] in _LINK_KINDS
             bound = _bound_update(proposed.model_dump(include={'id', 'evidence'}), evidence, native, link=link)
             if bound['evidence']:
                 updates[proposed.id] = {**bound, 'status': 'verified'}
             else:
                 evidence.unproven.append(proposed.id)
-        evidence.split_values = split_values(answer, [text.raw for page in evidence.pages for _, text in page.texts])
-        shown = {price for page in evidence.pages for _, text in page.texts for price in _amounts(text.plain)}
-        evidence.unknown_prices = [text for text, missing in _unproven_amounts(
-            answer, shown, _percents(' '.join(text.raw for page in evidence.pages for _, text in page.texts)), evidence.asked_numbers)
-                                   if not _written_in_another_scale(missing, evidence)]
-        evidence.search_only = _number_from_a_search_only(answer, evidence)
-        answer = _with_sources(_without_page_files(answer, evidence), evidence, native)
-        title = draft.get('headline')
-        if headline and isinstance(title, str) and (title := usable_headline(title)):
-            title, answer = _one_headline(title, answer)
-            answer = render_user_message(UserMessage(title=title, kind='research')) + '\n\n' + answer
+        evidence.split_values, evidence.unknown_prices, evidence.search_only = checks.open_points(answer)
+        answer = with_headline(draft.get('headline'), _with_sources(_without_page_files(answer, evidence), evidence, native))
         return publication(response, definition['name'], submission, {
             'answer': answer, 'outcome_updates': list(updates.values())})
 
-    return PublicationRequest({**options, 'tools': tools, 'system': instruction}, decode)
+    return PublicationRequest({**options, 'tools': tools, 'system': instruction}, decode, preview if early else None)
+
+
+class _AnswerChecks:
+    """What the pages do not settle in a written answer. The whole answer and its finished paragraphs share this check."""
+
+    def __init__(self, evidence):
+        self.evidence = evidence
+
+    @cached_property
+    def _raw(self):
+        return [text.raw for page in self.evidence.pages for _, text in page.texts]
+
+    @cached_property
+    def _amounts(self):
+        return {price for page in self.evidence.pages for _, text in page.texts for price in _amounts(text.plain)}
+
+    @cached_property
+    def _percents(self):
+        return _percents(' '.join(self._raw))
+
+    def open_points(self, answer):
+        """Values from different places of a table, amounts that no page gives, and whether a number has only a search as its source."""
+        from nullion.wide_tables import split_values
+
+        unproven = _unproven_amounts(answer, self._amounts, self._percents, self.evidence.asked_numbers)
+        return (split_values(answer, self._raw),
+                [text for text, missing in unproven if not _written_in_another_scale(missing, self.evidence)],
+                _number_from_a_search_only(answer, self.evidence))
+
+
+def _plain_words(text):
+    """Finished paragraphs without page marks, or None if they hold a table, code, a file or a web address. Links come at the end."""
+    words = _PAGE_CITATION.sub(lambda match: match['label'] or '', text)
+    if (any(line.lstrip().startswith(('|', '```', '~~~')) for line in words.splitlines())
+            or re.search(r'://|\bwww\.|\]\(|\[\[|\]\]|[\[【]P\d', words, re.I) or media_candidate_paths_from_text(words)):
+        return None
+    return words
 
 
 def _one_headline(title, answer):
@@ -760,6 +783,7 @@ def _with_sources(answer, evidence, native):
     In a list with several sources for one entry, the sources stand below each entry, so its words stay together.
     """
     from nullion.request_outcomes import names_only_its_source
+    from nullion.research_presentation import RESEARCH_LABELS, explain_mark_once
     from nullion.search_coverage import is_results_page
 
     lines = answer.split('\n')
@@ -840,6 +864,14 @@ def _with_sources(answer, evidence, native):
         mark[:3] == (index, at, url) and mark[3] for mark in cited))
     lists_below = {_end_of_list(lines, start) for start, count in bare.items() if start is not None and count > 1}
 
+    told = set()
+
+    def unsure(match):
+        """The words behind a doubted row of a website visit, once for each row."""
+        rows = set().union(*map(evidence.doubted_rows, _PAGE_MARK.findall(match['target'] or match['marks']))) - told
+        told.update(rows)
+        return f" ({RESEARCH_LABELS['unsure']})" if rows else ''
+
     def shown(index, text):
         below, parts, end = [], [], 0
         for match in _PAGE_CITATION.finditer(text):
@@ -852,7 +884,7 @@ def _with_sources(answer, evidence, native):
                 if entry_of[index] is not None and _end_of_list(lines, entry_of[index]) in lists_below:
                     below += found
                     link = ''
-            parts += [text[end:match.start()], link]
+            parts += [text[end:match.start()], unsure(match), link] if not match['target'] else [text[end:match.start()], link, unsure(match)]
             end = match.end()
         line = ''.join([*parts, text[end:]])
         if below:
@@ -862,7 +894,7 @@ def _with_sources(answer, evidence, native):
             line += '\n\n' + ' '.join(f'[[{one}]]' for one in overview) + ('\n' if ''.join(lines[index + 1:index + 2]).strip() else '')
         return line
 
-    return '\n'.join(shown(index, text) for index, text in enumerate(lines))
+    return explain_mark_once('\n'.join(shown(index, text) for index, text in enumerate(lines)))
 
 
 def _end_of_list(lines, start):
@@ -987,8 +1019,10 @@ class _WorkerRows:
     items: dict[int, tuple[str, str, object]] = dataclass_field(default_factory=dict)
     owners: dict[str, tuple[int, ...]] = dataclass_field(default_factory=dict)
     heads: dict[str, str] = dataclass_field(default_factory=dict)  # What the worker calls the row.
+    seen: dict[str, str] = dataclass_field(default_factory=dict)  # The same without the doubt, for a doubted row that shows its own mark.
     notes: dict[str, str] = dataclass_field(default_factory=dict)  # Whom the row is not confirmed for.
     general: set[str] = dataclass_field(default_factory=set)  # Rows about the whole page, such as the chosen date.
+    doubts: dict[str, int] = dataclass_field(default_factory=dict)  # A number for each text whose row nothing ties to an item.
 
 
 @dataclass(eq=False)
@@ -1239,6 +1273,7 @@ def _worker_pages(result):
     """What a browser worker read, one page per address: each row with its item, exactly as the page shows it.
 
     The worker's own name for a row is shown beside it, but it's no text of the page and can't be quoted."""
+    from nullion.plugins.browser_plugin.item_state import CONFIRMED, DOUBTED
     from nullion.search_coverage import public_source_url
     from nullion.source_observation_contract import _capture_bindings, observation_relationships
 
@@ -1269,6 +1304,9 @@ def _worker_pages(result):
         texts += [(f'control_state/selected_options/{at}/text', option.get('text'))
                   for at, option in enumerate(control.get('selected_options') or ()) if isinstance(option, dict)]
         parts, worker, links = pages.setdefault(url, ([], _WorkerRows(), []))
+        # A long report can lose the item that a confirmed value belongs to.
+        doubted = not (items or applied or entity) and (row.get('not_confirmed_for') or row.get('item_state') in (CONFIRMED, DOUBTED))
+        number = len(set(worker.doubts.values())) + 1
         if entity and isinstance(row.get('own_url'), str):
             links.append({'text': name(index), 'url': row['own_url']})
         worker.items.update({item: (name(item), str(rows[item]['quote']).strip(), capture) for item in items})
@@ -1283,8 +1321,13 @@ def _worker_pages(result):
                 doubt = f', the page does not show what this belongs to, neither {note} nor anything else' if note and row.get('semantic_role') == 'context' \
                     else f', not confirmed for {note}' if note else ''
                 worker.heads[pointer] = f"({label}{of}{doubt})"
+            if doubted and not known:
+                about = ', '.join(filter(None, [' '.join(str(row.get('label') or '').split()), note and f'seen with {note}']))
+                worker.seen[pointer] = f'({about}) ' if about else ''
             known.append(text)
             parts.append((pointer, text))
+            if doubted:
+                worker.doubts[pointer] = number
             if items:
                 worker.owners[pointer] = items
             if note:
@@ -1345,6 +1388,9 @@ def _untrusted(text):
     return f'{UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START}\n{redact_text(text)}\n{UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END}'
 
 
+_UNREADABLE = object()
+
+
 class PageEvidence:
     """The pages one answer attempt can cite, numbered in the order they were read."""
 
@@ -1352,6 +1398,7 @@ class PageEvidence:
                  addresses=False, zone=None, questions=()):
         from nullion.request_outcomes import eligible_public_source_receipt
         from nullion.retained_work_context import _browser_document, _document_captures, _near_repeats, _parent_source_provenance
+        from nullion.request_sources import or_else
         from nullion.search_coverage import observed_source_urls
         from nullion.source_observation_contract import partial_source_report_disclosures
 
@@ -1365,26 +1412,35 @@ class PageEvidence:
         self.still_open = {}
         # Linked pages, one round of searches or the part that only the website itself can show, needed before writing at all.
         self.open_first, self.search_first, self.site_first, self.site_page = [], [], '', ''
-        # The menu that the writer of a plain answer offers below it.
-        self.follow_up = None
         usable = [row for row in results if source_completed(row) and eligible_public_source_receipt(row)
                   and row.tool_name != 'web_search'
                   and (retained or not (row.response_requirements or {}).get('_retained_observation'))]
         # What a visit to a website could not settle, in its own words.
         self.left_open = partial_source_report_disclosures(usable)
         order = {row.invocation_id: index for index, row in enumerate(results)}
-        opened = {row.invocation_id: set(observed_source_urls(row.output, tool_name=row.tool_name)) for row in usable}
+        opened = {row.invocation_id: or_else(lambda: set(observed_source_urls(row.output, tool_name=row.tool_name)), set(),
+                                             what=f'A result of {row.tool_name}') for row in usable}
         captures = list(_document_captures([row for row in reversed(usable) if _browser_document(row, source_completed)],
                                            include_siblings=True))
         repeats = _near_repeats(captures)
         pages = []
+        # Addresses of pages that could not be taken apart. The writer has to know that something is missing.
+        self.unreadable = []
         for capture in captures:
-            if page := _document_page(capture, opened.get(capture.invocation_id, ())):
+            page = or_else(lambda: _document_page(capture, opened.get(capture.invocation_id, ())), _UNREADABLE, what='A page')
+            if page is _UNREADABLE:
+                self.unreadable.append(capture.url)
+            elif page:
                 pages.append((capture.key in repeats, order[page.invocation_id], int(capture.pointer.rpartition('/')[2] or 0), page))
         read = {(page.invocation_id, page.url) for *_, page in pages}
         for row in usable:
             worker = row.output.get('result_kind') == 'source_observations' and row.output.get('observations')
-            others = list(_worker_pages(row)) if worker else [*filter(None, [_single_page(row)]), *_record_pages(row)]
+            others = or_else(lambda: list(_worker_pages(row)) if worker else [*filter(None, [_single_page(row)]), *_record_pages(row)],
+                             _UNREADABLE, what=f'A result of {row.tool_name}')
+            if others is _UNREADABLE:
+                missing = {url for url in opened[row.invocation_id] if (row.invocation_id, url) not in read}
+                self.unreadable += sorted(missing) if opened[row.invocation_id] else [f'a result of {row.tool_name}']
+                continue
             pages += [(False, order[row.invocation_id], 10_000 + index, page) for index, page in enumerate(others)
                       if (page.invocation_id, page.url) not in read]
         pages.sort(key=lambda entry: entry[:3])
@@ -1403,7 +1459,7 @@ class PageEvidence:
         room = links if offered * 130 <= limit // 2 else max(5, limit // 2 // (130 * len(self.pages)))
         for number, page in enumerate(self.pages, 1):
             page.id, page.questions = f'P{number}', questions or (request,)
-            named = tuple(self._links(page, links))
+            named = or_else(lambda: tuple(self._links(page, links)), (), what='The links of a page')
             page.links, page.more_links = named[:room], len(named) - len(named[:room])
         if addresses:
             self._fit_addresses(limit)
@@ -1539,13 +1595,28 @@ class PageEvidence:
             **({'inspectable_pages': cut} if cut else {}),
         }
 
-    def message(self, windows=(), *, proof=None):
+    def doubted_rows(self, cited, quote=None):
+        """The marks of the doubted rows behind a page mark. A row's own mark says it. For a page, the quote's places decide."""
+        cited = cited.upper()
+        page = self.by_id.get(cited.partition('-')[0])
+        doubts = page.worker.doubts if page and page.worker else {}
+        marks = {pointer: f'{page.id}-U{number}' for pointer, number in doubts.items()}
+        if '-U' in cited and cited in marks.values():
+            return {cited}
+        # A quote can be joined from several rows. Words that a row without a doubt shows too are never in doubt.
+        sure = [text for pointer, text in page.texts if pointer not in marks] if marks else []
+        return {marks[pointer] for pointer, text, span in (self.places(page, quote) if marks and quote else ())
+                if pointer in marks and not any(row.finds_quote(text.raw[slice(*text.span(*span))]) for row in sure)}
+
+    def message(self, windows=(), *, proof=None, marks=False):
         """All pages as one block of text, oldest first, so a later call repeats the same beginning.
 
+        `marks` gives a doubted row of a website visit its own page mark. Without it, the row says in words for what it isn't confirmed.
         `proof` gives the proof ID of a whole text. It is for an answer whose form doesn't know page ids, so that gets full addresses too.
         """
         from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END, UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
         from nullion.redaction import redact_text, whole_secrets
+        from nullion.request_sources import or_else
         from nullion.wide_tables import with_column_numbers
 
         def shown(text):
@@ -1556,7 +1627,9 @@ class PageEvidence:
         # The newest looks into a cut page count first.
         looked, windows = PACKET_CHARS // 6, list({(row.get('invocation_id'), row.get('json_pointer'), row.get('offset')): row for row in windows}.values())
         blocks = []
-        for page in self.pages:
+
+        def block(page):
+            nonlocal looked
             lines = [f'=== PAGE {page.id}', f'url: {redact_text(page.url)[:None if proof else 300]}']
             if page.title:
                 lines.append('title: ' + redact_text(' '.join(page.title.split()))[:300])
@@ -1587,7 +1660,7 @@ class PageEvidence:
                 if proof and head == len(text) and redact_text(text) == text and (ref := proof(page.invocation_id, pointer)):
                     lines.append(f'proof: evidence_ref {ref}, invocation_id {page.invocation_id}, json_pointer {pointer}')
                 if head:
-                    lines += [*filter(None, [page.worker and page.worker.heads.get(pointer)]), with_column_numbers(text[:head])]
+                    lines += [*filter(None, [self._row_head(page, pointer, marks)]), with_column_numbers(text[:head])]
                 if len(text) > head:
                     lines.append(f'(cut here. {len(text) - head} more characters: invocation_id {page.invocation_id}, '
                                  f'json_pointer {pointer}, offset {head})')
@@ -1610,7 +1683,18 @@ class PageEvidence:
                 lines.append('links:\n' + '\n'.join(links))
                 if proof and page.more_links:
                     lines.append(f'({page.more_links} more links did not fit)')
-            blocks.append('\n'.join(lines))
+            return '\n'.join(lines)
+
+        unreadable = list(self.unreadable)
+        for page in self.pages:
+            # Never the raw text instead: what failed may be the search for secrets in it.
+            if written := or_else(lambda: block(page), '', what='A page'):
+                blocks.append(written)
+            else:
+                unreadable.append(page.url)
+        if unreadable:
+            blocks.append('(Could not be read: ' + ', '.join(redact_text(url)[:300] for url in dict.fromkeys(unreadable))
+                          + '. If the answer needs one of them, say so.)')
         if self.omitted:
             blocks.append(f'({self.omitted} more pages did not fit here. That they are missing proves nothing.)')
         return ((_LAST_STEP_PAGES if proof else 'Pages already read. Cite them by page id.\n') + UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START + '\n'
@@ -1652,6 +1736,13 @@ class PageEvidence:
         return (f'You asked for this on the website: {redact_text(part)}\nThe pages already read speak about it here. If that settles it, write '
                 'the answer now. Only if it does not, name it in the same field again, and the website is used.\n'
                 + _untrusted(shown))
+
+    @staticmethod
+    def _row_head(page, pointer, marks):
+        worker = page.worker
+        if marks and worker and pointer in worker.seen:
+            return f'{worker.seen[pointer]}[{page.id}-U{worker.doubts[pointer]}]'
+        return worker and worker.heads.get(pointer)
 
     def left_open_message(self):
         """What a visit to a website says it could not settle, or nothing. Its rows alone read as if they were everything."""
@@ -1760,7 +1851,7 @@ class PageEvidence:
         """Register a quote for a separate fact outcome and return its evidence ID."""
         from nullion.request_outcomes import _excerpt_id
 
-        page = self.by_id.get(page_id)
+        page = self.by_id.get(page_id.upper().partition('-U')[0])
         if page is None or page.invocation_id not in native or not (places := self.places(page, quote)):
             return None
         pointer, text, span = places[0]
@@ -1773,6 +1864,7 @@ class PageEvidence:
         """Register the address of an opened page or of a link on a page and return its evidence ID."""
         from nullion.request_outcomes import _listing_url_fields, _opened_url_fields, register_field_reference
 
+        cited = cited.partition('-U')[0]
         page = self.by_id.get(cited.partition('-')[0])
         if page is None or page.invocation_id not in native:
             return None
@@ -2171,6 +2263,51 @@ class _Proof:
     reference: dict
     name: str = ''
     names: tuple[str, ...] = ()  # Of all submitted items.
+    doubt: str = ''  # Why the check could not settle a fact that is shown with a mark.
+
+    @property
+    def said(self):
+        """The fact for the reader. A doubted one stands beside the page's own words, so that the reader can judge it."""
+        said = ' '.join(self.fact['text'].split())
+        if not self.doubt:
+            return said
+        start, end = self.text.span(*self.span)
+        words = self.text.raw[start:end]
+        if len(plain(words)) < len(plain(self.fact['quote'])):
+            words = self.fact['quote']  # Joined from several places of the page, and each of them was found.
+        words = ' '.join(words.split())
+        given = _holds_numbers(words, said)
+        words = words if len(words) <= MOST_WORDS else words[:MOST_WORDS].rsplit(' ', 1)[0] + ' …'
+        if self.page.worker and (owners := self.page.worker.owners.get(self.reference['json_pointer'])):
+            # A row of a website visit knows its item. The reader sees at once if it is another one.
+            words = f"{_named_all([self.page.worker.items[item][0] for item in owners], limit=80)}: {words}"
+        if not given:
+            return f'“{words}”'
+        return said if plain(words) in plain(said) else f'{said} – “{words}”'
+
+
+def _written_numbers(text):
+    """Every price and other number, and every time as its minutes of the day, however they are written."""
+    text = plain(text)
+    found = {value for _, value in _amounts(text)}
+    text = _MONEY.sub(lambda match: ' ' * len(match.group()), text)  # 12.00 can be a price or a time.
+    times = list(_clocks(text))
+    for match, _ in times:
+        text = text[:match.start()] + ' ' * len(match.group()) + text[match.end():]
+    return found | {('time', minutes) for _, minutes in times} | {_number(number) for number in re.findall(_NUMBER, text)}
+
+
+def _holds_numbers(words, said):
+    """Whether the page's words give every number, time and price of the writer's words. Else only the page's are shown."""
+    prices = _amounts(plain(words))
+    return _written_numbers(said) <= _written_numbers(words) and all(
+        _among(price, prices) or price[1] not in {value for _, value in prices} for price in _amounts(plain(said)))
+
+
+MOST_WORDS = 200  # Characters of a page beside a doubted fact.
+
+
+NO_PLACE = frozenset({'unknown_page', 'not_an_assigned_page', 'quote_not_on_page'})
 
 
 class _ItemCheck:
@@ -2205,10 +2342,18 @@ class _ItemCheck:
     def prove(self, fact, allowed=None):
         """The place that proves a fact, or why it is refused.
 
-        This alone decides between three cases. A proven fact is shown. One that the page gives without showing whose
-        it is comes back as a partial one, so it is shown with a mark and settles nothing. A fact that is not on its
-        page, or that the page gives to another item, is refused.
+        This alone decides between three cases. A proven fact is shown. One whose quote is on the page, but that the
+        check can't settle for this item, is a partial one. It is shown with a mark beside the page's own words and
+        settles nothing. Only a fact without a place on an allowed page is refused.
         """
+        proof = self.settled(fact, allowed)
+        if not isinstance(proof, str) or not (page := self.evidence.by_id.get(fact['page'])) or proof in NO_PLACE:
+            return proof
+        doubted = self.placed({**fact, 'status': 'partial', 'unclear': True}, page, self.evidence.places(page, fact['quote']))
+        return replace(doubted, doubt=proof)
+
+    def settled(self, fact, allowed=None):
+        """The place of a fact that the page settles, or that it leaves open in a known way. Else the reason for the doubt."""
         page = self.evidence.by_id.get(fact['page'])
         if page is None or page.invocation_id not in self.native:
             return 'unknown_page'
@@ -2247,6 +2392,9 @@ class _ItemCheck:
         amounts = _amounts(text)
         # Only $4 more is worked out from two quoted prices.
         amounts -= {price for price in amounts if not _among(price, quoted) and not _missing({price}, quoted)}
+        # So is a total, if the fact names its parts too. Those still have to be this item's.
+        parts = {price for price in amounts if _among(price, quoted)}
+        amounts -= {price for price in amounts - parts if _is_the_total(price, parts)}
         # A limit from the request, as in $447 of at most $600, is no price of the page. Alone it could pass for one.
         limits = {price for price in amounts if price[1] in self.evidence.asked_numbers and not _among(price, quoted)}
         amounts = amounts - limits or amounts
@@ -2704,7 +2852,7 @@ class _ItemCheck:
                 return None
         first = proofs[0]
         # An open question in the writer's own words reads best. A claim gives way to the quote.
-        said = first.fact['text' if first.fact['status'] == 'partial' else 'quote']
+        said = first.said if first.doubt else first.fact['text' if first.fact['status'] == 'partial' else 'quote']
         return replace(field, value=None, statement=redact_text(' '.join(said.split()))[:200], source_url=first.page.url,
                        date_unconfirmed=True, special_day=special)
 
@@ -2747,7 +2895,7 @@ class _ItemCheck:
         # The pick itself is the writer's own verdict, so no page can prove it whole.
         sure = [proof for proof in proofs if proof.fact['status'] != 'partial' or not proof.fact.get('unclear') and spec.get('one_item') and spec.get('presentation') == 'synthesis']
         chosen = sure or proofs
-        said = [_named_price(proof, self.names) or ' '.join(proof.fact['text'].split()) for proof in chosen]
+        said = [not proof.doubt and _named_price(proof, self.names) or proof.said for proof in chosen]
         for number, proof in enumerate(chosen):
             # The reader sees once what a store's price is for.
             of = ' '.join((proof.fact.get('of') or '').split())
@@ -3041,14 +3189,21 @@ def _project_item(row, evidence, native, outcomes, slots, today, zone, landed, s
             stats[proof] += 1
         else:
             proofs.setdefault(fact['field'], []).append(proof)
+            if proof.doubt:
+                issues.setdefault(fact['field'], proof.doubt)
+                stats[proof.doubt] += 1
     exact = bool(allowed or plan.get('one_item_per_explicit_url'))
     links = [(link, target) for link in row['links'] if (target := _own_link(evidence, link, name, assigned=exact))
              and (allowed is None or target[0] in allowed)]
 
     # The item stands on its own page if that was opened, else where its first fact stands.
     own = next((target[2] for _, target in links if target[2] is not None and target[3] and not public_search_term(target[2].url)), None)
-    cited = [proof.page for rows in proofs.values() for proof in rows]
-    pages = [page for page in dict.fromkeys(([own] if own else []) + cited + [target[1] for _, target in links])]
+    # A doubted fact can belong to another item, so it neither finds the item nor makes it one that was found.
+    sure = {field: [proof for proof in rows if not proof.doubt] for field, rows in proofs.items()}
+    cited = [proof.page for rows in sure.values() for proof in rows]
+    # A website visit that reports an item of its own has found it, also if none of its details is settled.
+    reported = [page for page in stated if page.worker and any(plain(name) == plain(shown) for shown, *_ in page.worker.items.values())]
+    pages = [page for page in dict.fromkeys(([own] if own else []) + cited + [target[1] for _, target in links] + reported)]
     if prior is None:
         # A name can come with a remark behind a dash or in brackets. Then the part that the page writes is the name.
         parts = [name, *([short] if short else () if subject else re.split(r'\s+[-–—|]\s+|\s*[(:]\s*', name)[:1])]
@@ -3060,7 +3215,7 @@ def _project_item(row, evidence, native, outcomes, slots, today, zone, landed, s
             page = next((page for page in pages if page.title_pointer and (exact or names_same(name, page.title) or check.at_home(page))), None)
             if page is not None:
                 title_ref = evidence.reference(page, page.title_pointer, 0, len(dict(page.parts)[page.title_pointer]), native)
-            elif proof := next((proof for rows in proofs.values() for proof in rows
+            elif proof := next((proof for rows in sure.values() for proof in rows
                                 if _tokens(name) and len(set(_tokens(name)) & set(re.findall(r'\w+', proof.text.plain))) >= .8 * len(set(_tokens(name)))), None):
                 page, title_ref = proof.page, proof.reference
             else:
@@ -3164,7 +3319,7 @@ def _project_item(row, evidence, native, outcomes, slots, today, zone, landed, s
                 issues.setdefault(spec['id'], 'outside_date_window' if field.outside_date_window else
                                   'date_not_on_page' if field.date_unconfirmed else 'partial')
         if beside:
-            field = replace(field, unclear=tuple((redact_text(' '.join(proof.fact['text'].split())), proof.page.url) for proof in beside))
+            field = replace(field, unclear=tuple((redact_text(proof.said), proof.page.url) for proof in beside))
         # A detail that lost its fact is named in its item. So is one that lost its price and kept a remark.
         # A proven time stays proven when a price beside it is refused.
         said = ' '.join((field.value or '', field.statement or '', *(text for text, _ in field.unclear)))
@@ -3191,7 +3346,7 @@ def _project_item(row, evidence, native, outcomes, slots, today, zone, landed, s
             for spec, field in zip(plan['fields'], presentation.fields, strict=True)):
         presentation = replace(presentation, maybe_closed=True)
     substance = any(field.value or field.statement for field, spec in zip(presentation.fields, plan['fields'], strict=True)
-                    if spec.get('presentation') != 'item_identity' and not (
+                    if spec.get('presentation') != 'item_identity' and not (proofs.get(spec['id']) and not sure[spec['id']]) and not (
                         spec.get('link_authority') == 'supporting_source' and field.value == source))
     for spec, field in zip(plan['fields'], presentation.fields, strict=True):
         if not field.confirmed and (reason := issues.get(spec['id'])):
@@ -3202,7 +3357,7 @@ def _project_item(row, evidence, native, outcomes, slots, today, zone, landed, s
         update_of = None  # Another showing is its own row.
     return _VerifiedResearchItem(
         presentation, outcome, title_ref, review, identity, field_evidence=bindings,
-        unverified_discovery_lead=prior is None and not substance and not (own_title or review.status.eligible),
+        unverified_discovery_lead=prior is None and not substance and not (own_title or reported or review.status.eligible),
         disqualified=disqualified, update_of=update_of, requested_subject=subject, capture_parent=parent,
         # Its own page that nobody opened yet. A detail that is still open is looked up there first.
         linked_destinations=tuple(dict.fromkeys(target[0] for _, target in links if target[2] is None and target[3]

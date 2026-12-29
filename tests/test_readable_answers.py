@@ -98,6 +98,10 @@ def test_several_switched_jobs_are_a_headline_and_their_names():
     text = _format_action_receipt({"action_receipt": receipt})
     assert "**Turned on 2 scheduled jobs. 1 could not be turned on**\n\n- Météo\n- 予約\n\n**Not done**\n- Alt: it was not found" in text
     assert "Enabled" not in text and "Details" not in text
+    receipt = _action_receipt(action="updated", object_type="cron", summary="Turned off 1 scheduled task. 1 was already off.",
+                              objects=["Météo"], unchanged=["予約"])
+    text = _format_action_receipt({"action_receipt": receipt})
+    assert "1 was already off**\n\n- Météo\n\n**No change needed**\n- 予約" in text
 
 
 @pytest.mark.parametrize("start", ["⏰ **Termin**", "**🔎 Termin**", "📅 Termin"])

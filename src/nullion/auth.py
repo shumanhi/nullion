@@ -21,6 +21,7 @@ import time
 import urllib.parse
 import urllib.request
 import webbrowser
+from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, TypedDict
@@ -416,8 +417,8 @@ def _collect_api_key(provider: dict[str, Any]) -> dict[str, Any]:
 
 # ── Persistence ────────────────────────────────────────────────────────────────
 
-def _save(creds: dict[str, Any]) -> None:
-    save_encrypted_credentials(creds, db_path=_credentials_path().with_name("runtime.db"))
+def _save(creds: dict[str, Any], *, before: dict[str, Any]) -> None:
+    save_encrypted_credentials(creds, before=before, db_path=_credentials_path().with_name("runtime.db"))
 
 
 def codex_oauth_credentials() -> dict[str, Any]:
@@ -507,8 +508,7 @@ def merge_provider_credentials(existing: dict[str, Any], new: dict[str, Any], *,
 
 
 def _auth_save_credentials_node(state: _AuthCredentialWorkflowState) -> dict[str, object]:
-    creds = dict(state.get("credentials") or {})
-    _save(creds)
+    _save(dict(state.get("credentials") or {}), before=state.get("existing") or {})
     return {"saved_path": _credentials_path().with_name("runtime.db")}
 
 
@@ -546,14 +546,15 @@ def _keep_provider_from_env_file() -> None:
     provider = str(values.get("NULLION_MODEL_PROVIDER") or "").strip().lower()
     if not provider:
         return
-    creds = load_stored_credentials() or {}
+    saved_creds = load_stored_credentials() or {}
+    creds = deepcopy(saved_creds)
     keep_active_key(creds)
     for name, value in (("models", values.get("NULLION_MODEL")),
                         ("base_urls", values.get("NULLION_OPENAI_BASE_URL") or values.get("OPENAI_BASE_URL"))):
         if value:
             saved = creds.get(name)
             creds[name] = {provider: value, **(saved if isinstance(saved, dict) else {})}
-    _save(creds)
+    _save(creds, before=saved_creds)
 
 
 def _use_saved_provider_in_env_file() -> None:
@@ -641,7 +642,8 @@ def _cli_impl(argv: list[str] | None = None) -> None:
     if args.write_codex_access_token:
         creds = codex_oauth_credentials()
         # The access token alone stops working within days. The saved sign-in renews itself.
-        _save(merge_provider_credentials(load_stored_credentials() or {}, creds, activate=True))
+        saved_creds = load_stored_credentials() or {}
+        _save(merge_provider_credentials(saved_creds, creds, activate=True), before=saved_creds)
         token_path = Path(args.write_codex_access_token)
         token_path.write_text(str(creds["api_key"]), encoding="utf-8")
         token_path.chmod(0o600)

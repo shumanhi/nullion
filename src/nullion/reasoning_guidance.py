@@ -43,7 +43,10 @@ OPEN_DETAIL_GUIDANCE = (
     'message to the user or a draft, do it with the reading the user most likely means. State that reading in the answer '
     'so they can correct it. What this chat already showed, such as a date on a photo or an earlier message, settles a detail. '
     'Ask first only if a wrong guess would cost money, reach other people, delete something or be hard to undo, '
-    'or if no reading is more likely than the others.'
+    'or if no reading is more likely than the others, also after looking. '
+    'A public name, abbreviation or term that you do not know, or that could mean several things, is looked up before any '
+    'question back: search for it together with the other public names in the message, take the reading the sources support, '
+    'and say which one it is. A person or thing from the user’s own life is not a public name. '
 )
 RECENT_REFERENCE_GUIDANCE = (
     'the thing there that fits everything the message says is what it means, also when it is the subject '
