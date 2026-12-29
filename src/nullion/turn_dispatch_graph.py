@@ -1052,6 +1052,10 @@ class AsyncTurnDispatchTracker:
         async with self._lock:
             return turn_key in self._superseded_by_conversation.get(conversation_key, set())
 
+    def active_turns(self, conversation_id: object) -> tuple[str, ...]:
+        """The same as `active_turn_ids`, for a reader outside the event loop."""
+        return tuple(self._order_by_conversation.get(_normalize_key(conversation_id, fallback="conversation:default"), ()))
+
     async def active_turn_ids(self, conversation_id: object) -> tuple[str, ...]:
         conversation_key = _normalize_key(conversation_id, fallback="conversation:default")
         async with self._lock:

@@ -198,7 +198,7 @@ def _load_credentials(path: Path | None = None, *, strict: bool = False) -> dict
     global _CREDENTIALS_CACHE_KEY, _CREDENTIALS_CACHE_VALUE
     path = path or _credentials_path()
     with _credential_lock:
-        from nullion.credential_store import encrypted_credential_row, migrate_credentials_json_to_db
+        from nullion.credential_store import CredentialsUnreadable, encrypted_credential_row, migrate_credentials_json_to_db
         from nullion.secure_storage import KeyStorageError
 
         owner, signature = _credential_cache_key(path)
@@ -219,9 +219,11 @@ def _load_credentials(path: Path | None = None, *, strict: bool = False) -> dict
                     _CREDENTIALS_CACHE_KEY = owner, signature, row
                     return deepcopy(_CREDENTIALS_CACHE_VALUE)
                 payload = row.decrypt() if row is not None else None
-        except KeyStorageError:
+        except KeyStorageError as error:
             if strict:
                 raise
+            if same_owner and isinstance(error, CredentialsUnreadable):
+                return deepcopy(_CREDENTIALS_CACHE_VALUE)  # A busy database says nothing about the keys.
             payload = None
         except Exception:
             payload = None

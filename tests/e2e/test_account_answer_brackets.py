@@ -104,12 +104,17 @@ def test_calendar_answer_has_no_empty_brackets(tmp_path, monkeypatch, surface):
             answer = (f"- **18:30** — Reservation at Baazi. [{three}]\n- **9:00** — 定例会議. [{two}]\n\n"
                       f"Both remain this week. [{four}]\n\nBaazi ([[{first}]]) is first. {two}")
             if "present_research_answer" in names:
-                return call("present_research_answer", {"answer": answer, "proofs": [{"outcomes": ["week"], "refs": refs}]})
+                return call("present_research_answer", {"answer": answer, "proofs": [{"outcomes": ["week"], "refs": refs}],
+                    "next_steps": {"question": "次は？", "options": ["取り消す", "来週を見る"]}})
             return text(answer)
 
     with TestClient(create_app(runtime, AgentOrchestrator(model_client=Model()), registry)) as client:
         reply = client.post("/api/chat", json={"conversation_id": "web:operator:week", "text": "今週の予定は?"}).json()["text"]
     visible = deliver(surface, reply, monkeypatch)
+    # A general answer ends with its menu too, and a number means one of these options.
+    assert reply.endswith("次は？\n\n1. 取り消す\n2. 来週を見る") and "来週を見る" in visible and "⟦" not in visible, reply
+    turn = runtime.store.list_recent_conversation_events("web:operator:week", event_type="conversation.chat_turn", limit=1)[-1]
+    assert list(turn["numbered_choices"]) == ["取り消す", "来週を見る"], turn
     assert cited and "Baazi" in visible and "定例会議" in visible, visible
     assert "[" not in visible and "()" not in visible and not re.search(r"[,(]\s*[,)]|,\s*$", visible, re.M), visible
 

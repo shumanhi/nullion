@@ -40,6 +40,8 @@ from nullion.plugins.browser_plugin.backends.browser_controls import (
 )
 from nullion.plugins.browser_plugin.browser_config import DEFAULT_AGENT_BROWSER_SESSION_ID
 from nullion.plugins.browser_plugin.browser_observation import VISIBLE_TEXT_PREDICATE
+from nullion.plugins.browser_plugin.browser_policy import BrowserPolicyViolation
+from nullion.plugins.browser_plugin.own_pages import NO_ANSWER_MESSAGE, tab_refusal
 from nullion.plugins.browser_plugin.browser_session import (
     BrowserScreenshotResult,
     BrowserTargetError,
@@ -513,6 +515,8 @@ class _RawCDPClient:
         self._event_waiters: dict[str, list[asyncio.Future]] = {}
         self._event_backlog: dict[str, list[dict[str, object]]] = {}
         self.network_observer = None
+        self._handlers: dict[str, Any] = {}
+        self._handling: set[asyncio.Task] = set()
         self._reader_task: asyncio.Task | None = None
         self._send_lock = asyncio.Lock()
 
@@ -554,6 +558,11 @@ class _RawCDPClient:
                             except (AttributeError, TypeError, ValueError):
                                 pass  # A malformed optional event cannot stop the transport reader.
                         continue  # Network payloads must never enter the event backlog.
+                    if handler := self._handlers.get(method):
+                        task = asyncio.create_task(handler(params))
+                        self._handling.add(task)
+                        task.add_done_callback(self._handling.discard)
+                        continue
                     waiters = self._event_waiters.pop(method, [])
                     delivered = False
                     for future in waiters:
@@ -594,6 +603,9 @@ class _RawCDPClient:
         finally:
             self._pending.pop(message_id, None)
 
+    def on(self, method: str, handler) -> None:
+        self._handlers[method] = handler
+
     async def wait_event(self, method: str, *, timeout: float, predicate=None) -> dict[str, object]:
         deadline = asyncio.get_running_loop().time() + timeout
         while True:
@@ -616,6 +628,8 @@ class _RawCDPClient:
                 raise TimeoutError("No matching browser lifecycle event arrived")
 
     async def close(self) -> None:
+        for task in self._handling:
+            task.cancel()
         if self._reader_task is not None:
             self._reader_task.cancel()
             try:
@@ -646,6 +660,9 @@ class _RawCDPPage:
         self._closed = False
         self._action_network_enabled = False
         self._action_network_lock = asyncio.Lock()
+
+    def browser_session(self) -> _RawCDPClient:
+        return self._client
 
     async def post_saved_form(self, source_url, submission, option_value):
         """Submit from an isolated world in this run's Chrome tab."""
@@ -1316,7 +1333,44 @@ class CDPBackend(PageOperations):
                 return await self._ensure_raw_browser()
         return self._browser
 
-    async def _get_page(self, session_id: str) -> "Page | _RawCDPPage":
+    async def _get_page(self, session_id: str, *, leaving: bool = False) -> "Page | _RawCDPPage":
+        """The tab for the next step. `leaving` says that the step opens a new address, whatever the tab shows now."""
+        refused: set[str | int] = set()
+        while True:
+            held = self._pages.get(session_id)
+            page = await self._claim_page(session_id, refused)
+            # The check can wait for a slow local page. It must not hold up other tabs.
+            if not (refusal := await tab_refusal(page, lambda: self._shown_address(page))):
+                return page
+            if page is held and refusal == NO_ANSWER_MESSAGE:
+                # The task's work in this tab stays. The step can be tried again.
+                if leaving:
+                    return page
+                raise BrowserPolicyViolation(refusal)
+            if id(page) in self._owned_pages():
+                await page.goto("about:blank")
+            else:
+                # This is the user's tab. Leave it as it is and take another one.
+                refused.add(self._tab_name(page))
+                async with self._lock:
+                    if self._pages.get(session_id) is page:
+                        self._pages.pop(session_id, None)
+                        self._page_targets().pop(session_id, None)
+            if page is held and not leaving:
+                raise BrowserPolicyViolation(refusal)
+
+    @staticmethod
+    def _tab_name(page) -> str | int:
+        """The simple connection makes a new object for the same tab each time it lists the tabs, so `id` isn't enough."""
+        return getattr(page, "target_id", None) or id(page)
+
+    async def _shown_address(self, page) -> str:
+        if isinstance(page, _RawCDPPage) and (page._client._ws is not None or id(page) not in self._owned_pages()):
+            # Such a page only knows the address it was opened with.
+            return str(await page.evaluate("() => location.href") or "")
+        return _page_url(page)
+
+    async def _claim_page(self, session_id: str, refused: set[str | int]) -> "Page | _RawCDPPage":
         async with self._lock:
             if session_id in getattr(self, "_reconnect_page_urls", {}):
                 raise ConnectionError("The original browser page still needs to be reopened")
@@ -1348,7 +1402,8 @@ class CDPBackend(PageOperations):
                     if id(page) in owned_page_ids and id(page) not in assigned_page_ids
                 ]
                 if session_id == DEFAULT_AGENT_BROWSER_SESSION_ID:
-                    user_pages = [page for page in pages if id(page) not in owned_page_ids]
+                    user_pages = [page for page in pages
+                                  if id(page) not in owned_page_ids and self._tab_name(page) not in refused]
                     if user_pages:
                         self._pages[session_id] = user_pages[-1]
                     elif unassigned_owned_pages:
@@ -1378,7 +1433,7 @@ class CDPBackend(PageOperations):
                             raise
             if session_id not in self._page_targets():
                 self._page_targets()[session_id] = await self._page_target_id(self._pages[session_id])
-        return self._pages[session_id]
+            return self._pages[session_id]
 
     # ── BrowserBackend protocol ───────────────────────────────────────────────
 
@@ -1392,7 +1447,7 @@ class CDPBackend(PageOperations):
 
     async def navigate(self, session_id: str, url: str) -> str:
         from nullion.plugins.browser_plugin.browser_session import goto_with_settled_failure
-        page = await self._get_page(session_id)
+        page = await self._get_page(session_id, leaving=True)
         response = await goto_with_settled_failure(page, url)
         status = response.status if response else 0
         return f"Navigated to {url} (status {status}) — visible in your browser"

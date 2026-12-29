@@ -12,6 +12,8 @@ from nullion.telegram_formatting import format_telegram_text, telegram_plain_tex
 
 URL = 'https://a.test/liste'
 
+UNSURE = '(I couldn’t confirm this on the page)'
+
 
 def fact(label, value=None, statement=None, **more):
     return ResearchItemField(label, 'fact', value, statement=statement, **more)
@@ -54,7 +56,7 @@ def test_every_item_keeps_its_details_and_a_link(rows):
     assert ('**I couldn’t confirm this on the page:** Feld' in text) is everywhere
     for item, (_, value, sure, _) in zip(items, rows, strict=True):
         block = next(part for part in text.split('\n\n') if part.startswith(f'**{item.title}**'))
-        assert ('(I couldn’t confirm this on the page)' in block) == (not sure and not everywhere)
+        assert (UNSURE in block or ' ‡' in block) == (not sure and not everywhere)
         assert alone or f']({item.source_url})' in block
     assert text.count(f']({URL})') <= len(items) and not any(name in text for name in ('Supporting source', 'Source detail'))
     # The same layout on every surface.
@@ -126,28 +128,6 @@ def test_a_written_answer_takes_the_headline_it_was_given(headline, allowed):
     decoded = request.decode({'content': [{'type': 'tool_use', 'id': 'a', 'name': 'answer', 'input': draft}]})
     answer = decoded['content'][0]['input']['answer']
     assert (f'**{headline}**\n\n' in answer) is bool(headline and allowed) and answer.endswith('Offen bis 17 Uhr.')
-
-
-MENU = {'question': 'Was als Nächstes?', 'options': ['Eine spätere Zeit suchen', 'Den Preis vergleichen']}
-
-
-@pytest.mark.parametrize('menu,state', [(MENU, 'submitted'), ('user_opt_out', 'user_opt_out'), ({'question': 'Was?'}, 'malformed'), (None, 'omitted')])
-@pytest.mark.parametrize('suggestions', [True, False])
-def test_a_short_written_answer_is_asked_for_a_menu_too(menu, state, suggestions):
-    from nullion.page_answer import PageEvidence, prepare_prose
-
-    form, evidence, record = {'name': 'answer', 'description': '', 'input_schema': {}}, PageEvidence(()), {}
-    request = prepare_prose({'tools': [form], 'system': ''}, form, outcomes={}, evidence=evidence, native={},
-                            diagnostics=record, suggestions=suggestions)
-    assert ('follow_up' in request.options['tools'][0]['input_schema']['required']) is suggestions
-    draft = {'answer': 'Frei um 11:30 Uhr.', 'outcomes': [], **({'follow_up': menu} if menu else {})}
-    decoded = request.decode({'content': [{'type': 'tool_use', 'id': 'a', 'name': 'answer', 'input': draft}]})
-    # A missing or broken menu never costs the answer.
-    assert decoded['content'][0]['input']['answer'] == 'Frei um 11:30 Uhr.'
-    assert evidence.follow_up == (menu if suggestions else None) and record['writer_follow_up'] == (state if suggestions else 'disabled')
-
-
-UNSURE = '(I couldn’t confirm this on the page)'
 
 
 def test_an_open_detail_whose_passage_has_no_row_stays_in_the_list_of_gaps():
@@ -246,7 +226,7 @@ def test_details_keep_the_order_of_the_plan(fields):
     text = render_research_items((ResearchItem("用紙", "https://shop.test/a", tuple(
         fact(label, f"{label} 1") if sure else fact(label, statement=f"{label} 1") for label, sure in fields), ""),))
     assert sorted(fields, key=lambda field: text.index(f"{field[0]}")) == fields
-    assert text.count("(I couldn’t confirm this on the page)") == 2
+    assert text.count(" ‡\n") == 2 and text.endswith("\n\n‡ I couldn’t confirm this on the page")
 
 
 @pytest.mark.parametrize("value,shown", [
@@ -305,10 +285,32 @@ def test_the_timing_record_keeps_the_lengths_of_a_form_and_none_of_its_text():
     draft = {'headline': 'Museen', 'ein Satz': 1, 'items': [{'name': 'Haus', 'links': [{'link': 'P1'}], 'facts': [
         fact('Mit Garten', 'x' * 10), fact('Eintritt 5 €', 'x' * 100), fact('Ausverkauft', 'x' * 1000),
         fact('heute offen', 'x' * 10000, status='contradicted'), fact('Eigene Worte', 'x'), fact('Mit Garten', 'x', page='P9'), {'text': 3}, 'x']}, 'y']}
-    sizes = _written_chars(draft, SimpleNamespace(by_id={'P1': page}), ('headline', 'items', 'follow_up'))
+    sizes = _written_chars(draft, SimpleNamespace(by_id={'P1': page}), ('headline', 'items'))
     assert all(type(value) is int for value in sizes.values()) and sizes['headline'] == 6 and sizes['item_links'] == 15
-    assert 'ein Satz' not in sizes and 'follow_up' not in sizes
+    assert 'ein Satz' not in sizes
     assert sizes['fact_count'] == 7 and sizes['fact_quotes'] == 11112
     assert (sizes['unique_text_facts'], sizes['unique_text_quotes'], sizes['unique_wordy_text_quotes']) == (3, 10110, 10)
     assert (sizes['repeated_text_facts'], sizes['repeated_text_quotes']) == (1, 1000)
     assert _written_chars({'items': None}, None, ('items',))['fact_count'] == 0
+
+
+def test_the_words_of_a_mark_stand_once_in_an_answer():
+    """Seen on 2026-12-27: one list of museums gave the same words behind six facts."""
+    def show(*facts):
+        return render_research_items(tuple(ResearchItem(name, f'https://{name.lower()}.test/', (field,), '') for name, field in facts))
+
+    alone = show(('Nord', fact('時間', statement='10時')), ('Ost', fact('時間', '11時')))
+    assert f'10時 {UNSURE}' in alone and '‡' not in alone
+    several = show(('Nord', fact('時間', statement='10時')), ('Ost', fact('Preis', statement='9 €')), ('West', fact('時間', '11時')))
+    assert '10時 ‡' in several and '9 € ‡' in several and '11時 ‡' not in several
+    assert several.count(UNSURE[1:-1]) == 1 and several.endswith(f'‡ {UNSURE[1:-1]}')
+
+
+def test_a_sign_or_note_of_the_page_keeps_its_meaning():
+    from nullion.research_presentation import explain_mark_once
+
+    assert explain_mark_once(f'9 € ‡\na {UNSURE}\nb {UNSURE} [n](u)') == f'9 € ‡\na §\nb § [n](u)\n\n§ {UNSURE[1:-1]}'
+    own = f'‡ § ¶\na {UNSURE}\nb {UNSURE}'
+    assert explain_mark_once(own) == own
+    holiday = 'Nord: 9 bis 17 (Not confirmed: 元日)\nOst: 9 bis 18 (Not confirmed: 元日)'
+    assert explain_mark_once(holiday) == holiday

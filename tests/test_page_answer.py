@@ -50,9 +50,21 @@ def item(name, *facts, links=(), **extra):
         dict(zip(('field', 'text', 'page', 'quote', 'start', 'end'), fact, strict=False)) for fact in facts], **extra}
 
 
+DOUBTS = {'price_of_another_item', 'number_of_another_item', 'value_of_another_item', 'price_not_on_page'}
+
+
 def shown(found, label):
-    field = next(field for field in found.presentation.fields if field.label == label)
+    """What the answer gives as this item's. A doubted fact is the page's and not the item's, see `doubted`."""
+    at, field = next((at, field) for at, field in enumerate(found.presentation.fields) if field.label == label)
+    if field.value is None and dict(found.evidence_issues).get(found.review.plan['fields'][at]['id']) in DOUBTS:
+        return None
     return field.value or field.statement
+
+
+def doubted(found, words, label='Preis'):
+    """Whether a detail settles nothing and is shown with a mark beside these words of the page."""
+    field, = [field for field in found.presentation.fields if field.label == label]
+    return field.value is None and not field.confirmed and not field.refused and ' '.join(words.split()) in (field.statement or '')
 
 
 # --- Quotes ---
@@ -402,7 +414,7 @@ def test_the_next_card_keeps_its_price_and_its_rating(one, two):
     first, second = answer(plan(NOTE, PRICE), [
         item(one, ('price', '$90', 'P1', '$90'), ('note', '4.9 von 5', 'P1', '4.9 stars'), links=[{'link': 'P1-1'}]),
         item(two, ('price', '$90', 'P1', '$90'), ('note', '4.9 von 5', 'P1', '4.9 stars'), links=[{'link': 'P1-2'}])], pages)
-    assert (shown(first, 'Preis'), shown(first, 'Hinweis')) == (None, None)
+    assert doubted(first, '$90') and doubted(first, '4.9 stars', 'Hinweis')
     assert (shown(second, 'Preis'), shown(second, 'Hinweis')) == ('$90', '4.9 von 5')
 
 
@@ -541,59 +553,6 @@ def test_a_number_that_only_a_search_page_gives_is_noticed(monkeypatch, answer, 
     pages = read(page('Übersicht: 36 Exemplare', url='https://www.google.com/search?q=exemplare'), page('28 Exemplare', url=SITE + 'katalog'))
     _, evidence = written({'answer': answer, 'outcomes': []}, pages)
     assert evidence.search_only is search_only
-
-
-@pytest.mark.parametrize('suggestions', [True, False])
-def test_a_plain_answer_carries_its_menu_only_when_suggestions_are_on(suggestions):
-    from nullion.page_answer import prepare_prose
-
-    evidence, menu = PageEvidence([read(page('Offen'))]), {'question': 'Was noch?', 'options': ['Preise', 'Anfahrt']}
-    tool = {'name': 'present_research_answer', 'input_schema': {'type': 'object', 'properties': {}}}
-    request = prepare_prose({'tools': [tool], 'messages': []}, tool, outcomes={'hours': FACT}, evidence=evidence, native={},
-                            suggestions=suggestions)
-    form = request.options['tools'][0]['input_schema']
-    assert ('follow_up' in form['properties']) is suggestions and ('follow_up' in form['required']) is suggestions
-    for draft, kept in (({'follow_up': menu}, menu if suggestions else None), ({}, None)):
-        request.decode({'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'c', 'name': tool['name'],
-                        'input': {'answer': 'Offen', 'outcomes': [], **draft}}]})
-        assert evidence.follow_up == kept
-
-
-@pytest.mark.parametrize('policy,form,scheduled,wanted,asked', [
-    ('retained', None, False, True, True), ('retained', {'name': 'answer'}, False, True, False), ('retained', None, True, True, False),
-    ('retained', None, False, False, False), ('fresh', None, False, True, False), (None, None, False, True, False)])
-def test_only_a_reply_from_earlier_pages_without_a_form_is_asked_for_a_menu(monkeypatch, policy, form, scheduled, wanted, asked):
-    from types import SimpleNamespace as Row
-
-    from nullion import preferences
-    from nullion.agent_turn import prepare
-
-    monkeypatch.setattr(prepare, '_state_is_scheduled_task_run', lambda state: scheduled)
-    monkeypatch.setattr(preferences, 'load_preferences', lambda: Row(proactive_suggestions=wanted))
-    options = {'system': 'Rules'}
-    registry = Row(turn_tool_scope_decision=policy and Row(evidence_policy=policy))
-    prepare._ask_for_next_questions(Row(registry=registry, state={}), Row(tool=form), options)
-    assert options['system'].startswith('Rules') and (options['system'] != 'Rules') is asked
-
-
-@pytest.mark.parametrize('scheduled', [True, False])
-def test_a_job_offers_no_menu_in_either_form(monkeypatch, scheduled):
-    from types import SimpleNamespace as Row
-
-    from nullion import page_answer
-    from nullion.agent_turn import provider
-
-    asked = []
-    for name in ('prepare_prose', 'prepare_items'):
-        monkeypatch.setattr(page_answer, name, lambda *args, **options: asked.append(options['suggestions']))
-    turn = Row(state={'tool_flow_context': {'scheduled_task_run': True} if scheduled else {}}, results=[], checkpoint=Row(outcomes={}), usage={}, budget=None)
-    for prose in (True, False):
-        writer = Row(tool={'name': 'form'}, prose_pages=prose, itemized=not prose, lookup='search', cited_scope=None, bounded=True, sections=None,
-                     required_action=None)
-        attempt = Row(evidence=Row(pages=object(), metrics={}, section_refs=None, compact=True, skip=None, displayed=[]), phase='final_answer',
-                      planning_lookup=False, review_alternatives=False, publish_items=True)
-        provider._publication_request(Row(turn=turn, writer=writer, source=Row(scope={})), attempt, {'tools': [{'name': 'form'}]}, suggestions=True)
-    assert asked == [not scheduled] * 2
 
 
 def test_an_open_part_or_a_wrong_quote_settles_nothing_and_keeps_the_answer():
@@ -997,13 +956,12 @@ def test_a_trip_at_several_booking_sites_keeps_its_prices():
     (store(more='Compare\nAurora Buds 5\n$99.99'), '$99.99', EARBUDS),
     (store(thing='Aurora Buds Pro 2'), '$199.00', EARBUDS),
 ])
-def test_a_price_of_another_place_or_thing_is_refused_and_said(pages, quote, of):
-    from nullion.research_presentation import render_research_items
+def test_a_price_of_another_place_or_thing_is_only_shown_with_a_mark(pages, quote, of):
+    from nullion.research_presentation import RESEARCH_LABELS, render_research_items
 
     found, = answer(at_places(), [offer('Nordmarkt', quote, of=of, link='P2')], read(pages, ABOUT))
-    field, = [field for field in found.presentation.fields if field.label == 'Preis']
-    assert field.value is None and field.statement is None and field.refused
-    assert '**Not confirmed:** Preis' in render_research_items((found.presentation,))
+    assert doubted(found, quote)
+    assert f"({RESEARCH_LABELS['unsure']})" in render_research_items((found.presentation,))
 
 
 @pytest.mark.parametrize('own,value,kept', [('$199.00', '$99.99', False), ('Current item', '$199.00', True), ('—', '$199.00', True)])
@@ -1137,7 +1095,7 @@ def offered(outcomes, prose=False):
     from nullion.page_answer import prepare_items, prepare_prose
 
     captions = {'type': 'object', 'properties': {'links': {'type': 'string'}}}
-    form = {'name': 'answer', 'input_schema': {'type': 'object', 'properties': {'items': {'type': 'array'}, 'follow_up': {}, 'captions': captions,
+    form = {'name': 'answer', 'input_schema': {'type': 'object', 'properties': {'items': {'type': 'array'}, 'captions': captions,
                                                                                 'outcome_updates': {'items': {'properties': {}}}}}}
     make = prepare_prose if prose else prepare_items
     return make({'tools': [form], 'system': '', 'messages': []}, form, outcomes=outcomes, evidence=PageEvidence([read(page('Lampe Aurora'))]), native={}).options
@@ -1155,16 +1113,16 @@ def test_the_writer_gets_the_planned_language_by_name(language, prose):
         assert ('captions' in options['tools'][0]['input_schema']['properties']) == (language != 'English')
 
 
-def test_a_lost_price_is_said_even_if_another_fact_of_the_detail_stays():
-    from nullion.research_presentation import render_research_items
+def test_a_doubted_price_is_marked_even_if_another_fact_of_the_detail_stays():
+    from nullion.research_presentation import RESEARCH_LABELS, render_research_items
 
     text = 'Lampe Aurora\nWarm\nLampe Borealis\n$90\nPrices are per lamp'
     found, = answer(plan(NOTE, PRICE), [item('Lampe Aurora', ('price', '$90', 'P1', '$90'), ('price', 'Per lamp', 'P1', 'Prices are per lamp'),
                                              ('note', 'Warm', 'P1', 'Lampe Aurora'))], read(page(text, links=[(SITE + '1', 'Lampe Aurora'), (SITE + '2', 'Lampe Borealis')])))
-    assert '**Not confirmed:** Preis' in render_research_items((found.presentation,))
+    assert f"**Preis:** $90 ({RESEARCH_LABELS['unsure']})" in render_research_items((found.presentation,))
 
 
-# --- Proven, unclear or refused ---
+# --- Proven, unclear, doubted or refused ---
 
 VENUE = 'https://shows.example/venues/saal'
 
@@ -1189,14 +1147,13 @@ def test_a_price_behind_the_link_of_the_venue_is_shown_with_a_mark(one, two):
 
 @settings(max_examples=60, deadline=None)
 @given(st.lists(st.integers(1, 400), min_size=2, max_size=5, unique=True), st.data())
-def test_no_list_ever_shows_the_price_of_another_submitted_item(prices, data):
+def test_no_list_ever_shows_the_price_of_another_submitted_item_as_its_own(prices, data):
     names = [f'Abend {word} im Garten' for word in ('Aurora', 'Borealis', 'Cascada', 'Dorado', 'Estrella')][:len(prices)]
     mine, other = data.draw(st.permutations(range(len(prices))))[:2]
     rows = read(programme(*((name, f'€{price}') for name, price in zip(names, prices))))
     found = answer(plan(NOTE, PRICE), [item(name, ('price', f'€{prices[other if at == mine else at]}', 'P1', f'20:00 €{prices[other if at == mine else at]}'),
                                             ('note', 'Live', 'P1', name)) for at, name in enumerate(names)], rows)
-    field, = [field for field in found[mine].presentation.fields if field.label == 'Preis']
-    assert field.value is None and field.statement is None and field.refused
+    assert doubted(found[mine], f'20:00 €{prices[other]}')
 
 
 @pytest.mark.parametrize('text,quote,claim', [
@@ -1204,19 +1161,17 @@ def test_no_list_ever_shows_the_price_of_another_submitted_item(prices, data):
     (f'{RED}\nGamma Lampe Gelb\n$90', '$90', '$90'),
     (f'{RED}\n{BLUE}\n$90', '$90', '$90'),
 ])
-def test_a_value_that_stands_with_something_else_is_never_shown_even_with_a_mark(text, quote, claim):
+def test_a_value_that_stands_with_something_else_is_only_shown_with_a_mark(text, quote, claim):
     rows = read(page(text, url=SITE + 'liste', links=((SITE + '1', RED), (SITE + '2', BLUE), (SITE + '3', 'Gamma Lampe Gelb'))))
     found = answer(plan(NOTE, PRICE), [item(RED, ('price', claim, 'P1', quote), ('note', 'Rot', 'P1', RED)), item(BLUE, ('note', 'Blau', 'P1', BLUE))], rows)
-    field, = [field for field in found[0].presentation.fields if field.label == 'Preis']
-    assert field.value is None and field.statement is None
+    assert doubted(found[0], quote)
 
 
-def test_a_show_without_a_price_never_gets_the_one_of_the_next_show_of_another_day():
+def test_a_show_without_a_price_never_gets_the_one_of_the_next_show_as_its_own():
     one, two = 'Nachtmusik mit Lena Sommer', 'Tanzabend der Roten Schuhe'
     rows = read(programme((one, 'EINTRITT FREI'), (two, '€34')))
     found, = answer(plan(NOTE, PRICE), [item(one, ('price', '€34', 'P1', 'GROSSER SAAL 20:00 €34'), ('note', 'Live', 'P1', one))], rows)
-    field, = [field for field in found.presentation.fields if field.label == 'Preis']
-    assert field.value is None and field.statement is None and field.refused
+    assert doubted(found, 'GROSSER SAAL 20:00 €34')
 
 
 @pytest.mark.parametrize('quote,other', [
@@ -1239,8 +1194,7 @@ def test_a_list_of_links_to_other_sites_never_lends_the_next_price():
     rows = read(page(f'{one}\nausverkauft\n{two}\n€34', url='https://shows.example/today', title='Heute',
                      links=(('https://karten-eins.example/a/1', one), ('https://karten-zwei.example/b/2', two))))
     found, = answer(plan(NOTE, PRICE), [item(one, ('price', '€34', 'P1', '€34'), ('note', 'Live', 'P1', one))], rows)
-    field, = [field for field in found.presentation.fields if field.label == 'Preis']
-    assert field.value is None and field.statement is None and field.refused
+    assert doubted(found, '€34')
 
 
 @pytest.mark.parametrize('rating,kept', [('4.9', True), ('3.1', False), ('2.2', False)])
@@ -1250,27 +1204,48 @@ def test_an_unclear_price_takes_no_rating_of_another_item_along(rating, kept):
     found = answer(plan(NOTE, PRICE), [item(one, ('price', f'€12, {rating} stars', 'P1', 'GROSSER SAAL 20:00 €12'), ('note', 'Live', 'P1', one)),
                                        item(two, ('note', 'Live', 'P1', two))], rows)
     field, = [field for field in found[0].presentation.fields if field.label == 'Preis']
-    assert field.value is None and bool(field.statement) is kept
+    assert field.value is None and field.statement
+    # Another item's rating leaves the price in doubt too, so the words of the page stand beside it.
+    assert (field.statement == f'€12, {rating} stars') is kept and (kept or doubted(found[0], 'GROSSER SAAL 20:00 €12'))
 
 
-def test_a_number_without_a_currency_that_stands_with_another_link_is_refused():
+def test_a_number_without_a_currency_that_stands_with_another_link_gets_a_mark():
     rows = read(page(f'{RED}\nGamma Lampe Gelb 90', url=SITE + 'liste', links=((SITE + '1', RED), (SITE + '3', 'Gamma Lampe Gelb'))))
     found, = answer(plan(NOTE, PRICE), [item(RED, ('price', '€90', 'P1', 'Gamma Lampe Gelb 90'), ('note', 'Rot', 'P1', RED))], rows)
+    assert doubted(found, 'Gamma Lampe Gelb 90')
+
+
+@pytest.mark.parametrize('text, whole', [
+    ('$90, seats 400 people', False), ('$90, open until 11 PM', False), ('$90 for two', True), ('$90.00', True)])
+def test_a_doubted_fact_repeats_no_number_that_the_shown_words_lack(text, whole):
+    found, = answer(plan(NOTE, PRICE), [item(RED, ('price', text, 'P1', 'Gamma\n$90'), ('note', 'Rot', 'P1', RED))],
+                    read(page(f'{RED}\n$70\nGamma\n$90')))
+    assert doubted(found, 'Gamma $90')
     field, = [field for field in found.presentation.fields if field.label == 'Preis']
-    assert field.value is None and field.statement is None and field.refused
+    assert field.statement.startswith(text) is whole
+
+
+def test_a_doubted_fact_alone_makes_no_item_found():
+    # The price is optional here, so nothing else would hold the item back.
+    optional = {**PRICE, 'required': False}
+    rows = read(page('Blue Lamp\n$70\nGreen Lamp\n$90'))
+    alone = answer(plan(NOTE, optional), [item('Blue Lamp', ('price', '$90', 'P1', '$90'))], rows)
+    assert not any(found.eligible or found.publishable for found in alone)
+    found, = answer(plan(NOTE, optional), [item('Blue Lamp', ('note', 'Blue', 'P1', 'Blue Lamp'), ('price', '$90', 'P1', '$90'))], rows)
+    assert found.eligible and doubted(found, '$90')
 
 
 def test_an_item_with_a_price_of_its_own_takes_no_other_one_from_the_page():
     found, = answer(plan(NOTE, PRICE), [item(RED, ('price', '$90', 'P1', '$90'), ('note', 'Rot', 'P1', RED))], read(page(f'{RED}\n$70\nGamma\n$90')))
-    field, = [field for field in found.presentation.fields if field.label == 'Preis']
-    assert field.value is None and field.statement is None and field.refused
+    assert doubted(found, '$90')
 
 
 @pytest.mark.parametrize('of,kept', [(None, True), (EARBUDS, True), ('Aurora Buds Pro 2', False)])
 def test_a_store_page_without_a_clear_owner_marks_its_price(of, kept):
     found, = answer(at_places(), [offer('Nordmarkt', '$199.00', of=of, link='P2')], read(store(), ABOUT))
     field, = [field for field in found.presentation.fields if field.label == 'Preis']
-    assert bool(field.value or field.statement) is kept
+    assert field.value or field.statement
+    assert bool(shown(found, 'Preis')) is kept
     assert field.confirmed is (of == EARBUDS)
 
 
@@ -1281,7 +1256,8 @@ def test_a_menu_without_a_currency_is_shown_with_a_mark(line, quote, claim, kept
     found, = answer(plan(NOTE, PRICE), [item('Lampe Aurora', ('price', claim, 'P1', quote), ('note', 'Karte', 'P1', 'Lampe Aurora'))],
                     read(page(f'Lampe Aurora\n{line}')))
     field, = [field for field in found.presentation.fields if field.label == 'Preis']
-    assert field.value is None and (field.statement == claim) is kept and field.refused is not kept
+    # An amount that the menu doesn't write is not repeated, only the line of the menu.
+    assert field.value is None and not field.refused and field.statement == (claim if kept else f'“{quote}”')
 
 
 def test_an_unclear_price_beside_a_proven_remark_keeps_a_line_of_its_own():
@@ -1391,6 +1367,15 @@ def test_hours_that_do_not_name_the_holiday_never_say_open():
     # On any other day they count as before.
     found, fields = holiday(line, *facts, special=None)
     assert found.eligible and fields['Datum'].confirmed and fields['Zeiten'].confirmed and '10:00 PM' in fields['Warum'].value
+
+
+def test_doubted_hours_of_a_holiday_repeat_no_number_that_the_page_lacks():
+    made = plan(when(end='2026-12-25', match='opening_hours', special_day="New Year's Day"))
+    rows = read(page('Blue Lamp\n$70\nGreen Lamp\nopen until 10 PM\n$90'))
+    shown_text = [field.statement or '' for found in answer(made, [
+        item('Blue Lamp', ('day', 'open until 9 PM, entry $95', 'P1', 'Green Lamp\nopen until 10 PM\n$90')),
+        item('Green Lamp', ('day', 'open until 10 PM', 'P1', 'open until 10 PM'))], rows) for field in found.presentation.fields]
+    assert not any('9 PM' in text or '95' in text for text in shown_text)
 
 
 @pytest.mark.parametrize('quote', ['December 25: 12 PM - 8 PM', '1. Weihnachtstag 12 PM - 8 PM', 'Open December 24 to 26, 12 PM - 8 PM',
@@ -1568,7 +1553,7 @@ def test_a_reply_names_each_open_part_of_the_question_once(named, added):
 
     # A goal that came along from an earlier question is not required.
     outcomes = {'time': {**FACT, 'status': 'verified'}, 'booking': FACT, 'price': FACT, 'extra': {**FACT, 'required': False}}
-    pages = SimpleNamespace(unproven=[], unknown_prices=[], split_values=[], still_open=named, follow_up=None)
+    pages = SimpleNamespace(unproven=[], unknown_prices=[], split_values=[], still_open=named)
     owner = next(value for value in vars(reply).values() if hasattr(value, '_prose_reply'))
     turn = SimpleNamespace(_look_again=lambda answer: None, prepared=SimpleNamespace(turn=SimpleNamespace(checkpoint=SimpleNamespace(outcomes=outcomes), results=())), answer='Offen ab 9.',
                            attempt=SimpleNamespace(evidence=SimpleNamespace(pages=pages)), parsed=SimpleNamespace(errors=[]), _publish_partial=lambda: None)
@@ -1918,7 +1903,7 @@ def test_a_finished_answer_says_that_a_number_is_only_from_a_search_summary(sear
     from types import SimpleNamespace
     from nullion.agent_turn.reply import _ResearchReply
 
-    pages = SimpleNamespace(unproven=[], unknown_prices=[], split_values=[], still_open={}, search_only=search_only, follow_up=None)
+    pages = SimpleNamespace(unproven=[], unknown_prices=[], split_values=[], still_open={}, search_only=search_only)
     reply = SimpleNamespace(
         prepared=SimpleNamespace(turn=SimpleNamespace(results=[], checkpoint=SimpleNamespace(outcomes={'o': {'required': True, 'status': 'verified'}}))),
         attempt=SimpleNamespace(evidence=SimpleNamespace(pages=pages)), parsed=SimpleNamespace(errors=[], choices=None),
@@ -1972,12 +1957,12 @@ def test_rooms_that_differ_in_one_word_keep_their_own_prices(price, kept):
 
 
 def checked(result, name, text, quote, *others):
-    """How a fact of a browser worker's result comes out: 'proven', 'unclear' or why it is refused."""
+    """How a fact of a browser worker's result comes out: 'proven', 'unclear' or why it is doubted or refused."""
     from nullion.page_answer import _ItemCheck
 
     proof = _ItemCheck(PageEvidence([result]), {result.invocation_id: result}, name, TODAY, 'America/New_York', (name, *others)).prove(
         {'field': 'x', 'text': text, 'page': 'P1', 'quote': quote})
-    return proof if isinstance(proof, str) else 'unclear' if proof.fact.get('unclear') else 'proven'
+    return proof if isinstance(proof, str) else proof.doubt or ('unclear' if proof.fact.get('unclear') else 'proven')
 
 
 def test_a_longer_name_is_another_item():
@@ -2108,8 +2093,11 @@ def test_a_value_linked_to_a_similar_name_is_not_this_items(first, second, alone
 
     right = values((first, '217 €', 'Frühstück inklusive'), (second, '255 €', 'Parkplatz kostenlos'))
     assert '217 €' in right[0] and 'Frühstück' in right[0] and (alone or '255 €' in right[1] and 'Parkplatz' in right[1])
-    wrong = str(values((first, '255 €', 'Parkplatz kostenlos'), (second, '217 €', 'Frühstück inklusive')))
-    assert not any(value in wrong for value in ('217 €', '255 €', 'Frühstück', 'Parkplatz'))
+    # A value of another row comes with a mark and names the item that the visit saw it with.
+    wrong = answer(plan(PRICE, NOTE), [item(name, ('price', price, 'P1', price), ('note', note, 'P1', note)) for name, price, note in (
+        (first, '255 €', 'Parkplatz kostenlos'), (second, '217 €', 'Frühstück inklusive'))[:1 if alone else 2]], work)
+    for found, owner, price, note in zip(wrong, (second, first), ('255 €', '217 €'), ('Parkplatz kostenlos', 'Frühstück inklusive')):
+        assert doubted(found, f'{owner}: {price}') and doubted(found, f'{owner}: {note}', 'Hinweis')
 
 
 def test_a_short_name_that_fits_two_rows_gets_their_price_only_with_a_mark():
@@ -2242,3 +2230,66 @@ def test_a_limit_of_the_request_is_no_price_of_the_page(text, quote, shown_text,
     ('Kostet Haus Aurora noch $500?', '$500 insgesamt'), ('Häuser unter $400', 'Unter $400'), ('Häuser unter $600', '$600 für 2 Nächte')])
 def test_an_asked_price_never_comes_back_as_a_confirmed_one(request_text, text):
     test_a_limit_of_the_request_is_no_price_of_the_page(text, '$447 für 2 Nächte', None, request_text)
+
+
+@pytest.mark.parametrize('step', ['_document_page', 'cut'])
+def test_one_page_that_cannot_be_read_is_named_and_the_others_stay(monkeypatch, caplog, step):
+    from nullion import page_answer
+    owner = page_answer if step == '_document_page' else page_answer.Page
+    read_one = getattr(owner, step)
+
+    def odd(first, *rest):
+        if 'broken' in (first.url if hasattr(first, 'url') else ''):
+            float(' '.join(('Secret', 'words')))  # The log shows this line, but never the text that it was given.
+        return read_one(first, *rest)
+
+    monkeypatch.setattr(owner, step, odd)
+    evidence = PageEvidence([read(page('Tickets cost $12.', url=SITE + 'good'), page('Secret words', url=SITE + 'broken'))])
+    written = evidence.message()
+    assert 'Tickets cost $12.' in written and 'Secret words' not in written
+    assert f'(Could not be read: {SITE}broken.' in written
+    assert 'ValueError at' in caplog.text and 'Secret words' not in caplog.text
+
+
+def test_a_shown_page_is_not_also_named_as_unreadable(monkeypatch):
+    from nullion import page_answer
+    monkeypatch.setattr(page_answer, '_single_page', lambda result: 1 // 0)
+    evidence = PageEvidence([read(page('Tickets cost $12.', url=SITE + 'good'))])
+    assert evidence.unreadable == [] and 'Tickets cost $12.' in evidence.message()
+
+
+# --- Doubted facts ---
+
+@pytest.mark.parametrize(('text', 'quote', 'said'), [
+    # The page's own words stand beside the claim, unless the claim holds them already.
+    ('$90 im Angebot', 'Gamma\n$90', '$90 im Angebot – “Gamma $90”'), ('$90', '$90', '$90'),
+    # A number that the page doesn't give is never repeated, only what the page says.
+    ('$95 mit Versand', 'Gamma\n$90', '“Gamma $90”'), ('4.8 von 5', '4.1 stars', '“4.1 stars”'),
+    # A quote joined from two places shows both.
+    ('$90 im Angebot', 'Gamma ... $90', '$90 im Angebot – “Gamma ... $90”')])
+def test_a_doubted_fact_stands_beside_the_words_of_the_page(text, quote, said):
+    found, = answer(plan(NOTE, PRICE), [item(RED, ('price', text, 'P1', quote), ('note', 'Rot', 'P1', RED))],
+                    read(page(f'{RED}\n$70\n3.2 stars\nGamma\n$90\n4.1 stars')))
+    field, = [field for field in found.presentation.fields if field.label == 'Preis']
+    assert (field.value, field.confirmed, field.refused, field.statement) == (None, False, False, said)
+
+
+def test_long_words_of_a_page_are_cut():
+    from nullion.page_answer import MOST_WORDS
+
+    quote = 'Gamma ' + 'Wort ' * 100 + '$90'
+    found, = answer(plan(NOTE, PRICE), [item(RED, ('price', '$90', 'P1', quote), ('note', 'Rot', 'P1', RED))], read(page(f'{RED}\n$70\n{quote}')))
+    said = next(field.statement for field in found.presentation.fields if field.label == 'Preis')
+    assert '$90 – “Gamma Wort' in said and said.endswith(' …”') and len(said) < MOST_WORDS + 20
+
+
+def test_a_doubted_fact_never_makes_an_item_fit():
+    budget = {**PRICE, 'required': True, 'qualifies_item': True}
+    found, = answer(plan(NOTE, budget), [item(RED, ('price', '$90', 'P1', 'Gamma\n$90'), ('note', 'Rot', 'P1', RED))], read(page(f'{RED}\n$70\nGamma\n$90')))
+    assert doubted(found, 'Gamma $90') and not found.eligible
+
+
+def test_a_fact_without_a_place_on_its_page_is_still_refused():
+    found, = answer(plan(NOTE, PRICE), [item(RED, ('price', '$90', 'P1', 'nur $90'), ('note', 'Rot', 'P1', RED))], read(page(f'{RED}\n$70')))
+    field, = [field for field in found.presentation.fields if field.label == 'Preis']
+    assert field.value is None and field.statement is None and field.refused

@@ -9,6 +9,8 @@ import os
 import re
 from urllib.parse import urlparse
 
+from nullion.plugins.browser_plugin.own_pages import own_page_refusal
+
 
 class BrowserPolicyViolation(Exception):
     """Raised when a URL or action fails the browser policy check."""
@@ -20,7 +22,7 @@ def _parse_domain_list(raw: str) -> frozenset[str]:
 
 def _is_private_host(host: str) -> bool:
     """Return True if host resolves to a private/loopback/link-local address."""
-    lowered = host.strip().lower()
+    lowered = host.strip().lower().rstrip(".")
     if lowered in {"localhost", "0.0.0.0", "0"}:
         return True
     try:
@@ -37,7 +39,7 @@ def _is_private_host(host: str) -> bool:
         if normalized_ipv4 is not None:
             return _is_private_host(normalized_ipv4)
         # Hostname — we can't fully resolve here; block obvious internal patterns
-        return lowered.endswith((".local", ".internal", ".corp", ".lan"))
+        return lowered.endswith((".localhost", ".local", ".internal", ".corp", ".lan"))
 
 
 def _normalize_ipv4_host(host: str) -> str | None:
@@ -111,6 +113,10 @@ class BrowserPolicy:
                 f"Navigation to private/local host blocked by SSRF guard: {host!r}. "
                 "Set NULLION_BROWSER_BLOCK_PRIVATE=false to allow."
             )
+
+        # Last of the local checks, because it asks the server at that address.
+        if refusal := own_page_refusal(url):
+            raise BrowserPolicyViolation(refusal)
 
         if host in self.blocked_domains:
             raise BrowserPolicyViolation(

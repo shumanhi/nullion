@@ -65,6 +65,7 @@ from nullion.prompt_injection import (
 )
 from nullion.redaction import redact_value
 from nullion.search_coverage import BROWSER_LISTING_TOOLS, browser_page_collection
+from nullion.source_selection import pending_source_resolution, pending_source_selection
 from nullion.tools import ToolSideEffectClass
 
 logger = logging.getLogger(__name__)
@@ -391,6 +392,34 @@ def answer_stands_alone(turn, writer):
     """Whether the written answer is the whole result, so it can wait for one more page. A job, a file or an action can't."""
     return not (writer.sections or writer.required_action or _state_is_scheduled_task_run(turn.state)
                 or _turn_has_artifact_delivery_contract(turn.state) or _agent_turn_was_cancelled(turn.state))
+
+
+def may_show_early(turn, writer, scope):
+    """Whether finished paragraphs of the last writing step can be shown before the whole answer is there.
+
+    The text must be the whole result, with no step left that puts something else in its place: no file, action, mail,
+    open question, text of a tool, stopped request or second writing. Everything else is shown in one piece, as before."""
+    from nullion.agent_turn.policy import _scheduler_action_contract_missing
+    from nullion.agent_turn.prepare import _only_answers_open
+    from nullion.agent_turn.receipts import _authoritative_tool_completion_text
+    from nullion.live_tracking_tools import pending_tracking_clarification
+    from nullion.request_outcomes import RESEARCH_ANSWER_OUTCOME_KINDS
+    from nullion.source_context_projection import usable_mail_read
+
+    budget = turn.budget
+    return bool(
+        writer.prose_pages and budget is not None and turn.checkpoint is not None
+        and not (budget.answer_shown or budget.reached_call_limit or budget.reason == "proof_refused" or budget.past_question_limit())
+        and answer_stands_alone(turn, writer)
+        and not (turn.state.get("artifacts") or turn.state.get("is_request_recovery"))
+        and all(not row["required"] or row["kind"] in RESEARCH_ANSWER_OUTCOME_KINDS for row in turn.checkpoint.outcomes.values())
+        and _only_answers_open(turn.checkpoint, scope, turn.registry, turn.results)
+        and not _scheduler_action_contract_missing(tool_registry=turn.registry, tool_results=turn.results)
+        and _authoritative_tool_completion_text(turn.results) is None
+        and not any(map(usable_mail_read, turn.results))
+        and not (pending_source_selection(turn.results) or pending_source_resolution(turn.results)
+                 or pending_tracking_clarification(turn.results))
+    )
 
 
 def answer_from_whole_pages(turn, scope):
@@ -863,7 +892,8 @@ def _page_message(
     # Every look at the rest of a long page stays, not only the last one.
     windows = [window for row in packet_results if row.tool_name == INSPECT_TOOL and row.status == "completed"
                and isinstance(row.output, dict) for window in row.output.get("windows") or ()]
-    page_text = pages.message(windows)
+    # A list checks each fact itself. In plain text the writer sets the mark.
+    page_text = pages.message(windows, marks=not writer.itemized)
     indexed.metrics["evidence_packet_chars"] = len(page_text)
     # Prose is not laid out later, so its writer needs the person's own style, language and clock settings.
     settings = [] if writer.itemized else [row for row in attempt.options["messages"] if row.get("role") == "system"]

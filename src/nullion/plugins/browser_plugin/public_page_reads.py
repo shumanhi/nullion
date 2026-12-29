@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .browser_policy import BrowserPolicyViolation, _is_private_host
 from .browser_reads import LISTING_EXTRACTION_TIMEOUT_SECONDS, browser_read_expression, pdf_document
 from .crawl4ai_records import RenderedDetailSchema, RenderedItemSchema
+from .own_pages import find_own_page_refusal, own_page_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -248,7 +249,8 @@ def verify_browser_request(policy, allow_private, event):
     if event.get('resourceType') == 'Document':
         policy.check_url(request_url, allow_private_host=allow_private)
     elif (url.hostname in policy.blocked_domains
-          or policy.block_private and not allow_private and _is_private_host(url.hostname or '')):
+          or policy.block_private and not allow_private and _is_private_host(url.hostname or '')
+          or own_page_refusal(request_url)):
         raise BrowserPolicyViolation('The page requested a blocked network destination.')
 
 
@@ -460,6 +462,8 @@ class PublicReadBackend:
                 await cdp.send('Fetch.continueRequest', {'requestId': request_id})
                 return
             try:
+                # Asking a local server can take time, and other pages load meanwhile. The check then knows the answer.
+                await find_own_page_refusal(event['request']['url'])
                 verify_browser_request(self.policy, self.allow_private, event)
             except BrowserPolicyViolation:
                 tab.denied_navigation |= event.get('resourceType') == 'Document'

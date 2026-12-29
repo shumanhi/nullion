@@ -791,7 +791,7 @@ class _ReplyDraft:
         self.report_layout = {
             key: value
             for key, value in (self.state.get("response_presentation") or {}).items()
-            if key.startswith("report_")
+            if key.startswith("report_") or key == "next_steps"
         }
         if resolution is not None:
             attempts = int(self.state.get("source_resolution_nudge_count") or 0)
@@ -1382,14 +1382,13 @@ class _ReplyDraft:
                         completion_failure_reply=reply,
                         normal_finalization=True,
                     )
-                from nullion.agent_turn.policy import _SAVED_JOB_TOOLS, _nothing_saved_to_change
+                from nullion.agent_turn.policy import _nothing_saved_to_change
                 from nullion.request_outcomes import pending
 
                 workflow = self.state.get("workflow_checkpoint")
                 if (missing_tools and not missing_attachment and self.final_text
-                        and missing_tools <= _SAVED_JOB_TOOLS
-                        and _nothing_saved_to_change(self.state.get("tool_registry"), self.tool_results)):
-                    # Nothing that could be changed is saved. Another round cannot run the step.
+                        and _nothing_saved_to_change(self.state.get("tool_registry"), self.tool_results, missing_tools)):
+                    # Nothing is saved that the missing step could change. Another round cannot run it.
                     return _complete_agent_turn(
                         self.state,
                         final_text=self.final_text,

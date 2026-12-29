@@ -948,6 +948,8 @@ class _TelegramTextDeltaStreamer:
         self._send_lock = asyncio.Lock()
         self._sent_message = None
         self._parts: list[str] = []
+        self._paragraphs = False
+        self._previews_over = False
         self._last_update_at = 0.0
         self._last_text = ""
         self._publication_gate = publication_gate
@@ -971,6 +973,10 @@ class _TelegramTextDeltaStreamer:
         return bool(self._parts)
 
     @property
+    def shows_paragraphs(self) -> bool:
+        return self._paragraphs
+
+    @property
     def sent_message(self):
         return self._sent_message
 
@@ -978,24 +984,37 @@ class _TelegramTextDeltaStreamer:
         async with self._send_lock:
             if self._unconfirmed_delivery is not None:
                 raise self._unconfirmed_delivery
+            if self._previews_over and not final:
+                return False
             try:
-                return await self._publish(text, final=final)
+                delivered = await self._publish(text, final=final)
+                if final and delivered:
+                    self._paragraphs = False  # It is the answer now.
+                return delivered
             except UnconfirmedDelivery as exc:
+                if self._paragraphs and not final:
+                    # Only a preview is uncertain. Another one could be a second message, so the finished answer comes next.
+                    self._previews_over = True
+                    logger.debug("Telegram did not confirm a preview", exc_info=True)
+                    return False
+                self._paragraphs = False
                 self._unconfirmed_delivery = exc
                 if self._publication_gate is not None and not self._publication_gate.can_publish():
-                    await self.discard()
+                    await self._withdraw()  # Called by the queue itself, which discard() waits for.
                     return False
                 raise
             except _SupersededTelegramDelivery:
-                await self.discard()
+                await self._withdraw()
                 return False
 
     async def _publish(self, text: str, *, final: bool = False) -> bool:
         if self._publication_gate is not None and not await self._publication_gate.wait():
-            await self.discard()
+            await self._withdraw()
             return False
         plain_text = sanitize_external_inline_markup(text or "")
-        rendered, formatting_kwargs = format_telegram_text(text) if final else (plain_text, {})
+        rendered, formatting_kwargs = format_telegram_text(text) if final or self._paragraphs else (plain_text, {})
+        if final and _should_disable_web_preview(text):
+            formatting_kwargs = {**formatting_kwargs, "disable_web_page_preview": True}
         if self._sent_message is None:
             reply_text = getattr(self._message, "reply_text", None)
             if reply_text is None:
@@ -1010,14 +1029,14 @@ class _TelegramTextDeltaStreamer:
                 retry_policy=telegram_send_error_replay_safety,
             )
             if self._publication_gate is not None and not await self._publication_gate.wait():
-                await self.discard()
+                await self._withdraw()
                 return False
             return True
         edit_text = getattr(self._sent_message, "edit_text", None)
         if edit_text is None:
             return False
         try:
-            if final:
+            if final or self._paragraphs:
                 await _edit_text_with_plain_fallback(
                     edit_text,
                     rendered,
@@ -1030,7 +1049,7 @@ class _TelegramTextDeltaStreamer:
             if not _is_telegram_message_not_modified_error(exc):
                 raise
         if self._publication_gate is not None and not await self._publication_gate.wait():
-            await self.discard()
+            await self._withdraw()
             return False
         return True
 
@@ -1046,6 +1065,14 @@ class _TelegramTextDeltaStreamer:
             return
         self._last_text = text
         self._last_update_at = now
+        self._updates.submit(text)
+
+    def show_paragraphs(self, text: str) -> None:
+        """Show the finished paragraphs of an answer that is still being written, in place of the ones before."""
+        if (not text or self._previews_over or self._message is None or len(format_telegram_text(text)[0]) > _TELEGRAM_MESSAGE_CHUNK_SIZE
+                or self._publication_gate is not None and not self._publication_gate.can_publish()):
+            return
+        self._paragraphs, self._parts = True, [text]
         self._updates.submit(text)
 
     async def drain(self) -> None:
@@ -1068,9 +1095,18 @@ class _TelegramTextDeltaStreamer:
         text = str(final_text or "")
         if not text or self._sent_message is None:
             return False
+        if self._paragraphs and len(format_telegram_text(text)[0]) > _TELEGRAM_MESSAGE_CHUNK_SIZE:
+            return False  # Normal delivery sends it in parts. The shown paragraphs go after that.
         return await self._send_or_edit(text, final=True)
 
     async def discard(self) -> None:
+        if self._paragraphs:
+            # A paragraph that still waits for its turn would become a new message.
+            self._previews_over = True
+            await self.drain()
+        await self._withdraw()
+
+    async def _withdraw(self) -> None:
         message, self._sent_message = self._sent_message, None
         if self._guarded_message is not None:
             await self._guarded_message.discard()
@@ -5173,6 +5209,8 @@ class ChatOperatorService:
             else None
         )
         telegram_loop = asyncio.get_running_loop()
+        from nullion.agent_turn.early_answer import ANSWER_PREVIEW_KIND
+        from nullion.artifacts import media_candidate_paths_from_text as names_a_file
         from nullion.request_progress import RequestProgressDelivery, PROGRESS_KIND
         async def send_progress(text):
             formatted, kwargs = format_telegram_text(text)
@@ -5193,6 +5231,11 @@ class ChatOperatorService:
         def _emit_activity_with_tool_ack(event: dict[str, str]) -> None:
             if event.get('status_kind') == PROGRESS_KIND:
                 progress_delivery.emit(event)
+                return
+            if event.get('status_kind') == ANSWER_PREVIEW_KIND:
+                if text_streamer is not None and _telegram_streaming_mode(
+                        self.runtime, chat_id=chat_id_text) is ChatStreamingMode.MESSAGE_EDITS:
+                    text_streamer.show_paragraphs(event["text"])
                 return
             if activity_streamer is not None:
                 activity_streamer.emit(event)
@@ -5467,6 +5510,8 @@ class ChatOperatorService:
                 _mark_timing("handler_success")
         finally:
             if not keep_typing_until_delivery:
+                if text_streamer is not None and text_streamer.shows_paragraphs:
+                    await text_streamer.discard()  # The request was stopped while its answer was appearing.
                 await progress_delivery.finish()
                 await _stop_typing_keepalive(typing_keepalive_task)
                 await self._activity_streams.unregister(conversation_id, activity_streamer)
@@ -5603,6 +5648,7 @@ class ChatOperatorService:
                 and decision_card is None
                 and not reply_artifact_paths
                 and table_delivery_state is None
+                and not (text_streamer.shows_paragraphs and names_a_file(reply))
             )
             # A producer's streamed marker can mean it invoked our callback,
             # rather than that Telegram acknowledged the final message. When
@@ -5613,8 +5659,14 @@ class ChatOperatorService:
             if reply_already_sent or streamed_plain_reply:
                 stream_delivery_ok = False
                 if streamed_plain_reply:
+                    final_text = str(reply)
+                    if text_streamer.shows_paragraphs:
+                        # An answer that was shown early gets the same last cleaning as one that is sent at once.
+                        final_text = prepare_reply_for_platform_delivery(
+                            final_text, allow_attachments=False, delivery_contract=DeliveryContract.message_only(),
+                            tool_results=reply_tool_results).text or final_text
                     try:
-                        stream_delivery_ok = await text_streamer.finish(str(reply))
+                        stream_delivery_ok = await text_streamer.finish(final_text)
                     except UnconfirmedDelivery as exc:
                         unknown_delivery = prepare_reply_for_platform_delivery(str(reply),
                             allow_attachments=False, delivery_contract=DeliveryContract.message_only())
@@ -5671,7 +5723,7 @@ class ChatOperatorService:
                     _log_turn_timing(turn_outcome)
                     return
 
-            if text_streamer.has_sent_message:
+            if text_streamer.has_sent_message and not text_streamer.shows_paragraphs:
                 await text_streamer.discard()
             # An edited message has no `message`. Its answer goes out like any other.
             message = getattr(update, "message", None) or getattr(update, "effective_message", None)
@@ -5822,6 +5874,9 @@ class ChatOperatorService:
             turn_outcome = "superseded_by_revision" if turn_registration.publication_gate.revoked else "completed"
             _log_turn_timing(turn_outcome)
         finally:
+            if text_streamer is not None and text_streamer.shows_paragraphs:
+                # The answer went out as its own message, or not at all. An unfinished one must not stay.
+                await text_streamer.discard()
             await progress_delivery.finish()
             await turn_registration.finish()
             await reports.finish(primary_receipts[-1] if primary_receipts else None)

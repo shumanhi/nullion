@@ -643,43 +643,54 @@ def _single_cron_nudge(state, tool_results) -> dict | None:
 
 # These change something that is already saved. Without a match there is nothing to do and nothing to ask.
 _SAVED_JOB_TOOLS = SCHEDULER_MUTATION_TOOLS - {"create_cron", "set_reminder", "create_live_tracker"}
+_SAVED_LISTS = (("list_crons", "crons", frozenset({"delete_cron", "toggle_cron", "update_cron"})),
+                ("list_reminders", "reminders", frozenset({"delete_reminder", "update_reminder"})),
+                # An ended tracker can still be resumed, so its list proves only that none is left to stop.
+                ("list_live_trackers", "trackers", frozenset({"stop_live_tracker"})))
+
+
+def _changeable(key, rows) -> list:
+    """A tracker list also shows ended ones. Only a running or paused one can be stopped."""
+    return [row for row in rows if key != "trackers" or row.get("state") in ("active", "blocked")]
 
 
 def _is_whole_job_list(output) -> bool:
     """A search, one id, a creator or a later page can come back empty while jobs are saved."""
-    return not (output.get("search_match") or (output.get("inventory_scope") or {}).get("target_id")
+    scope = output.get("inventory_scope") or {}
+    return not (output.get("search_match") or scope.get("target_id") or scope.get("query")
                 or (output.get("creator_attribution") or {}).get("filter", "all") != "all"
                 or output.get("matched_count"))
 
 
-def _saved_jobs_for_change(tool_registry, tool_results) -> tuple[list, bool] | None:
+def _saved_jobs_for_change(tool_registry, tool_results, planned=None) -> tuple[list, bool] | None:
     """The saved jobs a planned change could mean, and whether an empty list proves that none is saved.
 
-    None if something new was planned or a list was not read to its end.
+    Without names, every change of a job or reminder in the plan counts. None if something new was planned or a list was not read to its end.
     """
-    planned = SCHEDULER_MUTATION_TOOLS & (_last_scope_names(tool_results, "requested_required_tool_names")
-                                          or _scope_required_tool_names(tool_registry, tool_results))
-    if not planned or not planned <= _SAVED_JOB_TOOLS:
+    if planned is None:
+        planned = SCHEDULER_MUTATION_TOOLS & (_last_scope_names(tool_results, "requested_required_tool_names")
+                                              or _scope_required_tool_names(tool_registry, tool_results))
+    if not planned or not planned <= _SAVED_JOB_TOOLS | {"stop_live_tracker"}:
         return None
     rows, whole = [], True
-    for reader, key, tools in (("list_crons", "crons", {"delete_cron", "toggle_cron", "update_cron"}),
-                               ("list_reminders", "reminders", {"delete_reminder", "update_reminder"})):
+    for reader, key, tools in _SAVED_LISTS:
         if not planned & tools:
             continue
         lists = [row.output for row in tool_results or () if row.tool_name == reader and row.status == "completed"
                  and isinstance(row.output, Mapping) and isinstance(row.output.get(key), (list, tuple))]
         if not lists or lists[-1].get("has_more"):
             return None
-        output = next((found for found in reversed(lists) if not found[key] and _is_whole_job_list(found)), lists[-1])
-        rows.extend(output[key])
-        if not output[key] and not _is_whole_job_list(output):
+        output = next((found for found in reversed(lists) if not _changeable(key, found[key]) and _is_whole_job_list(found)), lists[-1])
+        found = _changeable(key, output[key])
+        rows.extend(found)
+        if not found and not _is_whole_job_list(output):
             whole = False
             rows.extend({"name": name} for name in (output.get("search_match") or {}).get("closest_names") or ())
     return rows, whole
 
 
-def _nothing_saved_to_change(tool_registry, tool_results) -> bool:
-    return _saved_jobs_for_change(tool_registry, tool_results) == ([], True)
+def _nothing_saved_to_change(tool_registry, tool_results, planned=None) -> bool:
+    return _saved_jobs_for_change(tool_registry, tool_results, planned) == ([], True)
 
 
 def _missing_scope_action_final_reply(missing: str, *, tool_results=None, tool_registry=None, answer=None,

@@ -435,8 +435,7 @@ def test_browser_text_scope_uses_compact_delivery_contract_but_artifacts_do_not(
     assert _turn_tool_scope_uses_compact_delivery_contract(artifact_registry) is False
 
 
-def test_chat_delivery_contract_exposes_local_web_app_target_only_to_admins(tmp_path, monkeypatch):
-    monkeypatch.setenv("NULLION_WEB_PORT", "8753")
+def test_chat_delivery_contract_explains_own_settings_only_to_admins(tmp_path):
     admin_runtime = PersistentRuntime(
         store=RuntimeStore(),
         checkpoint_path=tmp_path / "admin-local-target.db",
@@ -451,10 +450,9 @@ def test_chat_delivery_contract_exposes_local_web_app_target_only_to_admins(tmp_
     admin_prompt = _chat_delivery_contract_prompt(admin_runtime, principal_id="telegram_chat")
     member_prompt = _chat_delivery_contract_prompt(member_runtime, principal_id="user:member-1")
 
-    assert "Admin local app targets:" in admin_prompt
-    assert "Nullion web app: http://127.0.0.1:8753/" in admin_prompt
-    assert "Admin local app targets:" not in member_prompt
-    assert "http://127.0.0.1:8753/" not in member_prompt
+    assert "Nullion's own settings:" in admin_prompt
+    assert "Nullion's own settings:" not in member_prompt
+    assert "http://127.0.0.1" not in admin_prompt + member_prompt
 
 
 def test_chat_ambiguity_fallback_does_not_continue_from_prior_url_reply():

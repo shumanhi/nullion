@@ -5,6 +5,7 @@ import asyncio
 import base64
 from collections import deque
 from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
 import itertools
 import json
 import logging
@@ -16,15 +17,17 @@ import traceback
 from types import SimpleNamespace
 from urllib.parse import parse_qsl, urldefrag, urlsplit
 
+from more_itertools import mark_ends
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from nullion.evidence_alignment import same_publisher
 from nullion.search_coverage import is_results_page
 
 from .browser_observation import CHOICE_ROLES, CONTROL_DOM, CONTROL_VALUE, DOCUMENT_READY_SECONDS, RENDERED_TEXT, observed_control, wait_for_document
-from .browser_policy import BrowserPolicyViolation, _is_private_host
+from .browser_policy import BrowserPolicyViolation
 from .browser_checked_steps import GUIDANCE, CheckCount, CheckedControls, checked_steps_enabled, expected_change, next_step, settled, step_receipt
 from .browser_choice import settle_choice
+from .browser_tabs import TaskTabs
 from .browser_trail import Trail
 from .press_guard import acting_address, arm_script, judge_script, verdict_script
 from .crawl4ai_navigation import ACTION_CONTEXT, ACTION_VIEW, MAX_FOLLOW_UPS, NavigationPlanner, NavigationStep, TargetUnavailable, follow_up_blocker, navigation_windows
@@ -775,18 +778,6 @@ class BrowserDecisionModel:
         return decision, value
 
 
-async def _guard_request(route, policy):
-    request = route.request
-    url = urlsplit(request.url)
-    if url.scheme in {"http", "https"} and (
-            (request.is_navigation_request() and not policy.is_allowed(request.url))
-            or url.hostname in policy.blocked_domains
-            or (policy.block_private and _is_private_host(url.hostname or ""))):
-        await route.abort()
-    else:
-        await route.continue_()
-
-
 _ASKS_FOR_PERSONAL_DETAILS = """target => {
 """ + CONTROL_DOM + """
     const el = controlById(target);
@@ -828,7 +819,10 @@ class _PressHeld(ValueError):
     """The page got no press. The person decides about it in the chat."""
     def __init__(self, held):
         super().__init__("Not pressed: this can buy, book, pay, cancel or send something, and only the person decides that. "
-                         "Do not press it in another way. Report what you found so far.")
+                         "Do not press it in another way. "
+                         # Escape agrees to nothing, so it needs no exception in the guard.
+                         + ("To only close this window, press Escape and go on. Or report what you found."
+                            if held.get("why") == "dialog_says_so" else "Report what you found so far."))
         self.held = {"control": held.get("control"), "page_url": held.get("url")}
 
 
@@ -1398,31 +1392,6 @@ async def _wait_for_first_text(page):
         previous = size
 
 
-async def _opened_result(before, page, opened, unchanged, policy):
-    """The tab that an action opened, if the task goes on there, and the sites of the tabs it leaves alone.
-
-    A page can show its result in a new tab. It can also open an advertisement beside its own result. So a new
-    tab of another site counts only if nothing happened here, and one of the same site unless this page itself
-    went on to another address of that site.
-    """
-    from playwright.async_api import Error as PlaywrightError
-
-    result, left = None, []
-    for tab in reversed(opened):
-        try:
-            await tab.wait_for_load_state("domcontentloaded", timeout=10000)
-        except PlaywrightError:
-            pass  # A slow page is read as it is. One that closed itself is left out.
-        if tab.is_closed() or urlsplit(tab.url).scheme not in {"http", "https"}:
-            continue
-        went_on = page.url != before["url"] and same_publisher(before["url"], page.url)
-        if result is None and policy.is_allowed(tab.url) and (not went_on if same_publisher(before["url"], tab.url) else unchanged):
-            result = tab
-        else:
-            left.append(urlsplit(tab.url).hostname)
-    return result, list(dict.fromkeys(left))
-
-
 async def _wait_for_quiet_page(page):
     """Data for the main content can still be loading after the first controls show.
 
@@ -1474,20 +1443,890 @@ async def _capture_ready_page(page, *, controls=False, records=False):
     return captured
 
 
-def _tab_methods(tab, documents, unowned):
-    """How this tab asked for its page. Requests without a known tab can come from other chats in the same browser."""
-    from playwright.async_api import Error as PlaywrightError
+@dataclass
+class _Plan:
+    """The steps of one decision, the list they were chosen from, and what the checked ones showed."""
+    steps: list
+    listed: dict
+    receipts: list = field(default_factory=list)
 
-    methods = list(documents.get(tab, ()))
-    for request in unowned:
+
+@dataclass
+class _Step:
+    """One step of a plan, what the page showed before it, and what came of it."""
+    action: NavigationStep
+    position: int
+    before: dict
+    pressed: tuple | None
+    read_on: dict | None
+    earlier_click: tuple | None
+    last: bool
+    failed: bool = False
+    changed: bool = False
+    moved: object = None
+    others: list = field(default_factory=list)
+    choice: dict | None = None
+
+    @property
+    def signature(self):
+        return self.action.target, self.action.method, tuple(self.action.arguments)
+
+
+class _Visit:
+    """One task on its own tab: decide, act, read what the page then shows, until a report ends it."""
+
+    def __init__(self, task, client, principal_id, policy, progress_callback, save_findings):
+        from .browser_use_adapter import BrowserControlSelection, BrowserPageRead, BrowserReport, PageEvidence, _browser_task_objective
+
+        self.task, self.policy = task, policy
+        self.progress_callback, self.save_findings = progress_callback, save_findings
+        self.started = time.monotonic()
+        self.steps, self.actions, self.done = 0, [], False
+        self.interaction_pending = False
+        self.landing = None
+        self.evidence = PageEvidence(principal_id, policy)
+        self.tabs = TaskTabs(policy, self.evidence, lambda: self.steps)
+        self.model = BrowserDecisionModel(client, BrowserReport, BrowserPageRead, BrowserControlSelection, self.progress)
+        self.objective = _browser_task_objective(_without_current_document_text(task))
+        self.planner = self.navigator = self.checks = None
+        # The page as it was last read, and what the model is told about the step before.
+        self.current, self.prior = None, {}
+        self.turns = deque(range(task.max_steps + 1))
+        # What the next turn is for: only a report, or a look at what was read before the next step.
+        self.review = self.report_now = False
+        # An earlier page that still gets its last report after the one that is open now.
+        self.then_report = None
+        self.windows = None
+        # A panel the model has looked past, such as a sign-in box that opened by itself.
+        # Later views start with the whole page, and looking past it once costs no step.
+        self.widened = set()
+        # Steps that changed nothing on the page as it is, and whether one was chosen again.
+        self.stalled_actions, self.stopped_action, self.repeated_action = set(), None, False
+        self.held_presses = []
+        self.tried_again = set()
+        self.changed_once = set()  # A countdown or a counter in a name can stop a press once, not for ever.
+        self.last_click, self.not_repeated = None, []
+        self.first_url, self.opened_again = None, set()
+        self.came_from, self.went_back = None, False
+        # What was looked at and reported so far. Each kind of second look has its own bound.
+        self.inspected_pages, self.rejected_reports, self.pages_offered = set(), set(), set()
+        self.reconsidered = None
+        self.more_results = self.late_looks = self.grown_looks = self.returns = self.listing_reads = self.empty_looks = 0
+        self.looked_back = False
+
+    def check_cancelled(self):
+        from nullion.tools import tool_execution_cancelled
+
+        if tool_execution_cancelled():
+            raise InterruptedError("The adaptive browser step was cancelled.")
+
+    async def dispatch(self, operation):
+        # Only mark dispatch after checking the observed target and arguments.
+        # A timeout may occur after the action but before its receipt.
+        self.interaction_pending = True
+        receipt = await operation
+        self.interaction_pending = False
+        return receipt
+
+    def progress(self, phase, **fields):
+        if self.progress_callback is None:
+            return
         try:
-            owner = request.frame.page
+            self.progress_callback({"activity_phase": phase, "pages_checked": len({p["url"] for p in self.evidence.pages}),
+                                    "findings_found": len(self.evidence.observations), **fields})
+        except Exception:
+            logger.debug("Browser progress delivery unavailable", exc_info=True)
+
+    def read_only(self):
+        return not self.interaction_pending and all(
+            action in {"navigate", "scroll", "hover", "read_page_state", "inspect_current_screenshot", _ATTRIBUTES}
+            for action in self.actions)
+
+    def execution_audit(self, *, complete, read_only):
+        return {
+            "version": 1, "complete": complete, "action_names": list(dict.fromkeys(self.actions)),
+            "read_only_actions_only": read_only,
+            "visited_urls": list(dict.fromkeys(page["url"] for page in self.evidence.pages))[:8],
+            "url_inventory_complete": False, "downloaded_file_count": 0,
+            "host_file_actions_enabled": False, "captures_are_internal": True,
+            "page_may_be_submitted": self.tabs.may_have_committed, "sent_in_background": self.tabs.sent_in_background,
+            "opened_tab_sites": list(dict.fromkeys(self.tabs.sites))[:8],
+        }
+
+    def _keep_findings(self):
+        # A later step may act on the page after this is saved, so it never claims that the task only read.
+        if self.save_findings is None or not self.evidence.observations:
+            return
+        try:
+            self.save_findings({**self.evidence.findings_so_far(elapsed=time.monotonic() - self.started, steps=self.steps),
+                                "page_url": self.evidence.pages[-1]["url"],
+                                "execution_audit": self.execution_audit(complete=False, read_only=False)})
+        except Exception:
+            logger.warning("Browser findings could not be saved", exc_info=True)
+
+    # Reading the page
+
+    async def open(self, context, cdp, lease, resources, navigator):
+        """Open the task's own tab on its first page and read it."""
+        self.check_cancelled()
+        page = await context.new_page()
+        tab_session = await context.new_cdp_session(page)
+        resources.push_async_callback(tab_session.detach)
+        info = await tab_session.send("Target.getTargetInfo")
+        target_id = info["targetInfo"]["targetId"]
+        lease.record(target_id)
+        if navigator:
+            await navigator.attach(resources, cdp, target_id, tab_session)
+        self.navigator = navigator
+        self.checks = CheckCount(self.model.performance) if checked_steps_enabled() and not navigator else None
+        self.planner = navigator or (NavigationPlanner(CheckedControls, GUIDANCE) if self.checks else NavigationPlanner())
+        await self.tabs.start(context, lease, page)
+        navigation_page = navigator.page if navigator and navigator.page else page
+        self.check_cancelled()
+        self.landing = await navigation_page.goto(self.task.url, wait_until="domcontentloaded", timeout=19000)
+        self.actions.append("navigate")
+        # Every result of a search is on another site, so there is nothing to say about it.
+        self.evidence.start_url = None if is_results_page(self.task.url) else self.task.url
+        self.prior = {"http_status": self.landing.status if self.landing else None}
+        await _wait_for_quiet_page(page)
+        self.current = await self._capture()
+        self.evidence.trail = Trail(self.current)
+        self.first_url = self.current["url"]
+
+    async def _capture(self, previous=None):
+        from playwright.async_api import Error as PlaywrightError
+
+        page = self.tabs.page
+        started = time.monotonic()
+        captured = await _capture_ready_page(page, controls=not self.evidence.pages, records=True)
+        if not await asyncio.to_thread(self.policy.is_allowed, captured["url"]):
+            raise BrowserPolicyViolation("The current page is outside the browser policy.")
+        captured["frames"] = [{"name": frame.name, "source_url": frame.url}
+                              for frame in page.frames[1:] if await asyncio.to_thread(self.policy.is_allowed, frame.url)]
+        performance = self.model.performance
+        if captured == previous:
+            performance["reused_captures"] = performance.get("reused_captures", 0) + 1
+            return previous
+
+        async def text_capture():
+            return captured
+
+        self.evidence.text_capture = text_capture
+        try:
+            screenshot = base64.b64encode(await page.screenshot(timeout=2800)).decode()
         except PlaywrightError:
-            # It has no tab yet. A plain read proves nothing about this one, but a sent form could be its own.
-            owner = tab if request.method not in {"GET", "HEAD"} else None
-        if owner is tab:
-            methods.append(request.method)
-    return methods
+            screenshot = ""
+        await self.evidence.capture(SimpleNamespace(url=captured["url"], title=captured["title"],
+            screenshot=screenshot, dom_state=None), step="observation")
+        performance["capture_ms"] += round((time.monotonic() - started) * 1000)
+        self.progress("reading_pages")
+        return captured
+
+    def _forget_stalled(self):
+        """The page is not the one that those steps left unchanged, so each can be tried again."""
+        self.stalled_actions.clear()
+        self.stopped_action = None
+
+    def _now_shows(self, after):
+        """Go on from this reading, and whether it differs from the one before."""
+        changed = _action_progress(self.current, after)
+        if changed:
+            self._forget_stalled()
+        self.current = after
+        return changed
+
+    async def _open_again(self, url):
+        """Open an address of this run once more: the new capture and the HTTP status, or None if it cannot be read.
+
+        This only asks for the page. No control is pressed again. The callers decide when that is safe.
+        """
+        from playwright.async_api import Error as PlaywrightError
+
+        self.evidence.note_action(None)
+        try:
+            landing = await self.tabs.page.goto(url, wait_until="domcontentloaded", timeout=19000)
+            await _wait_for_quiet_page(self.tabs.page)
+            captured = await self._capture()
+        except (_PageCaptureError, PlaywrightError):
+            return None
+        self.actions.append("navigate")
+        return captured, landing.status if landing else None
+
+    async def _open_failed_again(self):
+        """Read a results page with an error of the site once more, and whether that worked.
+
+        A results address can fail in one tab and work when it is opened fresh. The control that led here
+        is never repeated. The address the task started from holds no result, so opening it again would
+        only empty the form. Many sites search in the background. Another filter or order of a search that
+        was open before can then still be read again.
+        """
+        url = self.current["url"]
+        if (not self.last_click or url in self.opened_again or len(self.opened_again) >= MAX_FAILED_PAGES_OPENED or url == self.first_url
+                or self.tabs.may_have_committed or acting_address(url)
+                or self.tabs.sent_in_background and not _is_same_search(self.evidence.pages, url)):
+            return False
+        self.opened_again.add(url)
+        self.not_repeated.append(self.last_click)
+        if (opened := await self._open_again(url)) is None:
+            return False
+        self.current, status = opened
+        self._forget_stalled()
+        self.prior = {"failed_page_opened_again": {"http_status": status,
+            "next": "Use the page as it is now. If it still shows the failure, report it with source_failed."}}
+        return True
+
+    # Deciding
+
+    async def run(self):
+        """Take one decision after another until a report ends the visit or no turn is left."""
+        while self.turns:
+            index = self.turns.popleft()
+            self.check_cancelled()
+            final = index == self.task.max_steps or self.repeated_action
+            decision = await self._decide(index, final)
+            asked = self.model.inspection
+            if asked == _VISUAL:
+                await self._look_at_screenshot()
+            elif isinstance(asked, BrowserPageReturn):
+                await self._return_to_page(asked.source_id)
+            elif isinstance(asked, BrowserAttributeRead):
+                await self._read_attributes(asked)
+            elif self._already_stalled(decision, asked):
+                pass
+            elif isinstance(asked, self.model.select_schema):
+                await self._select_option(asked)
+            elif asked is not None:
+                await self._read_page(asked)
+            elif self.model.report is not None:
+                if await self._take_report(self.model.report, final) or final:
+                    break
+            elif final:
+                break
+            elif decision is not None:
+                await self._carry_out(decision)
+
+    def _in_view(self):
+        captured = self.current
+        return {**captured, "scope": False, "scopeText": ""} if captured["scopeId"] in self.widened else captured
+
+    async def _decide(self, index, final):
+        """The next steps on the page, or None when the model reported, asked to see something or has to choose again."""
+        model, evidence = self.model, self.evidence
+        model.observation = _grounding(
+            evidence, self.prior, scope_text=self._in_view()["scopeText"], final=final or self.report_now)
+        model.report = None
+        model.inspection = None
+        # A page that did not have what was asked for twice will not have it the third time.
+        model.attributes_offered = evidence.pages[-1].get("empty_reads", 0) < MAX_EMPTY_LOOKS
+        # Nothing is opened again once something may have been sent, such as a booking.
+        model.earlier_pages = [] if self.tabs.may_have_committed or self.returns >= MAX_RETURNS else _earlier_pages(evidence.pages)
+        if self.review or final:
+            self.review = False
+            name, value = await model.choose(
+                [{"role": "user", "content": self.objective}],
+                "Read the retained page evidence and assess the requested result.",
+                final=final or self.report_now,
+            )
+            self.report_now = False
+            if name == _CONTINUE:
+                self.prior.pop("inspected_capture", None)
+                self.prior = {**self.prior, "remaining_requirement": value["missing"]}
+                model.observation = _grounding(evidence, self.prior, scope_text=self._in_view()["scopeText"])
+        if model.report is None and model.inspection is None and not final:
+            return await self._choose_steps(index)
+        return None
+
+    async def _choose_steps(self, index):
+        """Offer the controls of this capture, one group at a time."""
+        model = self.model
+        # Expansion is a bounded decision in this loop. Its iterator
+        # belongs only to this capture, never the next page.
+        if self.windows is None:
+            self.windows = iter(mark_ends(navigation_windows(self._in_view())))
+        first, last, window = next(self.windows)
+        model.scoped = not last
+        if model.scoped:
+            model.performance["scoped_planner_calls"] = model.performance.get("scoped_planner_calls", 0) + 1
+        if not first or not self._in_view()["scope"] or (window and not window[0]["local"]):
+            model.observation = _grounding(self.evidence, self.prior)
+        decision = None
+        try:
+            decision = await self.planner.plan(model, self.objective, window, stalled_actions=self.stalled_actions)
+            self.check_cancelled()
+        except TargetUnavailable:
+            if first and not last:
+                return None
+            self.prior = {"action": "not_executed", "reason": "target_unavailable",
+                          "next": "Copy the target from the new action list."}
+            self._now_shows(await self._capture(self.current))
+        if model.expand and not last:
+            if self._in_view()["scope"] and window and window[0]["local"]:
+                self.widened.add(self.current["scopeId"])
+                if len(self.widened) <= MAX_PANELS_PASSED:
+                    self.turns.appendleft(index)  # Looking past a panel does nothing on the page.
+            return None
+        self.windows = None
+        return decision
+
+    def _already_stalled(self, decision, asked):
+        """Whether this step already ran on this page without any effect. It does not run again."""
+        if isinstance(asked, self.model.select_schema):
+            signature = (_SELECT, asked.source_id, asked.control_index, asked.option_value)
+        elif decision is not None:
+            signature = (decision.target, decision.method, tuple(decision.arguments))
+        else:
+            return False
+        if signature not in self.stalled_actions:
+            return False
+        # A repeated action exhausts that choice, not every control.
+        # Offer one fresh window on this unchanged page, within max_steps.
+        alternatives = _alternative_controls(self.current, self.stalled_actions)
+        self.repeated_action = bool(self.stopped_action or not alternatives)
+        if not self.repeated_action:
+            self.windows = iter(mark_ends(navigation_windows({**self.current, "actions": alternatives})))
+        self.stopped_action = "same_action_on_unchanged_page"
+        self.prior = {"action": "not_executed", "reason": self.stopped_action}
+        return True
+
+    # Looking something up
+
+    async def _look_at_screenshot(self):
+        self.actions.append("inspect_current_screenshot")
+        # The visible pixels can change while DOM evidence stays identical.
+        self._now_shows(await self._capture())
+        path = self.evidence.pages[-1].get("path")
+        if path:
+            self.model.image = base64.b64encode(Path(path).read_bytes()).decode()
+        self.prior = {"visual_capture": "available" if path else "unavailable"}
+
+    async def _return_to_page(self, wanted):
+        # A product or an article often has no way back to the list that led to it.
+        self.returns += 1
+        self.windows = self.last_click = None
+        if opened := await self._open_again(self.evidence.pages[wanted]["url"]):
+            self.current, status = opened
+            self.prior = {"returned_to_page": {"source_id": wanted, "http_status": status, "next": (
+                "This address was opened again. Check on the page which filters and which order are still set.")}}
+        else:
+            self.current = await self._capture()
+            self.prior = {"returned_to_page": {"source_id": wanted, "reason": "page_unavailable"}}
+        self._forget_stalled()
+
+    async def _read_attributes(self, request):
+        from playwright.async_api import Error as PlaywrightError
+
+        self.actions.append(_ATTRIBUTES)
+        page = self.evidence.pages[-1]
+        try:
+            fields = await _read_attribute_evidence(self.tabs.page, request, page)
+        except PlaywrightError:
+            fields = {"reason": "selector_unavailable"}
+        page["empty_reads"] = 0 if fields.get("attributes") else page.get("empty_reads", 0) + 1
+        self.prior = {"attribute_read": {"source_id": len(self.evidence.pages) - 1, **fields}}
+
+    async def _read_page(self, request):
+        """Look up lines or controls in what was read, and what comes after that look."""
+        from playwright.async_api import Error as PlaywrightError
+
+        evidence = self.evidence
+        self.actions.append("read_page_state")
+        source_id = request.source_id if request.source_id is not None else len(evidence.pages) - 1
+        terms = request.queries or ([request.query] if request.query else None)
+        if source_id == len(evidence.pages) - 1 and self.grown_looks < 2:
+            # The rest of a page, such as its free times, can arrive while the model decides.
+            try:
+                after = await self._capture(self.current)
+            except (_PageCaptureError, PlaywrightError):
+                after = self.current
+            if self._now_shows(after):
+                self.grown_looks += 1
+            if source_id != len(evidence.pages) - 1:  # Also when only a frame, such as an advert, changed.
+                source_id = len(evidence.pages) - 1
+                request = request.model_copy(update={"source_id": source_id})
+        fingerprint = (source_id, request.start_line, request.start_control, request.start_option, tuple(terms or ()))
+        self.repeated_action = fingerprint in self.inspected_pages
+        self.inspected_pages.add(fingerprint)
+        inspected = evidence.page_state(**request.model_dump())
+        matches = inspected.get("query_matches")
+        if matches and not {"on_other_pages", "also_on"} & inspected.keys() and not any(
+                row["total_line_matches"] or row["total_control_matches"] for row in matches):
+            # An empty result is about these words, not the page. Show the page
+            # again, with anything that loaded since, and allow the next action.
+            self.prior = {"search_without_matches": {"source_id": source_id, "queries": terms, **(
+                {"closest_lines": inspected["closest_lines"]} if "closest_lines" in inspected else {})}}
+            if source_id == len(evidence.pages) - 1:
+                self._now_shows(await self._capture(self.current))
+            return
+        self.empty_looks = self.empty_looks + 1 if evidence.adds_nothing(inspected) else 0
+        first = _open_page_first(evidence, source_id) if self.empty_looks and self.then_report is None else None
+        # The same look twice ends the task, so the page that is open now has its turn before that.
+        if source_id < len(evidence.pages) and (
+                self.empty_looks >= MAX_EMPTY_LOOKS or self.repeated_action and first is not None):
+            self._ask_for_report(source_id, first)
+            return
+        self.prior = {"inspected_capture": inspected}
+        # The matching lines are only part of the page. Keep its controls on
+        # offer, so a missing fact can lead to a step instead of a final report.
+        self.review = source_id != len(evidence.pages) - 1
+
+    def _ask_for_report(self, source_id, first):
+        """Reading the same lines again answers nothing. Show the rest and take a report, of the page open now first."""
+        if first is not None:
+            self.then_report, source_id = source_id, first
+        self.prior = {"inspected_capture": self.evidence.read_again(source_id), "next": (
+            "The last lookups showed nothing new. " + (
+            "This is the page that is open now, and nothing was reported from it yet. The earlier page "
+            "you looked at comes after this report. " if first is not None else "") +
+            "numbered_lines holds what you read of this "
+            "page, each line after its index. Report every item there that answers the task. "
+            "If part_of_what_you_read_is_missing is set, next_start_line says where, and a list "
+            "is not complete. "
+            "Name what is still missing in unknowns.")}
+        self.empty_looks, self.report_now, self.review = 0, True, True
+        self.repeated_action = False
+
+    # Reports
+
+    async def _take_report(self, report, final):
+        """Keep what the report proves, and whether the visit ends with it."""
+        evidence = self.evidence
+        if report.source_failed == "site_error" and not final and (
+                failure := evidence.failure_shown(report)) and await self._open_failed_again():
+            evidence.note_failure(failure)
+            return False
+        if not final and report.goal_status == "blocked" and await self._back_to_first_page():
+            return False
+        self.empty_looks = 0
+        added = evidence.retain(report)
+        if added:
+            evidence.trail.reported(added, {row["source_id"] for row in evidence.observations[-added:]}, report.unknowns)
+        self._keep_findings()
+        evidence.note_reported()
+        if evidence.last_rejections:
+            return self._refused_again(added)
+        remaining = _remaining_interaction(
+            evidence, self.current, self.reconsidered, final=final,
+            inspected=bool(added and self.prior.get("inspected_capture")),
+            stalled=bool(self.stalled_actions))
+        if evidence.pending_controls:
+            evidence.goal_status = "partial" if evidence.observations else "blocked"
+            evidence.next_action = "alternative_source"
+        earlier, self.then_report = self.then_report, None
+        if earlier is not None and not final and evidence.goal_status != "answered" and not evidence.user_choice:
+            self.prior = {"inspected_capture": evidence.read_again(earlier), "next": (
+                "This is the earlier page you looked at. Report what it adds to the facts already kept. "
+                "Name what is still missing in unknowns.")}
+            self.report_now = self.review = True
+            return False
+        if remaining:
+            # Offer another decision on the same tab. Never replay an action.
+            self.reconsidered = self.current
+            self.prior = remaining
+            return False
+        if not final and await self._something_left_to_read(report, added):
+            return False
+        self.done = True
+        self.progress("finishing_source_review")
+        return True
+
+    async def _back_to_first_page(self):
+        """The first click on some pages only opens an advertisement. Whether the page that opened it is open again."""
+        from playwright.async_api import Error as PlaywrightError
+
+        if self.came_from is None or self.came_from.is_closed() or self.tabs.may_have_committed:
+            return False
+        followed, self.tabs.page, self.came_from, self.went_back = self.tabs.page, self.came_from, None, True
+        try:
+            self.current = await self._capture()
+        except (_PageCaptureError, PlaywrightError, BrowserPolicyViolation):
+            self.tabs.page = followed  # The report about this tab stands.
+            return False
+        self.tabs.tell_refused_code()
+        self.evidence.note_action(None)
+        self._forget_stalled()
+        self.prior = {"back_on_the_first_page": (
+            "The tab of the other site had nothing for the task. This is the page that opened it. "
+            "A step that only opened that tab can be tried once more, unless it may have sent or booked something.")}
+        return True
+
+    def _refused_again(self, added):
+        """Ask once to correct references against the capture, and whether the same ones were refused before.
+
+        That needs no other expensive action plan. Facts kept on earlier steps stay.
+        """
+        evidence = self.evidence
+        issues = [{k: v for k, v in issue.items() if k not in {"value", "quote", "label"}}
+                  for issue in evidence.last_rejections]
+        key = (len(evidence.pages), json.dumps(issues, sort_keys=True))
+        if not added and key in self.rejected_reports:
+            return True
+        self.rejected_reports.add(key)
+        # Show the lines that the report was written from, or its line numbers cannot be checked.
+        self.prior = {"report_rejections": issues, "facts_retained": len(evidence.observations),
+                      **({"refused_details": evidence.refused_details, "next": (
+                          "Everything else is kept. Report only the refused details again, for the same items, and "
+                          "cite lines that show the value. Name in unknowns what the page does not show.")}
+                         if evidence.refused_details else {}),
+                      **{key: self.prior[key] for key in ("inspected_capture",) if key in self.prior}}
+        # An offered choice can still be pressed, so keep the page's controls on offer.
+        offered = any(issue["reason"] == "choice_is_offered_but_not_selected" for issue in issues)
+        if offered:
+            self.prior["next"] = ("Press the requested choice and report what the page then shows. "
+                                  "If it cannot be pressed, name it in unknowns.")
+        self.review = not offered
+        return False
+
+    async def _something_left_to_read(self, report, added):
+        """Whether the site can still show more for this task than the report has. Each look has its own bound."""
+        return (await self._loaded_since_report() or self._rest_of_the_list() or self._next_page_of_the_list()
+                or await self._other_candidates(report, added) or self._views_without_a_report(report))
+
+    async def _loaded_since_report(self):
+        """Something can finish loading while the model decides that it is missing.
+
+        A report is accepted once the live page still matches.
+        """
+        from playwright.async_api import Error as PlaywrightError
+
+        if self.late_looks >= 2 or self.evidence.goal_status == "answered" or self.evidence.user_choice:
+            return False
+        try:
+            await _wait_for_quiet_page(self.tabs.page)
+            after = await self._capture(self.current)
+        except (_PageCaptureError, PlaywrightError):
+            return False
+        if not _action_progress(self.current, after):
+            return False
+        self._now_shows(after)
+        self.late_looks += 1
+        self.prior = {"page_changed_since_report": True}
+        return True
+
+    def _rest_of_the_list(self):
+        """The list goes on in lines that were not in view for this report."""
+        evidence = self.evidence
+        if self.listing_reads >= MAX_LISTING_READS or evidence.goal_status not in {"answered", "partial"}:
+            return False
+        unread = next((row for row in evidence.listings() if "next_unread_line" in row), None)
+        if not unread:
+            return False
+        self.listing_reads += 1
+        self.prior = {
+            "list_continues": {**unread, "next": (
+                "This is an earlier page of the same list, and none of its rows were reported. "
+                if unread.get("another_page_of_the_list") else
+                "Rows like the reported ones continue in the lines below. ") + (
+                "numbered_lines gives each line after its index. "
+                "Report every row here that answers the task. Rows already reported are kept. "
+                "If the task asks for one choice, report a row only if it is better. "
+                "Set goal_status and unknowns for the whole task, counting both.")},
+            "inspected_capture": evidence.page_state(
+                source_id=unread["source_id"], start_line=max(0, unread["next_unread_line"] - 12), rest_of_list=True)}
+        evidence.note_offered(self.prior["inspected_capture"])
+        self.review = True
+        return True
+
+    def _next_page_of_the_list(self):
+        """Offer each further page once. The model knows whether the task needs it."""
+        if (self.tabs.may_have_committed or len(self.pages_offered) >= MAX_LATER_PAGES
+                or self.evidence.goal_status not in {"answered", "partial"}):
+            return False
+        target, controls = self.evidence.next_page(), self.current["actions"]
+        later = next((row for row in controls if row["target"] == target), None)
+        if not later or (offer := (self.current["text"], later["name"])) in self.pages_offered:
+            return False
+        self.pages_offered.add(offer)
+        # The model gets short names for targets, so mark the control in its list.
+        self.windows = iter(mark_ends(navigation_windows({**self.current, "actions": [
+            {**later, "next_page_of_list": True}, *(row for row in controls if row["target"] != target)]})))
+        self.prior = {"list_has_another_page": {"name": later["name"], "next": (
+            "This list goes on. Open the control marked next_page_of_list if its rows can answer "
+            "the task, or change the answer. Otherwise report again. The facts reported so far are kept.")}}
+        return True
+
+    async def _other_candidates(self, report, added):
+        evidence = self.evidence
+        if self.tabs.may_have_committed or not (
+                more := _more_results(report, self.more_results, added, evidence.pages_without_a_report())):
+            return False
+        self.more_results += 1
+        self.prior = more
+        if results := _page_before(evidence.pages, report):
+            # A candidate's own page often has no way back. This only reads an earlier page of this
+            # task again. Many sites search in the background, so that alone does not rule it out.
+            if opened := await self._open_again(results):
+                self.current = opened[0]
+                self.prior["page"] = "This is the page that led to the last candidate. Its choices can be reset."
+            else:
+                self.current = await self._capture()
+            self._forget_stalled()
+        return True
+
+    def _views_without_a_report(self, report):
+        """The missing part can stand in a view that the model left without a report."""
+        if self.looked_back or not report.unknowns or self.evidence.goal_status != "partial" or not (
+                views := self.evidence.pages_without_a_report()):
+            return False
+        self.looked_back = True
+        self.prior = {**_seen_before(views), "missing": report.unknowns[:4]}
+        return True
+
+    # Acting
+
+    async def _select_option(self, request):
+        from playwright.async_api import Error as PlaywrightError
+
+        from .browser_observation import observe_playwright_network
+
+        evidence = self.evidence
+        watch = observe_playwright_network(self.tabs.page)
+        watch.arm()
+        evidence.note_action(None, chooses=True)
+        try:
+            selection = await _select_observed_option(self.tabs.page, request, evidence.pages, self.dispatch)
+            if "selected_value" in selection or selection.get("option_activated"):
+                self.actions.append(_SELECT)
+                self.steps += 1
+                await watch.wait(6)
+            before, after = self.current, await self._capture(self.current)
+            changed = self._now_shows(after)
+            if not changed:
+                self.stalled_actions.add((_SELECT, request.source_id, request.control_index, request.option_value))
+            controls = evidence.pages[request.source_id].get("controls") or [] if request.source_id < len(evidence.pages) else []
+            label = controls[request.control_index].get("label") if request.control_index < len(controls) else ""
+            evidence.trail.add(SimpleNamespace(method="select", arguments=[request.option_value]),
+                               ("select", label or ""), before, after, changed=changed)
+            self.prior = {"control_selection": selection, "network": watch.receipt()}
+        except PlaywrightError:
+            if self.interaction_pending:
+                raise
+            self.prior = {"control_selection": {"reason": "control_unavailable"}}
+        finally:
+            await watch.close()
+
+    async def _carry_out(self, decision):
+        """Run the steps of one decision in order, until one of them calls for a new decision."""
+        plan = _Plan([decision, *decision.then], self.current)
+        if self.checks:
+            self.checks.planned(plan.steps)
+        for position, action in enumerate(plan.steps):
+            step = await self._take_step(plan, position, action)
+            remaining = plan.steps[position + 1:]
+            if not remaining:
+                return
+            # Later steps were chosen from the list before this action. Recheck
+            # each one, and return to the model as soon as the page differs.
+            self.check_cancelled()
+            if reason := self._why_steps_stop(plan, step):
+                self.prior = {**self.prior, "completed_steps": position + int(not step.failed),
+                              "steps_not_run": len(remaining), "stopped_because": reason}
+                if self.checks:
+                    self.checks.stopped(step.action, reason, remaining[0], plan.listed, step.pressed)
+                return
+            self.model.performance["follow_up_actions"] = self.model.performance.get("follow_up_actions", 0) + 1
+
+    def _why_steps_stop(self, plan, step):
+        """Why the next step of this plan cannot run on the page as it is now, or None."""
+        following, choice = plan.steps[step.position + 1], self.prior.get("choice", {})
+        reason = ("action_unverified" if step.failed else "a_new_tab_opened" if step.moved is not None else "choice_not_made" if (
+                      choice.get("tried") and choice["status"] not in {"chosen", "accepted_typed_text"})
+                  else "page_opened_again" if "failed_page_opened_again" in self.prior
+                  else "no_observed_effect" if not step.changed
+                  else "step_limit" if self.steps >= self.task.max_steps
+                  else "page_may_be_submitted" if self.checks and self.tabs.may_have_committed
+                  else None if self.checks else follow_up_blocker(step.before, self.current, following))
+        if reason is None and self.checks:
+            following, reason = next_step(step.action, following, step.before, self.current, plan.listed, step.choice)
+            if reason is None:
+                plan.steps[step.position + 1] = following
+        if reason is None and (following.target, following.method, tuple(following.arguments)) in self.stalled_actions:
+            reason = "same_action_on_unchanged_page"
+        return reason
+
+    async def _take_step(self, plan, position, action):
+        from playwright.async_api import Error as PlaywrightError
+
+        action, self.current = await _same_field(self.tabs.page, action, self.current, self._capture)
+        control = next((row for row in self.current["actions"] if row["target"] == action.target), None)
+        step = _Step(
+            action, position, self.current, pressed=(control["kind"], control["name"]) if control else None,
+            read_on={"source_id": len(self.evidence.pages) - 1, "control_index": control["control_index"]} if (
+                control and control.get("control_index") is not None) else None,
+            earlier_click=self.last_click, last=position == len(plan.steps) - 1)
+        self.steps += 1
+        try:
+            after, network = await self._act_and_read(plan, step)
+            step.changed = self._now_shows(after)
+            self._note_effect(plan, step, network)
+            if step.changed and self.evidence.shows_known_failure():
+                await self._open_failed_again()
+        except (PlaywrightError, ValueError, BrowserPolicyViolation) as blocked:
+            if self.interaction_pending and not isinstance(blocked, (_NotTyped, _NotPressed, _PressHeld)):
+                raise
+            self.interaction_pending = False
+            await self._note_blocked(plan, step, blocked)
+        return step
+
+    async def _act_and_read(self, plan, step):
+        """Do the step, wait for what it starts, and read the page: the new capture and what the network showed."""
+        from .browser_observation import observe_playwright_network
+
+        action = step.action
+        presses = action.method in {"click", "press"}
+        watch = observe_playwright_network(self.tabs.page)
+        watch.arm()
+
+        async def act(done, seen=None):
+            await self._act(step, done, seen)
+
+        async def wait_for_choices(target, text):
+            await _wait_for_combobox(self.tabs.page, target, text, step.before["popupIds"], watch)
+
+        try:
+            if presses:
+                if step.pressed is not None and step.pressed in self.not_repeated:
+                    raise ValueError("This control already ran before the page was opened again. It is not repeated.")
+                self.last_click = step.pressed
+            await act(action, next((row for row in self.current["actions"] if row["target"] == action.target), None)
+                      if presses and action.target not in self.changed_once else None)
+            if action.method == "fill":
+                step.choice = await settle_choice(
+                    self.tabs.page, action, self.current["popupIds"], act=act, wait=wait_for_choices,
+                    requesting=lambda: watch.receipt()["status"] in {"request_pending", "response_received"})
+            if presses or step.choice:
+                await watch.wait(6)
+            if self.tabs.page.url.split("#")[0] != step.before["url"].split("#")[0]:
+                # A new page often shows an empty frame first and builds the rest later.
+                await _wait_for_quiet_page(self.tabs.page)
+            after = await self._capture(self.current)
+            if action.method == "fill" and step.choice is None and step.last and _unavailable_buttons(after):
+                # Some forms accept a typed value only when the field is left.
+                await act(NavigationStep(target=action.target, method="press", arguments=["Tab"]))
+                await watch.wait(1.8)
+                after = await self._capture(self.current)
+            if self.checks:
+                after = await self._settled(plan, step, after)
+            network = watch.receipt()
+            return await self._follow_opened_tab(step, after), network
+        finally:
+            await watch.close()
+
+    async def _act(self, step, action, seen):
+        """One action on the page: the step itself, or one that completes it, such as picking the matching choice."""
+        self.check_cancelled()
+        self.evidence.note_action(action.target, action.method, chooses=action.method == "fill" or bool(
+            step.pressed and action.target == step.action.target and step.pressed[0] in {*CHOICE_ROLES, "input"}))
+        sends = await self.tabs.page.evaluate(_ASKS_FOR_PERSONAL_DETAILS if action.method == "fill"
+                                              else _SENDS_A_FORM_ELSEWHERE, action.target)
+        try:
+            self.actions.append(await _action(self.tabs.page, action, self.policy, self.dispatch, seen))
+        except _ControlChanged:
+            sends = False  # The page got no press, so nothing was submitted.
+            raise
+        finally:
+            if sends:
+                self.tabs.may_have_committed = True
+        self.interaction_pending = False  # Also when the page itself confirmed the press.
+
+    async def _settled(self, plan, step, after):
+        """The page once a checked step has its effect there."""
+        read = after["url"].split("#")[0]
+        following = next(iter(plan.steps[step.position + 1:]), None)
+        after = await settled(step.action, following, step.before, after, self._capture, plan.listed, step.choice)
+        if self.tabs.page.url.split("#")[0] != read:
+            # The page can move on during that wait, and starts as a half-built one.
+            await _wait_for_quiet_page(self.tabs.page)
+            after = await self._capture(after)
+        return after
+
+    async def _follow_opened_tab(self, step, after):
+        """Go on in the tab that the step opened, if its result is there. The capture that the task goes on with."""
+        from playwright.async_api import Error as PlaywrightError
+
+        opened, step.others = await self.tabs.opened_by_step(step.before, not _action_progress(self.current, after))
+        if opened is None:
+            return after
+        first, self.tabs.page = self.tabs.page, opened
+        try:
+            await _wait_for_quiet_page(opened)
+            shown = await self._capture()
+        except (_PageCaptureError, PlaywrightError, BrowserPolicyViolation):
+            self.tabs.page = first
+            step.others = ["a tab that could not be read"]
+        else:
+            self.came_from = None if same_publisher(step.before["url"], shown["url"]) or self.went_back else first
+            step.moved, after = opened, shown
+            if self.navigator:
+                self.navigator.page = None  # It is bound to the first tab.
+        self.tabs.tell_refused_code()
+        return after
+
+    def _note_effect(self, plan, step, network):
+        """Tell the model what the step did, and add it to the trail.
+
+        The next decision can act or report. A report-only pass here cost one extra call for each
+        step of a form that updates its URL or requests data on every choice.
+        """
+        action, after = step.action, self.current
+        if step.changed and step.pressed is not None and action.method in {"click", "press"}:
+            self.evidence.note_pressed(step.pressed[1], step.before["url"])
+        if not step.changed:
+            self.stalled_actions.add(step.signature)
+        self.prior = {"method": action.method, "state_changed": step.changed, "network": network}
+        if step.moved is not None:
+            self.prior["opened_in_a_new_tab"] = "The result of this step opened in a new tab. This is that page."
+        if step.others:
+            self.prior["other_tab_opened"] = {"sites": step.others, "next": (
+                "This step also opened a tab that is not shown, such as an advertisement. If this page has no "
+                "result, do not repeat the step. Report alternative_source and name that site in unknowns.")}
+        if self.model.repeats_not_run:
+            self.prior["identical_repeats_not_run"] = self.model.repeats_not_run
+        if step.choice:
+            self.prior["choice"] = step.choice
+        if enabled := sorted(_unavailable_buttons(step.before) - _unavailable_buttons(after)):
+            self.prior["no_longer_unavailable"] = enabled[:5]
+        if self.checks:
+            if (result := expected_change(action, step.before, after, step.choice)) is not None:
+                self.checks.checked(result["seen"])
+            plan.receipts.append(step_receipt(action, step.pressed, result))
+            self.prior["planned_steps"] = plan.receipts
+        self.evidence.trail.add(action, step.pressed, step.before, after, changed=step.changed, choice=step.choice, read_on=step.read_on)
+
+    async def _note_blocked(self, plan, step, blocked):
+        """Tell the model that the step could not be confirmed, and read the page as it is."""
+        from playwright.async_api import Error as PlaywrightError
+
+        step.failed = True
+        if isinstance(blocked, _ControlChanged):
+            self.changed_once.add(step.action.target)
+            self.last_click = step.earlier_click
+        if isinstance(blocked, _PressHeld) and blocked.held not in self.held_presses:
+            self.held_presses.append(blocked.held)
+        self.prior = {"action": "unverified", "error": str(blocked).splitlines()[0][:220]}
+        if self.checks:
+            self.prior["planned_steps"] = [*plan.receipts, {**step_receipt(step.action, step.pressed, None), "result": "did_not_run"}]
+        try:
+            if self._now_shows(await self._capture(self.current)):
+                pass
+            elif isinstance(blocked, _NotPressed) and step.pressed not in self.tried_again:
+                self.tried_again.add(step.pressed)  # Nothing happened, so this step can run once more.
+            elif not isinstance(blocked, _ControlChanged):  # The model may choose a control again that only changed.
+                self.stalled_actions.add(step.signature)
+        except PlaywrightError:
+            pass
+        self.evidence.trail.add(step.action, step.pressed, step.before, self.current, failed=True)
+
+
+@dataclass
+class _Ending:
+    """How the visit ended apart from what it found."""
+    error: str | None = None
+    waiting_for_browser: bool = True
+    attaching_shared_browser: bool = False
+    capture_failed: bool = False
+    connection_unavailable: bool = False
+    stopped_by: dict | None = None
+    cleanup: dict | None = None
 
 
 async def run_adaptive_browser_task(task, *, client, principal_id, policy, timeout=600, progress_callback=None,
@@ -1497,905 +2336,122 @@ async def run_adaptive_browser_task(task, *, client, principal_id, policy, timeo
 
     from .browser_tab_lease import BrowserTabLease, playwright_worker_context
     from .stagehand_navigation import worker_navigation
-    from .browser_use_adapter import (BrowserControlSelection, BrowserPageRead, BrowserReport, PageEvidence, _browser_task_connection, _browser_task_objective,
-        interaction_lease)
-    from nullion.tools import tool_execution_cancelled
+    from .browser_use_adapter import _browser_task_connection, interaction_lease
 
     policy.check_url(task.url)
     endpoint, _ = (None, False) if browser_mode == "headless" else (
         browser_connection if browser_connection is not None else _browser_task_connection())
-    started = time.monotonic()
-    error = None
-    steps = 0
-    done = False
-    actions = []
-    interaction_pending = False
-    landing = None
-    # Set when personal details were typed or a page was submitted. Such a page is never opened again.
-    may_have_committed = False
-    # Set when the page sent data in the background after an action. A booking can look the same as a search.
-    sent_in_background = False
-    preparing, tab_hosts = [], []
-    evidence = PageEvidence(principal_id, policy)
-
-    def check_cancelled():
-        if tool_execution_cancelled():
-            raise InterruptedError("The adaptive browser step was cancelled.")
-
-    async def dispatch(operation):
-        # Only mark dispatch after checking the observed target and arguments.
-        # A timeout may occur after the action but before its receipt.
-        nonlocal interaction_pending
-        interaction_pending = True
-        receipt = await operation
-        interaction_pending = False
-        return receipt
-
-    def progress(phase, **fields):
-        if progress_callback is None:
-            return
-        try:
-            progress_callback({"activity_phase": phase, "pages_checked": len({p["url"] for p in evidence.pages}),
-                               "findings_found": len(evidence.observations), **fields})
-        except Exception:
-            logger.debug("Browser progress delivery unavailable", exc_info=True)
-
-    def execution_audit(*, complete, read_only):
-        return {
-            "version": 1, "complete": complete, "action_names": list(dict.fromkeys(actions)),
-            "read_only_actions_only": read_only,
-            "visited_urls": list(dict.fromkeys(page["url"] for page in evidence.pages))[:8],
-            "url_inventory_complete": False, "downloaded_file_count": 0,
-            "host_file_actions_enabled": False, "captures_are_internal": True,
-            "page_may_be_submitted": may_have_committed, "sent_in_background": sent_in_background,
-            "opened_tab_sites": list(dict.fromkeys(tab_hosts))[:8],
-        }
-
-    def keep_findings():
-        # A later step may act on the page after this is saved, so it never claims that the task only read.
-        if save_findings is None or not evidence.observations:
-            return
-        try:
-            save_findings({**evidence.findings_so_far(elapsed=time.monotonic() - started, steps=steps),
-                           "page_url": evidence.pages[-1]["url"],
-                           "execution_audit": execution_audit(complete=False, read_only=False)})
-        except Exception:
-            logger.warning("Browser findings could not be saved", exc_info=True)
-
-    model = BrowserDecisionModel(client, BrowserReport, BrowserPageRead, BrowserControlSelection, progress)
-    cleanup = checks = None
-    attaching_shared_browser = False
-    capture_failed = False
-    connection_unavailable = False
-    stopped_action = None
-    held_presses = []
-    stopped_by = None
-    waiting_for_browser = True
-    profile_lease_key = endpoint or "stagehand-profile:" + principal_id
-    deadline = asyncio.timeout(timeout)
-
+    visit = _Visit(task, client, principal_id, policy, progress_callback, save_findings)
+    end = _Ending()
+    performance = visit.model.performance
     try:
-        async with deadline:
-            async with interaction_lease(profile_lease_key):
-                waiting_for_browser = False
-                attaching_shared_browser = bool(endpoint)
-                navigator = worker_navigation(endpoint, model.performance)
+        async with asyncio.timeout(timeout):
+            async with interaction_lease(endpoint or "stagehand-profile:" + principal_id):
+                end.waiting_for_browser = False
+                end.attaching_shared_browser = bool(endpoint)
+                navigator = worker_navigation(endpoint, performance)
                 async with async_playwright() as playwright, playwright_worker_context(
-                        playwright, endpoint, principal_id, deadline=started + timeout,
-                        performance=model.performance, extension_args=navigator.args if navigator else None) as (context, cdp):
-                    attaching_shared_browser = False
+                        playwright, endpoint, principal_id, deadline=visit.started + timeout,
+                        performance=performance, extension_args=navigator.args if navigator else None) as (context, cdp):
+                    end.attaching_shared_browser = False
                     lease = BrowserTabLease(cdp, tab_lease_path)
                     resources = AsyncExitStack()
                     try:
-                        check_cancelled()
-                        native = await context.new_page()
-                        tab_session = await context.new_cdp_session(native)
-                        resources.push_async_callback(tab_session.detach)
-                        info = await tab_session.send("Target.getTargetInfo")
-                        target_id = info["targetInfo"]["targetId"]
-                        lease.record(target_id)
-                        if navigator:
-                            await navigator.attach(resources, cdp, target_id, tab_session)
-                        checks = CheckCount(model.performance) if checked_steps_enabled() and not navigator else None
-                        planner = navigator or (NavigationPlanner(CheckedControls, GUIDANCE) if checks else NavigationPlanner())
-
-                        async def route_request(route):
-                            nonlocal may_have_committed, sent_in_background
-                            if route.request.method not in {"GET", "HEAD"}:
-                                if route.request.is_navigation_request():
-                                    # Advertising scripts also send forms, into hidden frames. That does not submit the
-                                    # page, but it can still be a booking, so the page is not opened again either.
-                                    if route.request.frame == native.main_frame:
-                                        may_have_committed = True
-                                    sent_in_background = True
-                                elif steps and route.request.resource_type in {"fetch", "xhr"}:
-                                    sent_in_background = True
-                            await _guard_request(route, policy)
-                        code_refused, documents, unowned = {}, {}, []
-
-                        def note_document(request):
-                            """How each tab asked for its page. The first request goes out before the tab's own rules."""
-                            try:
-                                if request.is_navigation_request() and request.frame.parent_frame is None:
-                                    documents.setdefault(request.frame.page, []).append(request.method)
-                            except PlaywrightError:
-                                # A new tab asks for its page before Playwright can name the tab.
-                                unowned.append(request)
-
-                        def note_page_code(page, response):
-                            """A page whose own scripts the site refuses can show an empty list as if it were the answer."""
-                            request = response.request
-                            if request.is_navigation_request():
-                                if request.frame == page.main_frame:
-                                    code_refused[page] = False
-                            elif (request.resource_type == "script" and (response.status in {401, 403, 429} or response.status >= 500)
-                                    and urlsplit(response.url).netloc == urlsplit(page.url).netloc):
-                                code_refused[page] = True
-                            if page is native:
-                                evidence.page_code_refused = code_refused.get(page, False)
-
-                        opened_tabs = []
-
-                        async def prepare(page):
-                            """Every tab of the task follows the same rules, also one that the page opens itself."""
-                            page.on("response", lambda response: note_page_code(page, response))
-                            page.on("download", lambda download: asyncio.create_task(download.cancel()))
-                            page.on("popup", tab_opened)
-                            await page.route("**/*", route_request)
-
-                        async def record_tab(page):
-                            session = await context.new_cdp_session(page)
-                            lease.record((await session.send("Target.getTargetInfo"))["targetInfo"]["targetId"])
-                            await session.detach()
-
-                        async def prepare_opened(page):
-                            # One that closed itself again raises. Recording it for the cleanup does not wait for its rules.
-                            recorded, ready = await asyncio.gather(record_tab(page), prepare(page), return_exceptions=True)
-                            if ready is None:
-                                opened_tabs.append(page)
-                            for failure in (recorded, ready):
-                                if failure is not None and not isinstance(failure, PlaywrightError):
-                                    raise failure
-
-                        def tab_opened(page):
-                            preparing.append(asyncio.create_task(prepare_opened(page)))
-
-                        context.on("request", note_document)
-                        await prepare(native)
-                        navigation_page = navigator.page if navigator and navigator.page else native
-                        check_cancelled()
-                        landing = await navigation_page.goto(task.url, wait_until="domcontentloaded", timeout=19000)
-                        actions.append("navigate")
-
-                        async def capture(previous=None):
-                            started_capture = time.monotonic()
-                            captured = await _capture_ready_page(native, controls=not evidence.pages, records=True)
-                            if not policy.is_allowed(captured["url"]):
-                                raise BrowserPolicyViolation("The current page is outside the browser policy.")
-                            captured["frames"] = [{"name": frame.name, "source_url": frame.url}
-                                                  for frame in native.frames[1:] if policy.is_allowed(frame.url)]
-                            if captured == previous:
-                                model.performance["reused_captures"] = model.performance.get("reused_captures", 0) + 1
-                                return previous
-                            evidence.text_capture = lambda: return_capture(captured)
-                            try:
-                                screenshot = base64.b64encode(await native.screenshot(timeout=2800)).decode()
-                            except PlaywrightError:
-                                screenshot = ""
-                            await evidence.capture(SimpleNamespace(url=captured["url"], title=captured["title"],
-                                screenshot=screenshot, dom_state=None), step="observation")
-                            model.performance["capture_ms"] += round((time.monotonic() - started_capture) * 1000)
-                            progress("reading_pages")
-                            return captured
-
-                        async def return_capture(value):
-                            return value
-
-                        async def open_again(url):
-                            """Open an address of this run once more: the new capture and the HTTP status, or None if it cannot be read.
-
-                            This only asks for the page. No control is pressed again. The callers decide when that is safe.
-                            """
-                            evidence.note_action(None)
-                            try:
-                                landing = await native.goto(url, wait_until="domcontentloaded", timeout=19000)
-                                await _wait_for_quiet_page(native)
-                                captured = await capture()
-                            except (_PageCaptureError, PlaywrightError):
-                                return None
-                            actions.append("navigate")
-                            return captured, landing.status if landing else None
-
-                        async def open_failed_again():
-                            """Read a results page with an error of the site once more, and whether that worked.
-
-                            A results address can fail in one tab and work when it is opened fresh. The control that led here
-                            is never repeated. The address the task started from holds no result, so opening it again would
-                            only empty the form. Many sites search in the background. Another filter or order of a search that
-                            was open before can then still be read again.
-                            """
-                            nonlocal current, stopped_action, prior
-                            url = current["url"]
-                            if (not last_click or url in opened_again or len(opened_again) >= MAX_FAILED_PAGES_OPENED or url == first_url
-                                    or may_have_committed or acting_address(url) or sent_in_background and not _is_same_search(evidence.pages, url)):
-                                return False
-                            opened_again.add(url)
-                            not_repeated.append(last_click)
-                            if (opened := await open_again(url)) is None:
-                                return False
-                            current, status = opened
-                            stalled_actions.clear()
-                            stopped_action = None
-                            prior = {"failed_page_opened_again": {"http_status": status,
-                                "next": "Use the page as it is now. If it still shows the failure, report it with source_failed."}}
-                            return True
-
-                        # Every result of a search is on another site, so there is nothing to say about it.
-                        evidence.start_url = None if is_results_page(task.url) else task.url
-                        prior = {"http_status": landing.status if landing else None}
-                        await _wait_for_quiet_page(native)
-                        current = await capture()
-                        evidence.trail = Trail(current)
-                        objective = _browser_task_objective(_without_current_document_text(task))
-                        review = False
-                        stalled_actions = set()
-                        inspected_pages = set()
-                        rejected_reports = set()
-                        reconsidered = None
-                        more_results = 0
-                        late_looks = 0
-                        looked_back = False
-                        grown_looks = 0
-                        returns = 0
-                        listing_reads = 0
-                        empty_looks = 0
-                        report_now = False
-                        # An earlier page that still gets its last report after the one that is open now.
-                        then_report = None
-                        pages_offered = set()
-                        # A panel the model has looked past, such as a sign-in box that opened by itself.
-                        # Later views start with the whole page, and looking past it once costs no step.
-                        widened = set()
-
-                        def in_view(captured):
-                            return {**captured, "scope": False, "scopeText": ""} if captured["scopeId"] in widened else captured
-
-                        first_url = current["url"]
-                        last_click = None
-                        not_repeated = []
-                        opened_again = set()
-                        tried_again = set()
-                        changed_once = set()  # A countdown or a counter in a name can stop a press once, not for ever.
-                        repeated_action = False
-                        windows = None
-                        came_from, went_back = None, False
-                        turns = deque(range(task.max_steps + 1))
-                        while turns:
-                            index = turns.popleft()
-                            check_cancelled()
-                            final = index == task.max_steps or repeated_action
-                            model.observation = _grounding(
-                                evidence, prior, scope_text=in_view(current)["scopeText"], final=final or report_now)
-                            decision = None
-                            model.report = None
-                            model.inspection = None
-                            # A page that did not have what was asked for twice will not have it the third time.
-                            model.attributes_offered = evidence.pages[-1].get("empty_reads", 0) < MAX_EMPTY_LOOKS
-                            # Nothing is opened again once something may have been sent, such as a booking.
-                            model.earlier_pages = [] if may_have_committed or returns >= MAX_RETURNS else _earlier_pages(evidence.pages)
-                            if review or final:
-                                review = False
-                                name, value = await model.choose(
-                                    [{"role": "user", "content": objective}],
-                                    "Read the retained page evidence and assess the requested result.",
-                                    final=final or report_now,
-                                )
-                                report_now = False
-                                if name == _CONTINUE:
-                                    prior.pop("inspected_capture", None)
-                                    prior = {**prior, "remaining_requirement": value["missing"]}
-                                    model.observation = _grounding(
-                                        evidence, prior, scope_text=in_view(current)["scopeText"])
-                            if model.report is None and model.inspection is None and not final:
-                                from more_itertools import mark_ends
-
-                                # Expansion is a bounded decision in this loop. Its iterator
-                                # belongs only to this capture, never the next page.
-                                if windows is None:
-                                    windows = iter(mark_ends(navigation_windows(in_view(current))))
-                                first, last, window = next(windows)
-                                model.scoped = not last
-                                if model.scoped:
-                                    model.performance["scoped_planner_calls"] = (
-                                        model.performance.get("scoped_planner_calls", 0) + 1)
-                                if not first or not in_view(current)["scope"] or (window and not window[0]["local"]):
-                                    model.observation = _grounding(evidence, prior)
-                                try:
-                                    decision = await planner.plan(model, objective, window, stalled_actions=stalled_actions)
-                                    check_cancelled()
-                                except TargetUnavailable:
-                                    if first and not last:
-                                        continue
-                                    prior = {"action": "not_executed", "reason": "target_unavailable",
-                                             "next": "Copy the target from the new action list."}
-                                    after = await capture(current)
-                                    if _action_progress(current, after):
-                                        stalled_actions.clear()
-                                        stopped_action = None
-                                    current = after
-                                if model.expand and not last:
-                                    if in_view(current)["scope"] and window and window[0]["local"]:
-                                        widened.add(current["scopeId"])
-                                        if len(widened) <= MAX_PANELS_PASSED:
-                                            turns.appendleft(index)  # Looking past a panel does nothing on the page.
-                                    continue
-                                windows = None
-                            if model.inspection == _VISUAL:
-                                actions.append("inspect_current_screenshot")
-                                # The visible pixels can change while DOM evidence stays identical.
-                                refreshed = await capture()
-                                if _action_progress(current, refreshed):
-                                    stalled_actions.clear()
-                                    stopped_action = None
-                                current = refreshed
-                                path = evidence.pages[-1].get("path")
-                                if path:
-                                    model.image = base64.b64encode(Path(path).read_bytes()).decode()
-                                prior = {"visual_capture": "available" if path else "unavailable"}
-                                continue
-                            if isinstance(model.inspection, BrowserPageReturn):
-                                # A product or an article often has no way back to the list that led to it.
-                                wanted, returns, windows, last_click = model.inspection.source_id, returns + 1, None, None
-                                if opened := await open_again(evidence.pages[wanted]["url"]):
-                                    current, status = opened
-                                    prior = {"returned_to_page": {"source_id": wanted, "http_status": status, "next": (
-                                        "This address was opened again. Check on the page which filters and which order are still set.")}}
-                                else:
-                                    current = await capture()
-                                    prior = {"returned_to_page": {"source_id": wanted, "reason": "page_unavailable"}}
-                                stalled_actions.clear()
-                                stopped_action = None
-                                continue
-                            if isinstance(model.inspection, BrowserAttributeRead):
-                                actions.append(_ATTRIBUTES)
-                                try:
-                                    fields = await _read_attribute_evidence(native, model.inspection, evidence.pages[-1])
-                                except PlaywrightError:
-                                    fields = {"reason": "selector_unavailable"}
-                                read = evidence.pages[-1]
-                                read["empty_reads"] = 0 if fields.get("attributes") else read.get("empty_reads", 0) + 1
-                                prior = {"attribute_read": {"source_id": len(evidence.pages) - 1, **fields}}
-                                continue
-                            if isinstance(model.inspection, BrowserControlSelection):
-                                request = model.inspection
-                                signature = (_SELECT, request.source_id, request.control_index, request.option_value)
-                            elif decision is not None:
-                                signature = (decision.target, decision.method, tuple(decision.arguments))
-                            else:
-                                signature = None
-                            if signature in stalled_actions:
-                                # A repeated action exhausts that choice, not every control.
-                                # Offer one fresh window on this unchanged page, within max_steps.
-                                alternatives = _alternative_controls(current, stalled_actions)
-                                repeated_action = bool(stopped_action or not alternatives)
-                                if not repeated_action:
-                                    windows = iter(mark_ends(navigation_windows({**current, "actions": alternatives})))
-                                stopped_action = "same_action_on_unchanged_page"
-                                prior = {"action": "not_executed", "reason": stopped_action}
-                                continue
-                            if isinstance(model.inspection, BrowserControlSelection):
-                                from .browser_observation import observe_playwright_network
-
-                                watch = observe_playwright_network(native)
-                                watch.arm()
-                                evidence.note_action(None, chooses=True)
-                                try:
-                                    selection = await _select_observed_option(
-                                        native, model.inspection, evidence.pages, dispatch)
-                                    if "selected_value" in selection or selection.get("option_activated"):
-                                        actions.append(_SELECT)
-                                        steps += 1
-                                        await watch.wait(6)
-                                    after = await capture(current)
-                                    if not _action_progress(current, after):
-                                        stalled_actions.add(signature)
-                                    else:
-                                        stalled_actions.clear()
-                                        stopped_action = None
-                                    fields = evidence.pages[request.source_id].get("controls") or [] if request.source_id < len(evidence.pages) else []
-                                    label = fields[request.control_index].get("label") if request.control_index < len(fields) else ""
-                                    evidence.trail.add(SimpleNamespace(method="select", arguments=[request.option_value]),
-                                                       ("select", label or ""), current, after, changed=_action_progress(current, after))
-                                    current = after
-                                    prior = {"control_selection": selection, "network": watch.receipt()}
-                                except PlaywrightError:
-                                    if interaction_pending:
-                                        raise
-                                    prior = {"control_selection": {"reason": "control_unavailable"}}
-                                finally:
-                                    await watch.close()
-                                continue
-                            if model.inspection is not None:
-                                actions.append("read_page_state")
-                                request = model.inspection
-                                source_id = request.source_id if request.source_id is not None else len(evidence.pages) - 1
-                                terms = request.queries or ([request.query] if request.query else None)
-                                if source_id == len(evidence.pages) - 1 and grown_looks < 2:
-                                    # The rest of a page, such as its free times, can arrive while the model decides.
-                                    try:
-                                        after = await capture(current)
-                                    except (_PageCaptureError, PlaywrightError):
-                                        after = current
-                                    if _action_progress(current, after):
-                                        grown_looks += 1
-                                        stalled_actions.clear()
-                                        stopped_action = None
-                                    if source_id != len(evidence.pages) - 1:  # Also when only a frame, such as an advert, changed.
-                                        source_id = len(evidence.pages) - 1
-                                        request = request.model_copy(update={"source_id": source_id})
-                                    current = after
-                                fingerprint = (source_id, request.start_line, request.start_control, request.start_option, tuple(terms or ()))
-                                repeated_action = fingerprint in inspected_pages
-                                inspected_pages.add(fingerprint)
-                                inspected = evidence.page_state(**request.model_dump())
-                                matches = inspected.get("query_matches")
-                                if matches and not any(
-                                        row["total_line_matches"] or row["total_control_matches"] for row in matches):
-                                    # An empty result is about these words, not the page. Show the page
-                                    # again, with anything that loaded since, and allow the next action.
-                                    prior = {"search_without_matches": {"source_id": source_id, "queries": terms}}
-                                    if source_id == len(evidence.pages) - 1:
-                                        after = await capture(current)
-                                        if _action_progress(current, after):
-                                            stalled_actions.clear()
-                                            stopped_action = None
-                                        current = after
-                                    continue
-                                empty_looks = empty_looks + 1 if evidence.adds_nothing(inspected) else 0
-                                first = _open_page_first(evidence, source_id) if empty_looks and then_report is None else None
-                                # The same look twice ends the task, so the page that is open now has its turn before that.
-                                if source_id < len(evidence.pages) and (
-                                        empty_looks >= MAX_EMPTY_LOOKS or repeated_action and first is not None):
-                                    # Reading the same lines again answers nothing. Show the rest and take a report.
-                                    if first is not None:
-                                        then_report, source_id = source_id, first
-                                    prior = {"inspected_capture": evidence.read_again(source_id), "next": (
-                                        "The last lookups showed nothing new. " + (
-                                        "This is the page that is open now, and nothing was reported from it yet. The earlier page "
-                                        "you looked at comes after this report. " if first is not None else "") +
-                                        "numbered_lines holds what you read of this "
-                                        "page, each line after its index. Report every item there that answers the task. "
-                                        "If part_of_what_you_read_is_missing is set, next_start_line says where, and a list "
-                                        "is not complete. "
-                                        "Name what is still missing in unknowns.")}
-                                    empty_looks, report_now, review = 0, True, True
-                                    repeated_action = False
-                                    continue
-                                prior = {"inspected_capture": inspected}
-                                # The matching lines are only part of the page. Keep its controls on
-                                # offer, so a missing fact can lead to a step instead of a final report.
-                                review = source_id != len(evidence.pages) - 1
-                                continue
-                            if model.report is not None:
-                                if model.report.source_failed == "site_error" and not final and (
-                                        failure := evidence.failure_shown(model.report)) and await open_failed_again():
-                                    evidence.note_failure(failure)
-                                    continue
-                                if (came_from is not None and not came_from.is_closed() and not final and not may_have_committed
-                                        and model.report.goal_status == "blocked"):
-                                    # The first click on some pages only opens an advertisement.
-                                    followed, native, came_from, went_back = native, came_from, None, True
-                                    try:
-                                        current = await capture()
-                                    except (_PageCaptureError, PlaywrightError, BrowserPolicyViolation):
-                                        native = followed  # The report about this tab stands.
-                                    else:
-                                        evidence.page_code_refused = code_refused.get(native, False)
-                                        evidence.note_action(None)
-                                        stalled_actions.clear()
-                                        stopped_action = None
-                                        prior = {"back_on_the_first_page": (
-                                            "The tab of the other site had nothing for the task. This is the page that opened it. "
-                                            "A step that only opened that tab can be tried once more, unless it may have sent or booked something.")}
-                                        continue
-                                empty_looks = 0
-                                added = evidence.retain(model.report)
-                                if added:
-                                    evidence.trail.reported(added, {row["source_id"] for row in evidence.observations[-added:]}, model.report.unknowns)
-                                keep_findings()
-                                evidence.note_reported()
-                                if not evidence.last_rejections:
-                                    remaining = _remaining_interaction(
-                                        evidence, current, reconsidered, final=final,
-                                        inspected=bool(added and prior.get("inspected_capture")),
-                                        stalled=bool(stalled_actions))
-                                    if evidence.pending_controls:
-                                        evidence.goal_status = "partial" if evidence.observations else "blocked"
-                                        evidence.next_action = "alternative_source"
-                                    earlier, then_report = then_report, None
-                                    if earlier is not None and not final and evidence.goal_status != "answered" and not evidence.user_choice:
-                                        prior = {"inspected_capture": evidence.read_again(earlier), "next": (
-                                            "This is the earlier page you looked at. Report what it adds to the facts already kept. "
-                                            "Name what is still missing in unknowns.")}
-                                        report_now = review = True
-                                        continue
-                                    if not remaining and not final and late_looks < 2 and (
-                                            evidence.goal_status != "answered" and not evidence.user_choice):
-                                        # Something can finish loading while the model decides that it
-                                        # is missing. Accept the report once the live page still matches.
-                                        try:
-                                            await _wait_for_quiet_page(native)
-                                            after = await capture(current)
-                                        except (_PageCaptureError, PlaywrightError):
-                                            after = current
-                                        if _action_progress(current, after):
-                                            late_looks += 1
-                                            stalled_actions.clear()
-                                            stopped_action = None
-                                            current = after
-                                            prior = {"page_changed_since_report": True}
-                                            continue
-                                    if not remaining and not final and listing_reads < MAX_LISTING_READS and (
-                                            evidence.goal_status in {"answered", "partial"}):
-                                        # The list goes on in lines that were not in view for this report.
-                                        if unread := next((row for row in evidence.listings() if "next_unread_line" in row), None):
-                                            listing_reads += 1
-                                            prior = {
-                                                "list_continues": {**unread, "next": (
-                                                    "This is an earlier page of the same list, and none of its rows were reported. "
-                                                    if unread.get("another_page_of_the_list") else
-                                                    "Rows like the reported ones continue in the lines below. ") + (
-                                                    "numbered_lines gives each line after its index. "
-                                                    "Report every row here that answers the task. Rows already reported are kept. "
-                                                    "If the task asks for one choice, report a row only if it is better. "
-                                                    "Set goal_status and unknowns for the whole task, counting both.")},
-                                                "inspected_capture": evidence.page_state(
-                                                    source_id=unread["source_id"], start_line=max(0, unread["next_unread_line"] - 12), rest_of_list=True)}
-                                            evidence.note_offered(prior["inspected_capture"])
-                                            review = True
-                                            continue
-                                    if not remaining and not final and not may_have_committed and len(pages_offered) < MAX_LATER_PAGES and (
-                                            evidence.goal_status in {"answered", "partial"}):
-                                        later = evidence.next_page()
-                                        later = next((row for row in current["actions"] if row["target"] == later), None)
-                                        # Offer each page once. The model knows whether the task needs it.
-                                        if later and (offer := (current["text"], later["name"])) not in pages_offered:
-                                            pages_offered.add(offer)
-                                            # The model gets short names for targets, so mark the control in its list.
-                                            windows = iter(mark_ends(navigation_windows({**current, "actions": [
-                                                {**later, "next_page_of_list": True},
-                                                *(row for row in current["actions"] if row["target"] != later["target"])]})))
-                                            prior = {"list_has_another_page": {"name": later["name"], "next": (
-                                                "This list goes on. Open the control marked next_page_of_list if its rows can answer "
-                                                "the task, or change the answer. Otherwise report again. The facts reported so far are kept.")}}
-                                            continue
-                                    if not remaining and not final and not may_have_committed and (
-                                            more := _more_results(model.report, more_results, added, evidence.pages_without_a_report())):
-                                        more_results += 1
-                                        prior = more
-                                        if results := _page_before(evidence.pages, model.report):
-                                            # A candidate's own page often has no way back. This only reads an earlier page of this
-                                            # task again. Many sites search in the background, so that alone does not rule it out.
-                                            if opened := await open_again(results):
-                                                current = opened[0]
-                                                prior["page"] = "This is the page that led to the last candidate. Its choices can be reset."
-                                            else:
-                                                current = await capture()
-                                            stalled_actions.clear()
-                                            stopped_action = None
-                                        continue
-                                    if not remaining and not final and not looked_back and model.report.unknowns and (
-                                            evidence.goal_status == "partial" and (views := evidence.pages_without_a_report())):
-                                        # The missing part can stand in a view that the model left without a report.
-                                        looked_back = True
-                                        prior = {**_seen_before(views), "missing": model.report.unknowns[:4]}
-                                        continue
-                                    if not remaining:
-                                        done = True
-                                        progress("finishing_source_review")
-                                        break
-                                    # Offer another decision on the same tab. Never replay an action.
-                                    reconsidered = current
-                                    prior = remaining
-                                else:
-                                    # Correct references against the capture, without another
-                                    # expensive action plan. Keep facts retained on prior steps.
-                                    issues = [{k: v for k, v in issue.items() if k not in {"value", "quote", "label"}}
-                                              for issue in evidence.last_rejections]
-                                    key = (len(evidence.pages), json.dumps(issues, sort_keys=True))
-                                    if not added and key in rejected_reports:
-                                        break
-                                    rejected_reports.add(key)
-                                    # Show the lines that the report was written from, or its line numbers cannot be checked.
-                                    prior = {"report_rejections": issues, "facts_retained": len(evidence.observations),
-                                             **({"refused_details": evidence.refused_details, "next": (
-                                                 "Everything else is kept. Report only the refused details again, for the same items, and "
-                                                 "cite lines that show the value. Name in unknowns what the page does not show.")}
-                                                if evidence.refused_details else {}),
-                                             **{key: prior[key] for key in ("inspected_capture",) if key in prior}}
-                                    # An offered choice can still be pressed, so keep the page's controls on offer.
-                                    offered = any(issue["reason"] == "choice_is_offered_but_not_selected" for issue in issues)
-                                    if offered:
-                                        prior["next"] = ("Press the requested choice and report what the page then shows. "
-                                                         "If it cannot be pressed, name it in unknowns.")
-                                    review = not offered
-                            if final:
-                                break
-                            if decision is None:
-                                continue
-                            planned = [decision, *decision.then]
-                            listed, receipts = current, []
-                            if checks:
-                                checks.planned(planned)
-                            for position, action in enumerate(planned):
-                                action, current = await _same_field(native, action, current, capture)
-                                before, failed, changed, moved, others = current, False, False, None, []
-                                signature = (action.target, action.method, tuple(action.arguments))
-                                control = next((row for row in current["actions"] if row["target"] == action.target), None)
-                                pressed = (control["kind"], control["name"]) if control else None
-                                read_on = {"source_id": len(evidence.pages) - 1, "control_index": control["control_index"]} if (
-                                    control and control.get("control_index") is not None) else None
-                                steps += 1
-                                try:
-                                    from .browser_observation import observe_playwright_network
-
-                                    watch = observe_playwright_network(native)
-                                    watch.arm()
-                                    choice = None
-
-                                    async def act(step, seen=None):
-                                        nonlocal may_have_committed, interaction_pending
-                                        check_cancelled()
-                                        evidence.note_action(step.target, step.method, chooses=step.method == "fill" or bool(
-                                            pressed and step.target == action.target and pressed[0] in {*CHOICE_ROLES, "input"}))
-                                        sends = await native.evaluate(_ASKS_FOR_PERSONAL_DETAILS if step.method == "fill"
-                                                                      else _SENDS_A_FORM_ELSEWHERE, step.target)
-                                        try:
-                                            actions.append(await _action(native, step, policy, dispatch, seen))
-                                        except _ControlChanged:
-                                            sends = False  # The page got no press, so nothing was submitted.
-                                            raise
-                                        finally:
-                                            if sends:
-                                                may_have_committed = True
-                                        interaction_pending = False  # Also when the page itself confirmed the press.
-
-                                    async def wait_for_choices(target, text):
-                                        await _wait_for_combobox(native, target, text, before["popupIds"], watch)
-
-                                    try:
-                                        if action.method in {"click", "press"}:
-                                            if pressed is not None and pressed in not_repeated:
-                                                raise ValueError("This control already ran before the page was opened again. It is not repeated.")
-                                            earlier_click, last_click = last_click, pressed
-                                        await act(action, next((row for row in current["actions"] if row["target"] == action.target), None)
-                                                  if action.method in {"click", "press"} and action.target not in changed_once else None)
-                                        if action.method == "fill":
-                                            choice = await settle_choice(
-                                                native, action, current["popupIds"], act=act, wait=wait_for_choices,
-                                                requesting=lambda: watch.receipt()["status"] in {"request_pending", "response_received"})
-                                        if action.method in {"click", "press"} or choice:
-                                            await watch.wait(6)
-                                        if native.url.split("#")[0] != before["url"].split("#")[0]:
-                                            # A new page often shows an empty frame first and builds the rest later.
-                                            await _wait_for_quiet_page(native)
-                                        after = await capture(current)
-                                        if (action.method == "fill" and choice is None and position == len(planned) - 1
-                                                and _unavailable_buttons(after)):
-                                            # Some forms accept a typed value only when the field is left.
-                                            await act(NavigationStep(target=action.target, method="press", arguments=["Tab"]))
-                                            await watch.wait(1.8)
-                                            after = await capture(current)
-                                        if checks:
-                                            read = after["url"].split("#")[0]
-                                            after = await settled(action, next(iter(planned[position + 1:]), None), before, after, capture, listed, choice)
-                                            if native.url.split("#")[0] != read:
-                                                # The page can move on during that wait, and starts as a half-built one.
-                                                await _wait_for_quiet_page(native)
-                                                after = await capture(after)
-                                        network = watch.receipt()
-                                        if preparing:
-                                            await asyncio.gather(*preparing)
-                                            preparing.clear()
-                                        if opened_tabs:
-                                            tab_hosts.extend(host for tab in opened_tabs if not tab.is_closed() and (host := urlsplit(tab.url).hostname))
-                                            unchanged = not _action_progress(current, after)
-                                            moved, others = await _opened_result(before, native, opened_tabs, unchanged, policy)
-                                            opened_tabs.clear()
-                                            asked = _tab_methods(moved, documents, unowned)
-                                            unowned.clear()
-                                        if moved is not None:
-                                            # Tabs that are left alone send for themselves. In this one the task goes on.
-                                            # If no request was seen, it counts as sent.
-                                            if any(method not in {"GET", "HEAD"} for method in asked or [None]):
-                                                may_have_committed = True
-                                            first, native = native, moved
-                                            try:
-                                                await _wait_for_quiet_page(native)
-                                                shown = await capture()
-                                            except (_PageCaptureError, PlaywrightError, BrowserPolicyViolation):
-                                                native, moved = first, None
-                                                others = ["a tab that could not be read"]
-                                            else:
-                                                came_from = None if same_publisher(before["url"], shown["url"]) or went_back else first
-                                                after = shown
-                                                if navigator:
-                                                    navigator.page = None  # It is bound to the first tab.
-                                            evidence.page_code_refused = code_refused.get(native, False)
-                                    finally:
-                                        await watch.close()
-                                    changed = _action_progress(current, after)
-                                    if changed and pressed is not None and action.method in {"click", "press"}:
-                                        evidence.note_pressed(pressed[1], before["url"])
-                                    # The next decision can act or report. A report-only pass here
-                                    # cost one extra call for each step of a form that updates its
-                                    # URL or requests data on every choice.
-                                    if changed:
-                                        stalled_actions.clear()
-                                        stopped_action = None
-                                    else:
-                                        stalled_actions.add(signature)
-                                    prior = {"method": action.method, "state_changed": changed, "network": network}
-                                    if moved is not None:
-                                        prior["opened_in_a_new_tab"] = "The result of this step opened in a new tab. This is that page."
-                                    if others:
-                                        prior["other_tab_opened"] = {"sites": others, "next": (
-                                            "This step also opened a tab that is not shown, such as an advertisement. If this page has no "
-                                            "result, do not repeat the step. Report alternative_source and name that site in unknowns.")}
-                                    if model.repeats_not_run:
-                                        prior["identical_repeats_not_run"] = model.repeats_not_run
-                                    if choice:
-                                        prior["choice"] = choice
-                                    if enabled := sorted(_unavailable_buttons(before) - _unavailable_buttons(after)):
-                                        prior["no_longer_unavailable"] = enabled[:5]
-                                    if checks:
-                                        if (result := expected_change(action, before, after, choice)) is not None:
-                                            checks.checked(result["seen"])
-                                        receipts.append(step_receipt(action, pressed, result))
-                                        prior["planned_steps"] = receipts
-                                    evidence.trail.add(action, pressed, before, after, changed=changed, choice=choice, read_on=read_on)
-                                    current = after
-                                    if changed and evidence.shows_known_failure():
-                                        await open_failed_again()
-                                except (PlaywrightError, ValueError, BrowserPolicyViolation) as blocked:
-                                    if interaction_pending and not isinstance(blocked, (_NotTyped, _NotPressed, _PressHeld)):
-                                        raise
-                                    interaction_pending = False
-                                    failed = True
-                                    if isinstance(blocked, _ControlChanged):
-                                        changed_once.add(action.target)
-                                        last_click = earlier_click
-                                    if isinstance(blocked, _PressHeld) and blocked.held not in held_presses:
-                                        held_presses.append(blocked.held)
-                                    prior = {"action": "unverified", "error": str(blocked).splitlines()[0][:220]}
-                                    if checks:
-                                        prior["planned_steps"] = [*receipts, {**step_receipt(action, pressed, None), "result": "did_not_run"}]
-                                    try:
-                                        after = await capture(current)
-                                        if _action_progress(current, after):
-                                            stalled_actions.clear()
-                                            stopped_action = None
-                                        elif isinstance(blocked, _NotPressed) and pressed not in tried_again:
-                                            tried_again.add(pressed)  # Nothing happened, so this step can run once more.
-                                        elif isinstance(blocked, _ControlChanged):
-                                            pass  # Not stalled: the model may choose it again.
-                                        else:
-                                            stalled_actions.add(signature)
-                                        current = after
-                                    except PlaywrightError:
-                                        pass
-                                    evidence.trail.add(action, pressed, before, current, failed=True)
-                                remaining = planned[position + 1:]
-                                if not remaining:
-                                    break
-                                # Later steps were chosen from the list before this action. Recheck
-                                # each one, and return to the model as soon as the page differs.
-                                check_cancelled()
-                                following = remaining[0]
-                                reason = ("action_unverified" if failed else "a_new_tab_opened" if moved is not None else "choice_not_made" if (
-                                              prior.get("choice", {}).get("tried") and prior["choice"]["status"] not in {
-                                                  "chosen", "accepted_typed_text"})
-                                          else "page_opened_again" if "failed_page_opened_again" in prior
-                                          else "no_observed_effect" if not changed
-                                          else "step_limit" if steps >= task.max_steps
-                                          else "page_may_be_submitted" if checks and may_have_committed
-                                          else None if checks else follow_up_blocker(before, current, following))
-                                if reason is None and checks:
-                                    following, reason = next_step(action, following, before, current, listed, choice)
-                                    if reason is None:
-                                        planned[position + 1] = following
-                                if reason is None and (
-                                        following.target, following.method, tuple(following.arguments)) in stalled_actions:
-                                    reason = "same_action_on_unchanged_page"
-                                if reason:
-                                    prior = {**prior, "completed_steps": position + int(not failed),
-                                             "steps_not_run": len(remaining), "stopped_because": reason}
-                                    if checks:
-                                        checks.stopped(action, reason, remaining[0], listed, pressed)
-                                    break
-                                model.performance["follow_up_actions"] = model.performance.get("follow_up_actions", 0) + 1
+                        await visit.open(context, cdp, lease, resources, navigator)
+                        await visit.run()
                     finally:
                         try:
-                            if preparing:
+                            if visit.tabs.preparing:
                                 # A tab without an opener is closed only if it was recorded.
-                                await asyncio.wait(preparing, timeout=2)
+                                await asyncio.wait(visit.tabs.preparing, timeout=2)
                             await resources.aclose()
                         except Exception:
                             logger.debug("Browser observer disconnected during cleanup")
                         finally:
-                            cleanup = await lease.cleanup()
+                            end.cleanup = await lease.cleanup()
     except _PageCaptureError as unread:
-        capture_failed = True
-        stopped_by = {"category": "_PageCaptureError", "at": "_capture_ready_page", "step": steps, "browser": str(unread)}
-        error = "The browser could not read the current page controls."
+        end.capture_failed = True
+        end.stopped_by = {"category": "_PageCaptureError", "at": "_capture_ready_page", "step": visit.steps, "browser": str(unread)}
+        end.error = "The browser could not read the current page controls."
     except (TimeoutError, InterruptedError) as stopped:
-        connection_unavailable = attaching_shared_browser and isinstance(stopped, TimeoutError)
-        error = str(stopped) or "The adaptive browser step ran out of time."
+        end.connection_unavailable = end.attaching_shared_browser and isinstance(stopped, TimeoutError)
+        end.error = str(stopped) or "The adaptive browser step ran out of time."
     except _DecisionError:
-        error = "The browser could not determine a valid next step from the captured page."
-        if landing is not None and not {"click", "fill", "press"}.intersection(actions):
-            evidence.note_refused(landing.status)
+        end.error = "The browser could not determine a valid next step from the captured page."
+        if visit.landing is not None and not {"click", "fill", "press"}.intersection(visit.actions):
+            visit.evidence.note_refused(visit.landing.status)
     except Exception as failure:
         # Keep argument values, page data and exception messages private.
         logger.warning("Adaptive browser step interrupted category=%s status=%s source=%s at=%s step=%s dispatch_pending=%s",
                        type(failure).__name__, getattr(failure, "status_code", None),
-                       "browser" if model.answering else "model", _failure_location(failure), steps, interaction_pending)
+                       "browser" if visit.model.answering else "model", _failure_location(failure), visit.steps, visit.interaction_pending)
         # The worker's own log goes away with it. Names only, never a message or a value.
-        stopped_by = {"category": type(failure).__name__, "at": _failure_location(failure), "step": steps}
-        connection_unavailable = attaching_shared_browser and isinstance(failure, PlaywrightError)
-        error = ("The adaptive browser controller stopped before completing this step." if model.answering
-                 else "The model did not answer, so the browser task stopped before it finished.")
-    if connection_unavailable:
-        error = "Could not connect to the configured browser. No task tab was opened."
-    cancelled = error is not None and tool_execution_cancelled()
+        end.stopped_by = {"category": type(failure).__name__, "at": _failure_location(failure), "step": visit.steps}
+        end.connection_unavailable = end.attaching_shared_browser and isinstance(failure, PlaywrightError)
+        end.error = ("The adaptive browser controller stopped before completing this step." if visit.model.answering
+                     else "The model did not answer, so the browser task stopped before it finished.")
+    _keep_checks(visit.checks)
+    return _visit_result(visit, end, shared=bool(endpoint))
+
+
+def _why_visit_failed(visit, end, result, read_only):
+    """The reason that later steps can act on, or None."""
+    if end.capture_failed:
+        return "browser_capture_failed"
+    if result.get("report_status") != "blocked":
+        return None
+    if end.waiting_for_browser:
+        return "browser_busy"
+    if visit.evidence.pages:
+        last = visit.evidence.pages[-1]
+        if end.error and not read_only:
+            return "browser_interaction_interrupted"
+        if not (last.get("visible_text") or last.get("text") or "").strip() and not last.get("controls"):
+            return "source_empty"
+        return visit.stopped_action if not end.error and not visit.interaction_pending else None
+    return "browser_navigation_failed" if end.error and not end.connection_unavailable else None
+
+
+def _visit_result(visit, end, *, shared):
+    """What the visit found, how it ended, and what it may have done on the page."""
+    from nullion.tools import tool_execution_cancelled
+
+    evidence, performance = visit.evidence, visit.model.performance
+    if end.connection_unavailable:
+        end.error = "Could not connect to the configured browser. No task tab was opened."
+    cancelled = end.error is not None and tool_execution_cancelled()
     if cancelled:
-        error = "The adaptive browser step was cancelled."
-    _keep_checks(checks)
-    read_only = not interaction_pending and all(
-        action in {"navigate", "scroll", "hover", "read_page_state", "inspect_current_screenshot", _ATTRIBUTES}
-        for action in actions)
+        end.error = "The adaptive browser step was cancelled."
+    read_only = visit.read_only()
     # The isolated tab is about to be released. Never advertise controls
     # from before an interrupted action as a resumable interaction.
-    resumable = not (cancelled or connection_unavailable or capture_failed or interaction_pending
-                     or (error and not read_only))
-    result = evidence.result(error=error, elapsed=time.monotonic() - started, steps=steps, done=done,
-                             shared_read=bool(endpoint) and read_only and actions == ["navigate"],
-                             allow_continuation=resumable, maybe_submitted=may_have_committed)
-    if capture_failed and not cancelled:
-        result["failure_reason"] = "browser_capture_failed"
-    elif not cancelled and result.get("report_status") == "blocked":
-        if waiting_for_browser:
-            result["failure_reason"] = "browser_busy"
-        elif evidence.pages:
-            last = evidence.pages[-1]
-            if error and not read_only:
-                result["failure_reason"] = "browser_interaction_interrupted"
-            elif not (last.get("visible_text") or last.get("text") or "").strip() and not last.get("controls"):
-                result["failure_reason"] = "source_empty"
-            elif stopped_action and not error and not interaction_pending:
-                result["failure_reason"] = stopped_action
-        elif error and not connection_unavailable:
-            result["failure_reason"] = "browser_navigation_failed"
-    if connection_unavailable and not cancelled:
+    resumable = not (cancelled or end.connection_unavailable or end.capture_failed or visit.interaction_pending
+                     or (end.error and not read_only))
+    result = evidence.result(error=end.error, elapsed=time.monotonic() - visit.started, steps=visit.steps, done=visit.done,
+                             shared_read=shared and read_only and visit.actions == ["navigate"],
+                             allow_continuation=resumable, maybe_submitted=visit.tabs.may_have_committed)
+    if not cancelled and (reason := _why_visit_failed(visit, end, result, read_only)):
+        result["failure_reason"] = reason
+    if end.connection_unavailable and not cancelled:
         result.update(failure_reason="browser_connection_unavailable", browser_session_recovery={
             "shared_browser_modified": False, "shared_session_reused": False,
             "shared_session_preserved": True,
         })
-    if may_have_committed or interaction_pending:
+    if visit.tabs.may_have_committed or visit.interaction_pending:
         result["may_have_submitted"] = True
-    if interaction_pending:
-        model.performance["unconfirmed_dispatches"] = 1
-    if held_presses:
-        result["press_left_to_person"] = {"controls": held_presses[:4], "next_step": (
+    if visit.interaction_pending:
+        performance["unconfirmed_dispatches"] = 1
+    if visit.held_presses:
+        result["press_left_to_person"] = {"controls": visit.held_presses[:4], "next_step": (
             "These were not pressed, because only the person decides about buying, booking, paying, cancelling or sending. "
             "In a chat, open the page with the native browser tools and ask with browser_action_confirmation. "
             "In a job, say in the message what was not done.")}
-    if stopped_by:
-        result["stopped_by"] = stopped_by
-    result["performance"] = model.performance
+    if end.stopped_by:
+        result["stopped_by"] = end.stopped_by
+    result["performance"] = performance
     if evidence.pages:
         result["page_url"] = evidence.pages[-1]["url"]
-    result["execution_audit"] = execution_audit(complete=done and not error, read_only=read_only)
-    if cleanup is not None:
-        result["browser_tab_cleanup"] = cleanup
+    result["execution_audit"] = visit.execution_audit(complete=visit.done and not end.error, read_only=read_only)
+    if end.cleanup is not None:
+        result["browser_tab_cleanup"] = end.cleanup
     return result

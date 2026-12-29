@@ -3851,7 +3851,7 @@ def test_web_config_persists_browser_backend_to_env_and_credentials(monkeypatch,
     monkeypatch.setenv("NULLION_BROWSER_BACKEND", "auto")
     monkeypatch.setattr(web_app, "_read_credentials_json", lambda: copy.deepcopy(saved_credentials))
 
-    def write_credentials(creds):
+    def write_credentials(creds, *, before):
         saved_credentials.clear()
         saved_credentials.update(copy.deepcopy(creds))
 
@@ -3906,7 +3906,7 @@ def test_web_config_preserves_saved_provider_token_when_key_field_is_blank(monke
     monkeypatch.setattr(web_app, "_find_env_path", lambda: env_path)
     monkeypatch.setattr(web_app, "_read_credentials_json", lambda: copy.deepcopy(saved_credentials))
 
-    def write_credentials(creds):
+    def write_credentials(creds, *, before):
         saved_credentials.clear()
         saved_credentials.update(copy.deepcopy(creds))
 
@@ -4387,7 +4387,7 @@ def test_config_save_clears_disabled_provider_model_without_switching_active_cha
 
     monkeypatch.setattr(web_app, "_read_credentials_json", lambda: copy.deepcopy(saved_credentials))
 
-    def write_credentials(creds):
+    def write_credentials(creds, *, before):
         saved_credentials.clear()
         saved_credentials.update(copy.deepcopy(creds))
 
@@ -6784,6 +6784,22 @@ def test_terminal_recovery_route_requires_exact_turn_and_preserves_artifact_byte
     assert client.get(reply['artifacts'][0]['url']).content == image.read_bytes()
     for invalid in ('not-json', '{}', '[1]', '[""]', json.dumps(['id'] * 51)):
         assert client.get(f'/api/chat/history/{conv}', params={'turn_ids': invalid}).status_code == 400
+
+
+def test_several_missed_answers_come_back_in_the_order_they_were_given(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.tools import ToolRegistry
+
+    monkeypatch.setenv('NULLION_HOME', str(tmp_path / 'home'))
+    runtime = bootstrap_persistent_runtime(tmp_path / 'runtime.db')
+    for index in range(3):
+        runtime.store.add_conversation_event({'conversation_id': 'web:away', 'event_type': 'conversation.chat_turn',
+            'turn_id': f'turn-{index}', 'created_at': f'2026-11-22T02:00:0{index}+00:00', 'assistant_reply': f'答え {index}'})
+    client = TestClient(create_app(runtime, orchestrator=None, registry=ToolRegistry(filesystem_allowed_roots=[tmp_path])))
+    wanted = json.dumps(['turn-2', 'turn-0', 'turn-1'])
+    replies = client.get('/api/chat/history/web:away', params={'turn_ids': wanted}).json()['terminal_replies']
+    assert [reply['turn_id'] for reply in replies] == ['turn-0', 'turn-1', 'turn-2']
 
 
 def test_web_fetch_artifact_recovery_respects_message_only_scope(monkeypatch):

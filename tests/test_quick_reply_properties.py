@@ -1181,31 +1181,12 @@ def test_reviewed_matches_own_the_follow_up_menu(recovery, eligible, question):
     items = [SimpleNamespace(supports_follow_up=eligible)]
     state = dict(tool_results=[], tool_registry=ToolRegistry(), workflow_checkpoint=SimpleNamespace(outcomes={}),
                  retained_itemized_results=items if recovery else [SimpleNamespace(supports_follow_up=not eligible)],
-                 itemized_layout={'follow_up': {'question': question, 'options': ['甲', '乙']}})
+                 itemized_layout={'next_steps': {'question': question, 'options': ['甲', '乙']}})
     with patch.object(completion, 'research_answer_complete', return_value=False), \
-         patch.object(completion, '_complete_agent_turn', side_effect=lambda state, **values: values):
+         patch.object(completion, '_complete_agent_turn', side_effect=lambda state, **values: {**state, **values}):
         result = completion._finish_itemized_research(state, False, reply='候補', submitted=not recovery,
                                                      reviewed_items=None if recovery else items)
-    assert (question in result['final_text']) == eligible
-
-
-@pytest.mark.parametrize('waiting', [True, False])
-def test_a_question_that_needs_an_answer_comes_before_optional_suggestions(waiting):
-    from types import SimpleNamespace
-    from unittest.mock import patch
-    import nullion.agent_turn.completion as completion
-    from nullion.tools import ToolRegistry
-
-    results = [ToolResult('範囲', 'request_tool_scope', 'completed', {'tracking_question_deferred': waiting})]
-    menu = {'question': '次は？', 'options': ['甲', '乙']}
-    assert completion.offer_next_questions('1. 候補', menu, results)[1] == (() if waiting else ('甲', '乙'))
-    state = dict(tool_results=results, tool_registry=ToolRegistry(), workflow_checkpoint=SimpleNamespace(outcomes={}),
-                 itemized_layout={'follow_up': menu})
-    with patch.object(completion, 'research_answer_complete', return_value=True), \
-         patch.object(completion, '_complete_agent_turn', side_effect=lambda state, **values: {**state, **values}):
-        result = completion._finish_itemized_research(state, lambda row: True, reply='候補', submitted=True,
-                                                     reviewed_items=[SimpleNamespace(supports_follow_up=True)])
-    assert ('次は？' in result['final_text']) is ('numbered_choices' in (result.get('response_presentation') or {})) is (not waiting)
+    assert ('next_steps' in (result.get('response_presentation') or {})) == eligible
 
 
 @given(keys=st.lists(st.uuids().map(str), min_size=1, max_size=8, unique=True), reverse=st.booleans())

@@ -63,10 +63,10 @@ def _detail(url, name, lead, *, repeated=2):
 @given(st.sampled_from(['genre', 'category']), st.lists(st.sampled_from(['ドラマ', 'وثائقي', 'Krimi']), min_size=1, max_size=3, unique=True),
        st.booleans())
 def test_page_category_comes_from_its_own_markup(key, kinds, own):
-    from nullion.plugins.browser_plugin.page_metadata import captured_page_metadata
+    from nullion.plugins.browser_plugin.page_metadata import captured_page_evidence
 
     page = 'https://arts.test/a'
     block = '<script type="application/ld+json">' + json.dumps({'@context': 'https://schema.org', '@type': 'CreativeWork', 'name': '夜',
                         'url': page if own else page + '/other', key: kinds if len(kinds) > 1 else kinds[0]}) + '</script>'
-    fields = {row['label']: row['value'] for row in captured_page_metadata([block], page)}
+    fields = {row['label']: row['value'] for row in captured_page_evidence([block], page)[0]}
     assert fields.get('Category') == (', '.join(kinds) if own else None)

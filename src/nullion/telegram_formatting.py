@@ -268,6 +268,12 @@ def format_telegram_chunks(text: str, *, limit: int = 3900) -> list[tuple[str, d
     for index in range(len(tokens) - 1, -1, -1):
         cost = telegram_text_units(tokens[index]) + (0 if tokens[index] == "\n" else cost)
         line_costs[index] = cost
+    paragraph_costs = [0] * len(tokens)
+    cost = 0
+    for index in range(len(tokens) - 1, -1, -1):
+        ends = tokens[index:index + 2] == ["\n", "\n"]
+        cost = telegram_text_units(tokens[index]) + (0 if ends else cost)
+        paragraph_costs[index] = cost
     stack: list[tuple[str, str]] = []
     chunks: list[tuple[str, dict[str, str]]] = []
     current = ""
@@ -285,12 +291,15 @@ def format_telegram_chunks(text: str, *, limit: int = 3900) -> list[tuple[str, d
         has_content = False
 
     for index, token in enumerate(tokens):
-        if line_start and has_content and any(tag == "pre" for tag, _ in stack):
-            # Keep ordinary code lines together. Escaped tags/entities are
-            # separate tokens, but they still belong to the same literal line.
+        if line_start and has_content:
+            # A line that fits into one message is never cut. A paragraph moves as a whole, unless that
+            # would leave the message half empty. Escaped tags/entities are separate tokens, but they still
+            # belong to the same literal line.
             empty_size = telegram_text_units("".join(opener for _, opener in stack) + suffix())
-            if (line_costs[index] <= limit - empty_size
-                    and line_costs[index] > limit - telegram_text_units(current + suffix())):
+            used = telegram_text_units(current + suffix())
+            new_paragraph = index > 1 and tokens[index - 2:index] == ["\n", "\n"] and used > limit // 2
+            whole = paragraph_costs[index] if new_paragraph else line_costs[index]
+            if line_costs[index] <= limit - empty_size and whole > limit - used:
                 flush()
         if token.startswith("<"):
             closing = token.startswith("</")

@@ -16,11 +16,9 @@ import os
 import sys
 import shutil
 import time
-from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from contextlib import ExitStack, asynccontextmanager, nullcontext
 from functools import cache
-from itertools import accumulate
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qsl, urldefrag, urlsplit
@@ -28,10 +26,11 @@ from urllib.parse import parse_qsl, urldefrag, urlsplit
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from nullion.artifacts import artifact_path_for_generated_workspace_file, artifact_output_descriptor, normalize_artifact_extensions
-from nullion.captured_rows import ANOTHER, PART, THIS, UNCLEAR, heads_list, in_list, list_start, names_another, next_row, owner, page_marks, row_of, same_item, text_spans
+from nullion.captured_rows import ANOTHER, THIS, UNCLEAR, heads_list, in_list, list_start, names_another, next_row, owner, page_marks, row_of, same_item, shown_twice, text_spans
 from nullion.plugins.browser_plugin.browser_citations import cited, places_of, shows_value, value_span
 from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
 from nullion.plugins.browser_plugin.item_state import with_item_state
+from nullion.plugins.browser_plugin.page_search import MAX_PAGE_QUERIES
 from nullion.source_observation_contract import browser_preflight_interrupted
 from nullion.tools import ToolInvocation, ToolResult, filesystem_error_metadata, tool_execution_remaining_seconds
 
@@ -48,8 +47,6 @@ LINE_OVERHEAD = 26
 LIST_VIEW_CHARACTERS, NUMBERED_LINE_OVERHEAD = 24000, 8
 # One report view of a page that was read in parts.
 READ_AGAIN_CHARACTERS = 40000
-# A page search shows the whole marked row around a hit up to this size. A larger one is a wrapper.
-SEARCH_ROW_CHARACTERS = 1500
 # Names of kept items that each decision shows. The newest pages come first.
 MAX_ITEMS_LISTED = 60
 MAX_PAGES_OFFERED = 4
@@ -88,9 +85,6 @@ class BrowserTextSelection(BaseModel):
     end_line: int = Field(ge=0, description="Inclusive line index from read_page_state")
 
 
-MAX_PAGE_QUERIES = 6
-
-
 class BrowserPageRead(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_id: int | None = Field(default=None, ge=0)
@@ -98,10 +92,11 @@ class BrowserPageRead(BaseModel):
     start_control: int = Field(default=0, ge=0, description="Resume at a returned next_control_index. Prefer a query for a known label.")
     start_option: int = Field(default=0, ge=0, description="For a long select, use its control_index and next_option_index to read the next options.")
     query: str | None = Field(default=None, min_length=1, max_length=200,
-        description="Literal text to locate in this captured page. Returns matching line indexes with surrounding context; use this instead of scanning long pages sequentially.")
+        description="Text to locate in this captured page. Returns matching line indexes with surrounding context; use this instead of scanning long pages sequentially.")
     queries: list[Annotated[str, Field(min_length=1, max_length=200)]] | None = Field(
         default=None, min_length=1, max_length=40,
-        description=f"Batch up to {MAX_PAGE_QUERIES} related literal lookups in one capture. Returns matching text lines and controls with their exact indexes. Use instead of query when checking multiple result and filter facts.")
+        description=f"Batch up to {MAX_PAGE_QUERIES} related lookups. Returns matching text lines and controls of this capture with their exact indexes, and under on_other_pages "
+            "the first line that each other page of this visit has for them. also_on names further pages that have them. Use instead of query when checking multiple result and filter facts.")
 
     @model_validator(mode="after")
     def validate_queries(self):
@@ -463,26 +458,6 @@ def _is_link_of(place, name, items):
     return _names_item(place.page["attributes"][place.location[1]].get("of", ""), name, items)
 
 
-def _rows_around(page, line_indexes):
-    """The lines of the marked row around each of these lines, as large as a view can still show it whole."""
-    text, marks = page.get("visible_text") or "", page.get("marks") or ()
-    if not marks:
-        return []
-    starts = [0, *accumulate(len(line) for line in text.splitlines(keepends=True))]
-    rows = []
-    for index in line_indexes:
-        line = page["text_lines"][index]
-        place = starts[index] + len(line) - len(line.lstrip()), starts[index] + len(line.rstrip())
-        around = [mark[:2] for mark in marks
-                  if mark[3] != PART and mark[0] <= place[0] and place[1] <= mark[1] and mark[1] - mark[0] <= SEARCH_ROW_CHARACTERS]
-        if around:
-            start, end = max(around, key=lambda row: row[1] - row[0])
-            row = range(bisect_right(starts, start) - 1, bisect_left(starts, end))
-            if row not in rows:
-                rows.append(row)
-    return rows
-
-
 def _browser_decision_page_view(state):
     """Give the model exact references with a bounded automatic preview."""
     view = {key: state[key] for key in ("source_id", "source_url", "title", "frames", "same_text_since_source_id") if key in state}
@@ -621,8 +596,8 @@ class PageEvidence:
 
     def adds_nothing(self, view):
         """Whether the model already had every line and control of this view, now or in an earlier decision."""
-        seen = self._seen.get(self._same_text(view["source_id"]), set())
-        return seen.issuperset(self._items(view))
+        return all(self._seen.get(self._same_text(part["source_id"]), set()).issuperset(self._items(part))
+                   for part in (view, *view.get("on_other_pages", ())))
 
     @staticmethod
     def _items(view):
@@ -798,7 +773,8 @@ class PageEvidence:
     def note_shown(self, view):
         """Remember which lines the model has for its next decision. Earlier views are gone by then."""
         if view.get("source_id") is not None:
-            self._seen.setdefault(self._same_text(view["source_id"]), set()).update(self._items(view))
+            for part in (view, *view.get("on_other_pages", ())):
+                self._seen.setdefault(self._same_text(part["source_id"]), set()).update(self._items(part))
         self._view = {} if (source_id := view.get("source_id")) is None else {
             source_id: {row["index"] for row in view.get("text_lines", ()) if not row.get("truncated")}}
 
@@ -898,7 +874,9 @@ class PageEvidence:
             return {"status": "source_not_captured"}
         page = self.pages[source_id]
         if query is not None or queries:
-            return self._batch_page_search(page, source_id, start_line, start_control, queries or (query,))
+            from .page_search import search_visit
+
+            return search_visit(self.pages, source_id, start_line, start_control, queries or (query,))
         lines, size = [], 0
         end = start_line
         limit, overhead = (LIST_VIEW_CHARACTERS, NUMBERED_LINE_OVERHEAD) if rest_of_list else (14000, LINE_OVERHEAD)
@@ -941,83 +919,6 @@ class PageEvidence:
                   "controls": controls,
                   **({"next_control_index": cursor} if cursor < len(captured) else {}),
                   "frames": page.get("frames", [])[:20]}
-
-    @staticmethod
-    def _batch_page_search(page, source_id, start_line, start_control, queries):
-        text_lines = page["text_lines"]
-        searchable_lines = [line.casefold() for line in text_lines[start_line:]]
-        controls = {index: _browser_control_preview({**control, "control_index": index})
-                    for index, control in enumerate(page.get("controls", ())) if index >= start_control}
-        searchable_controls = {}
-        for index, row in controls.items():
-            if row.get("visible") is True:
-                fields = [row.get(key) for key in ("label", "text", "value")]
-            elif row.get("tag") == "SELECT":
-                fields = [row.get("value")]
-            else:
-                continue
-            for option in row.get("selected_options", ()):
-                fields.extend((option.get("text"), option.get("value")))
-            searchable_controls[index] = [field.casefold() for field in fields if isinstance(field, str)]
-        matches = []
-        terms = list(dict.fromkeys(queries))
-        terms, not_searched = terms[:MAX_PAGE_QUERIES], terms[MAX_PAGE_QUERIES:]
-        for query in terms:
-            needle = query.casefold()
-            line_hits = [index for index, line in enumerate(searchable_lines, start_line) if needle in line]
-            control_hits = [
-                index for index, fields in searchable_controls.items() if any(needle in field for field in fields)
-            ]
-            matches.append((query, line_hits, control_hits))
-
-        # Budget direct hits from all terms first. An early common term may
-        # have many hits and must not crowd out an unrelated filter or result.
-        line_indexes = [hits[0] for _, hits, _ in matches if hits]
-        line_indexes.extend(index for _, hits, _ in matches for index in hits[1:5])
-        line_indexes.extend(index for _, hits, _ in matches for hit in hits[:5]
-                            for index in range(max(start_line, hit - 3), min(len(text_lines), hit + 4)))
-        # A price can stand far below the name in its row, so each hit also brings the rest of its own marked row.
-        rows = _rows_around(page, [hit for _, hits, _ in matches for hit in hits])
-        line_indexes.extend(index for row in rows for index in row if index >= start_line)
-        lines = {}
-        remaining = 10000
-        for index in dict.fromkeys(line_indexes):
-            line = text_lines[index]
-            if len(line) <= remaining:
-                lines[index] = line
-                remaining -= len(line)
-
-        control_indexes = [hits[0] for _, _, hits in matches if hits]
-        control_indexes.extend(index for _, _, hits in matches for index in hits[1:8])
-        control_rows = {}
-        remaining = 6000
-        for index in dict.fromkeys(control_indexes):
-            row = controls[index]
-            cost = len(json.dumps(row, ensure_ascii=False))
-            if cost <= remaining:
-                control_rows[index] = row
-                remaining -= cost
-
-        shown = sorted(lines)
-        gaps = [[left + 1, right - 1] for left, right in zip(shown, [*shown[1:], len(text_lines)]) if right - left > 1]
-        return {
-            "source_id": source_id, "source_url": page["url"], "title": page["title"],
-            "line_count": len(text_lines),
-            # These are only the lines near matches. A list can continue in what was left out.
-            "largest_line_gaps_not_shown": sorted(sorted(gaps, key=lambda gap: gap[0] - gap[1])[:8]),
-            "text_lines": [{"index": index, "text": lines[index]} for index in sorted(lines)],
-            "controls": list(control_rows.values()),
-            "query_matches": [
-                {"query": query, "total_line_matches": len(line_hits),
-                 "matched_line_indices": [index for index in line_hits if index in lines],
-                 "next_match_start_line": next((i for i in line_hits if i not in lines and i > start_line), None),
-                 "total_control_matches": len(control_hits),
-                 "next_control_index": next((i for i in control_hits if i not in control_rows and i > start_control), None),
-                 "matched_control_indices": [index for index in control_hits if index in control_rows]}
-                for query, line_hits, control_hits in matches
-            ],
-            **({"queries_not_searched": not_searched} if not_searched else {}),
-        }
 
     def _current_user_input(self, request):
         if request is None or not request.question.strip() or not all(
@@ -1121,11 +1022,14 @@ class PageEvidence:
         value = report.observations[position].value or field.shown
         # The words of a control can be hidden, so the place of the control counts.
         fields = [(field.control_place,) * 2] if field.control_place else [(narrow(place, value), place) for place in field.spans]
-        answer = owner({**_NO_MARKS, **page}, items, fields, others)
-        # A citation that shows the name in several places can cover two items, and one of them names the other.
         name = report.observations[target].value or item.shown
+        marked = {**_NO_MARKS, **page}
+        answer = owner(marked, items, fields, others)
+        if answer not in (THIS, ANOTHER):
+            answer = shown_twice(marked, text, name, items, fields, others) or answer
+        # A citation that shows the name in several places can cover two items, and one of them names the other.
         if answer == THIS and item.page is page and not item.control_place and any(
-                len(found := spots(place, name)) > 1 and names_another({**_NO_MARKS, **page}, place, found) for place in item.spans):
+                len(found := spots(place, name)) > 1 and names_another(marked, place, found) for place in item.spans):
             return UNCLEAR
         return answer
 

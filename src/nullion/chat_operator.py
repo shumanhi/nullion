@@ -4103,18 +4103,9 @@ def _memory_owner_for_chat(chat_id: str | None, settings: NullionSettings | None
 
 
 
-def _memory_context_for_chat(
-    runtime: PersistentRuntime,
-    *,
-    chat_id: str | None,
-    settings: NullionSettings | None = None,
-    reinforce: bool = True,
-    query: str | None = None,
-    workspace_id: str | None = None,
-    owner_details_allowed: bool | None = None,
-) -> str | None:
-    if not _feature_enabled("NULLION_MEMORY_ENABLED"):
-        return None
+def _private_memory_owner(chat_id: str | None, settings: NullionSettings | None, *, workspace_id: str | None = None,
+                          owner_details_allowed: bool | None = None) -> str | None:
+    """Whose saved details may be used here, or None where someone else could read them."""
     from nullion.memory import memory_owner_for_workspace
     if workspace_id is not None:
         owner = memory_owner_for_workspace(workspace_id)
@@ -4130,6 +4121,40 @@ def _memory_context_for_chat(
         from nullion.users import chat_has_one_reader
         if not chat_has_one_reader(chat_id):
             return None
+    return owner
+
+
+def _known_items_context_for_chat(runtime: PersistentRuntime, *, chat_id: str | None, settings: NullionSettings | None,
+                                  query: str) -> str | None:
+    """The person's own trackers, jobs and reminders that this message names."""
+    if not query or not _feature_enabled("NULLION_MEMORY_ENABLED"):
+        return None
+    owner = _private_memory_owner(chat_id, settings)
+    if owner is None:
+        return None
+    from nullion.known_items import known_items_context
+    from nullion.memory_recall import past_words
+
+    return known_items_context(runtime, owner.removeprefix("workspace:"), query,
+                               past=past_words(runtime.store, _conversation_id_for_chat(chat_id)))
+
+
+def _memory_context_for_chat(
+    runtime: PersistentRuntime,
+    *,
+    chat_id: str | None,
+    settings: NullionSettings | None = None,
+    reinforce: bool = True,
+    query: str | None = None,
+    workspace_id: str | None = None,
+    owner_details_allowed: bool | None = None,
+) -> str | None:
+    if not _feature_enabled("NULLION_MEMORY_ENABLED"):
+        return None
+    owner = _private_memory_owner(
+        chat_id, settings, workspace_id=workspace_id, owner_details_allowed=owner_details_allowed)
+    if owner is None:
+        return None
     try:
         entries = memory_entries_for_owner(
             runtime.store, owner, checkpoint_path=getattr(runtime, "checkpoint_path", None),
@@ -4527,6 +4552,11 @@ def _automatic_saved_chat_history_prompt(
         for match in raw_structured_matches
         if isinstance(match, dict)
     ] if isinstance(raw_structured_matches, list) else []
+    # A turn found by its words is listed once, in matches. An older one with a link or a job counts here too.
+    structured_matches = [
+        *(match for match in matches if match.get("structured_refs") and not match.get("context")),
+        *structured_matches,
+    ]
     fallback_to_recent = bool(output.get("fallback_to_recent"))
     visible_pairs = {
         (
@@ -15134,15 +15164,7 @@ def _suppress_unrequested_diagnostic_media_reply(
     return "\n".join(kept).strip()
 
 
-def _nullion_local_web_port_for_prompt() -> int:
-    try:
-        port = int(os.environ.get("NULLION_WEB_PORT", "8742"))
-    except ValueError:
-        return 8742
-    return port if 0 < port < 65536 else 8742
-
-
-def _admin_local_app_targets_prompt(*, principal_id: str | None = None) -> str | None:
+def _own_settings_prompt(*, principal_id: str | None = None) -> str | None:
     try:
         from nullion.connections import principal_has_admin_access
 
@@ -15150,26 +15172,17 @@ def _admin_local_app_targets_prompt(*, principal_id: str | None = None) -> str |
             return None
     except Exception:
         return None
-    port = _nullion_local_web_port_for_prompt()
     return (
-        "Admin local app targets:\n"
-        f"- Nullion web app: http://127.0.0.1:{port}/\n"
-        "- For admin/operator principals, browser tools may navigate to that local app target when the user asks "
-        "to inspect or manage Nullion's own web UI and no explicit URL was supplied. Do not expose or use this "
-        "private local target for non-admin principals.\n"
-        "- If an admin/operator asks to change Nullion itself and no dedicated config-write tool is visible, "
-        "do not claim the change is impossible and do not provide only manual setup steps. Tell the user you can "
-        "open the Nullion Web UI and make the change there, then ask for explicit permission before any "
-        "browser/UI mutation.\n"
-        "- For short follow-ups on a Nullion runtime/config topic, use the active task or conversation context to "
-        "resolve the target before asking for missing details; do not demote the Web UI path behind manual file or "
-        "setup instructions.\n"
-        "- Preserve the exact setting target across the permission prompt and follow-up. Before acting, identify "
-        "the UI control and runtime config field that correspond to the requested setting. Do not conflate adjacent "
+        "Nullion's own settings:\n"
+        "- To change Nullion itself, use settings_update for the settings it covers. Request that tool if it is "
+        "not visible.\n"
+        "- Browser tools can't open Nullion's own pages. For any other setting, say where the user finds it in "
+        "Settings of the Nullion web app and let them change it there. Do not claim the change is impossible.\n"
+        "- For short follow-ups on a Nullion setting, use the active task or conversation context to "
+        "resolve the setting before asking for missing details.\n"
+        "- Preserve the exact setting across the follow-up. Do not conflate adjacent "
         "settings such as the web search provider and the browser preference. Do not report success unless the "
-        "verified visible state or runtime config field matches that exact requested target.\n"
-        "- After the user confirms, request browser/web scope if needed, navigate to the local app target, make "
-        "the requested UI change, and verify the visible or runtime configuration before saying it is done."
+        "tool result or runtime config field matches that exact requested setting."
     )
 
 
@@ -15199,7 +15212,7 @@ def _chat_delivery_contract_prompt(
     from nullion.connections import workspace_id_for_principal
     from nullion.users import format_workspace_registry_for_prompt, prompt_owner, registry_revision
     from nullion.workspace_storage import workspace_storage_base
-    admin_local_app_targets_text = _admin_local_app_targets_prompt(principal_id=principal_id)
+    own_settings_text = _own_settings_prompt(principal_id=principal_id)
     settings = _load_settings_if_available()
     cache_key = (
         _chat_runtime_cache_identity(runtime),
@@ -15207,8 +15220,8 @@ def _chat_delivery_contract_prompt(
         str(workspace_storage_base()),
         registry_revision(),
         runtime_cache.prompt_settings_signature(settings),
-        admin_local_app_targets_text or "",
-        "delivery_contract_v3",
+        own_settings_text or "",
+        "delivery_contract_v4",
         owner_details_allowed,
     )
     cached = _chat_stable_context_cache_get(cache_key, db_path=_chat_runtime_cache_db_path(runtime))
@@ -15258,7 +15271,7 @@ def _chat_delivery_contract_prompt(
         "- For ordinary saved files, use this user's workspace file folder.\n"
         f"{workspace_storage_text}\n"
         + (f"{workspace_registry_text}\n" if workspace_registry_text else "")
-        + (f"{admin_local_app_targets_text}\n" if admin_local_app_targets_text else "")
+        + (f"{own_settings_text}\n" if own_settings_text else "")
         + (
         "- Do not write deliverable files under arbitrary folders.\n"
         "- Do not create helper scripts, diagnostic scripts, or source-code files unless the user explicitly asks you to create code.\n"
@@ -25146,6 +25159,11 @@ def _render_chat_turn(
                 orchestrator_conversation_history.append({
                     "role": "system",
                     "content": [{"type": "text", "text": f"Known user memory:\n{memory_context}"}],
+                })
+            if known_items := _known_items_context_for_chat(runtime, chat_id=chat_id, settings=settings, query=prompt):
+                orchestrator_conversation_history.append({
+                    "role": "system",
+                    "content": [{"type": "text", "text": known_items}],
                 })
             route_hints = (
                 None

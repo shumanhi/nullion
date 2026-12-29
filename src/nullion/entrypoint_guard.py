@@ -236,6 +236,19 @@ def _wait_for_locked_credentials(checkpoint_path: str | Path | None, env_path: s
         pass  # The settings loader reports it.
 
 
+def _show_warnings() -> None:
+    """Write warnings and errors to stderr, which is the log file of a service, there with their time.
+
+    Python does this by itself only while nothing else listens. The live log of the web app listens too.
+    """
+    handler = logging.lastResort
+    if handler is None or sys.stderr is None:  # A Windows program without a console has none.
+        return
+    if not sys.stderr.isatty():
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.getLogger().addHandler(handler)
+
+
 def run_user_facing_entrypoint(func: Callable[[], T]) -> T:
     """Turn an intentional terminal cancel into a clean process exit."""
     # Keep user-facing shells clean from known third-party warning noise.
@@ -245,6 +258,7 @@ def run_user_facing_entrypoint(func: Callable[[], T]) -> T:
         message=r".*default value of [`'\"]?allowed_objects[`'\"]? will change.*",
         category=Warning,
     )
+    _show_warnings()
     try:
         return func()
     except KeyboardInterrupt:

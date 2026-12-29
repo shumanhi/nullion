@@ -33,6 +33,7 @@ from nullion.prompt_injection import (
     UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END,
     UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START,
 )
+from nullion.next_steps import ask_for_next_steps, take_next_steps
 from nullion.redaction import redact_value
 from nullion.research_budget import current_budget
 from nullion.retained_work_context import INSPECT_TOOL
@@ -47,13 +48,11 @@ def _publication_request(
     attempt: _ModelAttempt,
     options,
     *,
-    suggestions,
+    early=False,
 ):
     turn = prepared.turn
     writer = prepared.writer
     indexed = attempt.evidence
-    # A job has nobody to answer a menu.
-    suggestions = suggestions and not _state_is_scheduled_task_run(turn.state)
     if writer.tool is None or not any(tool["name"] == writer.tool["name"] for tool in options.get("tools", ())):
         return None
     from nullion.llama_research_writer import prepare_cited_sections, prepare_research
@@ -85,8 +84,8 @@ def _publication_request(
             native={row.invocation_id: row for row in turn.results},
             diagnostics=indexed.metrics,
             headline=not _state_is_scheduled_task_run(turn.state),
-            suggestions=suggestions,
             ask_first=ask_first,
+            early=early,
         )
     if not writer.itemized:
         return prepare_research(options, writer.tool, diagnostics=indexed.metrics)
@@ -100,12 +99,29 @@ def _publication_request(
         native={row.invocation_id: row for row in turn.results},
         diagnostics=indexed.metrics,
         lookup_route=writer.lookup,
-        suggestions=suggestions,
         headline=not _state_is_scheduled_task_run(turn.state),
         search_only=attempt.planning_lookup and not attempt.review_alternatives,
         review=attempt.review_alternatives,
         ask_first=ask_first,
     )
+
+
+def _wants_next_steps(prepared: _PreparedModel, attempt: _ModelAttempt, publication, preferences):
+    """Whether this request can write an answer that a person could go on from."""
+    turn = prepared.turn
+    prompt = prepared.prompt
+    # A job has nobody to answer a menu.
+    if not preferences.proactive_suggestions or _state_is_scheduled_task_run(turn.state):
+        return False
+    # The question about tracking comes after the answer, and a number can mean only one menu.
+    if getattr(getattr(turn.registry, "turn_tool_scope_decision", None), "tracking_question_deferred", False):
+        return False
+    outcomes = turn.checkpoint.outcomes if turn.checkpoint is not None else {}
+    if any((row.get("itemized") or {}).get("exact_format_excerpt") for row in outcomes.values()):
+        return False
+    if publication is None:
+        return not (turn.compact_listing is not None or prompt.production or prompt.message_only_repair)
+    return not (attempt.planning_lookup or attempt.review_alternatives)
 
 
 def _report_model_wait(turn: _ModelRequest, provider: _ModelProvider):
@@ -115,6 +131,11 @@ def _report_model_wait(turn: _ModelRequest, provider: _ModelProvider):
         provider.progress({"id": "phase-waiting-model", "label": "Waiting for the model", "status": "running"})
     except Exception:
         logger.debug("Model wait progress callback failed", exc_info=True)
+
+
+def _only_answers(plan: _PreparedModel, tools) -> bool:
+    """Whether this step can do nothing but submit its answer."""
+    return plan.writer.tool is not None and [tool.get("name") for tool in tools or ()] == [plan.writer.tool["name"]]
 
 
 def _record_model_failure(
@@ -305,7 +326,9 @@ def _page_reader_ready_for_plan(turn: _ModelRequest, attempt: _ModelAttempt):
 
 def _submit_attempt(plan: _PreparedModel, attempt: _ModelAttempt) -> None:
     """One submission boundary for both chat and workflow profiles."""
-    from nullion.model_clients import model_prompt_context, model_silence_limit
+    from nullion.agent_turn.early_answer import early_answer
+    from nullion.agent_turn.writer import may_show_early
+    from nullion.model_clients import follow_tool_arguments, model_prompt_context, model_silence_limit
     from nullion.research_budget import call_model
     from nullion.preferences import build_presentation_prompt, load_preferences
     from nullion.agent_turn.limits import _agent_model_timeout_seconds
@@ -319,6 +342,9 @@ def _submit_attempt(plan: _PreparedModel, attempt: _ModelAttempt) -> None:
     from nullion.research_recording import record, snapshot_exchange
 
     exchanges = []
+    shows_early = (provider.progress is not None and attempt.phase == "final_answer"
+                   and _only_answers(plan, attempt.options.get("tools")) and may_show_early(turn, plan.writer, plan.source.scope))
+    reader = early_answer(turn, provider, plan.writer.tool["name"]) if shows_early else None
     # A step that can only answer has its own short instructions and tools, so it does not
     # share the start. The answer form beside other tools joins the list like any tool.
     offered = {tool["name"] for tool in attempt.options.get("tools") or ()}
@@ -333,11 +359,15 @@ def _submit_attempt(plan: _PreparedModel, attempt: _ModelAttempt) -> None:
             profile=attempt.profile,
             completed_history=turn.state.get("completed_history", ()),
             request_start=budget.request_start if working and budget is not None else None,
-        ):
-            publication = _publication_request(
-                plan, attempt, options, suggestions=preferences.proactive_suggestions
-            )
+        ), follow_tool_arguments(reader):
+            publication = _publication_request(plan, attempt, options, early=shows_early)
+            if reader is not None and publication:
+                reader.preview = publication.preview
             payload = dict(publication.options) if publication else options
+            form = plan.writer.tool["name"] if publication else None
+            attempt.next_steps = None
+            if wanted := _wants_next_steps(plan, attempt, publication, preferences):
+                payload = ask_for_next_steps(payload, form)
             # Apply once after the writer chooses its instructions. Keep the
             # changing clock behind the reusable prefix, even on compact calls.
             payload["system"] = str(payload.get("system") or "") + "\n\n" + build_presentation_prompt(preferences)
@@ -374,7 +404,11 @@ def _submit_attempt(plan: _PreparedModel, attempt: _ModelAttempt) -> None:
                 response = client.create(**payload)
             if snapshot := snapshot_exchange(turn, payload, response):
                 exchanges.append(snapshot)
-            return publication.decode(response) if publication else response
+            if publication is None:
+                return response
+            if wanted:
+                response, attempt.next_steps = take_next_steps(response, form, attempt.evidence.metrics)
+            return publication.decode(response)
 
     turn.usage["model_calls"] = turn.usage.get("model_calls", 0) + 1
     provider.calls += 1
@@ -386,7 +420,10 @@ def _submit_attempt(plan: _PreparedModel, attempt: _ModelAttempt) -> None:
             cancellation_checker=turn.state.get("cancellation_checker"),
             production=bool(plan.prompt.production),
             time_limit=attempt.timeout,
-            on_slow_wait=(lambda: _report_model_wait(turn, provider)) if provider.progress is not None else None,
+            # The final step says from its start that the answer is being written. Not every connection
+            # can tell when the first words arrive, so a long wait doesn't change that.
+            on_slow_wait=(lambda: _report_model_wait(turn, provider))
+            if provider.progress is not None and attempt.phase != "final_answer" else None,
         )
     except BaseException:
         if (budget := current_budget()) is not None:
@@ -396,6 +433,11 @@ def _submit_attempt(plan: _PreparedModel, attempt: _ModelAttempt) -> None:
             attempt.preferred_links = None
         raise
     finally:
+        if reader is not None:
+            # Also ends the display of a call that nobody waits for anymore.
+            reader.close()
+            attempt.evidence.metrics.update(early_chars=len(reader.shown), early_stop=reader.stopped)
+            record(turn.state, "shown_early", results=turn.results, iteration=turn.iterations, text=reader.shown, stop=reader.stopped)
         for snapshot in exchanges:
             record(turn.state, "exchange", results=turn.results, snapshot=snapshot,
                    iteration=turn.iterations, phase=attempt.phase)

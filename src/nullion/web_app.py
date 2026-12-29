@@ -28,6 +28,7 @@ import argparse
 import asyncio
 from contextlib import contextmanager
 from collections import deque
+from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
@@ -2659,6 +2660,7 @@ _HTML = r"""<!DOCTYPE html>
   .msg.bot .bubble.status-bubble.request-progress-bubble {
     font-size: 12px; line-height: 1.4; font-style: normal; padding: 8px 12px;
   }
+  .msg.bot .bubble .answer-preview-status { margin-top: 8px; color: var(--muted); font-size: 12px; }
   .msg.bot .bubble.typing-bubble {
     display: inline-flex; align-items: center; gap: 9px;
     min-width: 108px; color: var(--muted); font-style: normal;
@@ -7603,7 +7605,30 @@ function setBotProgress(text, turnId = null) {
   const bubble = turnId ? (_botTurnBubbles.get(turnId) || findBotBubbleByTurnId(turnId)) : botMsgEl;
   // Progress may update a provisional status, never erase producer text.
   if (bubble && bubble.dataset.rawText) return;
+  const previewLine = bubble && bubble.querySelector('.answer-preview-status');
+  if (previewLine) {
+    if (text) previewLine.textContent = text;
+    return;
+  }
   if (text) setBotStatus(text, turnId).classList.add('request-progress-bubble');
+}
+
+// Finished paragraphs of an answer that is still being written. The bubble stays a status, so nothing
+// saves or counts this text, and the finished answer replaces all of it.
+function setBotPreview(text, turnId = null) {
+  const current = turnId ? (_botTurnBubbles.get(turnId) || findBotBubbleByTurnId(turnId)) : botMsgEl;
+  if (!text || (current && current.dataset.rawText)) return;
+  const status = (current && current.dataset.statusText) || '';
+  const bubble = setBotStatus(status, turnId);
+  const activity = detachRunActivity(bubble);
+  bubble.classList.remove('thinking', 'request-progress-bubble');
+  bubble.innerHTML = renderMessageText(text);
+  const line = document.createElement('div');
+  line.className = 'answer-preview-status';
+  line.textContent = status;
+  bubble.appendChild(line);
+  restoreRunActivity(bubble, activity);
+  scrollMessagesToBottom();
 }
 
 // ── WebSocket chat ────────────────────────────────────────────────────────────
@@ -7670,6 +7695,8 @@ async function connect() {
         updateRunActivity(data);
       } else if (data.type === 'progress') {
         if (!data.turn_id || !_finishedTurnIds.has(data.turn_id)) setBotProgress(data.text || '', data.turn_id || null);
+      } else if (data.type === 'preview') {
+        if (!data.turn_id || !_finishedTurnIds.has(data.turn_id)) setBotPreview(data.text || '', data.turn_id || null);
       } else if (data.type === 'task_status') {
         if (data.conversation_id && data.conversation_id !== conversationId) return;
         const showTaskActivity = activityEnabledForTaskStatus(data);
@@ -7987,9 +8014,11 @@ async function sendMessage() {
   const turnId = 'turn:' + Date.now().toString(36) + ':' + Math.random().toString(36).slice(2);
   _skipCurrentTurnSave = routedMessageText.startsWith('/') && !_isNewCommandText(routedMessageText);
   _skipSaveByTurn.set(turnId, _skipCurrentTurnSave);
-  const userMetadata = outgoingAttachments.length
-    ? { attachments: outgoingAttachments, history_text: messageText }
-    : null;
+  // The saved question names its request, so a page opened later can still ask for the answer.
+  const userMetadata = {
+    runtime_turn_id: turnId,
+    ...(outgoingAttachments.length ? { attachments: outgoingAttachments, history_text: messageText } : {}),
+  };
   _pendingUserMessageMetadata = userMetadata;
   addMessage('user', displayText, false, userMetadata);
   _pendingUserMessageMetadata = null;
@@ -16191,7 +16220,15 @@ async function _fetchConversationHistory(convId, options = {}) {
   return fetch(`/api/chat/history/${encodeURIComponent(convId)}${suffix}`).then(r => r.json());
 }
 
+// The page that asked may be gone before its answer came. Fetch what the server saved meanwhile.
+function _recoverUnseenReplies(turnIds) {
+  if (!turnIds.length) return;
+  turnIds.forEach(rememberPendingTerminalReply);
+  refreshConversationAfterMissingTerminalReply();
+}
+
 async function _restoreConversation() {
+  let unanswered = [];
   try {
     const latestConv = await _fetchLatestActiveWebConversation();
     if (_chatUserInteractedSinceLoad) {
@@ -16224,14 +16261,18 @@ async function _restoreConversation() {
           return;
         }
         data.messages = latestData.messages || [];
+        data.unanswered_turn_ids = latestData.unanswered_turn_ids || [];
       } else {
         data.messages = [];
+        data.unanswered_turn_ids = [];
       }
     }
     renderRestoredMessages(data.messages || [], { preserveLiveTaskCards: true });
+    unanswered = data.unanswered_turn_ids || [];
   } catch (_) { /* network not ready yet — fine */ }
   if (!document.getElementById('messages').children.length) addDefaultBotGreeting();
   _chatSaveEnabled = true;
+  _recoverUnseenReplies(unanswered);
 }
 
 // Archive current conversation → clear screen → start fresh
@@ -20850,6 +20891,7 @@ def create_app(runtime, orchestrator, registry):
 
     from nullion.turn_dispatch_graph import AsyncTurnDispatchTracker
     web_turn_tracker = AsyncTurnDispatchTracker()
+    web_requests_without_page: set[asyncio.Task] = set()
     # Transport snapshots only: execution and wording still come from the
     # shared request callback. HTTP clients can observe the same progress as WS.
     http_progress = {}
@@ -21519,16 +21561,17 @@ def create_app(runtime, orchestrator, registry):
     # ── Localhost-only guard ───────────────────────────────────────────────────
     _UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
-    def _is_local_origin(value: str | None) -> bool:
+    def _is_own_origin(value: str | None, headers) -> bool:
+        """Another page on this computer has a different port and is not this page."""
         if not value:
             return False
         try:
             parsed = urlparse(value)
-        except Exception:
+            default_port = {"http": 80, "ws": 80, "https": 443, "wss": 443}.get(parsed.scheme)
+            same_port = (parsed.port or default_port) == (urlparse(f"//{headers.get('host')}").port or default_port)
+        except ValueError:
             return False
-        if parsed.scheme not in {"http", "https", "ws", "wss"}:
-            return False
-        return _is_local_host(parsed.hostname)
+        return default_port is not None and same_port and _is_local_host(parsed.hostname)
 
     def _is_local_request(request: StarletteRequest) -> bool:
         """Return True only if the request originated from localhost."""
@@ -21544,15 +21587,15 @@ def create_app(runtime, orchestrator, registry):
         if not (_is_local_host(client.host) and _host_header_is_local(websocket.headers)):
             return False
         origin = websocket.headers.get("origin")
-        return origin is None or _is_local_origin(origin)
+        return origin is None or _is_own_origin(origin, websocket.headers)
 
     def _browser_origin_allowed(request: StarletteRequest) -> bool:
         origin = request.headers.get("origin")
         if origin:
-            return _is_local_origin(origin)
+            return _is_own_origin(origin, request.headers)
         referer = request.headers.get("referer")
         if referer:
-            return _is_local_origin(referer)
+            return _is_own_origin(referer, request.headers)
         return True
 
     def _csrf_token_allowed(request: StarletteRequest) -> bool:
@@ -21635,11 +21678,14 @@ def create_app(runtime, orchestrator, registry):
 
     _MAX_UPLOAD_BYTES = _max_upload_bytes()
 
+    from nullion.plugins.browser_plugin.own_pages import OWN_PAGE_HEADER
+
     class _SecurityHeadersMiddleware(BaseHTTPMiddleware):
         async def dispatch(self, request: StarletteRequest, call_next):
             response = await call_next(request)
             response.headers["X-Content-Type-Options"] = "nosniff"
             response.headers["X-Frame-Options"] = "DENY"
+            response.headers[OWN_PAGE_HEADER] = "1"
             response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
             if "Content-Security-Policy" not in response.headers:
                 response.headers["Content-Security-Policy"] = (
@@ -22727,6 +22773,22 @@ def create_app(runtime, orchestrator, registry):
                     conv_id, event_type="conversation.reply_superseded", limit=5000,
                 )
             }
+
+            def saved_answers(turn_ids):
+                wanted = set(turn_ids)
+                if not wanted:
+                    return
+                events = runtime.store.list_recent_conversation_events(
+                    conv_id, event_type="conversation.chat_turn", limit=200,
+                )
+                for event in reversed(events):
+                    if (event.get("turn_id") in revoked_replies or event.get("turn_id") not in wanted
+                            or not str(event.get("assistant_reply") or "").strip()
+                            or _web_history_turn_awaiting_approval(event)):
+                        continue
+                    wanted.discard(event["turn_id"])
+                    yield event
+
             if turn_ids:
                 requested_ids = json.loads(turn_ids)
                 if not isinstance(requested_ids, list) or len(requested_ids) > 50 or any(
@@ -22737,17 +22799,8 @@ def create_app(runtime, orchestrator, registry):
                 from nullion.execution_outcome import stored_tool_results
                 from nullion.messaging_turn_graph import reply_kind
 
-                wanted = set(requested_ids)
-                events = runtime.store.list_recent_conversation_events(
-                    conv_id, event_type="conversation.chat_turn", limit=200,
-                )
                 replies = []
-                for event in reversed(events):
-                    if (event.get("turn_id") in revoked_replies or event.get("turn_id") not in wanted
-                            or not str(event.get("assistant_reply") or "").strip()
-                            or _web_history_turn_awaiting_approval(event)):
-                        continue
-                    wanted.discard(event["turn_id"])
+                for event in reversed(list(saved_answers(requested_ids))):  # The page adds them below each other.
                     from nullion.chat_store import _artifact_metadata_from_runtime_turn
                     metadata = _artifact_metadata_from_runtime_turn(event) or {}
                     if event.get("artifacts"):
@@ -22764,6 +22817,8 @@ def create_app(runtime, orchestrator, registry):
                     replies.append({"turn_id": event["turn_id"], "text": redact_text(visible_text),
                                     "artifacts": hydrated[0].get("artifacts", []) if hydrated else []})
                 return JSONResponse({"ok": True, "terminal_replies": replies})
+            # Before the saved answers: a request that ends in between is then in both, not in neither.
+            running = set(web_turn_tracker.active_turns(conv_id))
             store = _get_chat_store()
             from nullion.chat_history_projection import repair_selected_terminal_history
             repair_selected_terminal_history(runtime, conv_id, store)
@@ -22775,6 +22830,14 @@ def create_app(runtime, orchestrator, registry):
             history = [row for row in history if not (
                 row.get("role") == "bot" and row.get("runtime_turn_id") in revoked_replies
             )]
+            # A page that lost its connection wrote an error here. The answer that came after it takes that place.
+            answered = {row.get("runtime_turn_id") for row in history
+                        if row.get("role") == "bot" and not row.get("is_error")} | revoked_replies
+            asked = [(row.get("metadata") or {}).get("runtime_turn_id") for row in history if row.get("role") == "user"]
+            unanswered = [turn_id for turn_id in asked if turn_id and turn_id not in answered]
+            # A stopped or lost question gets no answer any more, so no page may go on asking for one.
+            to_come = running | {event["turn_id"] for event in saved_answers(set(unanswered) - running)}
+            unanswered = [turn_id for turn_id in unanswered if turn_id in to_come]
             for row in history:
                 row.pop("runtime_turn_id", None)
             msgs = _hydrate_chat_history_media(runtime, history, principal_id=conv_id)
@@ -22783,6 +22846,8 @@ def create_app(runtime, orchestrator, registry):
                 "ok": True,
                 "conversation": conv,
                 "messages": msgs,
+                # Questions of the web chat that no page has shown an answer to: it is saved, or still being written.
+                "unanswered_turn_ids": unanswered[-20:],
             })
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
@@ -22981,7 +23046,9 @@ def create_app(runtime, orchestrator, registry):
             f"window.__NULLION_TIME_PRESENTATION__ = {json.dumps(time_presentation_context())};"
             "</script>"
         )
-        return _HTML.replace("<script>", bootstrap + "\n<script>", 1)
+        # Never kept for going back in history. Such a copy would show without a request. In Brave this
+        # takes both the header and the page's live connection, neither is enough alone.
+        return HTMLResponse(_HTML.replace("<script>", bootstrap + "\n<script>", 1), headers={"Cache-Control": "no-store"})
 
     @app.get("/api/session")
     async def get_session():
@@ -25029,8 +25096,9 @@ def create_app(runtime, orchestrator, registry):
     @app.get("/api/config/header")
     async def get_header_config():
         """Return only the lightweight config needed by the always-visible header."""
+        from nullion.runtime_config import _load_credentials
         await asyncio.to_thread(_use_saved_model)
-        creds = _read_credentials_json()
+        creds = _load_credentials(_credentials_path())  # It only shows them, so the last known ones are enough.
         stored_keys_raw = creds.get("keys")
         stored_keys = stored_keys_raw if isinstance(stored_keys_raw, dict) else {}
         oai_key = (
@@ -26135,8 +26203,7 @@ def create_app(runtime, orchestrator, registry):
             if model_provider:
                 try:
                     _creds = _read_credentials_json()
-                    _creds["admin_forced_provider"] = model_provider
-                    _write_credentials_json(_creds)
+                    _write_credentials_json({**_creds, "admin_forced_provider": model_provider}, before=_creds)
                     os.environ["NULLION_ADMIN_FORCED_PROVIDER"] = model_provider
                 except Exception:
                     pass  # provider label is cosmetic; don't fail the whole call
@@ -26166,8 +26233,8 @@ def create_app(runtime, orchestrator, registry):
             # Also clear the provider label
             try:
                 _creds = _read_credentials_json()
-                _creds.pop("admin_forced_provider", None)
-                _write_credentials_json(_creds)
+                _write_credentials_json(
+                    {name: value for name, value in _creds.items() if name != "admin_forced_provider"}, before=_creds)
                 os.environ.pop("NULLION_ADMIN_FORCED_PROVIDER", None)
             except Exception:
                 pass
@@ -26197,6 +26264,7 @@ def create_app(runtime, orchestrator, registry):
                 return provider == "codex" and bool(chatgpt_account_id(value))
 
             creds = _read_credentials_json()
+            saved_creds = deepcopy(creds)
             active = str(creds.get("provider") or "").strip().lower()
             removed_keys = [key for key, value in creds.items() if is_sign_in(key, value)]
             if provider == "codex":
@@ -26211,7 +26279,7 @@ def create_app(runtime, orchestrator, registry):
                 creds["keys"] = {name: value for name, value in creds["keys"].items() if name != provider}
                 removed_keys.append(f"keys.{provider}")
             if removed_keys:
-                _write_credentials_json(creds)
+                _write_credentials_json(creds, before=saved_creds)
             # Older installers also wrote the sign-in to the settings file.
             env_file = _find_env_path()
             saved_env = read_env_file_values(env_file) if env_file.exists() else {}
@@ -26387,6 +26455,7 @@ def create_app(runtime, orchestrator, registry):
         if model_config_sent:
             try:
                 creds = _read_credentials_json()
+                saved_creds = deepcopy(creds)
                 if provider_sent and not is_disabling:
                     keep_active_key(creds)
                 old_provider = str(creds.get("provider") or "")
@@ -26536,7 +26605,7 @@ def create_app(runtime, orchestrator, registry):
                     creds["browser_cdp_url"] = browser_cdp_url
                     os.environ["NULLION_BROWSER_CDP_URL"] = browser_cdp_url
                     updates["NULLION_BROWSER_CDP_URL"] = browser_cdp_url
-                _write_credentials_json(creds)
+                _write_credentials_json(creds, before=saved_creds)
             except Exception as exc:
                 return JSONResponse({"ok": False, "error": f"Could not write credentials: {exc}"}, status_code=500)
 
@@ -27995,6 +28064,18 @@ def create_app(runtime, orchestrator, registry):
         active_turn_order: list[str] = []
         turn_registrations = {}
         withdrawn_turn_ids: set[str] = set()
+        page_gone = False
+
+        async def send_to_page(event: dict[str, Any]) -> None:
+            nonlocal page_gone
+            async with send_lock:
+                if page_gone:
+                    return
+                try:
+                    await websocket.send_text(json.dumps(event))
+                except (WebSocketDisconnect, RuntimeError):
+                    # Closed while this was on its way. The request goes on, and its saved answer waits for the next page.
+                    page_gone = True
 
         async def send_websocket_event(event: dict[str, Any]) -> None:
             if event.get("type") == "task_status":
@@ -28004,20 +28085,18 @@ def create_app(runtime, orchestrator, registry):
                     chat_id=str(event.get("conversation_id") or "")))
             registration = turn_registrations.get(str(event.get("turn_id") or ""))
             if registration is not None and event.get("type") in {
-                "chunk", "done", "thinking", "approval_required", "task_status", "error", "progress",
+                "chunk", "done", "thinking", "approval_required", "task_status", "error", "progress", "preview",
             }:
                 if not await registration.publication_gate.wait():
                     turn_id = registration.turn_id
                     if turn_id not in withdrawn_turn_ids:
                         withdrawn_turn_ids.add(turn_id)
-                        async with send_lock:
-                            await websocket.send_text(json.dumps({
-                                "type": "done", "turn_id": turn_id, "superseded": True, "artifacts": [],
-                                "text": registration.publication_gate.stopped_status,
-                            }))
+                        await send_to_page({
+                            "type": "done", "turn_id": turn_id, "superseded": True, "artifacts": [],
+                            "text": registration.publication_gate.stopped_status,
+                        })
                     return
-            async with send_lock:
-                await websocket.send_text(json.dumps(event))
+            await send_to_page(event)
 
         async def stop_active_web_session(conversation_id: str, stop_turn_id: str) -> None:
             tracked_turn_ids = await web_turn_tracker.cancel_conversation(conversation_id)
@@ -28157,6 +28236,12 @@ def create_app(runtime, orchestrator, registry):
             def emit_activity_event(event: dict[str, str]) -> None:
                 if event.get('status_kind') == 'request_progress':
                     progress_delivery.emit(event)
+                    return
+                if event.get('status_kind') == 'answer_preview':
+                    if web_streaming_mode is ChatStreamingMode.CHUNKS:
+                        # The model is still writing, so its reader never waits for the page.
+                        asyncio.run_coroutine_threadsafe(
+                            send_websocket_event(turn_payload({"type": "preview", "text": event["text"]})), loop)
                     return
                 if not activity_trace_enabled:
                     return
@@ -28566,11 +28651,20 @@ def create_app(runtime, orchestrator, registry):
                 details={"error": _short_error_text(exc)},
             )
         finally:
+            # A reloaded or closed page stops nothing. Its requests stay with the dispatcher until they end,
+            # so a stop, a correction, an update and the next page still find them.
+            page_gone = True
             for task in active_turn_tasks:
-                task.cancel()
-            if active_turn_tasks:
-                await asyncio.gather(*active_turn_tasks, return_exceptions=True)
+                web_requests_without_page.add(task)
+                task.add_done_callback(web_requests_without_page.discard)
             _WEB_GATEWAY_CLIENTS.discard(websocket)
+
+    async def _end_requests_without_page():
+        for task in (left := tuple(web_requests_without_page)):
+            task.cancel()
+        await asyncio.gather(*left, return_exceptions=True)
+
+    app.router.on_shutdown.append(_end_requests_without_page)
 
     # Register last so the scheduler, tracker, updater and reminder loop
     # cannot submit more receipts after the final drain.
@@ -32226,12 +32320,12 @@ def _read_credentials_json() -> dict:
         return {}
 
 
-def _write_credentials_json(creds: dict) -> None:
-    """Write encrypted credentials to runtime.db."""
+def _write_credentials_json(creds: dict, *, before: dict) -> None:
+    """Save what changed since ``before``, the credentials as they were read, in runtime.db."""
     try:
         from nullion.credential_store import save_encrypted_credentials
 
-        save_encrypted_credentials(creds, db_path=_credentials_path().with_name("runtime.db"))
+        save_encrypted_credentials(creds, before=before, db_path=_credentials_path().with_name("runtime.db"))
     except Exception:
         logger.exception("Could not write encrypted credentials")
         raise

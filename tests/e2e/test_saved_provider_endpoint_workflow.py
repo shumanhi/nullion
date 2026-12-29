@@ -49,7 +49,7 @@ def test_select_saved_local_provider_and_switch_back_without_losing_endpoint(tmp
         assert header["providers_configured"]["custom"] is True
         assert load_encrypted_credentials(db_path=database) == original
         with monkeypatch.context() as failure:
-            def cannot_save(_):
+            def cannot_save(_, *, before):
                 raise OSError("simulated persistence failure")
             failure.setattr(web_app, "_write_credentials_json", cannot_save)
             rejected = client.post("/api/config", json={"model_provider": "custom", "model_name": "local-model"})

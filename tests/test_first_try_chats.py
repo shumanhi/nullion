@@ -185,6 +185,35 @@ def test_nothing_saved_to_delete_is_said_and_not_asked():
         assert "missing schedule" in reply("scheduler mutation", tool_results=rows, answer="Hm.")
 
 
+@pytest.mark.parametrize("answer", ["Es gibt keine Erinnerungen.", "リマインダーはありません。"])
+def test_without_a_reminder_the_reply_says_so_in_the_language_of_the_chat(answer):
+    from nullion.agent_turn.policy import _missing_scope_action_final_reply as reply
+    from nullion.response_sanitizer import sanitize_user_visible_reply
+
+    rows = [scope("delete_reminder"), listed(tool="list_reminders")]
+    shown = sanitize_user_visible_reply(user_message="x", reply=reply("scheduler mutation", tool_results=rows, answer=answer), tool_results=rows)
+    assert shown == f"{answer}\n\n{LEFT}"
+
+
+def test_only_the_missing_changes_decide_whether_nothing_is_saved():
+    from nullion.agent_turn.policy import _nothing_saved_to_change as nothing
+
+    rows = [scope("toggle_cron", "delete_reminder", "stop_live_tracker"), listed({"name": "Wort des Tages"}),
+            listed(tool="list_reminders"), ToolResult("t", "list_live_trackers", "completed", {"trackers": []})]
+    # The saved job hides nothing: it was turned off, and there is no reminder and no running tracker.
+    assert not nothing(None, rows)
+    for missing in ({"delete_reminder"}, {"stop_live_tracker"}, {"delete_reminder", "stop_live_tracker"}):
+        assert nothing(None, rows, missing), missing
+    for missing in ({"toggle_cron"}, {"toggle_cron", "delete_reminder"}, {"resume_live_tracker"}, {"create_cron"}, {"file_write"}, set()):
+        assert not nothing(None, rows, missing), missing
+    ended = {"id": "e", "state": "stopped"}
+    for output, none_left in (({"trackers": [ended]}, True), ({"trackers": [ended, {"id": "b", "state": "blocked"}]}, False),
+                              ({"trackers": [{"id": "a", "state": "active"}]}, False),
+                              ({"trackers": [], "inventory_scope": {"query": "Wind"}}, False),
+                              ({"trackers": [ended], "inventory_scope": {"query": "Wind"}}, False)):
+        assert nothing(None, [*rows[:3], ToolResult("t", "list_live_trackers", "completed", output)], {"stop_live_tracker"}) is none_left, output
+
+
 @pytest.mark.parametrize("claim", ["Erledigt, ich habe die Aufgabe gelöscht.", "削除しました。", "Done, I deleted it."])
 @pytest.mark.parametrize("tool, reader", [("delete_cron", "list_crons"), ("delete_reminder", "list_reminders")])
 def test_a_claimed_deletion_is_not_shown_while_something_is_saved(claim, tool, reader):

@@ -10,6 +10,8 @@ from urllib.parse import parse_qs
 
 import pytest
 
+from tests.e2e.local_page_check import answered_page_check
+
 pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason="Container E2E only")
 
 
@@ -73,6 +75,8 @@ def test_scheduled_action_checks_and_submits_only_the_exact_saved_option(tmp_pat
 
     class Source(BaseHTTPRequestHandler):
         def do_GET(self):
+            if answered_page_check(self):
+                return
             visits.append(self.path)
             if self.path == "/options":
                 disabled = " disabled" if case in {"only_other_option", "submission_no_match"} else ""

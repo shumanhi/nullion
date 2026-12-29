@@ -260,6 +260,11 @@ If Open agent browser says it cannot connect to an existing browser on
 `http://127.0.0.1:9222`, either switch Browser mode to Auto visible browser or
 start Brave, Chrome, or Edge with remote debugging on port 9222.
 
+### Nullion's own page shows as blocked in one browser tab
+
+A tab that Nullion has worked in does not open Nullion's own pages, such as Settings.
+The browser then shows a blocked page. Open Nullion in another tab.
+
 ### Web research feels slower than search
 
 Nullion now prefers API-backed search only when the configured provider has

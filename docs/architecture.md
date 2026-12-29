@@ -70,7 +70,10 @@ and reads the reply.
   pages outside the supplied sources, which is an access check. It links a detail to a
   result only when the report or the captured lines show it.
 - `adaptive_browser.py` carries out the steps and reports what the page shows. It never
-  books, signs in or decides whether the whole request is complete.
+  books, signs in or decides whether the whole request is complete. `_Visit` holds what one task
+  knows about its page, with one method for each kind of decision and for each reason to go on after
+  a report. `browser_tabs.py` holds the task's tabs, their rules and
+  whether something may have been sent from them.
 - `page_answer.py` tells the writer what it can ask for before it writes. A shown link comes before
   using the website, also when it leads to the answer through one more page. The website is for what
   stands behind a form. That sentence is only there while links can still be asked for.
@@ -223,7 +226,7 @@ and reads the reply.
   "Jun 4, 2019". A date format that the person chose stays, and answers in other languages keep numbers.
   `build_preferences_prompt` gives the model the same rule for the dates it writes itself, also in tables. Data keeps YYYY-MM-DD. A date
   that every item of a list gives alike stands above the list, once (`_shared_days`).
-- One action on several objects names them in `objects` and `not_done` of its receipt. `_format_action_receipt`
+- One action on several objects names them in `objects`, `not_done` and `unchanged` of its receipt. `_format_action_receipt`
   writes a headline and the names. Internal codes stay in the tool output for the model.
 - `present_cron_inventory` answers how many tasks there are and how many are on, then lists the names with their
   schedule. `schedule_for_list` leaves out the reader's own time zone and a schedule that has no words.
@@ -273,7 +276,7 @@ and reads the reply.
   links, and the names of all submitted items. In a table with one column per item the column decides. The full name goes before a shorter one, so a
   base model never lends its price to another version. On the item's own page the first price and the first
   rating under its name are its own. Currencies are compared too. A price worked out from two quoted ones,
-  such as "$4 more", is allowed. What happens in doubt is said below.
+  such as "$4 more", is allowed. So is a total, if the fact also names its parts and they are this item's. What happens in doubt is said below.
   A limit from the request, as in $447 of at most $600, is no price of the page. It passes
   only beside a price that the quote shows, never alone, so an asked price never comes back as a confirmed one.
 - The items can be places that offer the same thing, such as stores, airlines or booking sites. Then the price stands
@@ -288,11 +291,18 @@ and reads the reply.
   - Unclear: the page gives it, but not whose it is, for example because a menu entry or the venue's link stands between
     the name and the price. It becomes a partial fact (`unclear`), so it is shown with the mark for unconfirmed facts and
     settles nothing. It never completes a list, meets a condition or triggers an alert.
-  - Refused: it isn't on the page, or the page gives it to something else (`Values.undecided`): another submitted item, a
-    table column, a link in the same part of the site as the items, or a link to another site. An item with a price of
-    its own on the page takes no other one. The item then names the detail as not confirmed (`refused`).
-    A proven time isn't named when only a price beside it was refused.
-  A fact with a price and a rating is refused if one of the two is.
+  - Doubted: the quote is on the page, but the check can't settle that it is this item's, or a number differs
+    (`doubt`). It is a partial fact too. The reader gets it with the mark and, unless the fact holds them already, the page's
+    own words (`_Proof.said`). A row of a website visit names the item it was seen with. If the fact holds a number or a time that these
+    words don't, only the page's words are shown. A doubted fact never finds an item or makes it count as found.
+    Its page did give something, so no other page is opened in its place.
+    An item that a website visit reported under this name was found, so it stays in the list even if all its details are doubted.
+- In plain text the writer sets the mark. A row of a website visit that nothing ties to an item has a page mark of its own, such as
+  `P1-U1` (`_WorkerRows.doubts`). The runtime turns it into the source link and the words for an unconfirmed fact, once for each row.
+  `explain_mark_once` is the one place that shortens this mark, for lists and plain text: in several places each gets a small sign and one line below says what it means.
+  An outcome stays open if its proof names such a mark, or a page where a part of the quote stands only in such rows (`doubted_rows`). The rest of the visit reads without a doubt, so one open detail never takes back the finding.
+  Only a fact without a place on an allowed page is refused (`NO_PLACE`). The item then names the detail as not confirmed (`refused`).
+  A proven time isn't named when only a price beside it was refused.
 - An item whose time isn't proven stays in the list with that detail named, also when the list is already full.
   A full list leaves out only a bare link without any fact, and an item whose own passage writes nothing but days
   outside the requested period (`other_day`).
@@ -463,9 +473,21 @@ update was never confirmed it does not, because the page can still show what it 
 
 A plain question uses `prepare_prose`: the answer as Markdown with marks such as `[P3]`, and for each
 outcome the page and quote that prove it. If the text opens with a headline too, `_one_headline` keeps one, with the fuller wording.
-Unless suggestions are turned off, the form requires a question with options (`follow_up_field`, the same menu as below a list), also
-for a short or partial answer. An answer without one is still delivered, and `writer_follow_up` in the timing record says what became of it. `writer_chars` there says how long each part of the submitted form was, without any of its text.
-A reply from pages read earlier in the conversation has no form, so its instructions ask for the menu (`_ask_for_next_questions`).
+`writer_chars` in the timing record says how long each part of the submitted form was, without any of its text.
+
+**The menu below an answer** has one home, `next_steps.py`, for every way to an answer: a list, a plain question, a general research answer,
+an answer from sections of given addresses, and a reply in plain text. `provider.py` asks for it in the request that writes the answer, so it costs
+no request of its own: as the required field `next_steps` of whichever answer form is on offer, else in one sentence of the instructions. The forms
+themselves know nothing about it. `take_next_steps` reads the field back, and `_offer_next_steps` in `completion.py` alone shows it, as the last thing of
+the finished reply. A reply that already ends with a question and its own options keeps them, gets no second menu, and
+only its options are saved (`written_options`), so every menu below an answer is saved as `numbered_choices` of its turn. A question that opens the reply
+is its headline and saves nothing: a number after a reply that is only a question is read from its text (`selected_numbered_option_context`). The menu is kept
+together with the answer it was written for (`menu_below`), and it is only shown if at least half of that answer's words are still in the reply. If another
+text took the answer's place, there is no menu. A choice that Nullion needs, the card at a limit and a question about tracking come first, because a number can mean only one menu.
+Jobs, planned lookups, exact formats and people who turned suggestions off get none. The writer can say that nothing sensible comes next. An answer without
+a menu is still delivered, and `writer_next_steps` in the timing record says what became of it. Picking an option is a new message and confirms nothing:
+booking, buying and sending still ask on their own card.
+
 Only these options are numbered then, so a number as a reply means one of them. The runtime turns the marks into source links. If a quote is
 not on its page, that outcome stays open. The answer is still delivered, with one line that says so. A price in the answer
 that no page shows is named. The writer names an open part in its answer
@@ -603,6 +625,20 @@ admin's decision, which applies to that member only. Shared web access and the
 admin's own limits apply to everyone. An inactive or unknown identity has no
 access and never becomes the admin. `member_approvals` sends a member's request
 to the admin and returns the result to the member.
+
+A chat message also carries the person's own live trackers, scheduled jobs and
+reminders that it names, at most three, each on one line with its state, time and
+page (`known_items.py`). They are read from their own stores when a message has
+enough words to name one, reminders after a refresh, only for the person's own
+workspace and only in a chat that nobody else reads. Nothing is copied into memory
+and no model is called. A name has to share two words with the message that the
+person does not use all the time; in a chat with few earlier questions, also half
+of the name. Addresses and numbers do not count, and in scripts without spaces
+the shared characters are counted instead of words. The page is given only when
+the condition, or else the saved reading, names a single public one. The lines are
+a hint for the plan, not facts about the person for search or outcome checks. A
+question for the link alone can be answered with the saved address, without opening
+it. Anything the page says still has to be read. Scheduled runs do not get them.
 
 Workspace history and durable-memory reads remain directly visible native tools,
 including when Code Mode is enabled. They are also available inside Code Mode
@@ -899,6 +935,20 @@ the web app compares the settings file before each question, job and settings vi
 So a choice made in one place answers the next question everywhere, and nothing needs a restart. A running question, its tools and its
 helpers keep the connection it started with (`keep_model_while_running`).
 
+### Saving keys and sign-ins
+
+`credential_store.py` is the only place that reads or writes the saved keys. "None saved" is an answer, a failed read is an
+error (`CredentialsUnreadable`): code that saves afterwards must not start from an empty list. Code that only shows or uses
+the model goes on with the last known keys. Two parts of Nullion can save at the same time. Code that changes single values
+uses `update_credentials`. Code that works on a copy passes it on as it was read (`before`), and only the changes are saved.
+`provider`, `api_key`, `model` and `base_url` belong together: the save that chooses another provider sets all four.
+
+### Warnings and errors
+
+`run_user_facing_entrypoint` starts every service and sends warnings and errors to stderr, which is its log file. Code that
+catches an error and goes on logs it with `exc_info=True`. Where the error can quote a page, mail or chat, it logs only its
+kind and place, as `or_else` does.
+
 ## Primary-agent completion
 
 Foreground persistence uses scoped durable writes where the storage contract is
@@ -1190,7 +1240,8 @@ opened again. `OPEN_DETAIL_GUIDANCE` decides when an open detail is taken as mos
 meant and when Nullion asks first.
 It stands beside the question tool on every step of a chat request. `RECENT_REFERENCE_GUIDANCE` says when a
 short follow-up may take its subject from the recent chat. A change to a saved job that finds
-an empty list ends with the model's answer. An empty search
+an empty list ends with the model's answer. Only the changes that are still missing count for this: if the jobs were turned off
+and there is no reminder to delete, the answer about the jobs stays. An empty search
 or filtered list does not count as empty. If jobs are saved, only the runtime's own line is
 shown, because the answer could claim a change that did not happen.
 An exact source quote in the selected request ancestry can keep account tools
@@ -1246,6 +1297,10 @@ A remote transport can still have ambiguous send outcomes during a crash; this
 is not an absolute exactly-once guarantee across third-party systems.
 
 ## Linked source context and history reads
+
+A chat search lists each turn once. When the result is too long for the model,
+lower ranked replies are shortened before any turn is left out, and their links
+stay. A link from the saved chat may be given again, marked as not opened.
 
 A linked turn can reuse verified observations from its selected parent, gather
 fresh observations, or combine both. If the initial scope is undecided, the
@@ -1598,7 +1653,7 @@ Browser SDK reports retain the actual captured document text and control state s
 When a file inspection uses an unknown absolute path outside its current workspace roots after producing artifacts of that format, the shared artifact lifecycle offers the exact retained paths once. It does not guess an alias, inspect the unknown resource, or grant access. Declared original source paths remain valid after a delivery copy. A corrected call uses normal file policy; an intentional retry of another path also uses normal policy. Ordinary reads without matching retained artifacts and reads inside existing roots take the existing fast path.
 The orchestration graph and LangChain/Deep Agents adapter use the same reference recovery. Typed repair instructions remain structured in delegated tool results, and a repairable argument error does not dispatch an alternate tool with the same invalid arguments.
 
-Scheduler inventory tools declare `scheduler_inventory` metadata and a single-kind `inventory_scope`. Selecting an inventory read exposes the other registered inventory reads without loading their records or enabling mutations. A display label does not establish whether an existing task is a cron, live tracker or reminder; an empty result covers only the queried kind. Reading a live-tracker inventory also does not pin the conversation to live creation/mutation mode. Reminder reads are workspace-filtered, and reminder writes use the same workspace-access checks as scheduled tasks.
+Scheduler inventory tools declare `scheduler_inventory` metadata and a single-kind `inventory_scope`. Selecting an inventory read exposes the other registered inventory reads without loading their records or enabling mutations. A display label does not establish whether an existing task is a cron, live tracker or reminder; an empty result covers only the queried kind. Reading a live-tracker inventory also does not pin the conversation to live creation/mutation mode. `new_tracking_mode` decides how something new gets watched; a plan that only changes a saved live tracker is live too and leaves that open. So one plan can change saved jobs, reminders and live trackers together. A tracker change named together with a new job waits for that job; only a plan of its own opens it now. Reminder reads are workspace-filtered, and reminder writes use the same workspace-access checks as scheduled tasks.
 
 ## Source-to-output phase ownership
 
@@ -1692,6 +1747,9 @@ A visit that ends below `/.well-known/`, where sites put their robot checks, is 
 the address is left out, because it can name the visitor. If such an address still reaches an answer, `ground_research_links`
 links the start page of that site instead. An address of this kind that was asked for stays, and so does a file that moved there
 under its own name, such as `/security.txt`. `sent_to_service_address` decides this for the read and for the link.
+`ground_research_links` also removes a link that no page or list of this request showed. The words of that link stay where they name a
+list entry, a heading or a row, or belong to a sentence. They go at the end of a line, a cell or a bracket, where they only name a
+source, unless a colon or a dash leads up to them. A line in which nothing else would be left does not keep them either.
 While an answer is built, "(not opened)" stands beside such a link. At the end of a chat
 turn `name_unopened_pages_once` replaces it with one sentence below the answer.
 `page_answer._with_sources` is the one place that turns the page marks of a written answer into links, also when the model
@@ -1760,6 +1818,10 @@ all of them with the in-memory Tantivy index (`PassageIndex`). Both become exact
 the original receipts and use the one reader, its size limits and its proof IDs. A table
 is one piece, so a hit in one row brings all rows. A search never proves anything, and no
 hit never means that a source doesn't say it. Neither one counts as a lookup.
+
+Each result, page, mail and table is taken apart on its own (`or_else`). If one fails, the others stay and it can still be
+opened as one piece. The writer is told which page could not be read. The log gets the kind of error and its place in the
+code, not its message, because that can quote the page. New code that takes a page or mail apart does the same.
 
 The links that a search or a page showed stand in a list behind everything that changes, so every step pays for it again.
 Only the list stands there. The lasting rules on found links (`DISCOVERED_SOURCE_GUIDANCE`) stand once with the
@@ -2239,6 +2301,10 @@ messaging clients. Preparation keeps the shared acceptance notice readable;
 subsequent tool and model phases advance through that queue. Streaming, early
 replies, failures, cancellation and terminal responses close pending progress
 before it can replace the result.
+
+A closed web page only stops the sending. Its request stays in the dispatcher until its work ends, so `/stop` and the
+update still see it, and the next page of that chat fetches the saved answer. With background tasks switched off the
+dispatcher doesn't know the request.
 
 
 Oversized native browser snapshots stay complete in the Code Mode program.

@@ -171,7 +171,7 @@ def signed_in(home, tmp_path, monkeypatch):
 
     token = codex_token()
     _write_credentials_json({"provider": "codex", "model": "first", "api_key": token, "refresh_token": "made-up",
-                                "keys": {"codex": token, "anthropic": "sk-ant-x"}})
+                                "keys": {"codex": token, "anthropic": "sk-ant-x"}}, before={})
     env_file = tmp_path / ".env"
     env_file.write_text(env_file.read_text().replace("PROVIDER=openai", "PROVIDER=codex"))
     monkeypatch.setenv("NULLION_MODEL_PROVIDER", "codex")
@@ -244,6 +244,7 @@ def test_starting_and_restarting_change_no_saved_setting(signed_in, provider, tm
 
 def test_a_failed_sign_in_never_falls_back_to_the_paid_key(signed_in, provider, monkeypatch):
     from nullion import model_clients
+    from nullion.auth import load_stored_credentials
     from nullion.config import load_settings
     from nullion.web_app import _write_credentials_json
 
@@ -252,7 +253,8 @@ def test_a_failed_sign_in_never_falls_back_to_the_paid_key(signed_in, provider, 
 
     monkeypatch.setattr(model_clients, "_refresh_codex_oauth_with_recovery", refused)
     for sign_in in ({"refresh_token": "made-up"}, {}):
-        _write_credentials_json({"provider": "codex", "model": "first", "keys": {"openai": "sk-openai-made-up"}, **sign_in})
+        _write_credentials_json({"provider": "codex", "model": "first", "keys": {"openai": "sk-openai-made-up"}, **sign_in},
+                                before=load_stored_credentials())
         with pytest.raises(model_clients.ModelClientConfigurationError):
             model_clients.build_model_client_from_settings(load_settings())
     assert provider.asked == []
@@ -264,7 +266,7 @@ def test_a_newer_key_in_the_settings_file_survives_a_switch(home, provider, tmp_
     from nullion.web_app import _write_credentials_json
 
     _write_credentials_json({"provider": "openai", "api_key": "sk-older", "keys": {
-        "openai": "sk-older", "anthropic": "sk-ant-x"}})
+        "openai": "sk-older", "anthropic": "sk-ant-x"}}, before={})
     with TestClient(web_app_with(home)) as client:
         for name, model in (("anthropic", "second"), ("openai", "third")):
             if in_chat:

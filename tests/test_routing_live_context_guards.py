@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
+import re
 import warnings
 
 import pytest
@@ -796,3 +797,25 @@ def test_run_user_facing_entrypoint_suppresses_known_langgraph_pending_warning()
         assert run_user_facing_entrypoint(_emit_warning) == "ok"
 
     assert captured == []
+
+
+def test_a_service_writes_its_errors_to_its_log_file_even_when_something_else_listens() -> None:
+    import subprocess
+    import sys
+
+    program = (
+        "import logging\n"
+        "from nullion.entrypoint_guard import run_user_facing_entrypoint\n"
+        "logging.getLogger().addHandler(logging.NullHandler())\n"  # As the live log of the web app does.
+        "def run():\n"
+        "    try:\n"
+        "        1 // 0\n"
+        "    except ZeroDivisionError:\n"
+        "        logging.getLogger('nullion.jobs').warning('A job stopped', exc_info=True)\n"
+        "    logging.getLogger('nullion.jobs').info('nothing special')\n"
+        "run_user_facing_entrypoint(run)\n"
+    )
+    done = subprocess.run([sys.executable, "-W", "ignore", "-c", program], capture_output=True, text=True, timeout=60, check=True)
+    assert re.match(r"\d{4}-\d\d-\d\d .* WARNING nullion.jobs: A job stopped\nTraceback", done.stderr)
+    assert "ZeroDivisionError" in done.stderr and "nothing special" not in done.stderr
+    assert done.stderr.count("A job stopped") == 1

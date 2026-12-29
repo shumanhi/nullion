@@ -595,9 +595,9 @@ def test_graph_menu_revisions_keep_explicit_preference(history):
     menu = {"question": "¿Más?", "options": ["甲", "乙"]}
     expected = None
     for i, value in enumerate(history):
-        update = {} if value == "empty" else {"follow_up": menu if value == "menu" else value}
+        update = {} if value == "empty" else {"next_steps": menu if value == "menu" else value}
         if expected != "user_opt_out" and update:
-            expected = update["follow_up"]
+            expected = update["next_steps"]
         update["captions"] = {"pending": f"Opciones {i}"} if value == "menu" else {}
         name = f"revision{i}"
         graph.add_node(name, lambda state, patch=update: {"itemized_layout": patch})
@@ -608,7 +608,7 @@ def test_graph_menu_revisions_keep_explicit_preference(history):
     assert layout["captions"]["links"] == "Enlaces"
     if "menu" in history:
         assert layout["captions"]["pending"] == f"Opciones {max(i for i, v in enumerate(history) if v == 'menu')}"
-    assert layout.get("follow_up") == expected
+    assert layout.get("next_steps") == expected
 
 
 @settings(deadline=None)

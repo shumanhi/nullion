@@ -216,7 +216,7 @@ class RequestProgress:
             'phase-waiting-model': 'Waiting for the model to respond.',
             'phase-process-results': 'Reviewing results and planning the next step.',
             'phase-research-followup': 'Checking one more source before answering.',
-            'phase-final-answer': 'Preparing your answer.',
+            'phase-final-answer': 'Writing your answer.',
             'phase-prepare-artifacts': 'Preparing your response.',
             'phase-save-conversation': 'Finishing your response.',
         }

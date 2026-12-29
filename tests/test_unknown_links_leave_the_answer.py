@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from nullion.agent_turn.reply import _drop_unknown_links
-from nullion.request_outcomes import answer_without_links
+from nullion.request_outcomes import answer_without_links, ground_research_links
 from nullion.tools import ToolResult
 
 READ, GUESSED, GIVEN = 'https://zoo.test/panda', 'https://made.test/up', 'https://mine.test/list?a=1&b=2'
@@ -42,3 +42,30 @@ def test_words_and_other_lines_stay_as_they_are():
     text = f'Eins\n\n---\n\n**[Zwei]({GUESSED})** und {GUESSED}.\n| a | b |'
     kept = answer_without_links(text, {GUESSED})
     assert kept.startswith('Eins\n\n---\n\n') and 'Zwei' in kept and 'made.test' not in kept and kept.endswith('| a | b |')
+
+
+@pytest.mark.parametrize('line, kept', [
+    # Seen in a deadline report on 2026-12-28: "ESPP: ." and "Review the statement and ; amount not in email."
+    (f'- **31. Dez., 20 Uhr — Plan:** [Jetzt anmelden]({GUESSED}).', '- **31. Dez., 20 Uhr — Plan:** Jetzt anmelden.'),
+    (f'- **1月10日:** [試用終了]({GUESSED}); $5', '- **1月10日:** 試用終了; $5'),
+    (f'Review the statement and [pay the minimum]({GUESSED}); amount not in email.',
+     'Review the statement and pay the minimum; amount not in email.'),
+    (f'- [Best tacos]({GUESSED}) — $5', '- Best tacos — $5'),
+    ('- [Mail](http://127.0.0.1/x) — $5', '- Mail — $5'),
+    (f'Try [Bistro]({GUESSED}).', 'Try Bistro.'),
+    (f'- **Plan** — [Jetzt anmelden]({GUESSED})', '- **Plan** — Jetzt anmelden'),
+    (f'| [Bar]({GUESSED}) | $5 |', '| Bar | $5 |'),
+    (f'- [Name]({GUESSED}) (not opened) – $5', '- Name – $5'),
+    # At the end of a line, a cell or a bracket, words only name a source that nobody saw.
+    (f'- **Preis:** $5 [Source]({GUESSED})', '- **Preis:** $5'),
+    (f'- Bar, $5 [1]({GUESSED})', '- Bar, $5'),
+    (f'| Bar | $5 | [Source]({GUESSED}) |', '| Bar | $5 |  |'),
+    (f'Kosten: $5 ([Quelle]({GUESSED}))', 'Kosten: $5 ()'),
+    # A line of nothing but unknown links says nothing.
+    (f'Bars:\n- [Bistro]({GUESSED})\n- **[Adega]({GUESSED})**', 'Bars:'),
+    # These words only say where something comes from, or are an address of their own.
+    (f'It costs $5. [Source]({GUESSED})', 'It costs $5.'),
+    (f'Pay at [made.test/up]({GUESSED})', 'Pay at'),
+])
+def test_the_words_of_a_removed_link_stay_when_the_sentence_or_the_line_needs_them(line, kept):
+    assert ground_research_links(line, (), lambda _: False) == kept

@@ -492,7 +492,7 @@ def test_unrepairable_fact_preserves_reviewed_groups_only(label, unresolvable, s
     writer = SimpleNamespace(sections=False, required_action=False, retained_scope_option=False,
                              bounded=bounded, fresh_links=False)
     source = SimpleNamespace(scope={'capabilities': ['web']}, unopened_links=[])
-    attempt = SimpleNamespace(phase='research', response={}, evidence=SimpleNamespace(catalog={'r': 1}))
+    attempt = SimpleNamespace(phase='research', response={}, next_steps=None, evidence=SimpleNamespace(catalog={'r': 1}))
     parsed = _ModelAnswer(errors=[{'id': 'b', 'resolved_field_mismatch': True,
                                     'unresolvable_reference': unresolvable}])
     reply = _ResearchReply(SimpleNamespace(turn=turn, writer=writer, source=source), attempt, parsed)

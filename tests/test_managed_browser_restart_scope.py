@@ -314,7 +314,7 @@ def test_a_read_of_another_chat_never_proves_how_a_new_tab_was_opened(own, unpla
     """An empty list counts as a form that may have been sent, so the page is not opened again."""
     from playwright.async_api import Error
 
-    from nullion.plugins.browser_plugin.adaptive_browser import _tab_methods
+    from nullion.plugins.browser_plugin.browser_tabs import _tab_methods
 
     tabs = {"own": object(), "other": object()}
 

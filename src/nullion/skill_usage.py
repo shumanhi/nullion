@@ -58,7 +58,7 @@ def record_site_result(
     store, *, owner: str, start_url: str, title: str, worked: bool, steps=(), obstacles=(), result_path: str = "",
 ) -> SkillRecord | None:
     """Keep one record per owner, site, start page and result page. A failure only marks a record that exists."""
-    from nullion.builder_memory import _page_can_be_saved
+    from nullion.builder_memory import page_can_be_saved
 
     title = _clean(title)
     try:
@@ -69,7 +69,7 @@ def record_site_result(
     except ValueError:
         return None
     # A page of one account or order is no start for the next question, and its number is private.
-    if not owner or not title or _NUMBER.search(parts.path) or not _page_can_be_saved(start_url):
+    if not owner or not title or _NUMBER.search(parts.path) or not page_can_be_saved(start_url):
         return None
     now = datetime.now(UTC)
     found = next((

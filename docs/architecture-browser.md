@@ -13,6 +13,17 @@ operations. A worker attached to the managed browser borrows the session and
 its sign-in state. Cleanup releases task-owned targets and leaves unrelated
 tabs and the browser profile in place.
 
+Browser tools never open Nullion's own pages, for any user. Settings and approvals there
+belong to a person. `own_pages.py` alone decides this. It asks the server at a local address
+whether it is Nullion, so the port and the way the address is written don't matter. Other
+local pages stay available to the admin. `BrowserPolicy` applies it to every address a tool
+opens. Each tab also refuses such a page when a link, a redirect, a frame or a script leads
+there, and every step looks at the tab's address first. That check runs outside the
+lock that all tabs share, so a slow local page holds up only its own tab. The user's own tab with Nullion is
+never taken over. The web app accepts requests only from its own page, not from another local
+port. To change Nullion itself, the model uses `settings_update` or tells the user where the
+setting is.
+
 A booking or another required action on a site keeps one tab from the first
 page to the last. `agent_turn/resources.py` holds that tab for ten minutes
 while the user answers, and the reply goes on in it. If the tab has closed, the
@@ -54,6 +65,8 @@ long panel, one section with such a name and switches of its own, like the
 booking options among search filters, holds only its own buttons. A section
 named after a last step, like "Cancel booking", or a button that sends a form
 keeps the whole dialog held.
+That also holds a button that only closes the dialog. The guard has no exception
+for it: the browser worker is told to press Escape instead, which agrees to nothing.
 A menu entry and a button inside a choice are judged by their words. The native tools and the
 browser worker use the same check. A chat then asks with the card. A saved job
 and the worker cannot ask, so the press is not made. `presses_left_note` puts
@@ -73,6 +86,24 @@ A transparent native dropdown is actionable by its captured element ID when
 a visible sibling confirms its selected label. Selection and post-action record
 verification use the same rendered label and keep hidden backing values private.
 
+The final model step says "Writing your answer" from its start, whichever
+connection is used, and a long wait does not change that.
+
+An answer in text can be read before it is complete, in the web chat and in Telegram. The model connection reports
+the form of the last writing step as it grows (`follow_tool_arguments` in `model_clients.py`). The ChatGPT sign-in always
+gets its answers in pieces. For an OpenAI key, Claude and every provider with the OpenAI format, `answer_stream.py` asks
+for pieces in this one step only. If a model or provider refuses them or sends something unusable, the same step sends the
+normal request. After a clear refusal, or two failures in a row, it doesn't ask that model for pieces again until a restart. Every other request stays as it is. `agent_turn/early_answer.py`
+reads the answer out of it and shows each finished paragraph. `may_show_early` (`agent_turn/writer.py`) decides whether a
+request qualifies: the text is the whole result, and no file, action, open question or stop belongs to it. The form
+decides about each paragraph with the check of the whole answer (`_AnswerChecks` in `page_answer.py`), and a reply that
+the final cleaning would change is not shown. So a table, a web address, a file, an amount that no page gives or a number
+that only a search has ends the early display, and the rest comes with the finished answer. Links come at the end too.
+
+The shown text is a preview with the status "Writing your answer" beside it. Every later step works as before, and the
+finished answer replaces the preview and is the only text that is saved. A later step can still change words that were
+already on the screen. Each request shows a preview once, also when a call is sent again. `/streaming off` turns it off.
+Slack, Discord and scheduled jobs get no preview, and with other connections the answer appears in one piece.
 The terminal preparation phase says "Preparing your response" for text and file
 results alike. A phase name inherited from artifact preparation does not prove
 that this request produced a file. Actual producer operations may still show
@@ -369,11 +400,12 @@ Several steps on a live page belong to code, so they work the same with any conf
   Two limits: where the page marks no part around two lists, or where the upper list is empty and its title looks
   different from the next one, a wrong title that the worker names is not refused. Stricter rules would also drop right
   details, such as a date and a number of guests side by side above a list.
-  A line right above the item's list, such as the title of one of two lists, is about every row of that list (`heads_list`),
-  if no other list and no other title like it stands in between.
   A shared detail that stays open is shown to the writer as belonging to nothing yet. Naming only the items that it
   is not confirmed for would read as if it held for all the others.
   The label of a button counts only when the button is in the item's own row.
+  A page can show one item in two lists, such as beside a map. A value from the other row counts when that row has the
+  item's name and the item's own row shows the same words. A name that is quoted without its place, on a page whose main
+  heading is that name, means the heading.
   When the item is the whole main heading of the page, what stands further down is its own too, such as the price, the
   stock or the times of a detail page. Not linked are places in a link to another page of the site, and places after
   another reported item. A card or row with others of its kind beside it is another item as soon as it has a link to any
@@ -455,6 +487,14 @@ Several steps on a live page belong to code, so they work the same with any conf
   in several other places of a citation, and that citation also holds a different text that looks
   like the name (`names_another`), it can cover two items, and the owner stays unproven. That also
   holds back a right price when a card lists other versions of its product.
+- **Finding words in pages already read** (`page_search.py`, the only search in captures). The page that
+  is asked for comes with its lines and controls. Other pages of the visit add the lines that this page
+  doesn't show, newest first, a few lines in all together with the closest lines, so a fact isn't looked up on each page in turn. Words
+  that stand nowhere as written get the closest lines, ranked by the same index that ranks sources
+  (`PassageIndex`). They are leads: a report still cites the page's own line. The search builds nothing
+  ahead and reads the captures as they are, so it can't be older than the page. A line from before a later
+  choice, such as another date, says so, and every page that has a word but found no room is named. Pressing a control still
+  looks at the live page.
 - **Each item once** (`browser_repeats.py`). The model sees one page at a time, so each decision
   shows the names of the items already kept for this list, up to 60, and the numbers of the
   list pages read.
@@ -499,7 +539,7 @@ Several steps on a live page belong to code, so they work the same with any conf
   rules, which attach just after it opens, and is closed with the task. A tab that opens while the model decides is
   looked at after the next step.
 - **Panels that open by themselves.** The model first sees only an open panel, because that is usually what a step has
-  opened. When it asks for more, `in_view` remembers the panel and shows the whole page from then on. That costs no step,
+  opened. When it asks for more, `_in_view` remembers the panel and shows the whole page from then on. That costs no step,
   for up to `MAX_PANELS_PASSED` panels. If something lies over a control, `_covering` names it and nothing is clicked.
   Text and keys go to whatever has the focus, so `_open_the_way_for_keys` first moves it to the control and sends nothing
   if a panel that was already open keeps it.
@@ -521,7 +561,7 @@ Several steps on a live page belong to code, so they work the same with any conf
   to show the text it quotes. The worker opens a page with a site error once more, by GET,
   and does not repeat the control that led there. It never does so after personal details
   were typed, after anything was submitted by another method, also in the background or in a frame, when the
-  address itself can do something (`acting_address`), or when access was refused. `open_failed_again` holds all of
+  address itself can do something (`acting_address`), or when access was refused. `_open_failed_again` holds all of
   these conditions. If the page then works, `PageEvidence` remembers the quoted lines that no other page shows. When the
   site shows them again after another control, the page is opened again without asking the model, each address
   once and at most `MAX_FAILED_PAGES_OPENED` in one task. The

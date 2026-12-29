@@ -853,10 +853,11 @@ def test_invalid_decision_correction_never_replays_an_action(case, persistent, l
 @given(st.lists(st.text("時刻空席abc", min_size=1, max_size=6), min_size=1, max_size=12))
 def test_a_page_search_of_any_length_runs_and_names_the_terms_it_left_out(terms):
     from nullion.plugins.browser_plugin.browser_use_adapter import MAX_PAGE_QUERIES, BrowserPageRead
+    from nullion.plugins.browser_plugin.page_search import search_visit
 
     page = {"url": "https://example.com", "title": "", "text_lines": ["空席 19:30"], "controls": []}
     request = BrowserPageRead(queries=terms)
-    found = PageEvidence._batch_page_search(page, 0, 0, 0, request.queries)
+    found = search_visit([page], 0, 0, 0, request.queries)
     unique = list(dict.fromkeys(terms))
     assert [row["query"] for row in found["query_matches"]] == unique[:MAX_PAGE_QUERIES]
     assert found.get("queries_not_searched", []) == unique[MAX_PAGE_QUERIES:]
@@ -864,6 +865,8 @@ def test_a_page_search_of_any_length_runs_and_names_the_terms_it_left_out(terms)
 
 @pytest.mark.parametrize("kind,wide,whole", [(1, 0, True), (4, 0, True), (0, 0, False), (3, 1500, False)])
 def test_a_page_search_shows_the_whole_row_of_each_hit(kind, wide, whole):
+    from nullion.plugins.browser_plugin.page_search import search_visit
+
     names = [f"Hôtel {number}" for number in range(12)]
     rows = ["\n".join([name, *(f"détail {line} " + "x" * (wide // 10) for line in range(10)), f"{100 + number} €", "Voir", "Photos", "Plan"])
             for number, name in enumerate(names)]
@@ -874,11 +877,11 @@ def test_a_page_search_shows_the_whole_row_of_each_hit(kind, wide, whole):
         start += len(row) + 1
     page = {"url": "https://example.com", "title": "", "text_lines": text.splitlines(), "visible_text": text,
             "marks": marks, "controls": []}
-    found = PageEvidence._batch_page_search(page, 0, 0, 0, ("€",))
+    found = search_visit([page], 0, 0, 0, ("€",))
     shown = [line["text"] for line in found["text_lines"]]
     assert [name in shown for name in names] == [whole] * 12
     # A search that goes on below a line does not bring back what stands above it.
-    later = PageEvidence._batch_page_search(page, 0, 30, 0, ("€",))
+    later = search_visit([page], 0, 30, 0, ("€",))
     assert min(line["index"] for line in later["text_lines"]) >= 30
 
 

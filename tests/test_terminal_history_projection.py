@@ -51,6 +51,41 @@ def test_selected_repair_respects_destructive_clear_and_archive(tmp_path,monkeyp
     assert store.load_messages('web:foreign') == []
 
 
+def test_repair_keeps_the_order_and_one_failed_turn_does_not_stop_the_others(tmp_path,monkeypatch):
+    from nullion import chat_history_projection
+    from nullion.chat_store import ChatStore
+    from tests.e2e.test_quoted_reply_review_and_cleanup import isolate
+    runtime = isolate(tmp_path,monkeypatch)
+    for index in range(3):
+        runtime.store.add_conversation_event(dict(conversation_id='web:owner',event_type='conversation.chat_turn',
+            history_state='terminal',turn_id=str(index),created_at=f'2026-11-22T02:00:0{index}+00:00',
+            user_message=f'質問 {index}',assistant_reply=f'答え {index}'))
+    runtime.checkpoint(force=True)
+    source = str((tmp_path/'runtime.db').resolve())
+
+    def replies(store):
+        chat_history_projection.repair_selected_terminal_history(runtime,'web:owner',store)
+        return [m['text'] for m in store.load_messages('web:owner') if m['role']=='bot']
+
+    assert replies(ChatStore(tmp_path/'whole.db',key_path=tmp_path/'chat.key')) == ['答え 0','答え 1','答え 2']
+
+    store = ChatStore(tmp_path/'chat.db',key_path=tmp_path/'chat.key')
+    start = store.terminal_projection_cursor(source,'web:owner')
+    project = chat_history_projection.project_terminal_chat_turn
+
+    def busy_for_the_first(event,*,store):
+        if event['turn_id'] == '0':
+            raise TimeoutError('busy')
+        project(event,store=store)
+
+    monkeypatch.setattr(chat_history_projection,'project_terminal_chat_turn',busy_for_the_first)
+    assert replies(store) == ['答え 1','答え 2']
+    assert store.terminal_projection_cursor(source,'web:owner') == start
+    monkeypatch.setattr(chat_history_projection,'project_terminal_chat_turn',project)
+    assert replies(store) == ['答え 1','答え 2','答え 0']  # Late, but not lost.
+    assert store.terminal_projection_cursor(source,'web:owner') != start
+
+
 def test_late_client_save_cannot_replace_native_terminal_text_or_artifacts(tmp_path):
     from nullion.chat_store import ChatStore
     from nullion.chat_history_projection import project_terminal_chat_turn

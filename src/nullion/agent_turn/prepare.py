@@ -2044,25 +2044,6 @@ def _offer_user_choices(turn: _ModelRequest, prompt: _ModelPrompt, options):
         )
 
 
-def _ask_for_next_questions(turn: _ModelRequest, writer: _WriterPlan, options):
-    """An answer from pages read earlier is plain text without the answer form, so the menu is asked for in words."""
-    if (
-        writer.tool is not None
-        or getattr(getattr(turn.registry, "turn_tool_scope_decision", None), "evidence_policy", None)
-        not in {"retained", "mixed"}
-        or _state_is_scheduled_task_run(turn.state)
-    ):
-        return
-    from nullion.preferences import load_preferences
-
-    if load_preferences().proactive_suggestions:
-        options["system"] = (options.get("system") or "") + (
-            "\nIf your reply gives findings from the earlier work, end it with a question about what the person could want next and two or three "
-            "numbered options, also for a short or partial answer. State no findings in them, and number nothing else in the reply. These suggestions are plain text. "
-            "Leave them out if the reply asks for something you need, only reports an action or has to keep an exact format that the user asked for."
-        )
-
-
 def _offer_inline_draft(writer: _WriterPlan, options):
     if writer.inline_draft is None:
         return
@@ -2203,6 +2184,5 @@ def _configure_attempt(
                         },
                     ]
     _offer_user_choices(turn, prompt, attempt.options)
-    _ask_for_next_questions(turn, writer, attempt.options)
     attempt.planning_lookup = bool(turn.lookup_plan and attempt.phase == "research" and writer.tool is not None)
     attempt.reviewed_evidence = set(turn.state.get("itemized_reviewed_evidence") or ())

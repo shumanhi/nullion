@@ -77,11 +77,18 @@ def repair_selected_terminal_history(runtime, conversation_id, store):
                 ORDER BY json_extract(payload,'$.created_at') DESC LIMIT 1""", (conversation_id,)).fetchone()
         from nullion.chat_row_encryption import read_chat_rows
         from nullion.session_stop import retained_history_turns
-        for event in read_chat_rows(path, dict([latest, *batch]).values()):
+        failed = False
+        # In the order they were given, because each one goes to the end of the chat.
+        for event in read_chat_rows(path, dict([*batch, latest]).values()):
             if reset is not None and not retained_history_turns([event, json.loads(reset[0])]):
                 continue
-            project_terminal_chat_turn(event, store=store)
-        if batch:
+            try:
+                project_terminal_chat_turn(event, store=store)
+            except Exception as exc:
+                # One turn that can't be saved now must not keep the newer ones out. The next read tries it again.
+                failed = True
+                logger.debug('Unable to repair one turn of the history (%s)', type(exc).__name__)
+        if batch and not failed:
             last_key, last_raw = batch[-1]
             store.save_terminal_projection_cursor(source, conversation_id,
                 (json.loads(last_raw)['created_at'], last_key))

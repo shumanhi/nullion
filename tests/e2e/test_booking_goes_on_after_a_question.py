@@ -60,7 +60,7 @@ class Booking:
 
         class Site(BaseHTTPRequestHandler):
             def do_GET(self):
-                if "favicon" not in self.path:
+                if "favicon" not in self.path and self.path != "/api/session":  # The check for Nullion's own server.
                     visits.append(self.path)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")

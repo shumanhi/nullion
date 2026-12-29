@@ -158,9 +158,6 @@ class BrowserSessionPool:
         async with self._lock:
             return self._sessions.pop(session_id, None) is not None
 
-    def list_sessions(self) -> list[BrowserSession]:
-        return list(self._sessions.values())
-
 
 class BrowserTargetError(RuntimeError):
     """A browser target could not be resolved before an action was dispatched."""

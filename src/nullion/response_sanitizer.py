@@ -351,8 +351,6 @@ def _sanitize_user_visible_reply(
         return _sanitize_local_paths(web_search_reply)
     if artifact_completion_reply := _artifact_completion_reply_over_drift(raw, results, user_message=user_message):
         return _sanitize_local_paths(artifact_completion_reply)
-    if empty_reminder_cancel_reply := _empty_reminder_cancel_reply(results):
-        return empty_reminder_cancel_reply
     # A model answer may discuss one relevant scheduled task. A completed read
     # does not authorize replacing that answer with the whole inventory.
     if numbered_reply := _structured_numbered_choice_reply(results):
@@ -1177,37 +1175,6 @@ def _cron_list_reply_over_empty_reminder_drift(text: str, results: list[ToolResu
     return None
 
 
-def _empty_reminder_cancel_reply(results: list[ToolResult]) -> str | None:
-    delete_requested = False
-    reminders_empty = False
-    for result in results:
-        if result.status != "completed" or not isinstance(result.output, dict):
-            continue
-        if result.tool_name == "request_tool_scope":
-            required = result.output.get("required_tool_names")
-            available = result.output.get("available_tools")
-            if (
-                isinstance(required, list)
-                and "delete_reminder" in {str(name) for name in required}
-            ) or (
-                isinstance(available, list)
-                and "delete_reminder" in {str(name) for name in available}
-                and "set_reminder" not in {str(name) for name in available}
-            ):
-                delete_requested = True
-            continue
-        if result.tool_name == "delete_reminder":
-            return None
-        if result.tool_name == "list_reminders":
-            reminders = result.output.get("reminders")
-            count = result.output.get("count")
-            if reminders == [] or count == 0:
-                reminders_empty = True
-    if delete_requested and reminders_empty:
-        return "No pending reminders to cancel."
-    return None
-
-
 def _cron_reply_mentions_every_scheduler_item(text: str, crons: list[object]) -> bool:
     """Return true only when a candidate inventory covers every named row."""
 
@@ -1266,14 +1233,14 @@ def _format_action_receipt(output: dict[str, object]) -> str | None:
     summary = str(receipt.get("summary") or output.get("message") or "").strip()
     if not summary:
         return None
-    objects, not_done = ([str(name).strip() for name in receipt.get(key) or () if str(name or "").strip()]
-                         for key in ("objects", "not_done"))
-    if objects or not_done:
+    objects, not_done, unchanged = ([str(name).strip() for name in receipt.get(key) or () if str(name or "").strip()]
+                         for key in ("objects", "not_done", "unchanged"))
+    if objects or not_done or unchanged:
         from nullion.chat_text import ReplySection, UserMessage, render_user_message
         return render_user_message(UserMessage(kind="scheduled" if receipt.get("object_type") == "cron" else "",
                                                title=summary.rstrip("."), sections=tuple(
             ReplySection(heading=heading, items=tuple(rows), unordered=True)
-            for heading, rows in (("", objects), ("Not done", not_done)) if rows)))
+            for heading, rows in (("", objects), ("Not done", not_done), ("No change needed", unchanged)) if rows)))
     lines = [summary]
     details = receipt.get("details")
     if isinstance(details, list):

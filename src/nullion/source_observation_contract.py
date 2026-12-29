@@ -392,6 +392,22 @@ def _include_capture_details(compact, output, bindings, max_chars):
                 row.pop(key)
 
 
+def _drop_rows_without_their_item(compact):
+    """Leave out the values of items that did not fit. Alone, a price would stand there for nothing, or for another item."""
+    rows = compact['observations']
+    items = {row['native_observation_index'] for row in rows if row.get('semantic_role') == 'entity'}
+    kept = []
+    for row in rows:
+        shared = row.get('native_entity_indices')
+        if shared:
+            row = {**row, 'native_entity_indices': [index for index in shared if index in items]}
+        if row.get('native_entity_index') not in {None, *items} or shared and not row['native_entity_indices']:
+            continue
+        kept.append(row)
+    compact['observations'] = kept
+    return len(rows) - len(kept)
+
+
 def compact_source_observations(output: object, *, max_chars: int = 12_000, retain_result_page: bool = False,
                                 include_evidence_paths: bool = True, reference_sources: bool = False) -> dict | None:
     if not isinstance(output, Mapping) or output.get('result_kind') != 'source_observations':
@@ -533,6 +549,7 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
         if identity in identities and isinstance(document, str) and 0 < len(document) <= 4000:
             if documents.setdefault(source_index, document) != document:
                 documents[source_index] = None
+    omitted += _drop_rows_without_their_item(compact)
     if omitted:
         compact['omitted_observation_count'] = omitted
         compact['report_status'] = ('partial' if compact['observations']

@@ -33,6 +33,8 @@ None of it is hard. It just takes your time. Hand it to Nullion.
 
 ## New in v0.13
 
+- **Read while it writes.** Long answers from web research appear paragraph by paragraph in
+  the web chat and in Telegram.
 - **Updates that finish by themselves.** `/update` waits for running jobs, restarts
   Nullion and tells you when it's back.
 - **Fuller answers.** Nullion reads whole tables, timetables and PDF pages, and each
@@ -44,7 +46,7 @@ None of it is hard. It just takes your time. Hand it to Nullion.
 - **Quieter jobs.** Scheduled jobs send what they found even when they reach a limit,
   and Doctor writes only when there is something to know or decide.
 
-Everything else is in the [release notes](docs/releases/v0.13.2.md).
+Everything else is in the [release notes](docs/releases/v0.13.3.md).
 
 ## Watch it work, in a browser you share
 
@@ -210,7 +212,7 @@ that's private. Found a security problem? Please don't post it there. The
 
 ## Updates and help
 
-See the [release notes](docs/releases/v0.13.2.md) for what's new and what to
+See the [release notes](docs/releases/v0.13.3.md) for what's new and what to
 check after an update.
 
 Update an installed copy to the latest release:

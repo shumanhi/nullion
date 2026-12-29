@@ -73,6 +73,33 @@ def test_a_shared_detail_that_holds_for_one_item_stays_confirmed_in_any_order(mo
     assert ('26. Dezember', CONFIRMED, None) in states(evidence.result(error=None, elapsed=1, steps=1, done=True))
 
 
+@pytest.mark.parametrize('beside, cited, state', [
+    ('Dune\n$8', 6, CONFIRMED),  # The map shows the same book and price once more.
+    ('Dune\n$7', 6, DOUBTED),  # The same book with another price, such as for other dates.
+    ('Dune 2\n$8', 6, DOUBTED), ('Emma\n$8', 6, DOUBTED), ('Dune\n8', 6, DOUBTED)])
+def test_a_value_from_a_second_list_counts_when_the_own_row_shows_it_too(beside, cited, state):
+    text = 'Dune\n$8\nEmma\n$9\nMap\n' + beside + '\nLolita\n$3'
+    evidence = mark(captured(text), ['Dune\n$8', 'Emma\n$9'])
+    page = evidence.pages[-1]
+    start = text.index('Map\n') + 4
+    page['marks'] += [(start, start + len(beside), 77, 2), (text.index('Lolita'), len(text), 77, 2)]
+    value = beside.split('\n')[1]
+    evidence.retain(BrowserReport(goal_status='answered', next_action='report', observations=[item('Dune', 0), price(value, cited)]))
+    assert states(evidence.result(error=None, elapsed=1, steps=1, done=True))[1][:2] == (value, state)
+
+
+@pytest.mark.parametrize('heading, state', [('Dune', CONFIRMED), ('Dune and others', DOUBTED)])
+def test_a_name_without_its_place_means_the_main_heading(heading, state):
+    text = f'Books / Dune\n{heading}\nPaperback\n$8\nMore about Dune\nEmma'
+    evidence = captured(text)
+    page, at, link = evidence.pages[-1], text.index(heading + '\nPaper'), text.index('Emma')
+    page['subject'] = ((at, at + len(heading)), (at + len(heading), text.index('$8')))
+    page['links'] = [(link, link + 4, 1, 0)]
+    book = {'label': '品', 'semantic_role': 'entity', 'value': 'Dune', 'quote': 'Dune'}
+    evidence.retain(BrowserReport(goal_status='answered', next_action='report', observations=[book, price('$8', 3)]))
+    assert states(evidence.result(error=None, elapsed=1, steps=1, done=True))[1][:2] == ('$8', state)
+
+
 def test_two_items_of_one_name_are_named_once(monkeypatch):
     evidence = mark(captured('Dune\n$8\nDune\n$9'), ['Dune\n$8', 'Dune\n$9'])
     monkeypatch.setattr(browser_use_adapter, 'owner', lambda *_: browser_use_adapter.THIS)

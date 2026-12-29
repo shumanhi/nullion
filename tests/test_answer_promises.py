@@ -293,36 +293,6 @@ def test_the_counts_that_are_logged_hold_no_words_of_the_page():
     assert not any(word in str(stats) for word in ('Laden', 'Birkenweg', 'steht', SITE))
 
 
-# --- The question at the end ---
-
-MENU = {'question': 'Wie weiter?', 'options': ['Mehr Läden', 'Nur Norden']}
-
-
-def submitted(*questions, suggestions=True):
-    outcomes = plan(NOTE)
-    tool = research_answer_definition(SimpleNamespace(outcomes=outcomes))
-    result = read(page('Laden Nord\nBirkenweg 1', title='Laden Nord'))
-    form = prepare_items({'tools': [tool], 'system': '', 'messages': []}, tool, outcomes=outcomes, evidence=PageEvidence([result]),
-                         native={'call-1': result}, suggestions=suggestions)
-    row = item('Laden Nord', ('note', 'Birkenweg 1', 'P1', 'Birkenweg 1'))
-    blocks = [{'type': 'tool_use', 'id': str(number), 'name': tool['name'], 'input': {'items': [row], 'follow_up': question}}
-              for number, question in enumerate(questions)]
-    return form.decode({'stop_reason': 'tool_use', 'content': blocks})['content'][0]['input']
-
-
-@pytest.mark.parametrize('question, kept', [
-    (MENU, True), ('user_opt_out', True), (None, False), ('anything', False), ({}, False), ({**MENU, 'options': []}, False)])
-def test_a_broken_question_is_dropped_and_never_costs_the_items(question, kept):
-    draft = submitted(question)
-    assert [row['name'] for row in draft['items']] == ['Laden Nord'] and draft.get('follow_up') == (question if kept else None)
-
-
-def test_no_question_is_asked_where_none_belongs():
-    assert 'follow_up' not in submitted(MENU, suggestions=False)
-    # Two submissions: the wish for no more questions wins.
-    assert submitted(MENU, 'user_opt_out')['follow_up'] == submitted('user_opt_out', MENU)['follow_up'] == 'user_opt_out'
-
-
 @pytest.mark.parametrize('text, quote, day', [
     ('December 2026\nNordlicht\nSunday, January 3', 'Sunday, January 3', '2027-01-03'),
     ('Christmas 2026\nThrough January 3\nNordlicht', 'Through January 3', '2027-01-03'),

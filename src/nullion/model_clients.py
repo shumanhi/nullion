@@ -48,6 +48,11 @@ try:  # pragma: no cover - import guard
 except Exception:  # pragma: no cover - import guard
     _httpx = None  # type: ignore[assignment]
 
+try:  # The provider libraries moved to it. Its errors are not those of httpx.
+    import httpx2 as _httpx2
+except Exception:  # pragma: no cover - import guard
+    _httpx2 = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
 
 _CODEX_REFRESH_THREAD_LOCK = threading.Lock()
@@ -520,7 +525,7 @@ def is_model_timeout_error(exc: BaseException) -> bool:
         return True
     if _OpenAIAPITimeoutError is not None and isinstance(exc, _OpenAIAPITimeoutError):
         return True
-    if _httpx is not None and isinstance(exc, _httpx.TimeoutException):
+    if any(isinstance(exc, library.TimeoutException) for library in (_httpx, _httpx2) if library is not None):
         return True
     anthropic_timeout = getattr(_anthropic, "APITimeoutError", None)
     return anthropic_timeout is not None and isinstance(exc, anthropic_timeout)
@@ -686,6 +691,42 @@ def model_silence_limit(seconds):
         yield
     finally:
         _silence_limit.reset(token)
+
+
+# Reads the arguments of a tool while a connection still writes them. A connection that gets them in one piece ignores it.
+_argument_reader: ContextVar[object | None] = ContextVar("nullion_argument_reader", default=None)
+
+
+@contextmanager
+def follow_tool_arguments(reader):
+    """Tell ``reader`` about each start of an answer and each new piece of a tool's arguments, on any connection that can."""
+    token = _argument_reader.set(reader)
+    try:
+        yield
+    finally:
+        _argument_reader.reset(token)
+
+
+def _tell_argument_reader(event, *values):
+    """A display that fails never touches the answer itself."""
+    if (reader := _argument_reader.get()) is not None:
+        try:
+            getattr(reader, event)(*values)
+        except Exception:
+            logger.debug("Could not follow the tool arguments", exc_info=True)
+
+
+def _in_pieces(client, endpoint, request, assemble, *, extra, failures, model, timeout):
+    """Send a request whose answer somebody follows. Every other request goes out as before, in one piece."""
+    from nullion.answer_stream import TOO_MANY, answer_in_pieces
+
+    call, reader = endpoint(client), _argument_reader.get()
+    if reader is None or failures.get(model, 0) >= TOO_MANY:
+        return call(**request)
+    # The normal request has the library's own retries. Pieces don't add any to them.
+    once = endpoint(client.with_options(max_retries=0)) if hasattr(client, "with_options") else call
+    return answer_in_pieces(once, call, request, assemble, tell=_tell_argument_reader, extra=extra, failures=failures, model=model,
+                            timeout=timeout, abandoned=lambda: getattr(reader, "closed", False))
 
 
 def _prompt_profile(provider, model, system, tools, *, account=None):
@@ -1053,6 +1094,8 @@ class OpenAIChatCompletionsModelClient(ModelHealthSource):
     reasoning_effort: str | None = None
     # Parameters each model refused, shared by every clone of this connection.
     _refused: dict[str, frozenset[str]] = field(default_factory=dict, repr=False, compare=False)
+    # How often in a row a model failed to send an answer form in pieces, shared the same way.
+    _piece_failures: dict[str, int] = field(default_factory=dict, repr=False, compare=False)
 
     @staticmethod
     def _serialize_text_content(content: Any) -> str:
@@ -1327,7 +1370,7 @@ class OpenAIChatCompletionsModelClient(ModelHealthSource):
             return response
 
     def _create_response(self, client: Any, *, rows: list[dict[str, Any]], tools: list[dict[str, Any]],
-                         limit: int | None) -> dict[str, Any]:
+                         limit: int | None, timeout: float | None = None) -> dict[str, Any]:
         """Call OpenAI's Responses API.
 
         Chat Completions refuses function tools together with reasoning on
@@ -1364,8 +1407,11 @@ class OpenAIChatCompletionsModelClient(ModelHealthSource):
             return request
 
         def call(**request: Any) -> Any:
+            from nullion.answer_stream import responses_api
+
             try:
-                return client.responses.create(**request)
+                return _in_pieces(client, lambda used: used.responses.create, request, responses_api, extra={},
+                                  failures=self._piece_failures, model=self.model, timeout=timeout)
             except Exception as exc:
                 if refused(exc, named_only=True):
                     raise _SteadyStartRefused() from exc
@@ -1427,7 +1473,8 @@ class OpenAIChatCompletionsModelClient(ModelHealthSource):
             messages_list.insert(0, {"role": "system", "content": system})
         if direct and (self.provider or "").strip().lower() == "openai":
             return self._create_response(client, rows=_model_history(messages_list,
-                max_chars=_chat_completions_input_budget_chars()), tools=list(tools), limit=final_max_tokens)
+                max_chars=_chat_completions_input_budget_chars()), tools=list(tools), limit=final_max_tokens,
+                timeout=timeout)
         serialized_messages = _model_history(messages_list, serialize=self._serialize_messages,
             max_chars=_chat_completions_input_budget_chars(), hard_text_limit=True)
         serialized_tools = self._serialize_tool_definitions(list(tools))
@@ -1450,7 +1497,15 @@ class OpenAIChatCompletionsModelClient(ModelHealthSource):
         if key:
             kwargs["prompt_cache_key"] = key
         _profile_payload(kwargs)
-        response = self._send(client.chat.completions.create, kwargs)
+
+        def call(**request: Any) -> Any:
+            from nullion.answer_stream import chat_completions
+
+            return _in_pieces(client, lambda used: used.chat.completions.create, request, chat_completions,
+                              extra={"stream_options": {"include_usage": True}}, failures=self._piece_failures,
+                              model=self.model, timeout=timeout)
+
+        response = self._send(call, kwargs)
         choice = response.choices[0]
         stop_reason, content = self._content_blocks_from_choice(choice)
         result = {"stop_reason": stop_reason, "content": content}
@@ -1479,6 +1534,8 @@ class AnthropicMessagesModelClient(ModelHealthSource):
     reasoning_effort: str | None = None
     # Models that refused text reuse, shared by every clone of this connection.
     _without_reuse: set[str] = field(default_factory=set, repr=False, compare=False)
+    # How often in a row a model failed to send an answer form in pieces, shared the same way.
+    _piece_failures: dict[str, int] = field(default_factory=dict, repr=False, compare=False)
 
     @staticmethod
     def _text_from_content(content: Any) -> str:
@@ -1622,9 +1679,13 @@ class AnthropicMessagesModelClient(ModelHealthSource):
         client = self.client.with_options(timeout=timeout) if timeout and hasattr(self.client, "with_options") else self.client
         _prompt_profile(self.provider, self.model, system_text, serialized_tools)
         _profile_payload(kwargs)
+        from nullion.answer_stream import anthropic_messages
+
         while True:
             try:
-                response = client.messages.create(**kwargs)
+                response = _in_pieces(client, lambda used: used.messages.create, kwargs, anthropic_messages, failures=self._piece_failures,
+                    model=self.model, timeout=timeout, extra={"tools": [
+                        {**tool, "eager_input_streaming": True} for tool in serialized_tools]} if serialized_tools else {})
                 break
             except Exception as exc:
                 reasoning = {"thinking", "output_config"}.intersection(kwargs)
@@ -2075,6 +2136,7 @@ class CodexResponsesModelClient(ModelHealthSource):
                         self._renew_or_raise(resp, may_renew=attempt == 0)
                         continue
                     resp.raise_for_status()
+                    _tell_argument_reader("start")
                     last_event = _time.monotonic()
                     for raw_line in _deadline_response_lines(resp, request_deadline):
                         line = raw_line.strip() if isinstance(raw_line, str) else raw_line.decode().strip()
@@ -2143,6 +2205,9 @@ class CodexResponsesModelClient(ModelHealthSource):
                             idx = ev.get("output_index", -1)
                             if idx in fn_calls:
                                 fn_calls[idx]["arguments"] += ev.get("delta", "")
+                                if idx == min(fn_calls):
+                                    # Only the first call. Two finished answers in one response count as none.
+                                    _tell_argument_reader("feed", fn_calls[idx]["name"], ev.get("delta", ""))
 
                         elif etype == "response.output_item.done":
                             item = ev.get("item", {})
@@ -2324,22 +2389,6 @@ def build_model_client_from_settings(
                 codex_token = refreshed.access_token
                 if refreshed.refresh_token:
                     refresh_token = refreshed.refresh_token
-                # Keep the compatibility credentials writer synchronized for
-                # older installs that still read credentials.json.
-                try:
-                    from nullion.web_app import (
-                        _read_credentials_json,
-                        _write_credentials_json,
-                    )
-
-                    _creds = _read_credentials_json() or {}
-                    if _creds.get("provider") == "codex" and not _borrowed_codex_home():
-                        _creds["api_key"] = codex_token
-                        if refreshed.refresh_token:
-                            _creds["refresh_token"] = refreshed.refresh_token
-                        _write_credentials_json(_creds)
-                except Exception:
-                    pass  # best-effort compatibility persistence
             except ModelClientConfigurationError as exc:
                 refresh_error = str(exc)
 

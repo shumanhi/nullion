@@ -109,3 +109,50 @@ def test_the_lists_say_which_kind_and_which_change_they_settle(app):  # noqa: F8
     assert "stop or pause" in trackers["note"] and "change" not in trackers["note"]
     # A bare "stop this" fits both kinds, and each list says so.
     assert all("check the other kinds" in row["note"] for row in (trackers, reminders))
+
+
+class TurnsEverythingOff:
+    """Plans one change for each kind, reads the three lists and changes what is there."""
+
+    ANSWER = "Zwei Aufgaben sind aus: Wort des Tages und Quizfrage. Die Beobachtung Regen ist gestoppt. Erinnerungen gab es keine."
+
+    def __init__(self, tracker):
+        self.answers, self.steps = 0, [
+            call("request_tool_scope", {"capabilities": ["live_tracking", "scheduler_mutate"], "scheduler_action": "mutate", "tracking_mode": "live",
+                 "tool_names": ["list_crons", "list_reminders", "list_live_trackers", "toggle_cron", "delete_reminder", "stop_live_tracker"],
+                 "required_tool_names": ["toggle_cron", "stop_live_tracker", "delete_reminder"]}),
+            call("list_reminders", {}), call("list_crons", {}), call("list_live_trackers", {"include_finished": False}),
+            call("stop_live_tracker", {"id": tracker}), call("toggle_cron", {"all_current_workspace": True, "enabled": False})]
+
+    def create(self, **options):
+        if reply := workflow_provider_reply(options, completion=True):
+            return reply
+        if is_tool_scope_request(options):
+            return text('{"capabilities":[],"confidence":1}')
+        if not options.get("tools") and not self.answers:
+            return text("[]")
+        if self.steps:
+            return self.steps.pop(0)
+        self.answers += 1
+        return text(self.ANSWER)
+
+
+def test_turning_everything_off_names_what_was_done_when_one_kind_is_empty(app):  # noqa: F811
+    from nullion import crons
+    from nullion.tools import register_cron_tools
+
+    client, store, _, registry, old = app
+    if "toggle_cron" not in {spec.name for spec in registry.list_specs()}:
+        register_cron_tools(registry)
+    for name in ("Wort des Tages", "Quizfrage"):
+        crons.add_cron(name=name, schedule="0 9 * * *", task=name, workspace_id="workspace_admin", creator_user_id="admin")
+    tracker = create(client, "Regen")
+    model = TurnsEverythingOff(tracker)
+    old.create = model.create
+    reply = ask(client, "Schalte alles aus, was für mich läuft oder geplant ist")
+    assert states(store, tracker) == ["stopped"] and not model.steps, reply
+    assert [job.enabled for job in crons.list_crons(workspace_id="workspace_admin")] == [False, False]
+    assert TurnsEverythingOff.ANSWER in reply["text"] and "No pending reminders" not in reply["text"], reply
+    assert "No scheduled task or reminder was changed." not in reply["text"], reply
+    # There is no reminder to delete, so nobody asks the model again for that step.
+    assert model.answers == 1, reply

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import atexit
 import pathlib
+import shutil
 import sys
 import os
+import tempfile
 import threading
 
 from hypothesis import settings
@@ -23,6 +26,17 @@ APP_ROOT = pathlib.Path(
 os.chdir(APP_ROOT)
 sys.path.insert(0, str(APP_ROOT / "src"))
 sys.path.insert(0, str(APP_ROOT))
+
+# Without its own home, a test would save its chats in the history of the Nullion installed on this computer.
+_installed = [pathlib.Path.home() / name for name in (".nullion", ".nullion-stage", ".nullion-test")]
+_chosen_home = pathlib.Path(os.environ.get("NULLION_HOME") or _installed[0]).expanduser().resolve()
+if any(home.exists() for home in _installed) and _chosen_home in [home.resolve() for home in _installed]:
+    # The live stage tests read this on purpose.
+    os.environ.setdefault("NULLION_LIVE_RUNTIME_DB", str(_installed[1] / "runtime.db"))
+    _test_home = str(pathlib.Path(tempfile.mkdtemp(prefix="nullion-test-home-")).resolve())
+    os.environ["HOME"] = _test_home
+    os.environ.pop("NULLION_HOME", None)
+    atexit.register(shutil.rmtree, _test_home, ignore_errors=True)
 
 # Refuse mixed-checkout validation instead of silently importing another lane.
 import nullion
@@ -64,6 +78,10 @@ def _reset_browser_policy(monkeypatch, _isolate_nullion_data_dir):
     browser_policy = sys.modules.get("nullion.plugins.browser_plugin.browser_policy")
     if browser_policy is not None:
         monkeypatch.setattr(browser_policy, "_default_policy", None)
+    # A test server can get the port that Nullion's own server had in the test before.
+    own_pages = sys.modules.get("nullion.plugins.browser_plugin.own_pages")
+    if own_pages is not None:
+        monkeypatch.setattr(own_pages, "_answers", {})
     # A search engine that refused one test's request must not be skipped in the next.
     browser_config = sys.modules.get("nullion.plugins.browser_plugin.browser_config")
     if browser_config is not None:

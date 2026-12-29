@@ -518,7 +518,7 @@ def test_browser_backend_setting_hot_reloads_live_tool_registry(tmp_path: Path, 
     monkeypatch.setattr(web_app, "_read_credentials_json", lambda: dict(saved_credentials))
     monkeypatch.setattr(auth_module, "load_stored_credentials", lambda: dict(saved_credentials))
 
-    def write_credentials(creds):
+    def write_credentials(creds, *, before):
         saved_credentials.clear()
         saved_credentials.update(dict(creds))
 
@@ -682,7 +682,7 @@ def test_browser_settings_repeated_save_preserves_real_tools_and_toolbar(tmp_pat
     monkeypatch.setattr(web_app, "_find_env_path", lambda: env_path)
     monkeypatch.setattr(web_app, "_read_credentials_json", lambda: dict(saved))
     monkeypatch.setattr(auth_module, "load_stored_credentials", lambda: dict(saved))
-    monkeypatch.setattr(web_app, "_write_credentials_json", lambda values: saved.update(values))
+    monkeypatch.setattr(web_app, "_write_credentials_json", lambda values, *, before: saved.update(values))
     monkeypatch.setenv("NULLION_BROWSER_CDP_URL", "http://127.0.0.1:9223")
     monkeypatch.setattr(auto_backend, "_is_cdp_reachable_at", lambda host, port: port in process_ports.values())
     monkeypatch.setattr(auto_backend, "_cdp_owner_browser_kind_for_port",
@@ -793,7 +793,7 @@ def test_browser_ui_auto_preferred_browser_is_saved_and_used_for_open(tmp_path: 
     monkeypatch.setattr(web_app, "_read_credentials_json", lambda: dict(saved_credentials))
     monkeypatch.setattr(auth_module, "load_stored_credentials", lambda: dict(saved_credentials))
 
-    def write_credentials(creds):
+    def write_credentials(creds, *, before):
         saved_credentials.clear()
         saved_credentials.update(dict(creds))
 
@@ -4579,7 +4579,7 @@ def test_browser_ui_settings_logs_tab_copy_action(tmp_path: Path) -> None:
                 """
             )
             page.locator("#tab-logs button", has_text="Copy").click()
-            page.wait_for_function("window.__nullionCopiedText === 'memory copy e2e text'", timeout=2000)
+            page.wait_for_function("() => window.__nullionCopiedText === 'memory copy e2e text'", timeout=2000)
             assert page.evaluate("window.__nullionCopiedText") == "memory copy e2e text"
             assert not errors
         finally:

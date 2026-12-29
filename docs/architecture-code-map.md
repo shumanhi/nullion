@@ -11,6 +11,7 @@ Part of [Runtime architecture](architecture.md), which holds the core rules.
 | Messaging delivery | `messaging_adapters.py` and each platform's `*_app.py` |
 | Recurring work | `crons.py`, `cron_delivery.py`, `doctor_crons.py` |
 | Live observations | `live_tracking.py`, `live_tracking_tools.py` |
+| Own trackers, jobs and reminders named in a message | `known_items.py` |
 | Browser | `plugins/browser_plugin/` |
 | Web controls and API | `web_app.py` |
 
@@ -236,7 +237,8 @@ and applies final formatting to the same message. Completed answers are sent
 immediately on Web and Telegram rather than replayed as artificial streaming.
 An unsuccessful final edit withdraws the draft before fallback
 delivery; a draft is also withdrawn when a decision or attachment owns the final
-response. Typed already-delivered metadata survives response unwrapping.
+response. Paragraphs of a research answer that were shown early (`answer_preview` events) stay until the final message
+is there, and become it whenever it is one plain message. Typed already-delivered metadata survives response unwrapping.
 
 Interactive actions attach observation listeners before sending the action in
 the selected tab. Network events record same-origin request and response facts.

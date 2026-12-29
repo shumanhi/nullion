@@ -467,6 +467,7 @@ def load_settings(
     # refresh token is saved" error even when the refresh token sat right
     # there in the encrypted credential store.
     from nullion.auth import _credentials_path, load_stored_credentials
+    from nullion.runtime_config import _load_credentials
     from nullion.credential_store import resolved_model_provider
     from nullion.credential_store import require_readable_credentials
     from nullion.secure_storage import KeyStorageError
@@ -479,7 +480,8 @@ def load_settings(
                 require_readable_credentials(_credentials_path().with_name("runtime.db"))
         except KeyStorageError as exc:
             logging.getLogger(__name__).error("%s", exc)
-            if not provider:
+            stored = _load_credentials(_credentials_path())  # The last known ones, while the database is busy.
+            if not stored and not provider:
                 # Only the saved row knows which provider was chosen. A key left in the
                 # environment can be a paid one that the person does not use for chat.
                 openai_api_key = None

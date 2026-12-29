@@ -418,9 +418,7 @@ def build_preferences_prompt(prefs: Preferences, *, now: datetime | None = None,
         lines.append(build_presentation_prompt(prefs))
     lines.append(_CODE_LINES.get(prefs.code_examples, _CODE_LINES["relevant"]))
 
-    if prefs.proactive_suggestions:
-        lines.append("When relevant, proactively suggest related ideas, follow-ups, or improvements the user hasn't asked for.")
-    else:
+    if not prefs.proactive_suggestions:
         lines.append("Only answer what was asked. Do not add unsolicited suggestions or tangents.")
 
     if prefs.confirm_before_action:

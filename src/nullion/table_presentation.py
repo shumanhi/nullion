@@ -29,6 +29,7 @@ _MESSAGE_FIELD_LIMIT = 30
 _MESSAGE_CELL_CHARS = 180
 _MESSAGE_TABLE_CHARS = 1_800
 _PREVIEW_CHARS = 160
+_INTRODUCTION_CHARS = 2500
 _PLUGINS = ('table', 'strikethrough', 'url')
 
 
@@ -209,6 +210,22 @@ class TableAnswer:
         if not text:
             return None
         return text if len(text) <= _PREVIEW_CHARS else text[:_PREVIEW_CHARS - 1].rstrip() + '…'
+
+    @property
+    def introduction(self) -> str:
+        """The answer's text above its first table, whole paragraphs only.
+
+        A numbered list ends it, because a number answers the question that follows this text.
+        """
+        shown = ''
+        for index, token in enumerate(self._tokens):
+            if token['type'] == 'table' or token['type'] == 'list' and token['attrs']['ordered']:
+                break
+            text = _MessageRenderer().render_tokens(self._tokens[:index + 1], self._state).strip()
+            if len(text) > _INTRODUCTION_CHARS:
+                break
+            shown = text
+        return shown
 
     def supports_native_table(self, platform: str) -> bool:
         if platform == 'web':

@@ -32,3 +32,19 @@ def test_automatic_history_search_is_bounded_local_and_reset_aware(tmp_path, mon
         invocation=ToolInvocation('lookup-empty', 'chat_history_search', 'member',
             {'query': query, 'search_scope': 'recent_conversation', 'limit': 24}))
     assert 'item 204' not in str(empty.output)
+
+
+def test_the_automatic_lookup_keeps_an_older_match_with_its_link(tmp_path):
+    from nullion.chat_operator import _automatic_saved_chat_history_prompt
+
+    runtime = bootstrap_persistent_runtime(tmp_path / 'history.db')
+    def add(turn_id, asked, answered):
+        runtime.store.add_conversation_event({'conversation_id': 'web:current', 'event_type': 'conversation.chat_turn',
+            'turn_id': turn_id, 'user_message': asked, 'assistant_reply': answered})
+    add('old', 'boletín Kartoffelabend', 'Kartoffelabend: https://example.org/karten/7')
+    # More newer matches than the lookup keeps, and more newer turns than its scan of recent ones reads.
+    for index in range(60):
+        add(f'new-{index}', f'boletín número {index} de la semana', f'El boletín {index} trae noticias del barrio y del tiempo.')
+    prompt = _automatic_saved_chat_history_prompt(runtime, conversation_id='web:current',
+                                                  prompt='boletín Kartoffelabend', visible_turns=[])
+    assert 'https://example.org/karten/7' in prompt

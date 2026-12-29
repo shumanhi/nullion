@@ -207,6 +207,18 @@ def _row(label, value, mark=''):
     return f'**{label}:** {value}{mark}'
 
 
+def explain_mark_once(text, words=RESEARCH_LABELS['unsure']):
+    """The words of the mark for an unconfirmed fact. In several places each gets a small sign, and the words stand once below the answer.
+
+    This only changes how the mark looks. A note with its own content, such as the holiday that hours are not confirmed for, stays beside them.
+    """
+    # A page can use such a sign itself, and behind a name † would say that the person has died.
+    sign = next((sign for sign in '‡§¶' if sign not in text), None)
+    if sign is None or text.count(f' ({words})') < 2:
+        return text
+    return text.replace(f' ({words})', f' {sign}') + f'\n\n{sign} {words}'
+
+
 def _kind_row(label, value):
     """What a page says about the kind the reader asked for, without that kind as a label. The kind alone says nothing new."""
     return '' if value.casefold() == label.casefold() else value[:1].upper() + value[1:]
@@ -884,7 +896,7 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
     if notes:
         sections.append(ReplySection(lines=tuple(notes)))
     title = '' if headline is None or not (items or listing) else usable_headline(headline) or copy['headline']
-    return render_user_message(UserMessage(kind='research', title=title, summary='\n\n'.join(summary), sections=tuple(sections)))
+    return explain_mark_once(render_user_message(UserMessage(kind='research', title=title, summary='\n\n'.join(summary), sections=tuple(sections))), copy['unsure'])
 
 
 @dataclass(frozen=True)

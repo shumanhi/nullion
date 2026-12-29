@@ -184,6 +184,10 @@ def replay_answer(entries):
         proposal = next((block['input'] for block in response['content'] if block.get('type') == 'tool_use'), None)
         if proposal is None:
             return ''.join(block.get('text') or '' for block in response['content'])
+    # Recordings from before 2026-12-28 hold the menu below the answer under its old name. It is no part of this text.
+    proposal = {key: value for key, value in proposal.items() if key != 'follow_up'}
+    # Recordings from before 2026-12-28 hold the menu below the answer under its old name. It is no part of this text.
+    proposal = {key: value for key, value in proposal.items() if key != 'follow_up'}
     clock = entry.get('time_context') or {}
     lists = dict(verified_items=[], item_diagnostics={}, ranking_reviews=[], headline=proposal.get('headline')) if itemized else {}
     answer = apply_research_answer(
