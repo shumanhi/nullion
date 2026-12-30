@@ -2,7 +2,7 @@
   <img src="docs/assets/readme-banner.svg" width="100%" alt="Nulliøn. Hand it off. Get on with your day. An AI assistant that runs on your own computer.">
   <h1>Nulliøn</h1>
   <p><strong>The AI assistant that does your online errands, from your own computer.</strong></p>
-  <p>Ask in a chat. Nullion opens the websites, compares the options, fills in the form,<br>and comes back with an answer you can use.</p>
+  <p>Ask in a chat. Nullion opens the websites, compares the options, fills in the form,<br>and comes back with an answer you can use. Meanwhile, ask it the next thing.</p>
   <p>
     <a href="#install-it-with-one-command"><strong>Install it</strong></a> ·
     <a href="#what-would-you-hand-off">See examples</a> ·
@@ -48,7 +48,11 @@ None of it is hard. It just takes your time. Hand it to Nullion.
 - **Quieter jobs.** Scheduled jobs send what they found even when they reach a limit,
   and Doctor writes only when there is something to know or decide.
 
-Everything else is in the [release notes](docs/releases/v0.14.0.md).
+With v0.14.1, a live tracker can also buy for you within limits you set, and answers about
+events, emails and files are more reliable. Buying is new, so start with something small.
+
+Everything else is in the release notes for [v0.14.0](docs/releases/v0.14.0.md) and
+[v0.14.1](docs/releases/v0.14.1.md).
 
 ## Watch it work, in a browser you share
 
@@ -77,6 +81,18 @@ sources and a note on anything it couldn't confirm. Need a file? Ask for a PDF o
 spreadsheet and it arrives in the chat.
 
 <img src="docs/assets/readme-chat-light.png" width="100%" alt="The Nullion app: a chat that compares three dishwashers, recommends one and attaches a PDF">
+
+### Don't wait. Ask the next thing.
+
+Send several requests in the same chat. Nullion works on them at the same time, and a
+quick one doesn't wait for a long one.
+
+<img src="docs/assets/readme-several-light.png" width="100%" alt="One chat with three requests: the reminder is already set while Nullion still compares dishwashers and looks up museum hours">
+
+- **Changed your mind?** Just say so. A correction goes to the request it's about.
+- **Works where you chat:** in the app, Telegram, Slack and Discord.
+- **One thing takes turns:** clicking and typing on websites is done one task at a time.
+  Reading pages goes on beside it.
 
 ### It does the typing. You make the call.
 
@@ -133,8 +149,9 @@ many websites takes longer.</sub>
   from OpenAI, Anthropic, Google and others, or run a local model with Ollama.
 - **It doesn't run off on its own.** Long searches go on only while they still find
   something, and only up to a limit. Then you see what was found.
-- **It's yours.** The code is open and free to use. There is no Nullion account
-  to create. Your AI provider may charge for its part.
+- **It's yours, and it costs nothing.** Nullion is open source under the
+  [Apache License 2.0](LICENSE). There's no paid version, no trial and no Nullion account.
+  The AI account you connect may have its own costs.
 
 ## Install it with one command
 
