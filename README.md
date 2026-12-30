@@ -6,7 +6,7 @@
   <p>
     <a href="#install-it-with-one-command"><strong>Install it</strong></a> ·
     <a href="#what-would-you-hand-off">See examples</a> ·
-    <a href="https://www.nullion.ai/#demo">Watch the demo</a> ·
+    <a href="https://www.nullion.ai/how-to/">How-to guides</a> ·
     <a href="docs/README.md">Read the docs</a>
   </p>
   <p>
