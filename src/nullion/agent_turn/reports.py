@@ -412,20 +412,6 @@ def _completion_review_request_timeout(max_tokens: int, *, request_chars: int = 
     return min(60.0, max(base, 5.0 + max_tokens / 80.0, 5.0 + request_chars / 2000.0))
 
 
-def _publishable_review_correction(review):
-    # Grounding, source/search coverage, consent, failures and artifact checks
-    # run after parsing. An intervening demotion invalidates the replacement.
-    return (
-        review.corrected_reply
-        if review is not None
-        and review.review_error is None
-        and review.disposition == "complete"
-        and review.execution_satisfied is True
-        and not review.runtime_failure_code
-        else None
-    )
-
-
 _REFERENCE_MEDIA_TYPES = frozenset({"image", "document", "video", "audio", "input_audio"})
 
 

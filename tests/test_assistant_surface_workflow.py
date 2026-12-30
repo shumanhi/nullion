@@ -67,7 +67,7 @@ def test_assistant_turn_snapshot_and_formatter_cover_decision_variants() -> None
 
     blocked["applied_skill"] = {"title": "Review deploy", "steps": ["inspect", "fix", "verify", "ship"]}
     formatted = format_assistant_turn_for_telegram(blocked)
-    assert "Using learned skill" in formatted
+    assert "Using skill" in formatted
     assert "Plan: inspect → fix → verify" in formatted
 
     blocked["skill_execution_plan"] = {"title": "Repair", "steps": ["a", "b"], "completed_steps": 1, "total_steps": 3, "active_step": "b"}

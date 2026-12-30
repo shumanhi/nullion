@@ -1792,6 +1792,10 @@ def _run_platform_chat_request(runtime: object, request: PlatformChatRequest) ->
         principal_id,
         request.conversation_id,
     )
+    from nullion.users import member_principal
+
+    # A bare chat number counts as the admin. The files of an answer belong to the person in the chat.
+    file_owner = member_principal(evidence_conversation_id, settings=request.settings) or principal_id
     table_scope = request.table_delivery_scope
     if (table_scope and table_scope.channel == request.platform and evidence_conversation_id
             and not request.attachments and request.shared_location is None
@@ -1950,7 +1954,7 @@ def _run_platform_chat_request(runtime: object, request: PlatformChatRequest) ->
         delivery_text = text
     # A file that may not leave is refused below, where the reply is prepared. It must not come back as a stored one.
     refused_paths = set(stored_artifact_paths) - set(
-        files_that_may_leave(stored_artifact_paths, principal_id=principal_id, tool_results=stored_tool_results))
+        files_that_may_leave(stored_artifact_paths, principal_id=file_owner, tool_results=stored_tool_results))
     stored_artifact_paths = [path for path in stored_artifact_paths if path not in refused_paths]
     raw_stored_artifact_paths = [path for path in raw_stored_artifact_paths if path not in refused_paths]
     local_discovery_or_sidecar = _tool_results_are_local_discovery_or_sidecar(
@@ -2110,7 +2114,7 @@ def _run_platform_chat_request(runtime: object, request: PlatformChatRequest) ->
             delivery_text = table_reply.text
     delivery = prepare_reply_for_platform_delivery(
         delivery_text,
-        principal_id=principal_id,
+        principal_id=file_owner,
         tool_results=stored_tool_results,
         delivery_contract=delivery_contract_for_turn(
                 request.text,
@@ -2211,7 +2215,7 @@ def _run_platform_chat_request(runtime: object, request: PlatformChatRequest) ->
 @preserve_markdown_tables
 def project_table_reply(answer, tool_results, *, platform, conversation_id, turn_id, request_id, scope):
     from nullion.request_delivery_requirements import required_action_receipt_delivery
-    from nullion.table_delivery import propose_table_delivery, table_choice_prompt
+    from nullion.table_delivery import propose_table_delivery, table_choice_prompt, with_file_choices
     from nullion.table_presentation import inspect_table_answer
 
     if required_action_receipt_delivery(tool_results):
@@ -2224,22 +2228,31 @@ def project_table_reply(answer, tool_results, *, platform, conversation_id, turn
     supports_table = table.supports_native_table(platform)
     can_offer = bool(scope and scope.channel == platform and conversation_id and turn_id and request_id)
     needs_choice = table.requires_table_choice("telegram" if supports_table else platform)
+    offers_files = not needs_choice and not supports_table
     for result in tool_results:
         output = getattr(result, "output", None)
         if (getattr(result, "tool_name", None) == "request_tool_scope"
                 and getattr(result, "status", None) == "completed"
                 and isinstance(output, dict) and output.get("table_delivery") == "inline"):
-            needs_choice = False
+            needs_choice = offers_files = False
             break
+    view = table.message_part_view()
+    whole = with_file_choices(view)
     if can_offer and needs_choice:
         choice = propose_table_delivery(scope=scope, conversation_id=conversation_id, source_turn_id=turn_id,
-            markdown=table.markdown, request_id=request_id)
+            markdown=table.markdown, request_id=request_id, whole=whole)
         return PlatformChatResponse(text=table_choice_prompt(table), table_delivery_state=choice,
             native_table_markdown=table.render_markdown() if supports_table else None, tool_results=list(tool_results))
+    if can_offer and offers_files and whole is not None:
+        text, first = whole
+        choice = propose_table_delivery(scope=scope, conversation_id=conversation_id, source_turn_id=turn_id,
+            markdown=table.markdown, request_id=request_id, first_file_number=first)
+        return PlatformChatResponse(text=text, table_delivery_state=choice,
+                                    tool_results=list(tool_results))
     if supports_table:
-        return PlatformChatResponse(text=table.message_part_view(),
+        return PlatformChatResponse(text=view,
             native_table_markdown=table.render_markdown(), tool_results=list(tool_results))
-    return PlatformChatResponse(text=table.message_part_view(), tool_results=list(tool_results))
+    return PlatformChatResponse(text=view, tool_results=list(tool_results))
 
 
 def _deliver_table_choice(runtime, request, conversation_id, scope):
@@ -2271,7 +2284,8 @@ def _deliver_table_choice(runtime, request, conversation_id, scope):
         logger.warning("Could not create the selected table export", exc_info=True)
         settle_table_delivery(runtime, choice, None)
         return PlatformChatResponse(text=f"I couldn't create the .{choice.extension} file. "
-            "Reply 1 to view the rows in chat or choose another format.")
+            + ("Reply 1 to view the rows in chat or choose another format." if choice.first_file_number is None
+               else "Please choose another format."))
     return PlatformChatResponse(text=f"Attached the results table as .{choice.extension}.",
         artifact_paths=[str(path)], table_delivery_state=choice)
 

@@ -123,7 +123,7 @@ def test_future_job_never_suppresses_independent_current_outputs(name, completed
 @given(st.sampled_from(["資料保存", "Préparation", "البحث"]), st.lists(
     st.sampled_from(["①", "②", "③"]), min_size=1, max_size=4))
 @settings(deadline=None, max_examples=9)
-def test_automatic_learning_once_and_merges_against_current_store(title, steps):
+def test_an_accepted_skill_is_saved_once_and_merges_against_current_store(title, steps):
     from pathlib import Path
     from tempfile import TemporaryDirectory
 
@@ -138,14 +138,13 @@ def test_automatic_learning_once_and_merges_against_current_store(title, steps):
             for index, step in enumerate(steps):
                 proposal = BuilderProposal(BuilderDecisionType.SKILL_PROPOSAL, title, "Reusable workflow",
                                            0.91, "skill", title, title, (step,), ("skill",))
-                result = runtimes[index % 2].learn_builder_skill(proposal)
-                assert (result is not None and result.created) == (index == 0)
+                result = runtimes[index % 2].accept_builder_skill_proposal_result(proposal, actor="operator")
+                assert result.created == (index == 0)
         saved = load_runtime_store(path)
-        assert len(saved.skills) == len(saved.builder_proposals) == 1
+        assert len(saved.skills) == 1
         assert set(steps) <= set(next(iter(saved.skills.values())).steps)
-        assert next(iter(saved.builder_proposals.values())).status == "accepted"
-        assert sorted(e.event_type for e in saved.events if e.event_type.startswith(("builder.", "skill."))) == sorted(
-            a.action for a in saved.audit_records if a.action.startswith(("builder.", "skill.")))
+        assert sorted(e.event_type for e in saved.events if e.event_type.startswith("skill.")) == sorted(
+            a.action for a in saved.audit_records if a.action.startswith("skill."))
 
 
 @given(st.sampled_from(["delete", "replace", "remove-original", "new"]), st.booleans())

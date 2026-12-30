@@ -420,7 +420,7 @@ def test_tool_executor_records_each_domain_used_by_allow_all_web_domains() -> No
     events = [event for event in store.list_events() if event.event_type == "boundary_permit.wildcard_access"]
     assert len(events) == 1
     assert events[0].payload["domain"] == "yahoo.com"
-    assert events[0].payload["target"] == "https://www.yahoo.com/"
+    assert events[0].payload["target"] == "https://www.yahoo.com"
     assert events[0].payload["tool_name"] == "web_fetch"
 
 

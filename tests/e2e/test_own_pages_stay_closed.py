@@ -254,6 +254,7 @@ def test_the_worker_never_works_on_the_own_pages(places, monkeypatch):
     from nullion.plugins.browser_plugin.adaptive_browser import _Visit
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy, BrowserPolicyViolation
     from nullion.plugins.browser_plugin.browser_tabs import TaskTabs
+    from nullion.plugins.browser_plugin.sent_requests import SentRequests
 
     _own, local, _asked = places
     monkeypatch.setenv("NULLION_BROWSER_BLOCK_PRIVATE", "false")
@@ -268,9 +269,9 @@ def test_the_worker_never_works_on_the_own_pages(places, monkeypatch):
             try:
                 page = await (context := await browser.new_context()).new_page()
                 evidence = SimpleNamespace(page_code_refused=False, pages=[], capture=keep)
-                tabs = TaskTabs(policy, evidence, lambda: True)
+                tabs = TaskTabs(policy, evidence, lambda: True, SentRequests(None))
                 await tabs.start(context, SimpleNamespace(record=lambda target: None), page)
-                worker = SimpleNamespace(tabs=tabs, evidence=evidence, policy=policy, progress=lambda _name: None,
+                worker = SimpleNamespace(tabs=tabs, evidence=evidence, empty_boxes=set(), policy=policy, progress=lambda _name: None,
                                          model=SimpleNamespace(performance={"capture_ms": 0}))
 
                 await page.goto(local)

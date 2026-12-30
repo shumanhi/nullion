@@ -48,7 +48,7 @@ def test_only_the_latest_series_counts(kinds):
 @pytest.mark.parametrize("other", [
     ToolResult("next", "pages_read", "completed", {"text": "開館時間"}),
     ToolResult("next", "calendar_create", "completed", {"event_id": "1"}),
-    _program(99), _program(99, INSPECT_TOOL, "pages_read")])
+    _program(99, INSPECT_TOOL, "pages_read")])
 def test_any_other_step_allows_it_again(other):
     rows = [PAGE, *map(_look, range(_LOOKS_IN_A_ROW)), other]
     assert looks_in_a_row(rows, {}) == 0 and _source(rows).inspection_available
@@ -69,9 +69,26 @@ def test_a_step_that_brought_nothing_does_not_allow_it_again(nothing):
     assert looks_in_a_row(rows, {}) == _LOOKS_IN_A_ROW and not _source(rows).inspection_available
 
 
-def test_a_calculation_that_ran_allows_it_again():
-    rows = [PAGE, *map(_look, range(_LOOKS_IN_A_ROW)), _program(99)]
-    assert _source(rows).inspection_available
+def test_a_program_that_only_works_on_saved_results_counts_too():
+    rows = [PAGE, *map(_look, range(_LOOKS_IN_A_ROW - 1)), _program(99)]
+    assert looks_in_a_row(rows, {}) == _LOOKS_IN_A_ROW and not _source(rows).inspection_available
+
+
+def test_programs_alone_never_take_the_look_away():
+    rows = [PAGE, *map(_program, range(_LOOKS_IN_A_ROW + 2))]
+    assert looks_in_a_row(rows, {}) == 0 and _source(rows).inspection_available
+    assert looks_in_a_row([*rows, _look(50), _program(60)], {}) == 2
+
+
+def test_the_first_note_on_a_source_is_progress_but_a_second_one_is_not():
+    def noted(n, identity):
+        return ToolResult(f"noted{n}", INSPECT_TOOL, "completed", {
+            "result_kind": "retained_evidence_inspection", "windows": [], "notes": [{"id": identity, "text": "締切は金曜"}]})
+
+    rows = [PAGE, *map(_look, range(_LOOKS_IN_A_ROW)), noted(1, "a")]
+    assert looks_in_a_row(rows, {}) == 0
+    assert looks_in_a_row([*rows, noted(2, "a")], {}) == 1
+    assert looks_in_a_row([*rows, noted(2, "a"), noted(3, "b")], {}) == 0
 
 
 def test_choosing_tools_is_no_other_step():

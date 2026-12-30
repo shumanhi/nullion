@@ -79,16 +79,18 @@ def test_parallel_setting_survives_browser_reload_and_runtime_checkpoint(tmp_pat
     with _UvicornThread(app,_free_port()) as server,sync_playwright() as pw:
         browser=pw.chromium.launch(headless=True);page=browser.new_page()
         page.goto(server.base_url);page.locator('#settings-btn').click()
-        page.locator('.settings-nav button',has_text='Crons').click()
-        field=page.get_by_label('Maximum parallel scheduled jobs')
+        page.locator('.settings-nav button',has_text='How it works').click()
+        field=page.locator('#cron-parallel-limit')
         expect(field).to_have_value('4');field.fill('3')
         with page.expect_response(lambda r:r.request.method=='PUT' and r.url.endswith('/api/cron-scheduler')) as saved:
-            page.get_by_role('button',name='Save parallel limit').click()
+            page.get_by_role('button',name='Save how many jobs may run together').click()
         assert saved.value.ok and saved.value.json()['max_parallel_jobs']==3
         expect(page.locator('#cron-parallel-message')).to_have_text('Saved')
+        page.locator('#settings-overlay .page-back').click()  # A saved limit is no unsaved change.
+        expect(page.locator('#settings-overlay')).to_be_hidden()
         runtime.checkpoint(force=True);assert read_limit(db)==3
-        page.reload();page.locator('#settings-btn').click();page.locator('.settings-nav button',has_text='Crons').click()
-        expect(page.get_by_label('Maximum parallel scheduled jobs')).to_have_value('3')
+        page.reload();page.locator('#settings-btn').click();page.locator('.settings-nav button',has_text='How it works').click()
+        expect(page.locator('#cron-parallel-limit')).to_have_value('3')
         assert page.request.get(server.base_url+'/api/cron-scheduler').json()['max_parallel_jobs']==3
         page.screenshot(path=str(tmp_path/'parallel-setting.png'));browser.close()
 
@@ -123,10 +125,10 @@ def test_late_initial_capacity_response_cannot_overwrite_an_edited_limit(tmp_pat
         browser=pw.chromium.launch(headless=True);page=browser.new_page()
         try:
             page.goto(server.base_url);page.locator('#settings-btn').click()
-            page.locator('.settings-nav button',has_text='Crons').click()
-            field=page.get_by_label('Maximum parallel scheduled jobs')
+            page.locator('.settings-nav button',has_text='How it works').click()
+            field=page.locator('#cron-parallel-limit')
             expect(field).to_be_enabled();field.fill('3')
-            page.get_by_role('button',name='Save parallel limit').click()
+            page.get_by_role('button',name='Save how many jobs may run together').click()
             expect(page.locator('#cron-parallel-message')).to_have_text('Saved')
             page.wait_for_timeout(800)
             expect(field).to_have_value('3')

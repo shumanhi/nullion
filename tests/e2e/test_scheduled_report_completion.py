@@ -684,9 +684,12 @@ def test_private_scheduled_citation_failure_delivers_safe_report(tmp_path, monke
     delivered, = deliveries
     reply = delivered['text']
     assert reply.count(action) == 1
-    assert query not in reply and 'Endereço original da fonte' not in reply
+    assert query not in reply
+    # The person reads which detail is open, never the private search. A report without its file names the file instead.
+    assert reply.count('Endereço original da fonte') == (0 if missing_file else 1)
     assert (finding in reply and '✉️' in reply) is (writer == 'ready')
-    assert ('report file' if missing_file else 'incomplete') in reply.lower()
+    assert ('report file' if missing_file else 'couldn’t confirm') in reply.lower()
+    assert missing_file or 'checks remain incomplete' not in reply
 
 
 @pytest.mark.parametrize('mode,prompt', [
@@ -919,7 +922,9 @@ def test_scheduled_execution_loss_reports_only_retained_findings(tmp_path, monke
         assert client.writer_calls == 0, (result.get('reached_iteration_limit'),
             result.get('cron_source_action_contract'), result.get('response_presentation'))
         assert 'AAA' in message['text'] and '37' in message['text']
-        assert 'Some checks remain incomplete.' in message['text'] and completed_action not in message['text']
+        open_part = message['text'].split('Couldn’t confirm', 1)[1]
+        assert prompt in open_part and '確認日を予定に追加。' in open_part and completed_action not in message['text']
+        assert 'checks remain incomplete' not in message['text']
         assert all(row.tool_name != 'record_fixture_event' for row in result['tool_results'])
         assert result['execution_outcome']['status'] == 'partially_succeeded'
         assert crons.get_cron(job.id).last_result == 'partial_success'
@@ -938,7 +943,8 @@ def test_scheduled_execution_loss_reports_only_retained_findings(tmp_path, monke
         if with_action or has_unfinished_page:
             assert 'Additional source result pages remain unchecked.' in message['text']
         else:
-            assert 'Some checks remain incomplete.' in message['text']
+            assert prompt in message['text'].split('Couldn’t confirm', 1)[1]
+            assert 'checks remain incomplete' not in message['text']
         assert result['execution_outcome']['status'] == 'partially_succeeded'
         assert crons.get_cron(job.id).last_result == 'partial_success'
     else:
@@ -1096,6 +1102,107 @@ def test_verified_scheduled_file_ends_execution_before_final_summary(tmp_path, m
 
 
 
+
+
+@pytest.mark.parametrize('person', ['admin', 'member'])
+@pytest.mark.parametrize('prompt', ['値を調べて HTML で送って。', 'Busca los valores y envía el HTML.'])
+def test_the_only_finished_report_is_sent_while_a_detail_stays_open(tmp_path, monkeypatch, prompt, person):
+    import json as json_module
+
+    from nullion import crons, users
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.cron_delivery import _responsive_html_with_delivery_guard
+    from nullion.policy import BoundaryKind, GLOBAL_PERMISSION_PRINCIPAL, BoundaryPolicyRule, PolicyMode
+    from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass, ToolResult, _build_file_write_handler
+
+    runtime = setup_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT', str(tmp_path / 'workspaces'))
+    monkeypatch.setenv('NULLION_CODE_MODE', 'off')
+    workspace = 'workspace_admin'
+    if person == 'member':
+        workspace = 'workspace_ana'
+        people = tmp_path / 'people.json'
+        people.write_text(json_module.dumps({'multi_user_enabled': True, 'users': [
+            {'user_id': 'member_ana', 'display_name': 'Ana', 'role': 'member', 'workspace_id': workspace,
+             'telegram_chat_id': '2222'}]}))
+        monkeypatch.setattr(users, '_USERS_PATH', people)
+    runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
+        rule_id='report-file', principal_id=GLOBAL_PERMISSION_PRINCIPAL,
+        kind=BoundaryKind.FILESYSTEM_ACCESS, mode=PolicyMode.ALLOW, selector='*',
+        created_by='fixture', created_at=datetime.now(UTC)))
+    root = artifact_root_for_principal('telegram:2222')
+    root.mkdir(parents=True, exist_ok=True)
+    assert workspace in str(root) or person == 'admin'
+    path = root / 'report.html'
+    html = _responsive_html_with_delivery_guard('<!doctype html><html><body><h1>Value</h1><p>37</p></body></html>')
+    reads, writes, asked = [], [], []
+    registry = ToolRegistry(filesystem_allowed_roots=(tmp_path,))
+
+    def read(invocation):
+        reads.append(invocation.invocation_id)
+        return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', {'value': 37})
+
+    handler = _build_file_write_handler(allowed_roots=(tmp_path,))
+
+    def write(invocation):
+        writes.append(invocation.invocation_id)
+        return handler(invocation)
+
+    registry.register(ToolSpec('report_value', 'Load report value', ToolRiskLevel.LOW, ToolSideEffectClass.READ,
+        False, 5, capability_tags=('web',), input_schema={'type': 'object'}), read)
+    registry.register(ToolSpec('file_write', 'Save report', ToolRiskLevel.LOW, ToolSideEffectClass.WRITE,
+        False, 5, capability_tags=('local_files',), produced_artifact_extensions=('.html',),
+        input_schema={'type': 'object'}), write)
+    deliveries, send = telegram_boundary(monkeypatch)
+    job = crons.add_cron('Report', '* * * * *', prompt, enabled=False, workspace_id=workspace,
+        delivery_channel='telegram', delivery_target='2222', artifact_delivery_options={
+            'requires_attachment_delivery': True, 'required_artifact_extensions': ['.html'],
+            'artifact_focus_min_source_results': 1})
+
+    class Client:
+        calls = 0
+        value_proven = False
+
+        def create(self, **kwargs):
+            names = {tool['name'] for tool in kwargs.get('tools') or ()}
+            if 'select_artifact_delivery' in names:
+                asked.append(kwargs)
+                return tool_response('select_artifact_delivery', {
+                    'status': 'none_ready', 'selected_ids': [], 'required_html_variants': [], 'reason': 'One detail is open.'})
+            if protocol := workflow_provider_reply(kwargs, completion=True):
+                return protocol
+            self.calls += 1
+            assert self.calls < 12, 'The run never ended'
+            if self.calls == 1:
+                return tool_response('request_tool_scope', {
+                    'research_effort': 'standard', 'capabilities': ['web', 'local_files'], 'tool_names': ['report_value', 'file_write'],
+                    'required_tool_names': ['report_value', 'file_write'], 'artifact_extensions': ['.html'],
+                    'required_outcomes': [{'id': 'open', 'description': 'Another value'}, {'id': 'value', 'description': 'Value'},
+                                          {'id': 'file', 'kind': 'artifact', 'description': 'HTML report'}]})
+            if not reads:
+                return tool_response('report_value', {})
+            if not self.value_proven:
+                self.value_proven = True
+                reply = tool_response('request_tool_scope', {'capabilities': [], 'outcome_updates': [
+                    {'id': 'value', 'status': 'verified', 'evidence': [
+                        {'invocation_id': reads[0], 'json_pointer': '/value', 'value': 37}]}]})
+                reply['content'][0]['id'] += '-value'
+                return reply
+            if not writes:
+                return tool_response('file_write', {'path': str(path), 'content': html})
+            if 'request_tool_scope' in names:
+                reply = tool_response('request_tool_scope', {'capabilities': [], 'outcome_updates': [
+                    {'id': 'file', 'status': 'verified', 'evidence': [
+                        {'invocation_id': writes[0], 'json_pointer': '/artifact_path', 'value': str(path)}]}]})
+                reply['content'][0]['id'] += f'-{self.calls}'
+                return reply
+            return text_response('Value 37.')
+
+    result = run_scheduled(job, Client(), runtime, registry, send)
+    assert [item['bytes'] for item in deliveries if 'bytes' in item] == [html.encode()], (result.get('text'), len(asked))
+    assert not asked, 'The only finished file was put up for discussion'
+    assert any('Partial report attached' in (item.get('caption') or '') for item in deliveries), deliveries
+    assert result['response_fulfilled'] is False and len(writes) == 1
 
 
 def test_scheduled_email_keeps_approval_path_after_research_closes(tmp_path, monkeypatch):

@@ -21,7 +21,7 @@ def test_invalidated_token_reuses_same_account_credential_at_real_chat_boundary(
     from nullion.tools import ToolRegistry
     from nullion.web_app import create_app
 
-    for key in ('NULLION_TASK_DECOMPOSITION_ENABLED', 'NULLION_MULTI_AGENT_ENABLED', 'NULLION_SKILL_LEARNING_ENABLED', 'NULLION_WEB_BACKGROUND_MEMORY_ENABLED'):
+    for key in ('NULLION_TASK_DECOMPOSITION_ENABLED', 'NULLION_MULTI_AGENT_ENABLED', 'NULLION_WEB_BACKGROUND_MEMORY_ENABLED'):
         monkeypatch.setenv(key, 'false')
     home=tmp_path/'home';home.mkdir()
     for key in ('HOME', 'NULLION_HOME', 'CODEX_HOME'):

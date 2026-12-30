@@ -8,7 +8,7 @@ from hypothesis import given, settings, strategies as st
 import pytest
 
 from nullion import model_clients
-from nullion.agent_turn.early_answer import EarlyAnswer, FormText, _needs_no_cleaning, finished_paragraphs
+from nullion.agent_turn.early_answer import SHORT_REPLY_CHARS, EarlyAnswer, EarlyReply, FormText, ReadTogether, _needs_no_cleaning, finished_paragraphs
 from tests.test_page_answer import FACT, page, read
 from tests.test_provider_stream_deadline import Response, adapter, stream_client
 
@@ -46,6 +46,8 @@ def test_a_field_that_comes_twice_is_not_trusted():
     ("Erster.\n\n## Morgen\n\nVon 9", False, "Erster."),
     ("Erster.\n\n**Morgen**\n\nVon 9 bis 12.\n\n", False, "Erster.\n\n**Morgen**\n\nVon 9 bis 12."),
     ("Erster.\n\nZweiter.", True, "Erster.\n\nZweiter."),
+    ("Erster.\n\n```\na = 1\n\nb = 2\n\n", False, "Erster."),
+    ("Erster.\n\n```\na = 1\n\nb = 2\n```\n\nZwei", False, "Erster.\n\n```\na = 1\n\nb = 2\n```"),
 ])
 def test_only_finished_paragraphs_count_and_a_heading_waits_for_its_text(text, whole, shown):
     assert finished_paragraphs(text, whole=whole) == shown
@@ -86,8 +88,89 @@ def test_paragraphs_come_one_after_another_without_marks_and_below_their_headlin
                   "outcomes": []})
     assert len(shown) == 2 and shown[1].startswith(shown[0]) and shown == sorted(shown, key=len)
     assert "Sonntag" in shown[0].splitlines()[0] and "Der Eintritt" not in shown[0]
-    assert shown[1].endswith("Der Eintritt kostet 12 €, sagt das Haus.") and "P1" not in shown[1]
+    assert shown[1].endswith("sagt [das Haus](https://shop.example.com/a).") and "P1" not in shown[1]
     assert early.stopped == "complete"
+
+
+def linked_run(answer, *pages_read):
+    """The shown beginnings and the finished answer, both with drawn links."""
+    from nullion.page_answer import PageEvidence
+    from nullion.request_outcomes import show_page_links
+
+    results = tuple(read(page(text, url=url), call=f"read-{url[-1]}") for url, text in pages_read)
+    evidence = PageEvidence(results)
+    early, shown, request = reader(evidence, results=results)
+    form = {"answer": answer, "outcomes": []}
+    write(early, form)
+    reply = request.decode({"stop_reason": "tool_use", "completion": {"status": "completed"}, "content": [
+        {"type": "tool_use", "id": "x", "name": FORM, "input": form}]})
+    final = next(block["input"]["answer"] for block in reply["content"] if block.get("type") == "tool_use")
+    return shown, show_page_links(final, evidence.addresses)
+
+
+A, B, C = (("https://haus.test/a", "Sonntag 10-17."), ("https://haus.test/b", "Eintritt frei."), ("https://haus.test/c", "Mit Garten."))
+CHECK = ("https://haus.test/.well-known/check/a", "Sonntag 10-17.")
+
+
+def addresses(text):
+    import re
+
+    return "".join(re.findall(r"\]\(https://haus\.test/(\w)\)", text))
+
+
+@pytest.mark.parametrize(("answer", "early", "whole"), [
+    # The opening waits for one paragraph. The others bring their own links.
+    ("Sonntag 10-17. [P1]\n\nEintritt frei. [P2]\n\nMit Garten. [P3]\n\nBis bald.", ["", "ab", "abc", "abc"], "abc"),
+    # A list below the opening has its own links, so the opening shows none.
+    ("Sonntag 10-17. [P1]\n\n- Haus: Eintritt frei. [P2]\n- Garten: Mit Garten. [P1]\n\nBis bald. [P3]", ["", "ba", "bac"], "bac"),
+    # A list after two paragraphs takes their links over. The finished answer never has them twice.
+    ("Sonntag 10-17. [P1]\n\nEintritt frei. [P2]\n\n- Haus: Sonntag. [P1]\n- Garten: frei. [P2]", ["", "ab", "ab"], "ab"),
+    # A later entry with two pages puts all sources below their entries.
+    ("- Haus: Sonntag 10-17. [P1]\n\n- Garten: Eintritt frei. [P2][P3]", ["a", "abc"], "abc"),
+])
+def test_paragraphs_bring_their_links_and_leave_the_finished_answer_as_it_is(answer, early, whole):
+    shown, final = linked_run(answer, A, B, C)
+    assert [addresses(text) for text in shown] == early
+    assert addresses(final) == whole
+    assert shown[-1] == final
+
+
+def test_the_finished_answer_does_not_depend_on_what_was_shown():
+    from nullion.page_answer import PageEvidence, _with_sources
+
+    results = tuple(read(page(text, url=url), call=f"read-{url[-1]}") for url, text in (A, B))
+    evidence, native = PageEvidence(results), {result.invocation_id: result for result in results}
+    answer = "Offen. [P1]\n\n- Haus: Sonntag. [P1]\n- Garten: frei. [P2]"
+    before = _with_sources(answer, evidence, native)
+    _with_sources("Sonntag 10-17. [P1]\n\nEintritt frei. [P2]", evidence, native, growing=True)
+    assert _with_sources(answer, evidence, native) == before
+    assert "[[" not in before.split("\n")[0]
+
+
+def test_a_link_to_a_page_that_nobody_opened_shows_early_and_its_remark_comes_at_the_end():
+    from nullion.page_answer import PageEvidence
+    from nullion.request_outcomes import name_unopened_pages_once, show_page_links
+
+    links = [("https://haus.test/b", "Haus"), ("https://haus.test/.well-known/check/c", "Garten")]
+    results = (read(page("Haus frei. Garten zu.", url="https://haus.test/a", links=links)),)
+    evidence = PageEvidence(results)
+    early, shown, request = reader(evidence, results=results)
+    form = {"answer": "Hallo.\n\n- [Haus](P1-1): frei.\n- [Garten](P1-2): zu.\n\nBis bald.", "outcomes": []}
+    write(early, form)
+    reply = request.decode({"stop_reason": "tool_use", "completion": {"status": "completed"}, "content": [
+        {"type": "tool_use", "id": "x", "name": FORM, "input": form}]})
+    final = show_page_links(next(block["input"]["answer"] for block in reply["content"] if block.get("type") == "tool_use"),
+                            evidence.addresses)
+    assert "[Haus](https://haus.test/b): frei." in shown[1] and early.stopped == "complete"
+    # The remark stands once, below the finished answer. An address of a robot check still waits.
+    assert not any("not opened" in text or "well-known" in text for text in shown)
+    assert "[Haus](https://haus.test/b) (not opened)" in final
+    assert "[Haus](https://haus.test/b): frei." in name_unopened_pages_once(final)
+
+
+def test_an_address_of_a_robot_check_is_never_shown_early():
+    shown, _ = linked_run("Hallo.\n\nSonntag 10-17. [P1]\n\nBis bald.", CHECK)
+    assert shown and not any("well-known" in text for text in shown)
 
 
 # Each second paragraph needs something that only the whole answer or its cleaning can settle.
@@ -272,6 +355,16 @@ def test_telegram_turns_the_shown_paragraphs_into_the_answer(tmp_path, monkeypat
     assert (chat.history[0] == ["<b>Sonntag</b> offen."]) is streaming and all(len(shown) == 1 for shown in chat.history)
 
 
+def test_a_beginning_that_was_not_the_answer_goes_before_the_answer_comes(tmp_path, monkeypatch):
+    chat = asyncio.run(telegram(tmp_path, monkeypatch, Chat(), final="Fertig.", shown=("Eins.", "", "Zwei."), pause=1.2))
+    assert chat.history == [["Eins."], [], ["Fertig."]]
+
+
+def test_the_answer_survives_a_beginning_that_is_taken_back_at_the_same_moment(tmp_path, monkeypatch):
+    chat = asyncio.run(telegram(tmp_path, monkeypatch, Chat(), final="Fertig.", shown=("Eins.", ""), pause=0))
+    assert list(chat.screen.values()) == ["Fertig."]
+
+
 def test_a_long_answer_is_sent_before_its_shown_beginning_goes(tmp_path, monkeypatch):
     final = "**Sonntag** offen.\n\n" + "\n\n".join(f"Satz {number} über das Haus." for number in range(400))
     chat = asyncio.run(telegram(tmp_path, monkeypatch, Chat(), final=final))
@@ -282,6 +375,19 @@ def test_a_long_answer_is_sent_before_its_shown_beginning_goes(tmp_path, monkeyp
 def test_an_uncertain_preview_does_not_cost_the_answer(tmp_path, monkeypatch):
     chat = asyncio.run(telegram(tmp_path, monkeypatch, Chat(unsure=True), final="**Sonntag** offen.\n\nBis bald."))
     assert list(chat.screen.values()) == ["<b>Sonntag</b> offen.\n\nBis bald."]
+
+
+def test_a_growing_answer_shows_no_page_card_and_counts_only_what_is_read(tmp_path, monkeypatch):
+    cards = []
+
+    class Watching(Chat):
+        async def reply_text(self, text, **options):
+            cards.append(options.get("disable_web_page_preview"))
+            return await super().reply_text(text, **options)
+
+    links = " ".join(f"[Haus {number}](https://haus.test/{'a' * 150}{number})" for number in range(30))
+    chat = asyncio.run(telegram(tmp_path, monkeypatch, Watching(), final="Fertig.", shown=(f"Offen. {links}",)))
+    assert "Haus 29" in chat.history[0][0] and cards[0] is True and list(chat.screen.values()) == ["Fertig."]
 
 
 def test_after_an_uncertain_preview_no_other_one_follows(tmp_path, monkeypatch):
@@ -343,3 +449,72 @@ def test_a_stop_takes_the_shown_beginning_away(tmp_path, monkeypatch, wait):
 
     asyncio.run(run())
     assert not any("Sonntag" in text for text in chat.screen.values()), chat.history
+
+
+LONG = "日本語の段落です。" * 30  # No spaces and no English, like any other language.
+
+
+def plain(*pieces, clean=lambda text: True):
+    shown = []
+    follower = EarlyReply(clean=clean, show=lambda text: not shown.append(text))
+    follower.start()
+    for name, delta in pieces:
+        follower.feed(name, delta)
+    return follower, shown
+
+
+def test_plain_words_come_paragraph_by_paragraph():
+    follower, shown = plain((None, LONG), (None, "\n"), (None, "\nZwei."), (None, "\n\n## Titel\n\n"), (None, "Drei.\n\nVi"))
+    assert shown == [LONG, f"{LONG}\n\nZwei.", f"{LONG}\n\nZwei.\n\n## Titel\n\nDrei."] and follower.shown == shown[-1]
+
+
+@pytest.mark.parametrize("pieces, clean", [
+    ([(None, "Ich sehe nach.\n\n"), ("request_tool_scope", "{}")], True),  # A lead-in to a tool call.
+    ([(None, "x" * (SHORT_REPLY_CHARS - 1) + "\n\n")], True),
+    ([("request_tool_scope", "{}"), (None, LONG + "\n\n")], True),
+    ([(None, LONG + "\n\n")], False),
+])
+def test_what_may_not_be_the_answer_is_not_shown(pieces, clean):
+    assert plain(*pieces, clean=lambda text: clean)[1] == []
+
+
+def test_words_sent_again_after_a_break_show_no_second_beginning():
+    follower, shown = plain((None, LONG + "\n\n"))
+    follower.start()
+    follower.feed(None, "Anders. " * 60 + "\n\n")
+    assert shown == [LONG]
+
+
+def test_two_readers_of_one_step_do_not_disturb_each_other():
+    class Broken:
+        closed = True
+
+        def start(self):
+            raise RuntimeError("broken")
+
+        def feed(self, name, delta):
+            raise RuntimeError("broken")
+
+    follower, shown = plain()
+    both = ReadTogether(Broken(), follower)
+    both.start()
+    both.feed(None, LONG + "\n\n")
+    assert shown == [LONG] and not both.closed
+    follower.close()
+    assert both.closed
+
+
+@pytest.mark.parametrize("change", [
+    {}, {"shown": True}, {"results": [object()]}, {"open_goal": True}, {"production": True}, {"repair": True}, {"artifacts": ["/tmp/a.pdf"]},
+    {"recovery": True}, {"cancelled": True}, {"listing": object()}, {"delivery": True}, {"streams": True}])
+def test_only_a_first_step_without_open_work_shows_its_words(change):
+    from nullion.agent_turn.writer import may_show_reply_early
+
+    turn = SimpleNamespace(
+        results=change.get("results", []), compact_listing=change.get("listing"), verified_delivery=change.get("delivery", False),
+        checkpoint=SimpleNamespace(outcomes={"a": {"required": True, "kind": "fact", "status": "pending"}} if change.get("open_goal") else {}),
+        state={"artifacts": change.get("artifacts"), "is_request_recovery": change.get("recovery"), "tool_results": [],
+               "cancellation_checker": lambda: change.get("cancelled", False)})
+    prompt = SimpleNamespace(production=change.get("production"), message_only_repair=change.get("repair"))
+    assert may_show_reply_early(turn, prompt, {"text_delta_callback": print} if change.get("streams") else {},
+                                SimpleNamespace(answer_shown=change.get("shown", False))) is (not change)

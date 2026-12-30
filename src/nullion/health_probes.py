@@ -37,11 +37,13 @@ class ModelHealthSource:
 class ModelRecovery:
     checked_at: datetime | None = None
     recovered_at: datetime | None = None
+    refused: bool = False  # The provider answered, but not with this model.
 
     covered: ProbeResult | None = None
 
     def recovered(self, checked_at: datetime | None = None, *, covered: ProbeResult | None = None) -> None:
         self.checked_at = None
+        self.refused = False
         self.covered = covered
         self.recovered_at = checked_at or datetime.now(UTC)
 
@@ -82,7 +84,7 @@ def recorded_model_error_details(record: dict[str, object]) -> dict[str, object]
     service = details.get("service_id") if isinstance(details, dict) else None
     if service and service != "model_api":
         return {}
-    if isinstance(details, dict) and details.get("category") in ("quota", "auth"):
+    if isinstance(details, dict) and details.get("category") in ("quota", "auth", "model"):
         return {key: details[key] for key in ("category", "terminal", "http_status", "provider_code", "error_type", "retry_after_seconds", "resets_at") if key in details}
     from nullion.remediation import model_failure_category
 
@@ -194,6 +196,14 @@ def _model_probe_error_details(exc: Exception) -> dict[str, object]:
     return details
 
 
+def _refuses_model(exc: Exception, model: object, status: object) -> bool:
+    """The provider turns down even a minimal request and names the model in its answer."""
+    text = str(exc)
+    setting = getattr(exc, "param", None) or next(iter(re.findall(r'"param"\s*:\s*"([^"]+)"', text)), "model")
+    return (status in (400, 404) and setting == "model" and bool(model)
+            and re.search(rf"(?<![\w.-]){re.escape(str(model))}(?![\w-])", text, re.IGNORECASE) is not None)
+
+
 def _model_failure(exc: Exception) -> ProbeResult:
     try:
         facts = _model_probe_error_details(exc)
@@ -225,16 +235,16 @@ def observe_model_call(create):
     return observed
 
 
-def confirm_model_health(client) -> ProbeResult:
+def confirm_model_health(client, *, timeout: float | None = None) -> ProbeResult:
     """A background verification cannot overwrite a concurrent real call."""
     token = _confirming_model.set(True)
     try:
-        return make_model_api_probe(client)()
+        return make_model_api_probe(client, timeout=timeout)() if timeout else make_model_api_probe(client)()
     finally:
         _confirming_model.reset(token)
 
 
-def make_model_api_probe(model_client) -> Callable[[], ProbeResult]:
+def make_model_api_probe(model_client, *, timeout: float | None = None) -> Callable[[], ProbeResult]:
     """Probe model connectivity with a small, valid completion budget."""
 
     def _probe() -> ProbeResult:
@@ -249,6 +259,8 @@ def make_model_api_probe(model_client) -> Callable[[], ProbeResult]:
             import inspect as _inspect
             if "max_tokens" in _inspect.signature(model_client.create).parameters:
                 create_kwargs["max_tokens"] = 16
+            if timeout and "timeout" in _inspect.signature(model_client.create).parameters:
+                create_kwargs["timeout"] = timeout
             model_client.create(**create_kwargs)
             return ProbeResult(
                 service_id="model_api",
@@ -256,7 +268,11 @@ def make_model_api_probe(model_client) -> Callable[[], ProbeResult]:
                 latency_ms=(time.monotonic() - t0) * 1000,
             )
         except Exception as exc:
-            return _model_failure(exc)
+            failed = _model_failure(exc)
+            details = failed.details or {}
+            if "category" not in details and _refuses_model(exc, getattr(model_client, "model", None), details.get("http_status")):
+                failed.details = {**details, "category": "model"}
+            return failed
 
     setattr(_probe, "service_id", "model_api")
     return _probe

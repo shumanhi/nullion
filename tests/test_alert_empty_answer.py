@@ -67,22 +67,23 @@ def test_without_a_confirmed_finding_the_pages_decide_and_nothing_is_sent(text, 
 
 
 @pytest.mark.parametrize('text', TEXTS)
-def test_a_confirmed_new_finding_is_sent_in_the_words_of_its_page(text):
+def test_a_confirmed_new_finding_is_sent_as_its_goal_with_its_page_and_never_as_page_text(text):
     pages, passage = _pages(text), text[:20]
     result, _ = _decide('verified_match', pages, {'new': _finding(pages, passage)})
     assert result['cron_alert_delivery_decision'] == 'send' and result['response_fulfilled'] is True
-    assert passage.strip() in result['text'] and PAGE in result['text'] and 'couldn’t finish' not in result['text']
+    assert result['text'] == f'- New developments: [News]({PAGE})'
+    assert passage.strip() not in result['text']
     assert not result.get('cron_report_partial')
 
 
-def test_the_proof_of_a_goal_without_news_is_not_quoted():
+def test_a_goal_without_news_is_not_named():
     text = 'Alt: Konzert am 3. Mai. ' + 'Neu: Konzert am 9. Mai.'
     pages = _pages(text)
-    old = _finding(pages, text[:23], nothing_new=True)
+    old = _finding(pages, text[:23], nothing_new=True, description='Konzerte im Mai')
     new = _finding(pages, text[24:])
     new['evidence'][0]['offset'] = 24
     result, _ = _decide('verified_match', pages, {'old': old, 'new': new})
-    assert '9. Mai' in result['text'] and '3. Mai' not in result['text']
+    assert 'New developments' in result['text'] and 'Mai' not in result['text']
     # With only such goals there is nothing to send, whatever the decision says.
     result, _ = _decide('verified_match', pages, {'old': old})
     assert result['cron_alert_delivery_decision'] == 'silent' and result['text'] == '' and result['response_fulfilled'] is False

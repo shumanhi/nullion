@@ -24,9 +24,13 @@ class ResearchItemField:
     statement: str | None = None
     outside_date_window: bool = False
     link_authority: str | None = None
+    # The linked page has the item's name, and nothing else on it says that it is about this item.
+    named_alike: bool = False
     date_unconfirmed: bool = False
     # The unconfirmed passage itself writes only days outside the requested period.
     other_day: bool = False
+    # The writer says so too, from all it read. Only both together tell another day from a beginning, an end or one of several.
+    surely_other_day: bool = False
     # The unconfirmed value holds for something other than the request, such as a price for other days or more people.
     other_scope: bool = False
     source_day: date | None = None
@@ -41,6 +45,8 @@ class ResearchItemField:
     schedule_note: str | None = None
     # Whether that note gives the start time itself. Otherwise the time stands before it.
     note_has_time: bool = True
+    # The page proves the day, but not every time in that note. Without a note, times were left out.
+    note_unsure: bool = False
     opened_item_link: bool = False
     statement_ref: str | None = None
     opened_item_origin: bool = False
@@ -178,6 +184,7 @@ RESEARCH_LABELS = {
     "headline": "Here’s what I found",
     "missing": "Not confirmed",
     "links": "Links I couldn’t find",
+    "without": "missing for",
     "details": "Details not confirmed",
     "pending": "Still open",
     "older": "Not new, dated",
@@ -185,10 +192,13 @@ RESEARCH_LABELS = {
     "fewer": "Found",
     "unsure": "I couldn’t confirm this on the page",
     "no_clock": "Start time not listed",
+    "times": "Times not confirmed",
+    "other_times": "Other times not confirmed",
     "unchecked": "not opened",
     "maybe_closed": "Not confirmed to still be open",
     "related": "Related page",
     "search": "Search results",
+    "only_search": "Only seen in search results",
 }
 
 
@@ -322,12 +332,14 @@ def _schedule_text(field, policy, copy, shared_day=None):
     start = ', '.join(part for part in (policy['day'](day) if day and day != shared_day else '', clocks) if part)
     if field.schedule_note:
         return ' · '.join(part for part in (start, field.schedule_note) if part)
+    if field.note_unsure:
+        return ' · '.join(part for part in (start, copy['other_times' if clocks else 'times']) if part)
     return ' · '.join(part for part in (start, copy['no_clock']) if part) if _without_clock(field) else start
 
 
 def _without_clock(field):
     """A scheduled start whose page gives the day but no time."""
-    return bool(field.confirmed and not field.schedule_note and not field.day_only and field.source_day
+    return bool(field.confirmed and not field.schedule_note and not field.note_unsure and not field.day_only and field.source_day
                 and field.occurrence == field.source_day.isoformat())
 
 
@@ -556,12 +568,12 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
     copy = RESEARCH_LABELS | {key: _inline(text) for key, text in (captions or {}).items()
                               if key in RESEARCH_LABELS and isinstance(text, str) and text.strip()}
 
-    from nullion.evidence_alignment import displayed_quote_span
+    from nullion.evidence_alignment import displayed_quote_span, title_key
 
     from nullion.page_answer import _shown_days
     from nullion.search_coverage import is_results_page
 
-    # A results page only led to the sources, so it is never shown as one.
+    # A results page led to the sources, so it is never shown as one. An item known from nowhere else says so.
     # A query parameter on a bound item page does not make it a search page.
     item_pages = {item.direct_page for item in items if item.direct_page}
     searches = {url for item in items
@@ -572,6 +584,10 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
 
     def source_link(url, labels=()):
         return _link(url, ' / '.join(labels)) if labels else render_research_source_link(url, _site_name(url))
+
+    def with_page_title(url, name):
+        title = ((page_titles or {}).get(url) or '').strip()
+        return name if title.casefold().removeprefix('www.') in ('', name) else f'{_link_text(_inline(_short(title, 60)))} · {name}'
 
     policy = _reading_policy(captions) if any(field.occurrence or field.source_day for item in items for field in item.fields) or any(
         item.older_date for item in items) else None
@@ -630,7 +646,7 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
 
     # So is the page that such a detail comes from in every item.
     marked_pages = [{field.source_url for field in item.fields if field.label in unsure_everywhere and field.source_url} for item in items]
-    shared_pages = set.intersection(*marked_pages) - {item.source_url for item in items} if unsure_everywhere else set()
+    shared_pages = set.intersection(*marked_pages) - {item.source_url for item in items} - searches if unsure_everywhere else set()
 
     laid_out = []
     for item, heading in zip(items, headings, strict=True):
@@ -666,13 +682,17 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
             names[name] += 1
             return name if names[name] == 1 else f'{name} {names[name]}'
 
+        found_nothing = not item.listing_excerpt and not any(field.value or field.statement or field.unclear for field in item.fields)
         for url, labels in source_labels.items():
             name = ' / '.join(labels) or _site_name(url)
+            if found_nothing and title_key(item.title) not in title_key((page_titles or {}).get(url) or ''):
+                name = with_page_title(url, name)  # Only its name stands there, so the link must not look like its own page.
             if below and url == item.source_url:
                 if frequency[url] == len(items):
                     shared_sources.setdefault(url, (name, not labels))
             else:
-                links.append(source_link(url, (numbered(name),)))
+                alike = any(field.named_alike and field.value == url for field in item.fields)
+                links.append(source_link(url, (numbered(name),)) + (f' ({copy["unsure"]})' if alike else ''))
         # Rows stand in the order of the plan, so an open answer is not left below its reasons.
         ordered_rows = []
         order = {id(field): index for index, field in enumerate(item.fields)}
@@ -730,6 +750,8 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
                         display = _schedule_text(field, policy, copy, shared_days.get(field.label))
                         if not display or field.label in without_clock:
                             continue
+                        if field.note_unsure and field.schedule_note:
+                            display += f' ({copy["unsure"]})'
                     key = (display, field.source_url or item.source_url)
                     labels, _ = exact_facts.setdefault(key, ({}, position))
                     labels[label] = field.requested_kind
@@ -780,8 +802,9 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
         if len(items) > 1:
             # In a list one link of a site is enough. What is unsure keeps the page that it stands on.
             sites = {_site_name(url) for url in source_labels if not (below and url == item.source_url)}
-            # A page that nobody opened cannot stand in for the one that proves a detail.
-            if shows_listed and item.listed_url_opened:
+            # The item's own page is also the one link of its site when nobody opened it. The page of that site which
+            # proves a detail can be about another item, and would look like a link to this one.
+            if shows_listed:
                 sites.add(_site_name(item.listed_url))
             unsure = {url for field in item.fields for _, url in field.unclear}
             unsure.update(field.source_url for field in item.fields if field.kind != 'source_link' and field.value is None and field.statement)
@@ -800,9 +823,15 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
                          + ('' if item.listed_url_opened else f' ({copy["unchecked"]})'))
             cited.add(item.listed_url)
         links.extend(source_link(url, (numbered(_site_name(url)),)) for url in supporting)
+        # What only a search engine's results page says would otherwise stand there without any source.
+        only_seen_there = any(
+            shown and url in searches for field in item.fields if field.kind != 'source_link' and not field.included_in_listing
+            for url, shown in ((field.source_url, field.value is not None or field.statement), *((url, True) for _, url in field.unclear)))
         # A related page proves nothing here, so it is only shown where the item has no other link.
         links.extend(source_link(url, (copy["related"],)) for url in dict.fromkeys(item.related_links)
                      if url not in cited and not (links and len(items) > 1))
+        if only_seen_there and not links:
+            links.append(copy['only_search'])
         laid_out.append((item, heading, facts, paragraphs, links, named))
 
     # The lists of open details name what some item leaves open without a row that says so.
@@ -859,9 +888,8 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
         shared_sources[url] = (_site_name(url), True)
     for url, (name, bare) in shared_sources.items():
         # Beside links to the items' own pages on that site, the list they came from goes by its title.
-        if bare and name in item_page_sites and (
-                title := (page_titles or {}).get(url)) and title.strip().casefold().removeprefix('www.') != name:
-            name = f'{_link_text(_inline(_short(title, 60)))} · {name}'
+        if bare and name in item_page_sites:
+            name = with_page_title(url, name)
         notes.append(source_link(url, (name,)))
     for key, names in shared_statements.items():
         _, statement, confirmed, _ = key
@@ -879,11 +907,13 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
         names = [heading for item, heading, *_, named in laid_out if label not in named
                  and (label in item.open_details or any(field.label == label for field in item.fields))
                  and not any(field.label == label and field.confirmed for field in item.fields)]
-        return ' · '.join(names) if len(names) == count <= 3 else f'{count}/{total}'
+        return f'{copy["without"]} ' + (' · '.join(names) if len(names) == count <= 3 else f'{count}/{total}')
 
-    if partly := [f'{_inline(label)} ({lacking(label, count, total)})' for label, count, total in partial_gaps
-                  if not said_beside_each_item(label)]:
-        notes.append(_row(copy['missing'], ' · '.join(partly)))
+    link_labels = {field.label for item in items for field in item.fields if field.kind == 'source_link'}
+    for caption, wanted in (('missing', False), ('links', True)):
+        if partly := [f'{_inline(label)} ({lacking(label, count, total)})' for label, count, total in partial_gaps
+                      if not said_beside_each_item(label) and (label in link_labels) is wanted]:
+            notes.append(_row(copy[caption], ' · '.join(partly)))
     if unsure_everywhere:
         notes.append(_row(copy['unsure'], ' · '.join(map(_inline, unsure_everywhere))))
     # One line for the whole list, however many places it is about.
@@ -908,12 +938,22 @@ class ResearchListingExcerpt:
     source_title: str = ''
 
 
+def _linked_listing_rows(rows):
+    return tuple(' — '.join(filter(None, (_link(url, _inline(lines[0])), ' · '.join(_inline(line) for line in lines[1:]))))
+                 for lines, url in rows)
+
+
+def render_unchecked_links(rows) -> str:
+    """Links for a reply that has no answer. It says that nobody read them."""
+    return render_user_message(UserMessage(kind='research', title='', summary=(
+        'I couldn’t finish an answer. These results came up, but I haven’t checked them.'),
+        sections=(ReplySection(items=_linked_listing_rows(rows)),)))
+
+
 def _research_listing_section(excerpt: ResearchListingExcerpt, *, include_source: bool) -> ReplySection:
     rows = tuple(' · '.join(_inline(f'{header}: {cell}') if header else _inline(cell)
         for header, cell in zip(excerpt.columns, row, strict=True) if cell) for row in excerpt.rows)
-    linked_rows = tuple(' — '.join(filter(None, (_link(url, _inline(lines[0])),
-                        ' · '.join(_inline(line) for line in lines[1:]))))
-                        for lines, url in excerpt.linked_rows)
+    linked_rows = _linked_listing_rows(excerpt.linked_rows)
     source = (_link(excerpt.source_url, _inline(excerpt.source_title)) if excerpt.source_title
               else render_research_source_link(excerpt.source_url))
     return ReplySection(heading='From the captured listing', items=(*rows, *linked_rows),

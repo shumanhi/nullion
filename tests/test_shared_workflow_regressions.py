@@ -1358,14 +1358,15 @@ def test_research_rows_keep_prose_links_and_shared_limits_together(label, count,
 
 
 @given(st.sampled_from(["住所", "Ubicación", "Plats"]))
-def test_search_pages_do_not_stand_below_an_item_as_sources(label):
+def test_an_item_known_only_from_search_results_says_so_once(label):
     from nullion.research_presentation import ResearchItem, ResearchItemField, render_research_items
 
     a, b = ("https://www.google.com/search?q=" + term for term in ("gallery", "address"))
     field = ResearchItemField(label, "fact", "南", source_url=b, statement="南。")
     with patch.dict("os.environ", {"NULLION_BROWSER_SEARCH_ENGINES": "https://www.google.com/search?q={searchTerms}"}):
         reply = render_research_items((ResearchItem("展示", a, (field,), ""),))
-    assert "展示" in reply and "南。" in reply and "http" not in reply and "Search results" not in reply
+    # The person sees that no page of the item was read. A results page is no link to the item.
+    assert "展示" in reply and "南。" in reply and "http" not in reply and reply.count("Only seen in search results") == 1
 
 
 @pytest.mark.parametrize("engine", ["https://suche.test/finden?q=", "https://www.google.com/search?q="])

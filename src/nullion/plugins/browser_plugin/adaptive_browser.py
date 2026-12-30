@@ -28,8 +28,10 @@ from .browser_policy import BrowserPolicyViolation
 from .browser_checked_steps import GUIDANCE, CheckCount, CheckedControls, checked_steps_enabled, expected_change, next_step, settled, step_receipt
 from .browser_choice import settle_choice
 from .browser_tabs import TaskTabs
+from .embedded_pages import embedded_text
 from .browser_trail import Trail
 from .press_guard import acting_address, arm_script, judge_script, verdict_script
+from .sent_requests import NO_ANSWER, SentRequests
 from .crawl4ai_navigation import ACTION_CONTEXT, ACTION_VIEW, MAX_FOLLOW_UPS, NavigationPlanner, NavigationStep, TargetUnavailable, follow_up_blocker, navigation_windows
 
 
@@ -125,13 +127,15 @@ def _remaining_interaction(evidence, current, reconsidered, *, final=False, insp
 
 def _action_progress(before, after):
     """Worker actions target the main document. Child-frame traffic, focus and scrolling
-    remain in the capture but do not establish progress on its controls.
+    remain in the capture but do not establish progress on its controls. The text of
+    embedded pages stands at the end of the captured text and is left out here.
     """
     if before is after:
         return False
 
     def state(capture):
-        return {key: value for key, value in capture.items() if key not in {"viewport", "actions", "frames", "text_places", "scopeId"}}, [
+        own = {**capture, "text": capture["text"].removesuffix(capture["boxes"])} if capture.get("boxes") else capture
+        return {key: value for key, value in own.items() if key not in {"viewport", "actions", "frames", "text_places", "scopeId", "boxes"}}, [
             {k: v for k, v in row.items() if k not in {"focused", "foreground", "record"}}
             for row in capture["actions"]]
 
@@ -722,15 +726,23 @@ class BrowserDecisionModel:
     async def _request(self, messages, tools, system):
         self.performance["model_calls"] += 1
         self.progress("planning_browser_step", browser_step=self.performance["model_calls"])
+        self.answering = False
+        response = await self._ask(messages, tools, system)
+        self.answering = True
+        return response
+
+    async def judge_requests(self, messages, tools, system):
+        """A short question beside the decisions, about what a press is sending."""
+        self.performance["request_checks"] = self.performance.get("request_checks", 0) + 1
+        return await self._ask(messages, tools, system)
+
+    async def _ask(self, messages, tools, system):
         from nullion.research_budget import count_browser_model_call
 
-        started = time.monotonic()
-        self.answering = False
-        response = None
+        started, response = time.monotonic(), None
         try:
             response = await asyncio.to_thread(
                 self.client.create, messages=messages, tools=tools, system=system, max_tokens=8192, timeout=60)
-            self.answering = True
             _keep_step(system, messages, response)
             return response
         finally:
@@ -823,7 +835,34 @@ class _PressHeld(ValueError):
                          # Escape agrees to nothing, so it needs no exception in the guard.
                          + ("To only close this window, press Escape and go on. Or report what you found."
                             if held.get("why") == "dialog_says_so" else "Report what you found so far."))
-        self.held = {"control": held.get("control"), "page_url": held.get("url")}
+        self.held = {"control": held.get("control"), "page_url": held.get("url"), "why": held.get("why")}
+
+
+_CART_LEFT = ("this would change a cart, and the task does not ask for that. Read what the page shows, or find the answer "
+              "another way.")
+_CHANGE_LEFT = ("this could order, book, send or save something, and only the person decides about that. Report what you "
+                "found so far.")
+
+
+_CHECK_FAILED = "the check of what this press sends did not work this time."
+
+
+def _why_not_sent(effects):
+    return (_CHANGE_LEFT if {"commits", "cannot_tell"} & set(effects) else _CART_LEFT if "cart" in effects else _CHECK_FAILED)
+
+
+def _left_to_person(press):
+    """The press as one that the person has to do, or None. A cart nobody asked for and a check that failed are not that."""
+    if {"commits", "cannot_tell"} & set(press.stopped):
+        return {"control": press.control.get("name"), "page_url": press.url, "why": "sends_a_change"}
+    return None
+
+
+class _NotSent(ValueError):
+    """The press did nothing that shows, because what it sent did not leave."""
+    def __init__(self, effects):
+        self.may_repeat = set(effects) == {NO_ANSWER}
+        super().__init__("Not done: " + _why_not_sent(effects) + (" The press can be tried once more." if self.may_repeat else ""))
 
 
 # A browser empties these fields without an error when the text has another form.
@@ -1029,10 +1068,11 @@ async def _look_again(node, seen):
                               f"{json.dumps(now['name'][:80], ensure_ascii=False)}. Choose again from the page as it is now.")
 
 
-async def _action(page, action, policy, dispatch, seen=None):
+async def _action(page, action, policy, dispatch, seen=None, sent=None):
     """Keep the exact observed node through dispatch, even if its selector is cloned.
 
     ``seen`` is the control's row in the list that the model chose from. A press needs it to be the same still.
+    ``sent`` is what is known about the requests of this press.
     """
     from playwright.async_api import Error as PlaywrightError
 
@@ -1054,7 +1094,7 @@ async def _action(page, action, policy, dispatch, seen=None):
                     await _leave_to_the_person(page, below)
                     if seen is not None:
                         await _look_again(node, seen)
-                    return await _dispatch_control(page, node, action.model_copy(update={"method": "press", "arguments": ["Enter"]}), policy, dispatch)
+                    return await _dispatch_control(page, node, action.model_copy(update={"method": "press", "arguments": ["Enter"]}), policy, dispatch, sent=sent)
                 if spot is None and (cover := await _covering(node)):
                     raise ValueError(cover) from failure
                 if spot is None:
@@ -1067,10 +1107,10 @@ async def _action(page, action, policy, dispatch, seen=None):
                     raise failure
         if seen is not None:
             await _look_again(node, seen)
-        return await _dispatch_control(page, node, action, policy, dispatch, spot)
+        return await _dispatch_control(page, node, action, policy, dispatch, spot, sent)
 
 
-async def _dispatch_control(page, node, action, policy, dispatch, spot=None):
+async def _dispatch_control(page, node, action, policy, dispatch, spot=None, sent=None):
     method, arguments = action.method, action.arguments
     details = await node.evaluate("""(el, {target, text, formats}) => {
         """ + CONTROL_DOM + """
@@ -1143,6 +1183,8 @@ async def _dispatch_control(page, node, action, policy, dispatch, spot=None):
             policy.check_url(held["href"])
             await page.goto(held["href"], timeout=15000, wait_until="domcontentloaded")
             return "navigate"
+        if lost is not None and sent is not None and sent.asked_for_page:
+            lost = None  # The page got it: it asked for the next page. Playwright waits for that one, and it can still be held.
         if lost is not None and (not seen or seen.get("used") or seen.get("reached") == "part"):
             raise lost  # Nobody knows whether the page got it.
         if lost is not None and method == "press" and not seen.get("gone") and seen.get("reached") is None:
@@ -1260,7 +1302,8 @@ def _grounding(evidence, previous_action, *, scope_text="", final=False):
         if "another_page_of_the_list" not in previous_action.get("list_continues", {"another_page_of_the_list": True}):
             view.pop("controls", None)  # They were beside the first part of this page.
 
-    return ("Return only a grounded terminal report now." if final else "Current browser state and prior action receipt.") + "\n" + (
+    return ("Return only a grounded terminal report now. If the task asks for something that no page "
+            "showed, name it in unknowns and set goal_status partial." if final else "Current browser state and prior action receipt.") + "\n" + (
         UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START + "\n" +
         json.dumps({"page": view, "prior": previous_action, **(evidence.trail.shown() if evidence.trail else {}), **evidence.reported_so_far(
             correcting="refused_details" in previous_action), **({"page_did_not_load_fully": PAGE_CODE_REFUSED}
@@ -1372,6 +1415,9 @@ class _PageCaptureError(RuntimeError):
     """A browser action may have run even though its result could not be read."""
 
 
+# A visit that still gets somewhere when its planned turns are used up may take as many again, up to this total.
+MOST_TURNS = 40
+STEPS_WITHOUT_EFFECT = 3
 # How long a page can go on replacing its own document before it counts as unreadable.
 REPLACED_PAGE_SECONDS = 8
 
@@ -1466,10 +1512,23 @@ class _Step:
     moved: object = None
     others: list = field(default_factory=list)
     choice: dict | None = None
+    presses: list = field(default_factory=list)  # The step's own press, and the one that picks a matching choice.
+    sends_form: bool = False
+
+    @property
+    def not_sent(self):
+        return [effect for press in self.presses for effect in press.stopped]
 
     @property
     def signature(self):
         return self.action.target, self.action.method, tuple(self.action.arguments)
+
+
+def _pressed_control(control, step):
+    """What the page says about the control that a step presses, for the question what the press sends."""
+    if control is None:  # A choice that belongs to the field of this step.
+        return {"kind": "choice", "of": step.pressed[1] if step.pressed else None}
+    return {key: control[key] for key in ("kind", "name", "under", "record_text") if control.get(key)}
 
 
 class _Visit:
@@ -1485,13 +1544,15 @@ class _Visit:
         self.interaction_pending = False
         self.landing = None
         self.evidence = PageEvidence(principal_id, policy)
-        self.tabs = TaskTabs(policy, self.evidence, lambda: self.steps)
         self.model = BrowserDecisionModel(client, BrowserReport, BrowserPageRead, BrowserControlSelection, self.progress)
+        self.tabs = TaskTabs(policy, self.evidence, lambda: self.steps,
+                             SentRequests(self.model.judge_requests, may_fill_cart=task.fills_cart))
         self.objective = _browser_task_objective(_without_current_document_text(task))
         self.planner = self.navigator = self.checks = None
         # The page as it was last read, and what the model is told about the step before.
         self.current, self.prior = None, {}
-        self.turns = deque(range(task.max_steps + 1))
+        self.turns, self.last_turn = deque(range(task.max_steps + 1)), task.max_steps
+        self.changed_at = 0  # The last step that changed the page.
         # What the next turn is for: only a report, or a look at what was read before the next step.
         self.review = self.report_now = False
         # An earlier page that still gets its last report after the one that is open now.
@@ -1503,6 +1564,7 @@ class _Visit:
         # Steps that changed nothing on the page as it is, and whether one was chosen again.
         self.stalled_actions, self.stopped_action, self.repeated_action = set(), None, False
         self.held_presses = []
+        self.empty_boxes = set()  # Embedded pages without any text. They are not waited for again.
         self.tried_again = set()
         self.changed_once = set()  # A countdown or a counter in a name can stop a press once, not for ever.
         self.last_click, self.not_repeated = None, []
@@ -1603,6 +1665,11 @@ class _Visit:
             raise BrowserPolicyViolation("The current page is outside the browser policy.")
         captured["frames"] = [{"name": frame.name, "source_url": frame.url}
                               for frame in page.frames[1:] if await asyncio.to_thread(self.policy.is_allowed, frame.url)]
+        async def allowed(url):
+            return await asyncio.to_thread(self.policy.is_allowed, url)
+
+        captured["boxes"], _ = await embedded_text(page, allowed, self.empty_boxes)
+        captured["text"] += captured["boxes"]
         performance = self.model.performance
         if captured == previous:
             performance["reused_captures"] = performance.get("reused_captures", 0) + 1
@@ -1682,7 +1749,9 @@ class _Visit:
         while self.turns:
             index = self.turns.popleft()
             self.check_cancelled()
-            final = index == self.task.max_steps or self.repeated_action
+            if index == self.last_turn and self._gets_somewhere():
+                self._offer_more_turns()
+            final = index == self.last_turn or self.repeated_action
             decision = await self._decide(index, final)
             asked = self.model.inspection
             if asked == _VISUAL:
@@ -1704,6 +1773,22 @@ class _Visit:
                 break
             elif decision is not None:
                 await self._carry_out(decision)
+
+    def _gets_somewhere(self):
+        """Whether the visit may go past its planned turns. Their number is a guess made before the site was seen."""
+        return (self.last_turn == self.task.max_steps > 1 and not self.repeated_action and not self.tabs.may_have_committed
+                and self.changed_at and self.steps - self.changed_at < STEPS_WITHOUT_EFFECT)
+
+    def _offer_more_turns(self):
+        """Ask once for the report or for what is still missing. A visit that has its answer ends here as before."""
+        more = max(0, min(self.task.max_steps, MOST_TURNS - self.last_turn))
+        if more:
+            self.turns.extend(range(self.last_turn + 1, self.last_turn + more + 1))
+            self.last_turn += more
+            self.review = True
+            self.prior = {**self.prior, "planned_steps_used": {"more_steps_possible": more, "next": (
+                "Report now if the captured pages answer the task. Only if it asks for something that they do not show, and "
+                "a control on this page leads there, go on with that.")}}
 
     def _in_view(self):
         captured = self.current
@@ -1730,6 +1815,7 @@ class _Visit:
             self.report_now = False
             if name == _CONTINUE:
                 self.prior.pop("inspected_capture", None)
+                self.prior.pop("planned_steps_used", None)  # The question was answered with this.
                 self.prior = {**self.prior, "remaining_requirement": value["missing"]}
                 model.observation = _grounding(evidence, self.prior, scope_text=self._in_view()["scopeText"])
         if model.report is None and model.inspection is None and not final:
@@ -2073,6 +2159,11 @@ class _Visit:
 
     # Acting
 
+    def _select_name(self, request):
+        pages = self.evidence.pages
+        controls = pages[request.source_id].get("controls") or [] if request.source_id < len(pages) else []
+        return controls[request.control_index].get("label") if request.control_index < len(controls) else ""
+
     async def _select_option(self, request):
         from playwright.async_api import Error as PlaywrightError
 
@@ -2083,20 +2174,27 @@ class _Visit:
         watch.arm()
         evidence.note_action(None, chooses=True)
         try:
+            press = self.tabs.sent.pressed(self.tabs.page, {
+                "kind": "select", "name": self._select_name(request), "value": request.option_value})
             selection = await _select_observed_option(self.tabs.page, request, evidence.pages, self.dispatch)
             if "selected_value" in selection or selection.get("option_activated"):
                 self.actions.append(_SELECT)
                 self.steps += 1
                 await watch.wait(6)
+                if await self.tabs.sent.judged():
+                    await watch.wait(6)
             before, after = self.current, await self._capture(self.current)
             changed = self._now_shows(after)
+            self.changed_at = self.steps if changed else self.changed_at
             if not changed:
                 self.stalled_actions.add((_SELECT, request.source_id, request.control_index, request.option_value))
-            controls = evidence.pages[request.source_id].get("controls") or [] if request.source_id < len(evidence.pages) else []
-            label = controls[request.control_index].get("label") if request.control_index < len(controls) else ""
+            label = self._select_name(request)
             evidence.trail.add(SimpleNamespace(method="select", arguments=[request.option_value]),
                                ("select", label or ""), before, after, changed=changed)
             self.prior = {"control_selection": selection, "network": watch.receipt()}
+            if press.stopped:
+                press.told = changed
+                self.prior["not_sent"] = "One request did not leave: " + _why_not_sent(press.stopped)
         except PlaywrightError:
             if self.interaction_pending:
                 raise
@@ -2132,7 +2230,7 @@ class _Visit:
                       choice.get("tried") and choice["status"] not in {"chosen", "accepted_typed_text"})
                   else "page_opened_again" if "failed_page_opened_again" in self.prior
                   else "no_observed_effect" if not step.changed
-                  else "step_limit" if self.steps >= self.task.max_steps
+                  else "step_limit" if self.steps >= self.last_turn
                   else "page_may_be_submitted" if self.checks and self.tabs.may_have_committed
                   else None if self.checks else follow_up_blocker(step.before, self.current, following))
         if reason is None and self.checks:
@@ -2154,14 +2252,29 @@ class _Visit:
                 control and control.get("control_index") is not None) else None,
             earlier_click=self.last_click, last=position == len(plan.steps) - 1)
         self.steps += 1
+        self.tabs.sent.ended()  # What the last press sent has had its time. This step may be no press.
         try:
-            after, network = await self._act_and_read(plan, step)
+            try:
+                after, network = await self._act_and_read(plan, step)
+            except PlaywrightError:
+                await self.tabs.sent.judged()  # A press can also fail because what it sends is still held.
+                raise
+            finally:
+                # The button says that it sends a form. Only a form that was seen and stopped did not leave.
+                if step.sends_form and not any(press.form_stopped for press in step.presses):
+                    self.tabs.may_have_committed = True
             step.changed = self._now_shows(after)
+            self.changed_at = self.steps if step.changed else self.changed_at
+            if step.not_sent and not step.changed:
+                raise _NotSent(step.not_sent)
             self._note_effect(plan, step, network)
             if step.changed and self.evidence.shows_known_failure():
                 await self._open_failed_again()
-        except (PlaywrightError, ValueError, BrowserPolicyViolation) as blocked:
-            if self.interaction_pending and not isinstance(blocked, (_NotTyped, _NotPressed, _PressHeld)):
+        except (PlaywrightError, ValueError, BrowserPolicyViolation) as failure:
+            blocked = failure
+            if step.not_sent and isinstance(failure, PlaywrightError):
+                blocked = _NotSent(step.not_sent)
+            if self.interaction_pending and not isinstance(blocked, (_NotTyped, _NotPressed, _PressHeld, _NotSent)):
                 raise
             self.interaction_pending = False
             await self._note_blocked(plan, step, blocked)
@@ -2195,6 +2308,8 @@ class _Visit:
                     requesting=lambda: watch.receipt()["status"] in {"request_pending", "response_received"})
             if presses or step.choice:
                 await watch.wait(6)
+                if await self.tabs.sent.judged():
+                    await watch.wait(6)
             if self.tabs.page.url.split("#")[0] != step.before["url"].split("#")[0]:
                 # A new page often shows an empty frame first and builds the rest later.
                 await _wait_for_quiet_page(self.tabs.page)
@@ -2218,13 +2333,20 @@ class _Visit:
             step.pressed and action.target == step.action.target and step.pressed[0] in {*CHOICE_ROLES, "input"}))
         sends = await self.tabs.page.evaluate(_ASKS_FOR_PERSONAL_DETAILS if action.method == "fill"
                                               else _SENDS_A_FORM_ELSEWHERE, action.target)
+        sent = None
+        if action.method in {"click", "press"}:
+            control = next((row for row in self.current["actions"] if row["target"] == action.target), None)
+            sent = self.tabs.sent.pressed(self.tabs.page, _pressed_control(control, step))
+            step.presses.append(sent)
         try:
-            self.actions.append(await _action(self.tabs.page, action, self.policy, self.dispatch, seen))
+            self.actions.append(await _action(self.tabs.page, action, self.policy, self.dispatch, seen, sent))
         except _ControlChanged:
             sends = False  # The page got no press, so nothing was submitted.
             raise
         finally:
-            if sends:
+            if sends and action is step.action and action.method != "fill":
+                step.sends_form = True  # What it really sent shows once it was judged.
+            elif sends:
                 self.tabs.may_have_committed = True
         self.interaction_pending = False  # Also when the page itself confirmed the press.
 
@@ -2279,6 +2401,10 @@ class _Visit:
             self.prior["other_tab_opened"] = {"sites": step.others, "next": (
                 "This step also opened a tab that is not shown, such as an advertisement. If this page has no "
                 "result, do not repeat the step. Report alternative_source and name that site in unknowns.")}
+        if step.not_sent:
+            for press in step.presses:
+                press.told = True  # The page changed, so the press did what it was for.
+            self.prior["not_sent"] = "The page changed, but one request did not leave: " + _why_not_sent(step.not_sent)
         if self.model.repeats_not_run:
             self.prior["identical_repeats_not_run"] = self.model.repeats_not_run
         if step.choice:
@@ -2308,7 +2434,7 @@ class _Visit:
         try:
             if self._now_shows(await self._capture(self.current)):
                 pass
-            elif isinstance(blocked, _NotPressed) and step.pressed not in self.tried_again:
+            elif (isinstance(blocked, _NotPressed) or getattr(blocked, "may_repeat", False)) and step.pressed not in self.tried_again:
                 self.tried_again.add(step.pressed)  # Nothing happened, so this step can run once more.
             elif not isinstance(blocked, _ControlChanged):  # The model may choose a control again that only changed.
                 self.stalled_actions.add(step.signature)
@@ -2360,6 +2486,7 @@ async def run_adaptive_browser_task(task, *, client, principal_id, policy, timeo
                         await visit.open(context, cdp, lease, resources, navigator)
                         await visit.run()
                     finally:
+                        visit.tabs.sent.close()
                         try:
                             if visit.tabs.preparing:
                                 # A tab without an opener is closed only if it was recorded.
@@ -2441,13 +2568,22 @@ def _visit_result(visit, end, *, shared):
         result["may_have_submitted"] = True
     if visit.interaction_pending:
         performance["unconfirmed_dispatches"] = 1
+    sent = visit.tabs.sent.presses
+    # What did not leave can also show after its step, or belong to a choice.
+    visit.held_presses.extend(held for press in sent if not press.told and (held := _left_to_person(press))
+                              and held not in visit.held_presses)
     if visit.held_presses:
         result["press_left_to_person"] = {"controls": visit.held_presses[:4], "next_step": (
             "These were not pressed, because only the person decides about buying, booking, paying, cancelling or sending. "
             "In a chat, open the page with the native browser tools and ask with browser_action_confirmation. "
             "In a job, say in the message what was not done.")}
+    if any("cart" in press.stopped for press in sent):
+        result["cart_left_unchanged"] = ("A press would have changed a cart, so that was not sent. Nothing is missing if the user "
+                                         "only asked for information. If the user asked to fill the cart, call this again with fills_cart=true.")
     if end.stopped_by:
         result["stopped_by"] = end.stopped_by
+    if visit.tabs.sent.waited_ms:
+        performance["request_check_wait_ms"] = visit.tabs.sent.waited_ms
     result["performance"] = performance
     if evidence.pages:
         result["page_url"] = evidence.pages[-1]["url"]

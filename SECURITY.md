@@ -51,10 +51,35 @@ Before running Nullion against sensitive workspaces or connected accounts:
 - Ask about private matters in a private chat. Everyone in a Slack or Discord
   channel can read the answers there.
 - Approve shell commands with care. Nullion doesn't hand them the keys and tokens of
-  its settings, but a command can still read whatever your user account can read.
+  its settings, but a command can still read most of what your user account can read.
+  See [Terminal commands](#terminal-commands).
 - Scope file roots and external destinations narrowly.
 - Redact secrets before sharing logs or screenshots.
 - Rotate any token that may have been exposed.
+
+## Terminal Commands
+
+Only you answer Nullion's requests for permission. On macOS, the commands and file
+tools of the AI model can't open Nullion's own pages, use the connection of its browser,
+read its key and settings files, or change the files directly in its folder. A command that
+needs one of these asks you first and can only be allowed once.
+
+"Always allow" on a terminal request covers every later command within these limits.
+The activity record keeps the program names, the time and the result of a command, not
+its text. Of a connection it keeps the site, not the rest of the address. The approval
+card and the chat can still hold the text.
+These limits remain:
+
+- A program that another app or a background job starts for a command has no such limit.
+  The same goes for a file that a command changes and that another program runs later.
+- On Linux and Windows the limits hold for the file tools and the browser, not for commands.
+- Nullion's own program lies in subfolders of its folder, and so do its Python packages.
+  A command can change them, and they run without limits after the next restart.
+- If you keep Nullion's data key in the macOS Keychain (`NULLION_KEY_STORAGE=keychain`), a
+  command can ask the Keychain for it. This isn't the default.
+- With a folder of your own in `NULLION_HOME` or `NULLION_ENV_FILE`, a command can rename
+  the folder above it and read the files there.
+- They cover this copy of Nullion, not a second one on the same computer.
 
 ## Local Data Encryption
 

@@ -634,7 +634,6 @@ def test_telegram_chat_turn_uploads_named_workspace_artifact_instead_of_filename
                 thinking_text="",
             )
 
-    monkeypatch.setattr(chat_operator, "_telegram_screenshot_reply_if_requested", lambda *args, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
 
     reply = chat_operator._render_chat_turn(
@@ -748,12 +747,6 @@ def test_telegram_file_delivery_followup_does_not_reattach_existing_artifact(
 
             return TurnResult(turn_id="fixture-followup", final_text="Handled as a normal follow-up.")
 
-    monkeypatch.setattr(chat_operator, "_telegram_screenshot_reply_if_requested", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        chat_operator,
-        "run_pre_chat_artifact_workflow",
-        lambda *args, **kwargs: chat_operator.ArtifactWorkflowResult("none", "not_matched"),
-    )
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
     before_files = sorted(path.name for path in artifact.parent.iterdir())
     activity: list[dict] = []
@@ -841,12 +834,6 @@ def test_telegram_bug_report_followup_does_not_reattach_stale_artifacts(
 
             return TurnResult(turn_id="fixture-followup", final_text="Handled as a normal bug-report follow-up.")
 
-    monkeypatch.setattr(chat_operator, "_telegram_screenshot_reply_if_requested", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        chat_operator,
-        "run_pre_chat_artifact_workflow",
-        lambda *args, **kwargs: chat_operator.ArtifactWorkflowResult("none", "not_matched"),
-    )
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
     before_files = sorted(path.name for path in artifact_root.iterdir())
 
@@ -1227,33 +1214,3 @@ def test_cron_execution_cannot_create_or_run_other_crons_during_scheduled_run() 
         )
 
 
-def test_runtime_builder_auto_accepts_skill_learning_by_default(tmp_path: Path, monkeypatch) -> None:
-    from nullion.builder import BuilderDecision, BuilderDecisionType, BuilderProposal
-    import nullion.runtime as runtime_module
-    from nullion.runtime import bootstrap_persistent_runtime, run_request
-
-    runtime_proposal = BuilderProposal(
-        decision_type=BuilderDecisionType.SKILL_PROPOSAL,
-        title="Capture workflow",
-        summary="Save a repeated workflow.",
-        confidence=0.92,
-        approval_mode="skill",
-        suggested_skill_title="Recurring JSON Audio Export",
-        suggested_trigger="Use when this export repeats.",
-        suggested_steps=("Create JSON output", "Create audio output", "Attach both artifacts"),
-        suggested_tags=("builder", "export"),
-    )
-    monkeypatch.delenv("NULLION_BUILDER_AUTO_APPROVE_SKILLS", raising=False)
-    monkeypatch.setenv("NULLION_SKILL_LEARNING_ENABLED", "true")
-    monkeypatch.setattr(
-        runtime_module,
-        "evaluate_builder_decision_read_model",
-        lambda packet: BuilderDecision(BuilderDecisionType.SKILL_PROPOSAL, True, "workflow_pattern"),
-    )
-    monkeypatch.setattr(runtime_module, "build_builder_proposal_read_model", lambda decision: runtime_proposal)
-
-    store_runtime = bootstrap_persistent_runtime(tmp_path / "runtime-builder.db")
-    run_request(store_runtime.store, owner="operator", goal="repeat export", action="run", resource="workflow")
-
-    assert [record.status for record in store_runtime.store.builder_proposals.values()] == ["accepted"]
-    assert any(skill.title == "Recurring JSON Audio Export" for skill in store_runtime.store.skills.values())

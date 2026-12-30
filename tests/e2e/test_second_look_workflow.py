@@ -173,7 +173,7 @@ def test_a_linked_page_with_the_fact_is_read_before_the_answer_is_written(tmp_pa
             form = next(tool for tool in options["tools"] if tool["name"] == "present_research_answer")["input_schema"]["properties"]
             if case in {"found", "still_open"} and "open_first" in form and len(answers) == 1:
                 wanted = re.findall(r"(P\d+-\d+) 光の本", str(options["messages"]))[-1:]
-                return call("present_research_answer", {"open_first": wanted, "search_first": [], "answer": "", "outcomes": []})
+                return call("present_research_answer", {"pages_answer": "part_missing", "asked_words": "図書館にありますか", "open_first": wanted, "search_first": [], "answer": "", "outcomes": []})
             link = "https://ailleurs.test/livre" if case == "unknown_link" else copy
             line = f"確認できませんでした。[光の本]({link})"
             return call("present_research_answer", {"answer": line, "outcomes": [
@@ -264,7 +264,7 @@ def test_the_site_worker_takes_over_when_the_named_site_refuses_its_search_page(
             # nobody can ask for one.
             assert ("find_on_site_first" in options["tools"][0]["input_schema"]["properties"]) is (case != "no_worker")
             if case == "refused":
-                return call("present_research_answer", {"find_on_site_first": "光の本 蔵書", "answer": "", "outcomes": [
+                return call("present_research_answer", {"pages_answer": "part_missing", "asked_words": "図書館にありますか", "find_on_site_first": "光の本 蔵書", "answer": "", "outcomes": [
                     {"id": "copy", "complete": False, "still_open": "蔵書", "evidence": []}]})
             line = "確認できませんでした。"
             return call("present_research_answer", {"answer": line, "outcomes": [

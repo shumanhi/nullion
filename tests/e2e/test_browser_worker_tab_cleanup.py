@@ -141,6 +141,10 @@ async def main():
             assert original.url == original_url, (original_url, original.url)
             if scenario != 'focus_recovery':
                 assert original_url in {'chrome://newtab/', 'chrome://new-tab-page/'}
+            for _ in range(100):  # Playwright hears of a closed tab a moment later.
+                if len(context.pages) == 1:
+                    break
+                await asyncio.sleep(.05)
             assert len(context.pages) == 1, [page.url for page in context.pages]
             assert not original.is_closed()
         finally:

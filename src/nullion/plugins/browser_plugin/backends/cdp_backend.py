@@ -110,6 +110,11 @@ def _cdp_targets(cdp_url: str) -> list[dict[str, object]]:
     return [item for item in payload if isinstance(item, dict)] if isinstance(payload, list) else []
 
 
+# Tabs that were opened for the person to go on in. Tasks take none of them, although they can take another of the
+# person's tabs. They are the person's in every other way, so nothing closes them.
+TABS_FOR_THE_PERSON: set[str] = set()
+
+
 async def _async_cdp_targets(cdp_url: str) -> list[dict[str, object]]:
     return await asyncio.to_thread(_cdp_targets, cdp_url)
 
@@ -1404,6 +1409,10 @@ class CDPBackend(PageOperations):
                 if session_id == DEFAULT_AGENT_BROWSER_SESSION_ID:
                     user_pages = [page for page in pages
                                   if id(page) not in owned_page_ids and self._tab_name(page) not in refused]
+                    # A tab that cannot be identified could be one of them. A new tab is always possible.
+                    while TABS_FOR_THE_PERSON and user_pages and (
+                            await self._page_target_id(user_pages[-1]) in TABS_FOR_THE_PERSON | {None}):
+                        user_pages.pop()
                     if user_pages:
                         self._pages[session_id] = user_pages[-1]
                     elif unassigned_owned_pages:

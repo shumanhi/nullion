@@ -146,7 +146,7 @@ def test_the_old_model_stays_when_the_new_one_has_no_key_or_sign_in(home, provid
     with TestClient(web_app_with(home)) as client:
         refused = client.post("/api/config", json={"model_provider": choice, "model_name": "new"})
         assert refused.status_code == 400
-        assert "openai stays in use" in refused.json()["error"] and "Settings → Model" in refused.json()["error"]
+        assert "openai · first stays in use" in refused.json()["error"] and "Settings → Model" in refused.json()["error"]
         assert "not changed" in ask(client, f"/model {choice} new")
         assert "not changed" in messaging("/model codex new")
         assert "from first" in ask(client, "こんにちは")

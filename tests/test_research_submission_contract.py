@@ -33,7 +33,7 @@ def test_round_specific_search_and_destination_contract(name, browser, review):
     for invalid in ({'outcome': name}, {'gap_id': 'G' + '2' * 24}, {}):
         assert not planner.is_valid({'items': [], 'search_queries': [{'query': name, **invalid}]})
     assert not planner.is_valid({'items': [], 'search_queries': [query, query]})
-    item = {'outcome': name, 'retained_item': 1}
+    item = {'retained_item': 1}
     assert planner.is_valid({'items': [item]}) == review
     assert receiver.is_valid({'items': [item]})
     assert planner.is_valid({'items': [], 'destination_checks': [{'outcome': name, 'url': 'https://a.test'}]})

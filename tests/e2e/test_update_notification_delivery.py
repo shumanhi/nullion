@@ -81,6 +81,10 @@ def platform_wire(*, discord_lost_ack=False):
             self.end_headers()
             self.wfile.write(raw)
         def do_GET(self):
+            if self.path.endswith('/applications/@me'):
+                self.reply({'id': '999', 'name': 'Nullion', 'description': '', 'icon': None, 'rpc_origins': [], 'bot_public': False,
+                            'bot_require_code_grant': False, 'owner': user, 'verify_key': '', 'team': None, 'flags': 0})
+                return
             self.reply(dict(user, id='999', bot=True) if self.path.endswith('/@me') else user)
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))))
@@ -158,6 +162,27 @@ def test_native_notice_is_delivered_once_across_restart(release, monkeypatch, su
     with sqlite3.connect(runtime.checkpoint_path) as db:
         assert db.execute('SELECT status FROM update_release_notices').fetchall() == [('sent',)]
     assert not runtime.store.list_conversation_events(event_types=('conversation.model_timing',))
+
+
+def test_the_closing_message_of_an_update_reaches_slack_and_discord(monkeypatch, tmp_path):
+    from functools import partial
+    import discord
+    from slack_sdk.web import async_client
+    from nullion import update_restart
+    from nullion.update_notifications import update_text
+    from tests.test_update_restart import other_apps
+    monkeypatch.setenv('NULLION_HOME', str(tmp_path))
+    monkeypatch.delenv('NULLION_DISCORD_OPERATOR_CHANNEL_ID', raising=False)
+    for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'):
+        monkeypatch.delenv(key, raising=False)
+    with platform_wire() as (base_url, accepted):
+        monkeypatch.setattr(async_client, 'AsyncWebClient', partial(async_client.AsyncWebClient, base_url=base_url))
+        monkeypatch.setattr(discord.http.Route, 'BASE', base_url.rstrip('/'))
+        update_restart._say('online', partial(update_text, 'done', latest='v0.14.0'), other_apps(), 'Press **Skills**.')
+    slack, discord_text = accepted
+    assert '*Nullion is back on v0.14.0*' in slack and slack.endswith('Press *Skills*.')
+    assert '<https://github.com/shumanhi/nullion/releases/tag/v0.14.0|What’s new>' in slack
+    assert '**Nullion is back on v0.14.0**' in discord_text and discord_text.endswith('Press **Skills**.')
 
 
 def test_telegram_accepted_notice_with_lost_ack_is_never_repeated(release, monkeypatch):

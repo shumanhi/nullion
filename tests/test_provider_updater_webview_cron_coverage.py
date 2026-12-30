@@ -28,6 +28,7 @@ from runtime_sqlite_compat_fixture import (
     create_legacy_runtime_sqlite_db,
 )
 from tests.everything_saved import everything_saved
+from tests.test_native_window import fake_window
 from nullion import crons, providers, telegram_entrypoint, updater, webview_app
 from nullion.approvals import create_approval_request
 from nullion.audit import make_audit_record
@@ -1671,47 +1672,44 @@ def test_webview_helpers_single_instance_sizing_and_cli(tmp_path, monkeypatch) -
     assert webview_app._pid_is_running(-1) is False
     monkeypatch.setattr(webview_app.os, "kill", lambda pid, sig: None)
     assert webview_app._pid_is_running(123) is True
-    monkeypatch.setattr(webview_app, "_focus_process", lambda pid: True)
-    pid_file.parent.mkdir(parents=True, exist_ok=True)
-    pid_file.write_text("123", encoding="utf-8")
-    assert webview_app._claim_single_instance() is False
-    monkeypatch.setattr(webview_app, "_focus_process", lambda pid: False)
-    assert webview_app._claim_single_instance() is True
+    pid_file.write_text("123", encoding="utf-8")  # Left by a crash. Another program may have this number now.
+    monkeypatch.setattr(webview_app, "_focus_process", lambda pid: pytest.fail("brought another program to the front"))
+    webview_app._write_window_pid()
+    assert pid_file.read_text(encoding="utf-8").strip() == str(webview_app.os.getpid())
 
     webview = SimpleNamespace(screens=[SimpleNamespace(width=3000, height=1600)])
-    assert webview_app._resolve_window_size(webview) == (1920, 1200)
+    assert webview_app._resolve_window_size(webview) == (1240, 820)
+    small = SimpleNamespace(screens=[SimpleNamespace(width=1100, height=700)])
+    assert webview_app._resolve_window_size(small) == (1100, 700)
     monkeypatch.setenv("NULLION_WEBVIEW_WIDTH", "1000")
     monkeypatch.setenv("NULLION_WEBVIEW_HEIGHT", "700")
     assert webview_app._resolve_window_size(SimpleNamespace(screens=[])) == (1000, 700)
     monkeypatch.setenv("NULLION_WEBVIEW_WIDTH", "bad")
-    assert webview_app._resolve_window_size(SimpleNamespace(screens=[])) == (1440, 900)
+    assert webview_app._resolve_window_size(SimpleNamespace(screens=[])) == (1240, 820)
 
     icon_path = tmp_path / "icon.png"
-    monkeypatch.setattr(webview_app, "_claim_single_instance", lambda: True)
+    monkeypatch.setattr(webview_app, "_write_window_pid", lambda: None)
     monkeypatch.setattr(webview_app, "_webview_icon_path", lambda: str(icon_path))
     monkeypatch.setattr(webview_app, "_set_macos_app_icon", lambda path: None)
     events: list[tuple] = []
     fake_webview = SimpleNamespace(
         screens=[SimpleNamespace(width=1400, height=900)],
-        create_window=lambda *args, **kwargs: events.append(("window", args, kwargs)),
+        create_window=lambda *args, **kwargs: events.append(("window", args, kwargs)) or fake_window(),
         start=lambda **kwargs: events.append(("start", kwargs)),
     )
     webview_app._run_webview(SimpleNamespace(width=800, height=600, debug=True), fake_webview, "http://localhost")
     assert events[0][2]["width"] == 800
     assert "js_api" in events[0][2]
     loading_html = events[0][2]["html"]
-    assert "Restart services" in loading_html
+    assert 'id="restart-btn"' in loading_html and "Start Nullion" in loading_html
     assert "fetch(healthUrl" in loading_html
     assert 'id="version-tag"' in loading_html
     assert "Version ${version}" in loading_html
-    assert "Local app is not responding" in loading_html
-    assert "Startup appears stuck." in loading_html
-    assert "Restart failed" in loading_html
+    assert "Nullion doesn't answer" in loading_html
+    assert "Nullion wasn't started" in loading_html
     assert "window.pywebview.api.restart_services" in loading_html
     assert "api.health" in loading_html
     assert "window.location.replace(target)" in loading_html
-    assert "Connecting to the local app" not in loading_html
-    assert "position: fixed; right: 28px; bottom: 24px" in loading_html
     assert events[-1][1]["debug"] is True
 
     opened: list[str] = []

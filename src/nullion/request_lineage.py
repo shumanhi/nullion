@@ -329,6 +329,27 @@ def _earlier_open_parts(events, *, known):
     return [row for identity, row in still_open.items() if identity not in known][-8:]
 
 
+def _addresses(text):
+    """The links in a text, all written the same way."""
+    from nullion.task_frames import extract_url_target
+
+    return {target.normalized_value for word in text.split() if (target := extract_url_target(word))}
+
+
+def links_read_before(opened, current_words):
+    """Links of earlier messages that were opened then. One that the current message names again is not among them."""
+    return sorted(set(opened) - _addresses(current_words))
+
+
+def _opened_pages(events, turn_ids):
+    """What the reads of these turns asked for and got, as in `_addresses`."""
+    return {address for turn_id in turn_ids for row in (events.get(turn_id) or {}).get('tool_results') or ()
+            if isinstance(row, Mapping) and isinstance(row.get('output'), Mapping)
+            for page in row['output'].get('pages') or ()
+            if isinstance(page, Mapping) and page.get('status') == 'completed' and isinstance(page.get('requested_url'), str)
+            for address in _addresses(page['requested_url'])}
+
+
 def selected_request_context(store, turn, workspace_id):
     """A bounded, reset-aware ancestry read only for an explicit continuation.
 
@@ -349,6 +370,8 @@ def selected_request_context(store, turn, workspace_id):
         # continuation or revive the old task's requirements.
         ancestry = copy(turn)
         ancestry.disposition = 'continue'
+    from nullion.turn_dispatch_choices import accepted_words
+
     allowed = {ancestor.turn_id:ancestor for ancestor in selected_ancestor_turns(store, ancestry)}
     events = recent(turn.conversation_id, event_type='conversation.chat_turn', limit=50)
     indexed = {row.get('turn_id'):row for row in events or () if isinstance(row, Mapping)
@@ -360,6 +383,7 @@ def selected_request_context(store, turn, workspace_id):
     reference_only = disposition in {'interrupt', 'background_follow_up'}
     original = getattr(turn, 'user_message', None) if reference_only else None
     text_truncated, remaining = False, 12000
+    accepted, given = [], set()
     for _ in range(8):
         row = indexed.get(identity)
         ancestor = allowed.get(identity)
@@ -380,6 +404,7 @@ def selected_request_context(store, turn, workspace_id):
             break
         if not reference_only and not approval_receipt:
             original = user if len(user) <= 12000 else None
+        given.update(_addresses(user))
         user_cap = min(1000, remaining)
         assistant_cap = min(4000, max(0, remaining-min(len(user),user_cap)))
         text_truncated |= len(user) > user_cap or len(assistant) > assistant_cap
@@ -387,6 +412,10 @@ def selected_request_context(store, turn, workspace_id):
             **({'context_only':True} if reference_only or approval_receipt else {}),
             **({'context_kind':'scheduled_approval_receipt'} if approval_receipt else {})})
         remaining -= len(selected[-1]['user']) + len(selected[-1]['assistant'])
+        before = indexed.get(ancestor.parent_turn_id) or {}
+        if not reference_only and not approval_receipt and before.get('workspace_id') == workspace_id:
+            accepted.append(accepted_words(user, before.get('assistant_reply'), before.get('numbered_choices') or ()))
+            given.update(_addresses(accepted[-1]))
         relationship = getattr(ancestor,'disposition',None)
         if relationship not in {'continue','revise','background_follow_up','interrupt'}:
             break
@@ -405,6 +434,10 @@ def selected_request_context(store, turn, workspace_id):
     selected.reverse()
     result = {'parent_turn_id':parent, 'original_request':original if not truncated else None,
         'turns':selected, 'truncated':truncated or text_truncated,
+        # What the earlier messages took from the answer before them. The caller keeps it apart from the history.
+        **({'accepted_words':words} if (words := "\n".join(filter(None, accepted))) else {}),
+        # Pages from earlier messages that opened then. The caller keeps them apart from the history too.
+        **({'opened_links':sorted(opened)} if (opened := given & _opened_pages(indexed, seen)) else {}),
         **({'goal_replaced':True} if disposition == 'interrupt' else {})}
     if not result.get('goal_replaced'):
         references = _recent_reply_references(store, turn.conversation_id)

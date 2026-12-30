@@ -417,6 +417,7 @@ def test_browser_live_alert_and_stop_during_inflight_check(live_fixture):
                 "Live tracker", timeout=12000
             )
             assert f.source.entered.wait(8), "Prepared probe never started"
+            page.locator("#sidebar [data-view='trackers']").click()
             row = page.locator("#live-trackers-dash [data-live-tracker-id]")
             expect(row).to_contain_text("Cedar slot watch", timeout=12000)
             expect(row).to_contain_text("Every 5 seconds")
@@ -939,7 +940,7 @@ def test_immediate_match_waits_for_setup_receipt_before_background_alert(live_fi
             assert visible.index(
                 "Live tracker “Cedar slot watch” is active."
             ) < visible.index("Live tracker: Cedar slot watch"), visible
-            assert "reply" in order[order.index("matched"):], order
+            assert order == ["reply", "matched"], order
             assert not errors
         finally:
             browser.close()
@@ -1269,9 +1270,8 @@ def test_browser_confirms_and_deletes_only_the_selected_live_tracker(live_fixtur
         other = _make_deletion_tracker(app, f, "Autre suivi", "web:operator")
         playwright, browser, page, errors = _open_page(server.base_url)
         try:
-            page.locator("#settings-btn").click()
-            page.locator(".settings-nav").get_by_role("button", name="Crons").click()
-            rows = page.locator("#live-trackers-list")
+            page.locator("#sidebar [data-view='trackers']").click()
+            rows = page.locator("#live-trackers-dash")
             selected = rows.locator(f'[data-live-tracker-id="{tracker["id"]}"]')
             selected.get_by_role("button", name="Delete").click()
             expect(page.locator("#confirm-message")).to_contain_text(tracker["name"])
@@ -1772,10 +1772,11 @@ def test_real_web_pause_cause_repair_resume_and_match(live_fixture, monkeypatch)
             expect(page.locator('#messages')).to_contain_text('Live tracker',timeout=15000)
             wait_for(lambda: app.state.live_tracker_store.list("workspace_admin")[0]['last_outcome']=='no_match')
             f.source.extra={'details':'z'*20000}
+            page.locator('#sidebar [data-view="trackers"]').click()
             row=page.locator('#live-trackers-dash [data-live-tracker-id]')
             expect(row).to_contain_text('Paused',timeout=45000)
             expect(row).to_contain_text('more text than one check can read')
-            expect(row).to_contain_text('What you can do:')
+            expect(row).to_contain_text('Ask me to watch a smaller part of the page')
             expect(page.locator('#messages')).to_contain_text('Ask me to watch a smaller part of the page',timeout=15000)
             paused=app.state.live_tracker_store.list("workspace_admin")[0]
             assert paused['consecutive_errors']==3 and paused['last_problem']['code']=='observation_too_large'
@@ -1784,7 +1785,7 @@ def test_real_web_pause_cause_repair_resume_and_match(live_fixture, monkeypatch)
             assert f.source.reads==before
             f.source.extra={}
             row.get_by_role('button',name='Resume',exact=True).click()
-            expect(row).to_contain_text('No match yet',timeout=15000)
+            expect(row).to_contain_text('no match yet',timeout=15000)
             assert app.state.live_tracker_store.list("workspace_admin")[0]['last_problem'] is None
             f.source.available=True
             f.source.slot='B7'
@@ -1828,7 +1829,7 @@ def test_real_web_reconnect_recovers_expiry_notice_once_without_reload(live_fixt
             notices=page.locator('#messages .bubble[data-live-notice-id]')
             expect(notices).to_have_count(1)
             page.evaluate('ws.close()')
-            expect(page.get_by_text('Connected',exact=True)).to_be_visible(timeout=15000)
+            expect(page.locator('#status-dot')).to_have_class('connected',timeout=15000)
             time.sleep(1)
             expect(notices).to_have_count(1)
             with app.state.live_tracker_store.connection() as db:

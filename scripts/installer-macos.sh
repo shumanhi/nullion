@@ -37,6 +37,7 @@ export HOME="${HOME_DIR}"
 export NULLION_HOME="${HOME_DIR}/.nullion"
 export NULLION_VERSION="${NULLION_VERSION:-main}"
 export NULLION_INSTALLER_SMOKE="true"
+export NULLION_APPLICATIONS_DIR="${HOME_DIR}/Applications"
 export NULLION_INSTALLER_SMOKE_TIMEOUT_SECONDS="${SMOKE_TIMEOUT_SECONDS}"
 export NULLION_INSTALLER_KEYCHAIN_FILE="${WORK_DIR}/fake-keychain-value"
 
@@ -173,6 +174,7 @@ assert_installed_entrypoints() {
   test -x "$HOME/.nullion/venv/bin/nullion-web"
   test -x "$HOME/.nullion/venv/bin/nullion-tray"
   test -x "$HOME/.nullion/venv/bin/nullion-webview"
+  test -x "$NULLION_APPLICATIONS_DIR/Nullion.app/Contents/MacOS/Nullion"
   test -x "$HOME/.nullion/venv/bin/nullion-telegram"
   test -x "$HOME/.nullion/venv/bin/nullion-slack"
   test -x "$HOME/.nullion/venv/bin/nullion-discord"
@@ -307,6 +309,7 @@ uninstall_installed_app() {
   printf "999999\n" > "$HOME/.nullion/webview.pid"
   "$HOME/.nullion/venv/bin/nullion" uninstall --yes
   test ! -d "$HOME/.nullion"
+  test ! -e "$NULLION_APPLICATIONS_DIR/Nullion.app"
 }
 
 run_installer n n

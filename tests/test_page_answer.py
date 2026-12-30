@@ -8,7 +8,7 @@ import re
 import pytest
 
 from nullion.item_values import Values, _Text
-from nullion.page_answer import PACKET_CHARS, PAGE_CHARS, PageEvidence, answer_items, items_schema, plain, readable_items
+from nullion.page_answer import _LinesShown, PACKET_CHARS, PAGE_CHARS, PageEvidence, answer_items, items_schema, plain, readable_items
 from nullion.tools import ToolResult
 
 TODAY = date(2026, 12, 25)
@@ -352,6 +352,94 @@ def test_a_cut_page_says_so_and_names_the_rest():
     assert 'cut here' in message and 'invocation_id call-1' in message and '/documents/0/text' in message
 
 
+SECTIONS = [f'Section {n} of the museum shop, with everything about it' for n in range(20)]
+
+
+def test_lines_that_an_earlier_page_of_the_site_showed_are_named_once():
+    first = page('\n'.join([*SECTIONS, 'Blue vase costs $20.']), url=SITE + 'a')
+    second = page('\n'.join([*SECTIONS, 'Red vase costs $30.']), url=SITE + 'b')
+    message = PageEvidence([read(first, second)]).message()
+    assert '(16 lines here are the same as on P1. They belong to this page too: for what they say about it, cite P2)' in message
+    # The ends of a run stay, so nothing beside it loses the line before or after it.
+    assert [message.count(line + '\n') for line in SECTIONS] == [2, 2, *[1] * 16, 2, 2]
+    assert 'Blue vase costs $20.' in message and 'Red vase costs $30.' in message
+    # A later page never changes what was sent before it, so the provider can reuse it.
+    alone = PageEvidence([read(first)]).message()
+    assert message.startswith(alone[:alone.index('Blue vase') + 20])
+
+
+def test_a_quote_from_lines_that_were_named_still_counts_on_its_own_page():
+    shelf = [*SECTIONS, 'Blue vase', 'Glass from Murano, blown by hand in the old workshop on the island']
+    first, second = page('\n'.join([*shelf, *SECTIONS]), url=SITE + 'a'), page('\n'.join([*shelf, *SECTIONS, 'Opening hours']), url=SITE + 'b')
+    both = read(first, second)
+    assert 'the same as on P1' in PageEvidence([both]).message()
+    found, = answer(plan(NOTE), [item('Blue vase', ('note', 'Glass from Murano', 'P2', 'Glass from Murano, blown by hand'))], both)
+    assert shown(found, 'Hinweis') == 'Glass from Murano'
+
+
+@pytest.mark.parametrize('second', [
+    page('\n'.join([*SECTIONS, 'Red vase']), url='https://elsewhere.example/b'),
+    page('\n'.join(['Short run', *SECTIONS[:6], 'Red vase']), url=SITE + 'b'),
+    page('\n'.join(['| Vase | Price |', '| --- | --- |', *(f'| Vase number {n} | ${n + 10}.00 |' for n in range(30))]), url=SITE + 'b'),
+], ids=['another site', 'a short run', 'a table'])
+def test_other_sites_short_runs_and_tables_are_sent_whole(second):
+    first = page('\n'.join([*SECTIONS, '| Vase | Price |', '| --- | --- |', *(f'| Vase number {n} | ${n + 10}.00 |' for n in range(30))]),
+                 url=SITE + 'a')
+    message = PageEvidence([read(first, second)]).message()
+    assert 'lines here are the same' not in message
+
+
+def _whole_again(texts):
+    """What the writer can put together: each page with the left out lines taken from the page that is named for them."""
+    before, seen = _LinesShown(), {}
+    for number, text in enumerate(texts, 1):
+        name = f'P{number}'
+        kept, new = before.without_repeats(text, site='s', name=name)
+        before.add(*new)
+        seen[name] = kept.split('\n')
+        lines, original = [], text.split('\n')
+        for line in seen[name]:
+            if mark := re.match(r'\((\d+) lines here are the same as on (P\d+)\.', line):
+                left_out = original[len(lines):len(lines) + int(mark[1])]
+                shown_there = '\n'.join(seen[mark[2]])
+                assert mark[2] != name and '\n'.join(left_out) in shown_there
+                lines += left_out
+            else:
+                lines.append(line)
+        assert lines == original
+
+
+PIECES = st.sampled_from([SECTIONS, SECTIONS[3:15], ['Home', 'Shop'], [''], ['a', 'b'], ['a']])
+
+
+@given(st.lists(st.lists(PIECES, max_size=5), max_size=5))
+@settings(max_examples=150, deadline=None)
+def test_what_is_left_out_stands_on_the_page_that_is_named(pages):
+    _whole_again(['\n'.join(line for piece in pieces for line in piece) for pieces in pages])
+
+
+def test_a_page_never_names_one_that_left_the_lines_out_itself():
+    menu = '\n'.join(SECTIONS)
+    _whole_again([menu, 'Home\nShop\n' + menu, 'Home\nShop\n' + menu])
+
+
+def test_pages_without_an_address_are_sent_whole():
+    before = _LinesShown()
+    for name in ('P1', 'P2'):
+        kept, new = before.without_repeats('\n'.join(SECTIONS), site=None, name=name)
+        before.add(*new)
+        assert kept == '\n'.join(SECTIONS)
+
+
+def test_the_same_hours_of_two_shops_count_for_each_of_them():
+    days = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')
+    hours = '\n'.join(f'{day}: open from 10 AM to 6 PM, last entry thirty minutes before the shop closes. ' + 'Ask at the desk. ' * 8 for day in days)
+    both = read(page('Store North\n' + hours, url=SITE + 'north'), page('Store South\n' + hours + '\nParking', url=SITE + 'south'))
+    assert 'for what they say about it, cite P2' in PageEvidence([both]).message()
+    found, = answer(plan(NOTE), [item('Store South', ('note', '10 AM to 6 PM', 'P2', 'Wednesday: open from 10 AM to 6 PM'))], both)
+    assert shown(found, 'Hinweis') == '10 AM to 6 PM'
+
+
 def test_page_text_cannot_end_the_untrusted_block():
     from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END as end
 
@@ -363,9 +451,15 @@ def test_the_form_offers_only_planned_details():
     Draft202012Validator.check_schema(schema)
     valid = Draft202012Validator(schema).is_valid
     fact = {'field': 'price', 'text': '12 €', 'page': 'P1', 'quote': '12 €'}
-    assert valid({'outcome': 'list', 'name': 'Lampe', 'facts': [fact], 'links': [{'link': 'P1-2', 'field': 'link'}]})
-    assert not valid({'outcome': 'list', 'name': 'Lampe', 'facts': [{**fact, 'field': 'colour'}], 'links': []})
-    assert not valid({'outcome': 'list', 'facts': [fact], 'links': []})
+    assert valid({'name': 'Lampe', 'facts': [fact], 'links': [{'link': 'P1-2', 'field': 'link'}]})
+    assert not valid({'name': 'Lampe', 'facts': [{**fact, 'field': 'colour'}], 'links': []})
+    assert not valid({'facts': [fact], 'links': []})
+
+
+def test_an_item_names_its_list_only_if_there_are_several():
+    one, two = (items_schema({key: plan(NOTE)['list']['itemized'] for key in keys}) for keys in (('list',), ('list', '別のリスト')))
+    assert 'outcome' not in one['properties'] and two['properties']['outcome']['enum'] == ['list', '別のリスト'] and 'outcome' in two['required']
+    assert readable_items([{'name': 'Lampe'}], plan(NOTE))[0]['outcome'] == 'list'
 
 
 JUNK = st.recursive(st.none() | st.booleans() | st.integers() | st.text(max_size=8),
@@ -1689,11 +1783,15 @@ def test_an_answer_links_each_page_once():
     assert linked('Tee: [P1]\n\n- Perle [P1]\n- Kugel [P2]\n- Rose [P1]\n  offen [P1]\n\nMehr. [P1]') == (
         f'Tee:\n\n- Perle {first}\n- Kugel {second}\n- Rose {first}\n  offen\n\nMehr.')
     assert linked('- 東京 [P1, P2]\n- 大阪 [P2, P1]') == f'- 東京\n  {first} {second}\n- 大阪\n  {second} {first}'
-    # The overview adds nothing beside an entry's own page. It stands once below the list, also if the opening cites it.
+    # The overview stands once, at the first entry that cites it, also if the opening cites it.
     for opening in ('', 'Tee gibt es hier. [P2]\n\n'):
-        below = linked(opening + '- [Perle](P1-1) offen [P2]\n- [Kugel](P1) offen [P2]\nMehr dazu.')
-        assert below.startswith(opening.replace(' [P2]', '') + '- [Perle](')
-        assert below.endswith(f' offen\n\n{second}\n\nMehr dazu.') and below.count(second) == 1
+        both = linked(opening + '- [Perle](P1-1) offen [P2]\n- [Kugel](P1) offen [P2]\nMehr dazu.')
+        assert both.startswith(opening.replace(' [P2]', '') + '- [Perle](')
+        assert both.splitlines()[-3].endswith(f' offen {second}') and both.endswith(' offen\nMehr dazu.') and both.count(second) == 1
+    # A source that only the opening cites stays with its sentence, before a list with one or with several sources each.
+    for entries in ('- Kugel [P1]', '- Perle [P1-1] [P1]\n- Kugel [P1]'):
+        alone = linked(f'Heute frei [P2], ohne Karte.\n\n{entries}\n\nMehr dazu.')
+        assert alone.startswith(f'Heute frei {second}, ohne Karte.\n\n- ') and alone.endswith('\n\nMehr dazu.') and alone.count(second) == 1
     # Words of the opening keep their link, and so does a text below the list.
     assert linked('[Perle](P1-1) und mehr. [P2]\n\n- [Kugel](P1)').startswith('[Perle]([[')
     assert linked('- [Kugel](P1)\n\nMehr dazu. [P2]').endswith(f'Mehr dazu. {second}')
@@ -1745,6 +1843,68 @@ def test_a_results_page_is_never_a_source(monkeypatch):
     assert re.fullmatch(r'Offen\. \[\[E\w+\]\] Mehr: Suche und \[Perle\]\(\[\[E\w+\]\]\)\.', found['answer']), found['answer']
 
 
+def test_words_that_only_a_results_page_gives_name_it(monkeypatch):
+    from nullion.request_outcomes import show_page_links
+
+    monkeypatch.setenv('NULLION_BROWSER_SEARCH_ENGINES', 'https://suche.test/finden?q={searchTerms}')
+    pages = read(page('Offen', url='https://suche.test/finden?q=tee'), page('Offen', url=SITE + 'a'))
+    evidence = PageEvidence((pages,))
+
+    def shown(answer):
+        from nullion.page_answer import _with_sources
+        return show_page_links(_with_sources(answer, evidence, {pages.invocation_id: pages}), evidence.addresses)
+
+    seen = '[Search results](https://suche.test/finden?q=tee)'
+    assert shown('- Perle offen [P1]\n- Kugel zu [P1]') == f'- Perle offen {seen}\n- Kugel zu {seen}'
+    assert shown('Heute offen. [P1]\n\nMorgen zu. [P1]') == f'Heute offen. {seen}\n\nMorgen zu.'
+    assert 'suche.test' not in shown('- Perle offen [P1]\n  bis 20 Uhr [P2]')
+
+
+def test_an_item_that_only_a_results_page_shows_has_no_link_and_says_so(monkeypatch):
+    from nullion.research_presentation import render_research_items
+
+    monkeypatch.setenv('NULLION_BROWSER_SEARCH_ENGINES', 'https://suche.test/finden?q={searchTerms}')
+    pages = read(page('Tee Nord\nReparatur 40 Euro', url='https://suche.test/finden?q=tee'), page('Teefest\n19 Uhr', url=SITE + 'fest', title='Teefest'))
+    rows = answer(plan(NOTE), [item('Tee Nord', ('note', 'Reparatur 40 Euro', 'P1', 'Reparatur 40 Euro')),
+                               {**item('Teefest', ('note', '19 Uhr', 'P2', '19 Uhr')), 'links': [{'link': 'P2'}]}], pages)
+    said = render_research_items([row.presentation for row in rows])
+    assert 'suche.test' not in said and said.count('Only seen in search results') == 1
+    assert said.index('Only seen in search results') < said.index('Teefest') < said.index(SITE + 'fest')
+
+
+@pytest.mark.parametrize('text, expected', [
+    ('3:00, 6:00, 8:45 p.m.', [[900], [1080], [1245]]),
+    ('10:00, 1:00, 4:00 p.m.', [[1320, 600], [780], [960]]),  # The row passes noon.
+    ('12:15, 4:00, 7:45 p.m. (7:45 mit Ton)', [[735], [960], [1185], [465, 1185]]),
+    ('8:00, 14:00, 20:00', [[480], [840], [1200]]),
+    ('3:00 and 5:30 p.m.; 9:00 a.m.', [[900], [1050], [540]]),
+    ('9:30. Kurs 8 p.m.', [[570], [1200]]),
+])
+def test_times_in_a_row_share_the_half_of_the_day_that_the_last_one_names(text, expected):
+    from nullion.page_answer import _clock_readings
+
+    assert _clock_readings(text)[::-1] == expected
+
+
+@pytest.mark.parametrize('said, shown', [
+    # The writer's time is not the page's, so only the page's own words stand there.
+    ('20:00', '“26. Dezember 2026, 19:00”'), ('7 a.m.', '“26. Dezember 2026, 19:00”'),
+])
+def test_an_unproven_time_never_stands_without_the_pages_own(said, shown):
+    from types import SimpleNamespace
+
+    from nullion.page_answer import _ItemCheck, _Proof
+
+    pages = read(page('Teeabend\n26. Dezember 2026, 19:00'))
+    evidence = PageEvidence((pages,))
+    source = next(iter(evidence.by_id.values()))
+    text = source.texts[0][1]
+    quote = '26. Dezember 2026, 19:00'
+    proof = _Proof({'text': said, 'quote': quote}, source, text, next(iter(text.finds_quote(quote))), {'json_pointer': source.texts[0][0]})
+    noted = _ItemCheck.noted(SimpleNamespace(name='Teeabend'), proof, date(2026, 12, 26), [], SimpleNamespace(label='Wann'))
+    assert noted == {'schedule_note': shown, 'note_has_time': False, 'note_unsure': True}
+
+
 def test_an_item_from_a_results_page_gets_the_opened_page_of_its_venue(monkeypatch):
     from nullion.research_presentation import render_research_items
 
@@ -1756,7 +1916,7 @@ def test_an_item_from_a_results_page_gets_the_opened_page_of_its_venue(monkeypat
         {**item('Teefest', ('note', '19 Uhr', 'P3', '19 Uhr')), 'links': [{'link': 'P3'}, {'link': 'P2'}]}], pages)
     assert [row.presentation.related_links for row in rows] == [(SITE + 'perle',), ()]
     said = render_research_items([row.presentation for row in rows])
-    assert said.count(SITE + 'perle') == 1 and 'suche.test' not in said
+    assert said.count(SITE + 'perle') == 1
 
 
 @pytest.mark.parametrize(('text', 'kept'), [
@@ -2043,8 +2203,9 @@ def test_an_answer_written_without_the_form_shows_links_instead_of_page_marks(mo
     marks = {entry.url: entry.id for entry in evidence.pages}
     catalog, search = marks[SITE + 'katalog'], marks['https://www.google.com/search?q=buch']
     text = link_page_marks(f'36 Exemplare. [{search}]\n\nDer [Katalog]({catalog}) ist leer. [{search}] [{catalog}]', evidence, native)
-    assert f'[Katalog]({SITE}katalog)' in text and not re.search(r'\bP\d', text) and 'google' not in text
-    assert text.startswith('36 Exemplare.\n\nDer ')
+    assert f'[Katalog]({SITE}katalog)' in text and not re.search(r'\bP\d', text)
+    # Only the results page gives that number, so it is named there and nowhere else.
+    assert text.startswith('36 Exemplare. [Search results](https://www.google.com/search?q=buch)\n\nDer ') and text.count('google') == 1
     # Words in brackets and an unknown mark's words stay.
     assert link_page_marks('Siehe [Anhang] und [1].', evidence, native) == 'Siehe [Anhang] und [1].'
     assert link_page_marks('Der [Bericht](P9) fehlt.', evidence, native) == 'Der Bericht fehlt.'

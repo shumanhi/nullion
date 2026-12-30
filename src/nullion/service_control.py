@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -389,7 +390,7 @@ def _restart_systemd_service(service: ManagedService) -> str | None:
     return None
 
 
-def _restart_windows_service(service: ManagedService) -> str | None:
+def _restart_windows_service(service: ManagedService, *, end_first: bool = True) -> str | None:
     from xml.etree import ElementTree
 
     for task in service.windows_tasks:
@@ -405,7 +406,8 @@ def _restart_windows_service(service: ManagedService) -> str | None:
         expected = _active_nullion_home().resolve() / wrapper
         if not command or Path(command.strip().strip('"')).resolve() != expected:
             raise RuntimeError(f"Cannot verify ownership of the {service.display_name} Windows task.")
-        _run(["schtasks", "/End", "/TN", task], timeout=10)
+        if end_first:
+            _run(["schtasks", "/End", "/TN", task], timeout=10)
         started = _run(["schtasks", "/Run", "/TN", task], timeout=10)
         if started.returncode == 0:
             return f"Restarted the {service.display_name} service ({task})."
@@ -566,6 +568,41 @@ def restart_managed_services(
     return [browser, *results] if browser is not None else results
 
 
+def start_stopped_services(*, port: int) -> bool:
+    """Start what belongs to this installation and doesn't run, for a window that finds no Nullion.
+
+    Returns whether something was started. A program that runs keeps running, because it may be in the middle of a job.
+    """
+    from nullion import updater
+
+    home = _active_nullion_home()
+    check_installation(home)
+    with suppress(FileNotFoundError):
+        # An installer replaces the files. If it broke off, the file it left counts for half an hour.
+        if 0 <= time.time() - (home / "installing").stat().st_mtime < 1800:
+            return False
+    if not updater.update_lock_is_free() or running_pid("web"):
+        return False  # The update starts everything itself, or the web app is just coming up.
+    if not restarts_by_manager("web"):
+        # Set up without auto-start. The installer starts the web app like this, too.
+        with (home / "logs" / "nullion.log").open("a", encoding="utf-8") as output:
+            subprocess.Popen(
+                [sys.executable, "-m", "nullion.web_app", "--port", str(port), "--checkpoint", str(home / "runtime.db"),
+                 "--env-file", str(home / ".env")],
+                cwd=home, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+                **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+                   if os.name == "nt" else {"start_new_session": True}))
+        return True
+    if windows_tasks_available():
+        # Windows can't tell which of them run, but it ignores the start of a task that already runs.
+        for service in MANAGED_SERVICES:
+            if service_enabled(service):
+                _restart_windows_service(service, end_first=False)
+        return True
+    stopped = [name for name in service_names() if restarts_by_manager(name) and running_pid(name) is None]
+    return any(result.ok for result in restart_managed_services(stopped))
+
+
 def restart_browser_for_full_restart() -> ServiceRestartResult | None:
     from nullion.plugins.browser_plugin.desktop_restart import restart_managed_desktop_browser
 
@@ -598,6 +635,7 @@ __all__ = [
     "launchd_plist_for_label",
     "restart_managed_service",
     "restart_managed_services",
+    "start_stopped_services",
     "service_for_name",
     "service_names",
     "successful_restart_message",

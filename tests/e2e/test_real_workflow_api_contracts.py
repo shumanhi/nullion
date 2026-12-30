@@ -2727,7 +2727,7 @@ def test_builder_runtime_duplicate_auto_skill_is_not_relearned(tmp_path: Path) -
         suggested_tags=("cron",),
     )
     stored = runtime.store_builder_proposal(first, actor="builder_reflector")
-    accepted = runtime.accept_stored_builder_skill_proposal_result(stored.proposal_id, actor="builder_auto")
+    accepted = runtime.accept_stored_builder_skill_proposal_result(stored.proposal_id, actor="operator")
     duplicate = BuilderProposal(
         decision_type=BuilderDecisionType.SKILL_PROPOSAL,
         title="Trigger named cron",

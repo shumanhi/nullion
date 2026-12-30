@@ -54,21 +54,6 @@ from nullion.delivery_acknowledgement import (
 )
 
 
-def should_emit_separate_working_ack(
-    event: dict[str, object],
-    *,
-    visible_activity_stream: bool = False,
-) -> bool:
-    """Return whether a separate working acknowledgement adds useful signal."""
-    if visible_activity_stream:
-        return False
-    event_id = str(event.get("id") or "")
-    event_tool_name = str(event.get("tool_name") or "")
-    if event_tool_name == "run_cron":
-        return False
-    return event_id == "foreground-working-ack"
-
-
 class MessagingAdapterConfigurationError(ValueError):
     """Raised when a messaging adapter is enabled without required settings."""
 

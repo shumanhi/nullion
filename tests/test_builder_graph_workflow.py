@@ -95,8 +95,8 @@ def test_builder_core_fallback_proposal_captures_reusable_steps() -> None:
     assert len(proposal.suggested_steps) == 4
 
 
-def test_runtime_auto_accepts_builder_skill_proposals_by_default(monkeypatch) -> None:
-    from nullion.runtime import RuntimeStore, run_request
+def test_a_suggested_skill_is_saved_only_after_a_person_accepts_it(monkeypatch) -> None:
+    from nullion.runtime import RuntimeStore, accept_stored_builder_skill_proposal, run_request
     import nullion.runtime as runtime_module
 
     proposal = BuilderProposal(
@@ -110,7 +110,6 @@ def test_runtime_auto_accepts_builder_skill_proposals_by_default(monkeypatch) ->
         suggested_steps=("Inspect state", "Run the workflow", "Verify the result"),
         suggested_tags=("builder",),
     )
-    monkeypatch.delenv("NULLION_BUILDER_AUTO_APPROVE_SKILLS", raising=False)
     monkeypatch.setattr(
         runtime_module,
         "evaluate_builder_decision_read_model",
@@ -121,10 +120,10 @@ def test_runtime_auto_accepts_builder_skill_proposals_by_default(monkeypatch) ->
     store = RuntimeStore()
     run_request(store, owner="operator", goal="do reusable work", action="run", resource="workflow")
 
-    records = store.builder_proposals.values()
-    assert [record.status for record in records] == ["accepted"]
-    assert store.skills
-    skill = next(iter(store.skills.values()))
+    record, = store.builder_proposals.values()
+    assert record.status == "pending"
+    assert not store.skills  # Nothing is saved until a person accepts it.
+    skill = accept_stored_builder_skill_proposal(store, record.proposal_id, actor="operator")
     assert SKILL_WRITE_DELETE_CONSENT_STEP in skill.steps
 
 
@@ -147,31 +146,3 @@ def test_builder_acceptance_copy_requires_chat_confirmation_for_write_or_delete(
     assert "explicit chat confirmation" in benefit
 
 
-def test_runtime_can_disable_builder_skill_auto_accept(monkeypatch) -> None:
-    from nullion.runtime import RuntimeStore, run_request
-    import nullion.runtime as runtime_module
-
-    proposal = BuilderProposal(
-        decision_type=BuilderDecisionType.SKILL_PROPOSAL,
-        title="Capture workflow",
-        summary="Save the reusable path.",
-        confidence=0.9,
-        approval_mode="skill",
-        suggested_skill_title="Reusable workflow",
-        suggested_trigger="Use when this workflow repeats.",
-        suggested_steps=("Inspect state", "Run the workflow", "Verify the result"),
-        suggested_tags=("builder",),
-    )
-    monkeypatch.setenv("NULLION_BUILDER_AUTO_APPROVE_SKILLS", "false")
-    monkeypatch.setattr(
-        runtime_module,
-        "evaluate_builder_decision_read_model",
-        lambda packet: BuilderDecision(BuilderDecisionType.SKILL_PROPOSAL, True, "workflow_pattern"),
-    )
-    monkeypatch.setattr(runtime_module, "build_builder_proposal_read_model", lambda decision: proposal)
-
-    store = RuntimeStore()
-    run_request(store, owner="operator", goal="do reusable work", action="run", resource="workflow")
-
-    assert [record.status for record in store.builder_proposals.values()] == ["pending"]
-    assert not store.skills

@@ -97,6 +97,14 @@ def test_unverified_or_delivery_failed_never_count_as_success(tmp_path):
     assert status['last_success_at'] is None
 
 
+def test_a_delivered_message_of_an_undecided_check_is_neither_a_match_nor_a_fault(tmp_path):
+    db=tmp_path/'r.db';j=job();start_check(db,j,'one',now=NOW)
+    finish_check(db,j,'one',{**result('match'),'cron_alert_delivery_decision':'send',
+                             'cron_alert_delivery_reason':'insufficient_evidence','cron_delivery_status':'sent'},now=NOW)
+    status=tracker_statuses(db,[j],now=NOW+timedelta(seconds=10))[j.id]
+    assert status['last_outcome']=='delivered' and status['incomplete_checks_24h']==0 and not status.get('last_issue')
+
+
 @pytest.mark.parametrize('extra,issue', [
     ({'response_presentation':{'outcome_review_status':'unavailable','outcome_review_timeout':True}}, 'review_timeout'),
     ({'response_presentation':{'outcome_review_status':'unavailable','outcome_review_timeout':False}}, 'review_unavailable'),

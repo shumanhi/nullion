@@ -9,12 +9,13 @@ PLANS = [{}, {'match': 'overlap'}, {'match': 'schedule'}]
 
 
 def told(text, quote, said, match, *dates, **fact):
-    """The confirmed text of the detail, or None."""
+    """The confirmed text of the detail, or None. Words that the page does not prove for that day are in [marks]."""
     row = item(NAME, ('day', said, 'P1', quote, *dates))
     row['facts'][0].update(fact)
     found = answer(plan({**when(DAY, DAY, **match), 'event': 'schedule'}), [row], read(page(f'{NAME}\n{text}')))
     fields = [field for one in found for field in one.presentation.fields if field.label == 'Datum' and field.confirmed]
-    return ' '.join(filter(None, (fields[0].value, fields[0].schedule_note))) if fields else None
+    note = fields[0].schedule_note if fields else None
+    return ' '.join(filter(None, (fields[0].value, f'[{note}]' if fields and fields[0].note_unsure else note))) if fields else None
 
 
 @pytest.mark.parametrize('line, days', [
@@ -78,4 +79,24 @@ def test_hours_above_a_list_of_days_belong_to_each_of_them(days, between, kept):
     for below, right in (('Come early', kept), ('9 pm', False)):
         # The quote is checked where its longest part stands, here at the days.
         said = told(text + below, f'5–8 pm ... {days}', '5–8 pm', {'match': 'overlap'}, DAY)
-        assert DAY in said and ('5–8' in said) is right
+        assert said.startswith(DAY) and ('5–8' in said.partition('[')[0]) is right
+        # The quote leaves out the words between hours and day, so such hours are only named as not confirmed.
+        assert right or said.endswith('[None]') and '5' not in said.partition('[')[2]
+
+
+def test_an_unproven_time_beside_its_day_gets_a_mark_and_any_other_is_named_as_open():
+    from datetime import date
+    from nullion.page_answer import _times_beside_the_day
+    from nullion.research_presentation import ResearchItem, ResearchItemField, render_research_items
+
+    day = date(2026, 12, 27)
+    assert _times_beside_the_day('December 27, 5 pm ... Hall 2', day) and _times_beside_the_day('5 pm to 8 pm', day)
+    assert not _times_beside_the_day('5–8 pm ... December 27', day) and not _times_beside_the_day('Dec 26, 5 pm … Dec 27', day)
+
+    def shown(**more):
+        field = ResearchItemField('Datum', 'fact', more.pop('value', '2026-12-27'), source_day=day, occurrence='2026-12-27', day_only=True,
+                                  note_unsure=True, **more)
+        return render_research_items((ResearchItem(NAME, 'https://a.test/', (field,), ''),))
+
+    assert 'Dec 27 · 5 pm (I couldn’t confirm this on the page)' in shown(schedule_note='5 pm', note_has_time=False)
+    assert 'Dec 27 · Times not confirmed' in shown() and 'Start time' not in shown()

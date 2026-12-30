@@ -103,16 +103,9 @@ class _SequentialOrchestrator:
 
 
 def _patch_chat_operator_for_direct_turn(monkeypatch, chat_operator) -> None:  # noqa: ANN001
-    monkeypatch.setattr(chat_operator, "_telegram_screenshot_reply_if_requested", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        chat_operator,
-        "run_pre_chat_artifact_workflow",
-        lambda *args, **kwargs: SimpleNamespace(kind="none", image_result=None),
-    )
     monkeypatch.setattr(chat_operator, "_chat_capability_inventory_prompt", lambda runtime, **kwargs: None)
     monkeypatch.setattr(chat_operator, "_enabled_skill_pack_prompt", lambda settings: None)
     monkeypatch.setattr(chat_operator, "_broadcast_new_workspace_approvals", lambda *args, **kwargs: None)
-    monkeypatch.setattr(chat_operator, "_needs_required_attachment_repair", lambda *args, **kwargs: False)
     monkeypatch.setattr(chat_operator, "_enforce_chat_response_fulfillment", lambda runtime, **kwargs: kwargs["reply"])
     monkeypatch.setattr(chat_operator, "_try_builder_reflection", lambda *args, **kwargs: None)
 

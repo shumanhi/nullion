@@ -24,6 +24,27 @@ never taken over. The web app accepts requests only from its own page, not from 
 port. To change Nullion itself, the model uses `settings_update` or tells the user where the
 setting is.
 
+`embedded_pages.py` alone reads boxes: pages embedded in another page, such as a price
+table, a calendar or a form. A page read and a website visit both put that text after the page's own text and name
+the box. What has a line through it or is marked as not available says so, also as a part of a line. A box
+of the same site counts from a readable size on, a box of another site only if it fills a
+third of the window or has something to fill in or choose, so advertisements stay out. Its address follows the same rules as any
+page, and Nullion's own pages stay closed. All boxes of a page together get
+`EMBEDDED_SECONDS`. Boxes inside a box are not read, and their controls can't be pressed.
+A page whose box was cut or came too late counts as shortened, so it can't prove that
+something is not there. A change in a box is no progress of a step.
+Limit: only the separate reader for research and a website visit read boxes. A page read in
+the user's own tab leaves them out and does not say so, so it is no proof about the whole page.
+Trackers open such a box by its own address and share only `ENTRY_NOTE` with this.
+
+`person_tab.py` alone opens a page for the person to go on with, such as a filled cart. Other
+parts call `open_for_person` of the browser tools. The page opens in a new tab of the visible
+browser that tasks use, so sign-ins and carts are the same. Nullion knows that tab only so
+that no later task of this process takes it. It never closes it, except when a full restart
+of Nullion clears its whole browser. A
+hidden browser or one on another computer gives `no_visible_browser`, and nothing opens. The
+tab that a task worked in is never handed over, because tasks close all of their tabs.
+
 A booking or another required action on a site keeps one tab from the first
 page to the last. `agent_turn/resources.py` holds that tab for ten minutes
 while the user answers, and the reply goes on in it. If the tab has closed, the
@@ -67,6 +88,19 @@ named after a last step, like "Cancel booking", or a button that sends a form
 keeps the whole dialog held.
 That also holds a button that only closes the dialog. The guard has no exception
 for it: the browser worker is told to press Escape instead, which agrees to nothing.
+A press can also do something that its button does not say, such as a place to pick an item up that puts it in the cart.
+So `sent_requests.py` alone judges what a press of the browser worker sends. `browser_tabs.py` holds every request that is
+no plain read until it is judged. The model gets its method, its address, the names of its fields and the pressed control,
+never a value, and picks one entry of a fixed form: it looks something up, changes a cart, commits the person, or cannot be
+told. Only a look-up leaves. A change of a cart leaves too if the main model set `fills_cart` on the task because the user
+asked for it. The answer is kept for the visit, so a search with many filters is judged once. If only the control shows what the request is
+for, it is kept for that control. If the model does not answer, nothing leaves and the press may be tried once more. One
+press can bring up to `MOST_QUESTIONS` questions. Requests that GraphQL itself
+calls a query, and the ones that only report to the site while a page closes, are not judged. What a new page sends while it
+loads is no press. A step whose page stayed the same is told as not done. If the page changed, the step counts and the worker
+is told that a request did not leave. `press_guard.py` still judges every control before the press, and nothing here lets a
+press through that it holds. Not covered: the native browser tools, a site's background worker, a socket, a plain address
+that changes something when it is opened, and a form that sends its data to a new tab.
 A menu entry and a button inside a choice are judged by their words. The native tools and the
 browser worker use the same check. A chat then asks with the card. A saved job
 and the worker cannot ask, so the press is not made. `presses_left_note` puts
@@ -361,6 +395,12 @@ indices to associate attributes with the subject selected in that report. These
 relationships survive compaction, retries and history. Publication resolves the
 record once and preserves each field's original evidence ID.
 
+The main model sets how many steps a visit may take, before anyone has seen the site. If they are used up while the
+page still changed with one of the last three, the worker is asked once for its report or for what is missing. A visit that has its
+answer ends there. One that names something missing, or whose report
+is only a part with more to look at, may take as many steps again, up to `MOST_TURNS` in all, and never
+after something may have been sent. A last report names what no page showed.
+
 Several steps on a live page belong to code, so they work the same with any configured model.
 
 - **Reported facts** (`browser_citations.py`). The cited place has to exist and the value has
@@ -424,6 +464,10 @@ Several steps on a live page belong to code, so they work the same with any conf
   where another text looks like the name, such as a stopover code beside an airline, or a price
   with the same tag and classes as the name. Page numbers of a list without marked rows are not
   seen. A similar product with neither a link nor a row counts as the page's item.
+  Links decide where another item starts, but not those in a list of details, such as the day, the promoter and the
+  price of an event. A list counts as one when its labels look alike and have no link, two or more rows but at most half
+  of them have links, and each of these leads to another kind of address (another site or another number of parts).
+  Other items, also when some are sold out, lead to one kind. With a single linked row the list stays strict.
 - **Selected choices** (`_is_only_offered`). A date or option that a page offers is no proof
   that the results are for it. It counts when the page marks it as selected, or when this
   run pressed it on the same site and the page then changed. A later press of the same kind

@@ -24,7 +24,8 @@ def search_visit(pages, source_id, start_line, start_control, queries):
     """
     found = _search_page(pages[source_id], source_id, start_line, start_control, queries)
     known = {" ".join(row["text"].split()) for row in found["text_lines"]}
-    here = {row["query"] for row in found["query_matches"] if row["total_line_matches"] or row["total_control_matches"]}
+    here = {row["query"] for row in found["query_matches"] if row["total_line_matches"]
+            or row["total_control_matches"] and not row.get("only_among_choices")}
     elsewhere, shown, unshown, remaining = [], set(here), {}, OTHER_PAGE_CHARACTERS
     others = _other_pages(pages, source_id)
     for page, number in others:
@@ -127,33 +128,37 @@ def _rows_around(page, line_indexes):
 
 
 def _search_page(page, source_id, start_line, start_control, queries):
-    from .browser_use_adapter import _browser_control_preview
+    from .browser_use_adapter import _browser_control_preview, _visible_batch
 
     text_lines = page["text_lines"]
     searchable_lines = [line.casefold() for line in text_lines[start_line:]]
     controls = {index: _browser_control_preview({**control, "control_index": index})
                 for index, control in enumerate(page.get("controls", ())) if index >= start_control}
-    searchable_controls = {}
+    searchable_controls, options = {}, {}
     for index, row in controls.items():
         if row.get("visible") is True:
             fields = [row.get(key) for key in ("label", "text", "value")]
         elif row.get("tag") == "SELECT":
-            fields = [row.get("value")]
+            fields = [row.get("label"), row.get("value")]  # Its site often draws its own menu over a hidden one.
         else:
             continue
+        options[index] = [option for option in page["controls"][index].get("options") or () if not option.get("disabled")]
         for option in row.get("selected_options", ()):
             fields.extend((option.get("text"), option.get("value")))
         searchable_controls[index] = [field.casefold() for field in fields if isinstance(field, str)]
-    matches = []
+    matches, only_among_choices = [], set()
     terms = list(dict.fromkeys(queries))
     terms, not_searched = terms[:MAX_PAGE_QUERIES], terms[MAX_PAGE_QUERIES:]
     for query in terms:
         needle = query.casefold()
         line_hits = [index for index, line in enumerate(searchable_lines, start_line) if needle in line]
-        control_hits = [
-            index for index, fields in searchable_controls.items() if any(needle in field for field in fields)
-        ]
-        matches.append((query, line_hits, control_hits))
+        named = [index for index, fields in searchable_controls.items() if any(needle in field for field in fields)]
+        # A word can stand in many long lists, such as countries. A control of that name comes before them.
+        listed = [index for index in searchable_controls if index not in named
+                  and any(needle in option["text"].casefold() for option in options[index])]
+        only_among_choices.update({query} if listed and not named else ())
+        # Reading on goes by the place on the page, or the same named ones would come first again.
+        matches.append((query, line_hits, sorted(named + listed) if start_control else named + listed))
 
     # Budget direct hits from all terms first. An early common term may
     # have many hits and must not crowd out an unrelated filter or result.
@@ -178,6 +183,14 @@ def _search_page(page, source_id, start_line, start_control, queries):
     remaining = 6000
     for index in dict.fromkeys(control_indexes):
         row = controls[index]
+        # The exact value is what selects an option, and the preview leaves the options out.
+        found = [{"text": option["text"], "value": option["value"]} for option in options[index]
+                 if any(query.casefold() in option["text"].casefold() for query in terms)]
+        row = {**row, **({"matching_option_count": len(found)} if found else {})}
+        choices = _visible_batch(found[:8], 1200)
+        if found and len(json.dumps(choices, ensure_ascii=False)) <= 1250:
+            with_choices = {**row, "matching_options": choices}
+            row = with_choices if len(json.dumps(with_choices, ensure_ascii=False)) <= remaining else row
         cost = len(json.dumps(row, ensure_ascii=False))
         if cost <= remaining:
             control_rows[index] = row
@@ -197,8 +210,9 @@ def _search_page(page, source_id, start_line, start_control, queries):
              "matched_line_indices": [index for index in line_hits if index in lines],
              "next_match_start_line": next((i for i in line_hits if i not in lines and i > start_line), None),
              "total_control_matches": len(control_hits),
-             "next_control_index": next((i for i in control_hits if i not in control_rows and i > start_control), None),
-             "matched_control_indices": [index for index in control_hits if index in control_rows]}
+             "next_control_index": min((i for i in control_hits if i not in control_rows and i > start_control), default=None),
+             "matched_control_indices": [index for index in control_hits if index in control_rows],
+             **({"only_among_choices": True} if query in only_among_choices else {})}
             for query, line_hits, control_hits in matches
         ],
         **({"queries_not_searched": not_searched} if not_searched else {}),

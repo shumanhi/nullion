@@ -21,7 +21,7 @@ def test_real_chat_bounds_provider_chunks_without_complete_lines(tmp_path, monke
     from nullion.tools import ToolRegistry
 
     for key in ('NULLION_TASK_DECOMPOSITION_ENABLED', 'NULLION_MULTI_AGENT_ENABLED',
-                'NULLION_SKILL_LEARNING_ENABLED', 'NULLION_DOCTOR_ENABLED'):
+                'NULLION_DOCTOR_ENABLED'):
         monkeypatch.setenv(key, '0')
     monkeypatch.setenv('NULLION_HOME', str(tmp_path/'home'))
     monkeypatch.setenv('NULLION_ENV_FILE', str(tmp_path/'missing.env'))
@@ -100,7 +100,7 @@ def test_real_chat_keeps_answer_and_usage_when_the_text_holds_a_line_separator(t
     from nullion.tools import ToolRegistry
 
     for key in ('NULLION_TASK_DECOMPOSITION_ENABLED', 'NULLION_MULTI_AGENT_ENABLED',
-                'NULLION_SKILL_LEARNING_ENABLED', 'NULLION_DOCTOR_ENABLED', 'NULLION_MEMORY_ENABLED'):
+                'NULLION_DOCTOR_ENABLED', 'NULLION_MEMORY_ENABLED'):
         monkeypatch.setenv(key, '0')
     monkeypatch.setenv('NULLION_HOME', str(tmp_path/'home'))
     monkeypatch.setenv('NULLION_ENV_FILE', str(tmp_path/'missing.env'))

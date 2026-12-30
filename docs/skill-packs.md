@@ -53,13 +53,35 @@ NULLION_ENABLED_SKILL_PACKS=nullion/web-research,nullion/browser-automation,null
 
 Then restart Nulliøn.
 
+## How a skill gets used
+
+Every request carries a short list of the skills you wrote or installed: their
+names and descriptions, your own ones first. The model compares the request with
+the descriptions and, when one fits, reads that skill's text before it starts.
+The description therefore decides whether a skill is used, so it should say when
+the skill helps. A skill you write in Nullion is only for you. Installed skills
+are for everyone who uses this Nullion. While a skill is in use, the live status shows its name.
+
+The file needs a head with a name and a description, and instructions below it:
+
+```markdown
+---
+name: Packing list
+description: Use when someone asks what to pack for a trip
+---
+
+Give exactly five items and mention the weather at the destination.
+```
+
+A skill that is switched off, empty, or without a description is not used.
+
 ## Capability dependencies
 
 Skill packs can describe workflows that benefit from optional local Python
 packages, but they do not install those packages by themselves. Nullion exposes
-a separate Capability dependencies panel under Settings -> Learning and
-planning. Cataloged packages such as pandas, openpyxl, Pillow, pypdf,
-python-docx, python-pptx, and soundfile show their install status there.
+a separate list under Settings -> Packages. Cataloged packages such as pandas,
+openpyxl, Pillow, pypdf, python-docx, python-pptx, and soundfile show their
+install status there.
 
 Installing or requesting a dependency creates a Builder proposal first. The
 operator reviews the package, source, docs link, and usage note before Nullion
@@ -92,9 +114,11 @@ nullion-cli skill-pack enable openclaw/local-skills
 
 Web:
 
-Open Settings → Learning and planning → Skill packs, paste a local folder or Git
-URL, optionally provide an ID such as `openclaw/local-skills`, then choose
-Install and enable. Restart Nulliøn after changing enabled packs.
+Open Skills in the menu and choose Add a skill. You can write one in your own
+words, paste a GitHub or GitLab link, or open a file or a folder. For a link or a
+folder you see what is inside before you install it. In the same place you change
+your own skills, update installed ones, switch them off and remove them. A change
+counts from your next message.
 
 Review imported `SKILL.md` files before enabling packs from public marketplaces.
 The installer scans for suspicious text such as shell commands or secret/token

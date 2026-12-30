@@ -351,7 +351,6 @@ def test_recovery_and_cron_registry_intersections_are_monotonic(requested, allow
         _BlockedToolRegistry(original, {"file_read", "file_write"} - allowed),
         _FocusedRecoveryToolRegistry(original, allowed),
         CronExecutionToolRegistry(original, allowed_tool_names=allowed),
-        chat_operator._ToolRegistryAllowedNames(original, allowed_tool_names=allowed),
     ]:
         with patch.object(tools, "tool_definition", wraps=tools.tool_definition) as render:
             exposed = tools.registry_tool_names(view)

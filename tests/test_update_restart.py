@@ -1,9 +1,12 @@
 """An update waits for running jobs and then restarts, so running code never loads replaced files."""
 import asyncio
 from datetime import timedelta
+from functools import partial
 import io
 import itertools
 import json
+import os
+from pathlib import Path
 import subprocess
 import sys
 import threading
@@ -230,7 +233,8 @@ def services(release, monkeypatch):
     monkeypatch.setattr(service_control, "running_pid", lambda name: state.pids.get(name))
     monkeypatch.setattr(service_control, "restarts_by_manager", lambda name: state.managed)
     monkeypatch.setattr(update_restart, "_web_pid", lambda port: state.pids.get("web"))
-    monkeypatch.setattr(update_restart, "_say", lambda kind, text, settings: state.said.append(text))
+    monkeypatch.setattr(update_restart, "_say", lambda kind, words, settings, tips="":
+                        state.said.append((words(channel="telegram"), tips) if tips else words(channel="telegram")))
     monkeypatch.setattr(update_restart.desktop_entrypoint, "schedule_desktop_reload", lambda **kwargs: None)
     for name, seconds in {"_REPLY_SECONDS": 0, "_STABLE_SECONDS": 0, "_READY_SECONDS": 1.5}.items():
         monkeypatch.setattr(update_restart, name, seconds)
@@ -243,6 +247,20 @@ def test_the_closing_message_names_the_new_version(release, services):
     assert update_restart.finish(release.plans[0]) == "online"
     assert services.said[-1] == update_text("done", latest="v1.1.0") and services.held == [True]
     assert not scheduler.update_running(release.store)
+
+
+def test_the_closing_message_ends_with_the_tips_of_the_new_version(release, services):
+    tips = [{"version": "v1.1.0", "text": "Look at **this**."}]
+    release.git("reset", "-q", "--hard", "v1.1.0")
+    folder = updater._src_dir() / "docs/releases"
+    folder.mkdir(parents=True)
+    (folder / "tips.json").write_text(json.dumps(tips))
+    release.git("add", "."), release.git("commit", "-qm", "tips"), release.git("tag", "-f", "v1.1.0")
+    release.git("push", "-qf", "origin", "main", "v1.1.0"), release.git("reset", "-q", "--hard", "v1.0.0")
+    update(release)
+    assert update_restart.finish(release.plans[0]) == "online"
+    text, shown = services.said[-1]
+    assert text == update_text("done", latest="v1.1.0") and "Look at **this**." in shown
 
 
 def test_a_version_that_does_not_start_gives_way_to_the_old_one(release, services, monkeypatch):
@@ -467,13 +485,17 @@ def test_the_closing_message_is_formatted_and_a_problem_goes_to_the_owner_only(r
     monkeypatch.setattr(gateway_notifications, "_telegram_chat_ids", lambda settings: ("42", "43"))
     monkeypatch.setattr(gateway_notifications.urllib.request, "urlopen",
                         lambda request, timeout: sent.append(request.data.decode()) or io.BytesIO())
-    update_restart._say("online", update_text("done", latest="v1.1.0"), settings)
+    update_restart._say("online", partial(update_text, "done", latest="v1.1.0"), settings)
     assert [("chat_id=42" in data, "chat_id=43" in data) for data in sent] == [(True, False), (False, True)]
     assert "parse_mode=HTML" in sent[0] and "%2A%2A" not in sent[0]
-    update_restart._say("restored", update_text("failed", current="v1.0.0"), settings)
+    update_restart._say("restored", partial(update_text, "failed", current="v1.0.0"), settings)
     assert len(sent) == 3 and "chat_id=42" in sent[-1]
     shown = gateway_notifications.list_gateway_lifecycle_events()[0].text
     assert "back on v1.1.0" in shown and "**" not in shown and "](" not in shown
+    sent.clear()
+    update_restart._say("online", partial(update_text, "done", latest="v1.1.0"), settings, "Look at **this**.")
+    assert ["Look+at" in data for data in sent] == [True, False]  # A member can do nothing with it.
+    assert gateway_notifications.list_gateway_lifecycle_events()[-1].text.endswith(" · Look at this.")
 
 
 def test_a_message_goes_to_the_bot_server_of_this_installation(monkeypatch):
@@ -483,3 +505,114 @@ def test_a_message_goes_to_the_bot_server_of_this_installation(monkeypatch):
     monkeypatch.setenv("NULLION_TELEGRAM_BOT_API_BASE_URL", "http://127.0.0.1:8081/bot")
     gateway_notifications._send_telegram_message("token", "42", "back")
     assert asked == ["http://127.0.0.1:8081/bottoken/sendMessage"]
+
+
+def other_apps(**env):
+    from nullion.config import load_settings
+
+    return load_settings(env={"NULLION_SLACK_ENABLED": "true", "NULLION_SLACK_BOT_TOKEN": "synthetic",
+                              "NULLION_SLACK_OPERATOR_USER_ID": "U1", "NULLION_DISCORD_ENABLED": "true",
+                              "NULLION_DISCORD_BOT_TOKEN": "synthetic", "NULLION_DISCORD_OPERATOR_USER_ID": "123", **env})
+
+
+@pytest.fixture
+def notices(monkeypatch):
+    """What Slack and Discord would send, by app."""
+    from nullion import discord_app, slack_app
+
+    sent = []
+
+    def send(app):
+        async def notice(client, target, text):
+            sent.append((app, target, text))
+            return True
+        return notice
+
+    async def login(self, token):
+        assert token == "synthetic"
+
+    import discord
+    monkeypatch.setattr(discord.Client, "login", login)
+    monkeypatch.setattr(slack_app, "send_slack_update_notice", send("slack"))
+    monkeypatch.setattr(discord_app, "send_discord_update_notice", send("discord"))
+    monkeypatch.delenv("NULLION_DISCORD_OPERATOR_CHANNEL_ID", raising=False)
+    return sent
+
+
+def test_slack_and_discord_get_the_closing_message_too(release, notices, monkeypatch):
+    settings, done = other_apps(), partial(update_text, "done", latest="v1.1.0")
+    update_restart._say("online", done, settings, "A tip.")
+    assert [notice[:2] for notice in notices] == [("slack", "U1"), ("discord", "user:123")]
+    assert all("back on v1.1.0" in text and text.endswith("\n\nA tip.") for *_, text in notices)
+    notices.clear()
+    monkeypatch.setenv("NULLION_DISCORD_OPERATOR_CHANNEL_ID", "55")  # Others can read a channel.
+    update_restart._say("online", done, settings, "A tip.")
+    assert [("A tip." in text) for *_, text in notices] == [True, False] and notices[1][1] == "channel:55"
+    notices.clear()
+    update_restart._say("restart_failed", partial(update_text, "unclear"), settings)
+    assert ["/nullion restart" in text for *_, text in notices] == [True, False] and "/restart" in notices[1][2]
+
+
+def test_an_app_that_is_off_or_fails_changes_nothing_for_the_others(release, notices, monkeypatch):
+    from nullion import slack_app
+
+    async def broken(client, target, text):
+        raise OSError("offline")
+
+    monkeypatch.setattr(slack_app, "send_slack_update_notice", broken)
+    done = partial(update_text, "done", latest="v1.1.0")
+    update_restart._say("online", done, other_apps())
+    assert [notice[0] for notice in notices] == ["discord"]
+    update_restart._say("online", done, other_apps(NULLION_DISCORD_ENABLED="false", NULLION_SLACK_OPERATOR_USER_ID=""))
+    assert len(notices) == 1
+    assert len(gateway_notifications.list_gateway_lifecycle_events()) == 2
+
+
+def test_slack_and_discord_code_is_loaded_before_the_old_files_come_back():
+    """Afterwards the files are another version. A process of its own shows what is loaded late."""
+    code = """
+import asyncio, sys
+from functools import partial
+from types import SimpleNamespace
+import discord
+from nullion import discord_app, gateway_notifications, slack_app, update_restart
+from nullion.config import load_settings
+from tests.test_update_restart import other_apps
+settings = other_apps()
+gateway_notifications._load_notification_settings = lambda: settings
+gateway_notifications.record_gateway_lifecycle_event = lambda *args: None
+def last_step(plan, settings):
+    before = set(sys.modules)
+    update_restart._say("restored", partial(update_restart.update_text, "failed", current="v1.0.0", detail="[a](https://example.test) **b**"), settings)
+    print("LATE", sorted(name for name in set(sys.modules) - before if name.startswith("nullion")))
+    return "restored"
+update_restart._finish = last_step
+async def login(self, token): pass
+discord.Client.login = login
+sent = []
+async def post(self, *, channel, text, **kwargs):
+    sent.append(text)
+    return {"ok": True}
+from slack_sdk.web.async_client import AsyncWebClient
+AsyncWebClient.chat_postMessage = post
+async def write(channel, text, **kwargs): sent.append(text)
+discord_app._send_discord_chunks_with_plain_fallback = write
+discord.Client.get_user = lambda self, identity: SimpleNamespace(id=identity)
+update_restart.finish({})
+print("SENT", len(sent))
+"""
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=120,
+                            env={**os.environ, "PYTHONPATH": f"{root / 'src'}:{root}"})
+    assert "LATE []" in result.stdout and "SENT 2" in result.stdout, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("chat_id,command", [("slack:U1", "/nullion update"), ("discord:123", "/update"), ("123", "/update")])
+def test_the_reply_to_an_update_names_the_command_of_its_app(monkeypatch, chat_id, command):
+    from nullion.users import messaging_target
+
+    monkeypatch.setattr(operator_commands, "_run_update_flow",
+                        lambda **kwargs: updater.UpdateResult(success=False, from_version="v1.0.0", busy=True))
+    runtime = SimpleNamespace(checkpoint=lambda: None, checkpoint_path=None)
+    reply = operator_commands.handle_operator_command(runtime, "/update", platform=messaging_target(chat_id)[0] or "telegram")
+    assert f"Send {command} again" in reply

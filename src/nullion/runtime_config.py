@@ -181,7 +181,6 @@ class RuntimeConfigSnapshot:
     terminal_enabled: bool
     memory_enabled: bool
     doctor_enabled: bool
-    skill_learning_enabled: bool
     task_decomposition_enabled: bool
     multi_agent_enabled: bool
 
@@ -320,7 +319,6 @@ def current_runtime_config(
         terminal_enabled=_env_enabled("NULLION_TERMINAL_ENABLED", True),
         memory_enabled=_env_enabled("NULLION_MEMORY_ENABLED", True),
         doctor_enabled=_env_enabled("NULLION_DOCTOR_ENABLED", True),
-        skill_learning_enabled=_env_enabled("NULLION_SKILL_LEARNING_ENABLED", True),
         task_decomposition_enabled=_env_enabled("NULLION_TASK_DECOMPOSITION_ENABLED", True),
         multi_agent_enabled=_env_enabled("NULLION_MULTI_AGENT_ENABLED", True),
     )
@@ -337,7 +335,6 @@ def format_runtime_config_for_prompt(*, model_client: object | None = None) -> s
         ("terminal", cfg.terminal_enabled),
         ("memory", cfg.memory_enabled),
         ("Doctor", cfg.doctor_enabled),
-        ("Builder skill learning", cfg.skill_learning_enabled),
         ("task decomposition", cfg.task_decomposition_enabled),
         ("multi-agent delegation", cfg.multi_agent_enabled),
     ]:

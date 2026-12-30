@@ -18,8 +18,11 @@ SLOW_DECISION = 1.5
 PAGES = {'https://tee.test/': 'Perle, Lindenstraße 5\nKugel, Marktplatz 2',
          'https://kino.test/': 'Saal Rot, 19:30\nSaal Blau, 21:00',
          'https://tee.test/perle': 'Perle hat zwölf Sitzplätze',
-         'https://tee.test/zeiten': 'Perle öffnet um 9 Uhr'}
-MENUS = {'https://tee.test/': ['Nur mit Sitzplätzen', 'お持ち帰りだけ'], 'https://kino.test/': ['Früher am Abend', '字幕つきだけ']}
+         'https://tee.test/zeiten': 'Perle öffnet um 9 Uhr',
+         'https://bad.test/': 'Nordbad, Eintritt 7 Euro\nSüdbad, Eintritt 5 Euro', 'https://bad.test/mehr': 'Nordbad, Sauna im Keller'}
+LINKS = {'https://bad.test/': [{'text': 'Mehr zum Nordbad', 'url': 'https://bad.test/mehr'}]}
+MENUS = {'https://tee.test/': ['Nur mit Sitzplätzen', 'お持ち帰りだけ'], 'https://kino.test/': ['Früher am Abend', '字幕つきだけ'],
+         'https://bad.test/': ['Nur mit Sauna', '子ども用プール']}
 CID = 'web:operator:pick'
 
 
@@ -100,7 +103,7 @@ def chat(tmp_path, monkeypatch):
         state.reads.append(urls)
         return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed', {
             'result_kind': 'browser_page_collection', 'completed_pages': len(urls), 'requested_pages': len(urls),
-            'documents': [{'url': url, 'document_title': url, 'text': PAGES[url], 'links': [], 'capture_id': url} for url in urls],
+            'documents': [{'url': url, 'document_title': url, 'text': PAGES[url], 'links': LINKS.get(url, []), 'capture_id': url} for url in urls],
             'pages': [{'status': 'completed', 'read_kind': 'text', 'page_url': url, 'requested_url': url} for url in urls]})
 
     def act(invocation):
@@ -159,7 +162,9 @@ def chat(tmp_path, monkeypatch):
         return original(words, **extra)
 
     state.ask = ask
-    with TestClient(create_app(runtime, AgentOrchestrator(model_client=Model()), registry)) as client:
+    # A test with a real browser serves the same chat a second time.
+    state.make_app = lambda: create_app(runtime, AgentOrchestrator(model_client=Model()), registry)
+    with TestClient(state.make_app()) as client:
         yield state
 
 
@@ -418,3 +423,35 @@ def test_a_plain_question_gets_no_extra_model_call(chat):
     chat.script = lambda step, options: text('42')
     assert '42' in chat.ask('Solo el número 42.')['text']
     assert chat.decisions == 0 and len(chat.new) == 1
+
+
+@pytest.mark.parametrize('messages, words, opened', [
+    (['1'], 'Nur mit Sauna', True), (['1'], 'Eintritt Nordbad', False), (['1 und 2'], 'Nur mit Sauna', True),
+    (['1', 'Und am Sonntag?'], 'Nur mit Sauna', True), (['1', 'Und am Sonntag?'], 'Eintritt Nordbad', False)])
+def test_after_a_pick_only_what_was_picked_can_cost_another_page(chat, messages, words, opened):
+    """The entry price stood in the earlier answer, and nobody asked for it."""
+    chat.first('Schwimmbäder', 'https://bad.test/')
+    forms = []
+
+    def script(step, options):
+        if step == 0:
+            return call('request_tool_scope', {'capabilities': ['browser'],
+                'tool_names': ['browser_read_pages'], 'required_tool_names': ['browser_read_pages'],
+                'initial_public_pages': ['https://bad.test/'], 'required_outcomes': [
+                    {'id': 'pool', 'kind': 'fact', 'description': 'Bad mit Sauna', 'required': True}]})
+        form, = (tool['input_schema']['properties'] for tool in options['tools'] if tool['name'] == FORM)
+        forms.append('open_first' in form)
+        if len(forms) == 1:
+            link, = set(re.findall(r'(P\d+-\d+) Mehr zum Nordbad', seen(options)))
+            return call(FORM, {'pages_answer': 'part_missing', 'asked_words': words, 'open_first': [link], 'answer': '', 'outcomes': []})
+        return call(FORM, {'headline': 'Nordbad', 'answer': 'Das Nordbad passt am besten. [P1]', 'outcomes': [
+            {'id': 'pool', 'complete': True, 'evidence': [{'page': 'P1', 'quote': 'Nordbad'}]}],
+            'next_steps': {'question': 'Was noch?', 'options': ['Preise', 'Wege']}})
+
+    *before, last = messages
+    for message in before:
+        chat.script = lambda step, options: text('Das Nordbad hat eine Sauna.')
+        chat.ask(message)
+    chat.script, chat.related = script, {'relationship': 'follow_up', 'target_index': 0}
+    assert 'Nordbad' in chat.ask(last)['text']
+    assert forms[0] and (['https://bad.test/mehr'] in chat.reads) is opened, (forms, chat.reads)

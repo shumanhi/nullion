@@ -10,9 +10,9 @@
     <a href="docs/README.md">Read the docs</a>
   </p>
   <p>
-    <a href="https://github.com/shumanhi/nullion/releases"><img src="https://img.shields.io/github/v/release/shumanhi/nullion?label=release&color=7b63ff" alt="Latest release"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-7b63ff" alt="Apache 2.0 license"></a>
-    <img src="https://img.shields.io/badge/runs%20on-macOS%20%7C%20Windows%20%7C%20Linux-7b63ff" alt="Runs on macOS, Windows and Linux">
+    <a href="https://github.com/shumanhi/nullion/releases"><img src="https://img.shields.io/github/v/release/shumanhi/nullion?label=release&color=2f5fe8" alt="Latest release"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-2f5fe8" alt="Apache 2.0 license"></a>
+    <img src="https://img.shields.io/badge/runs%20on-macOS%20%7C%20Windows%20%7C%20Linux-2f5fe8" alt="Runs on macOS, Windows and Linux">
   </p>
 </div>
 
@@ -31,10 +31,12 @@ None of it is hard. It just takes your time. Hand it to Nullion.
 | Losing track of a date | “Remind me on Friday at 9 to call the plumber.” | A reminder in the chat you use |
 | Starting Monday in your inbox | “Every weekday at 8, tell me which emails need an answer today.” | A morning briefing, once you've connected your email (preview) |
 
-## New in v0.13
+## New in v0.14
 
-- **Read while it writes.** Long answers from web research appear paragraph by paragraph in
-  the web chat and in Telegram.
+- **A new look.** The web app is blue, in light and dark, and fits a phone.
+- **Quicker to start.** Searches can begin while Nullion is still planning, and many longer
+  answers appear while they're written. [How quick is it?](#quick-where-it-counts)
+- **Your own skills.** Write down how you like things done, and Nullion uses it when it fits.
 - **Updates that finish by themselves.** `/update` waits for running jobs, restarts
   Nullion and tells you when it's back.
 - **Fuller answers.** Nullion reads whole tables, timetables and PDF pages, and each
@@ -46,7 +48,7 @@ None of it is hard. It just takes your time. Hand it to Nullion.
 - **Quieter jobs.** Scheduled jobs send what they found even when they reach a limit,
   and Doctor writes only when there is something to know or decide.
 
-Everything else is in the [release notes](docs/releases/v0.13.3.md).
+Everything else is in the [release notes](docs/releases/v0.14.0.md).
 
 ## Watch it work, in a browser you share
 
@@ -74,7 +76,7 @@ Nullion reads the pages for you and starts with the result. You get links to the
 sources and a note on anything it couldn't confirm. Need a file? Ask for a PDF or a
 spreadsheet and it arrives in the chat.
 
-![A chat in which Nullion compares three dishwashers, recommends one and attaches a PDF](docs/assets/readme-compare.png)
+<img src="docs/assets/readme-chat-light.png" width="100%" alt="The Nullion app: a chat that compares three dishwashers, recommends one and attaches a PDF">
 
 ### It does the typing. You make the call.
 
@@ -82,7 +84,7 @@ Nullion can fill in a booking or an order on a website. Before the step that
 buys, books, pays, cancels or sends, it shows you the details and asks. Reply
 with `1` to go ahead or `2` to stop.
 
-![A chat in which Nullion has filled in a haircut booking and asks before the last step](docs/assets/readme-booking.png)
+<img src="docs/assets/readme-booking-light.png" width="100%" alt="A chat in which Nullion has filled in a haircut booking and asks before the last step">
 
 The check has [limits](src/nullion/plugins/browser_plugin/README.md#before-the-last-step-on-a-website),
 so follow along when money or a binding booking is involved.
@@ -93,7 +95,31 @@ Ask for a one-time reminder, a job that runs every morning, or a check that
 repeats until a time you choose. Nullion writes to you when there is something
 to know.
 
-![A chat in which Nullion watches a ticket page and reports two free seats](docs/assets/readme-watch.png)
+<img src="docs/assets/readme-trackers-light.png" width="100%" alt="The Trackers page: one watches for two seats together, one has found a table">
+
+### Teach it once.
+
+Write down how you like something done, in your own words. Nullion uses it when it
+fits, and you can change it or switch it off at any time.
+
+<img src="docs/assets/readme-skills-light.png" width="100%" alt="The Skills page with a meal plan, a packing list and a complaint letter written by the user">
+
+### See what it remembers.
+
+What Nullion remembers about you is on one page. Correct it, or delete it.
+
+<img src="docs/assets/readme-memory-light.png" width="100%" alt="The Memory page with preferences and facts that can be changed or deleted">
+
+## Quick where it counts
+
+- **Simple replies typically take about 2 seconds.** That's the whole answer, not the first word.
+- **Longer answers don't keep you waiting.** Many appear paragraph by paragraph while they're written.
+- **Searches get a head start.** They can begin while Nullion is still planning, and you
+  see which websites it's reading.
+
+<sub>Middle value of 48 replies without web pages or files, December 2026, Nullion v0.13, on one
+Mac with GPT-6.2 Sol. Your speed depends on the AI you choose and your connection. Research on
+many websites takes longer.</sub>
 
 ## Why people keep it around
 
@@ -174,8 +200,8 @@ and asks first. See [Configuration](docs/configuration.md),
   and permissions. They share one browser, so they can also reach accounts that
   are signed in there.
 - **Protect the computer itself.** Nullion encrypts its chat history file and saved
-  provider keys. Its database isn't encrypted as a whole and can hold readable text
-  from chats and emails. Reports, logs and the browser profile can be private too.
+  provider keys. Its database holds readable text from chats and emails. Reports, logs
+  and the browser profile can be private too, so turn on your computer's disk encryption.
 
 Read [Security and data handling](SECURITY.md) before you connect accounts.
 
@@ -212,7 +238,7 @@ that's private. Found a security problem? Please don't post it there. The
 
 ## Updates and help
 
-See the [release notes](docs/releases/v0.13.3.md) for what's new and what to
+See the [release notes](docs/releases/v0.14.0.md) for what's new and what to
 check after an update.
 
 Update an installed copy to the latest release:

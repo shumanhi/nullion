@@ -178,7 +178,9 @@ def test_a_form_in_one_piece_is_fine(provider):
 def test_an_answer_without_a_form_is_fine():
     client, asked = connect("ollama", lambda body: chat(body.get("stream"), stop="stop", text="Sonntag offen."))
     reader = Reader()
-    assert ask(client, reader) == ask(client) and len(asked) == 2 and not reader.text
+    assert ask(client, reader) == ask(client) and len(asked) == 2
+    # Plain words come without a name, so no form can take them for its own.
+    assert (reader.text, reader.names) == ("Sonntag offen.", {None})
 
 
 @pytest.mark.parametrize("cut", [1, 7])
@@ -263,6 +265,20 @@ def test_nothing_is_sent_again_when_nobody_waits_any_more(provider):
     assert len(asked) == 1
 
 
+def test_a_plan_nobody_waits_for_is_not_sent_again():
+    from nullion.agent_turn.early_search import PlanReader
+
+    reader = PlanReader("final_answer", lambda fields: None)
+
+    def respond(body):
+        reader.close()
+        return maker("openai")(True, cut=7)
+    client, asked = connect("openai", respond)
+    with pytest.raises(Exception):
+        ask(client, reader)
+    assert len(asked) == 1
+
+
 def test_a_refusal_of_claude_stays_a_finished_answer():
     client, asked = connect("anthropic", lambda body: claude(body.get("stream"), stop="refusal", empty=True))
     assert ask(client, Reader()) == ask(client) and len(asked) == 2
@@ -311,3 +327,36 @@ def test_a_provider_without_a_count_is_followed_only_once():
     client, asked = connect("custom", lambda body: chat(body.get("stream"), usage=False))
     assert ask(client, Reader())["content"] == ask(client, Reader())["content"]
     assert [bool(body.get("stream")) for body in asked] == [True, False]
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_plain_words_are_read_along_in_order(provider):
+    words = ["Sonntag 10-17.\n", "\nMontag zu ", "– „immer“."]
+
+    def answer(body):
+        if provider == "openai":
+            message = {"type": "message", "id": "t", "role": "assistant", "status": "completed",
+                       "content": [{"type": "output_text", "text": "".join(words), "annotations": []}]}
+            whole = {"id": "r", "object": "response", "created_at": 1, "model": "m", "status": "completed", "output": [message],
+                     "parallel_tool_calls": True, "tool_choice": "auto", "tools": [], "usage": {"input_tokens": 9, "output_tokens": 4,
+                     "total_tokens": 13, "input_tokens_details": {"cached_tokens": 3}, "output_tokens_details": {"reasoning_tokens": 1}}}
+            if not body.get("stream"):
+                return reply(200, whole)
+            events = [*({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "item_id": "t", "delta": word,
+                         "logprobs": []} for word in words), {"type": "response.completed", "response": whole}]
+            return sse([{**event, "sequence_number": at} for at, event in enumerate(events)], named=True)
+        base = {"id": "m", "type": "message", "role": "assistant", "model": "claude", "stop_sequence": None}
+        if not body.get("stream"):
+            return reply(200, {**base, "stop_reason": "end_turn", "usage": {"input_tokens": 9, "output_tokens": 4},
+                               "content": [{"type": "text", "text": "".join(words)}]})
+        return sse([{"type": "message_start", "message": {**base, "content": [], "stop_reason": None, "usage": {"input_tokens": 9, "output_tokens": 1}}},
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                    *({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": word}} for word in words),
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 4}},
+                    {"type": "message_stop"}], named=True, library=anthropic)
+
+    client, asked = connect(provider, answer)
+    reader = Reader()
+    assert ask(client, reader) == ask(client) and len(asked) == 2
+    assert (reader.text, reader.names) == ("".join(words), {None})

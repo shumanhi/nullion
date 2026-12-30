@@ -1,4 +1,6 @@
 """A follow-up that only uses saved pages is written like a new question: what isn't proven is marked, never dropped."""
+from dataclasses import replace
+
 import pytest
 
 from nullion.agent_turn.request import _ModelPrompt, _ModelRequest, _PreparedModel, _SourceContext, _WriterPlan
@@ -11,7 +13,7 @@ from nullion.workflow_recovery import WorkflowCheckpoint
 URL = "https://trains.test/fahrplan.pdf"
 
 
-def plan(policy, kinds, capabilities=("web",)):
+def plan(policy, kinds, capabilities=("web",), whole=False):
     page = ToolResult("continuation:before:1", "browser_read_pages", "completed", {
         "result_kind": "browser_page_collection", "pages": [{"page_url": URL, "status": "completed", "read_kind": "text"}],
         "documents": [{"url": URL, "text": "3806 | 3 47 | 5 18", "links": [], "atomic_text_capture": True, "truncated": False}],
@@ -23,7 +25,7 @@ def plan(policy, kinds, capabilities=("web",)):
                           "user_message": "Und welcher ist am schnellsten?"}, ResearchBudget(source_names={"browser_read_pages"}), None, {}, [], 2, 8)
     prepared = _PreparedModel(turn, _SourceContext(registry=turn.registry, scope=scope), _ModelPrompt(), _WriterPlan(), None)
     _plan_writer(prepared)
-    return prepared.writer
+    return prepared if whole else prepared.writer
 
 
 @pytest.mark.parametrize("kinds", [("fact",), ("computation",), ("fact", "computation")])
@@ -50,3 +52,17 @@ def test_a_refused_proof_names_the_check_and_not_the_message():
     except ValueError as error:
         reason = _refused_by(error)
     assert reason.startswith("ValueError:check:") and "1234" not in reason
+
+
+def test_the_writer_learns_what_an_own_tracker_last_found():
+    """It writes from the pages and does not see the conversation, but it keeps the system rows, where this line stands."""
+    from nullion.agent_turn.request import _ModelAttempt, _ModelProvider
+    from nullion.agent_turn.writer import _index_research_evidence
+
+    line = '{"kind": "live tracker", "last check": "the condition was not met"}'
+    options = {"system": "", "tools": [], "messages": [
+        {"role": "system", "content": [{"type": "text", "text": line}]}, {"role": "user", "content": [{"type": "text", "text": "Tickets?"}]}]}
+    prepared = replace(plan("fresh", ("fact",), whole=True), provider=_ModelProvider())
+    _index_research_evidence(prepared, _ModelAttempt(options=options, phase="final_answer"), options, "final_answer")
+    texts = [block["text"] for message in options["messages"] for block in message["content"] if block["type"] == "text"]
+    assert len(texts) > 2 and any("3806" in text for text in texts) and line in texts

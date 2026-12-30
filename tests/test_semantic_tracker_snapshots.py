@@ -194,7 +194,8 @@ def test_changed_source_binding_does_not_compare_an_unrelated_previous_page(fixt
     engine = LiveTrackerEngine(f.store, registry=f.registry, runtime_store=f.runtime.store,
         model_client=model, deliver=lambda *a: True)
     engine._evaluate({'job': job, 'outputs': [{'reading': 23}]})
-    assert packets[0]['snapshot_history'] == {'baseline_established': False, 'previous_observations': None}
+    assert packets[0]['snapshot_history'] == {
+        'baseline_established': False, 'previous_observations': None, 'first_check_of_condition': True}
 
 
 @pytest.mark.parametrize('mode', ['snapshot','records'])
@@ -348,4 +349,123 @@ def test_semantic_setup_requires_history_choice_and_can_repair_it_without_reread
     assert repaired.status=='completed',repaired
     job=f.store.get(repaired.output['id'])
     assert job['comparison_snapshot']['outputs']==[{'reading':23}]
-    assert packets[-1]['snapshot_history']=={'baseline_established':False,'previous_observations':None}
+    assert packets[-1]['snapshot_history']=={'baseline_established':False,'previous_observations':None,'first_check_of_condition':True}
+
+
+def _tickets(**states):
+    return {'rows': [{'text': name, 'state_note': note, 'element_id': f'n-{at}'}
+                     for at, (name, note) in enumerate(states.items())]}
+
+
+class _StateJudge:
+    """Reports every open row the condition's rules let it report."""
+
+    def __init__(self, about_change):
+        self.about_change, self.packets = about_change, []
+
+    def create(self, **kw):
+        packet = json.loads(kw['messages'][0]['content'][0]['text'])
+        self.packets.append(packet)
+        history = packet['snapshot_history']
+        before = [row['text'] for row in ((history['previous_observations'] or [{'rows': []}])[0]['rows'])
+                  if row['state_note'] == 'open']
+        rows = packet['observations'][0]['rows']
+        state = history['first_check_of_condition'] and self.about_change is False
+        found = [at for at, row in enumerate(rows) if row['state_note'] == 'open' and (state or row['text'] not in before)]
+        decision = {'status': 'matched', 'summary': rows[found[0]]['text'], 'evidence': [
+            {'step': 0, 'pointer': f'/rows/{found[0]}/text', 'kind': 'value', 'value': rows[found[0]]['text']}]
+            } if found else {'status': 'no_match'}
+        if self.about_change is not None:
+            decision['about_change'] = self.about_change
+        return {'content': [{'type': 'text', 'text': json.dumps(decision)}]}
+
+
+@pytest.mark.parametrize('condition,about_change,alerts', [
+    ('Tell me about every entry that is open.', False, ['Early', 'Late']),
+    ('開いている枠をすべて知らせてください。', False, ['Early', 'Late']),
+    ('Tell me when an entry opens.', True, ['Late']),
+    ('Avísame cuando se abra una entrada.', None, ['Late'])])
+def test_what_already_meets_a_changed_condition_is_reported_once(fixture, condition, about_change, alerts):
+    f = fixture
+    start = utcnow()
+    readings = iter([_tickets(Early='open', Late='closed')] * 3 + [_tickets(Early='open', Late='open')] * 2)
+    f.registry.register(ToolSpec('opaque_read', 'Current reading', ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 2),
+        lambda inv: ToolResult(inv.invocation_id, inv.tool_name, 'completed', next(readings)))
+    old = {'kind': 'semantic', 'history_mode': 'snapshot', 'instruction': 'Only the late entry.'}
+    job = create(f, probe=[{'tool_name': 'opaque_read', 'arguments': {}}], expires_at=start + timedelta(hours=9),
+                 matcher=old, stop_after_match=False, interval_seconds=900, now=start)
+    judge = _StateJudge(True)
+    engine = LiveTrackerEngine(f.store, registry=f.registry, runtime_store=f.runtime.store, model_client=judge,
+                               deliver=lambda *a: True)
+    engine.check_once(*f.store.claim(1, now=start))
+    judge.about_change = about_change
+    changed = f.store.update_window(job['id'], job['workspace_id'], job['conversation_id'], request_key='wider',
+        matcher={**old, 'instruction': condition}, require_start_receipt=True, now=start + timedelta(seconds=30))
+    assert changed['require_start_receipt'] and changed['condition_unchecked']
+    # The chat takes 100 seconds for its reply. An alert would be too old by then.
+    assert f.store.claim(1, now=start + timedelta(seconds=120)) is None
+    assert not f.store.confirm_start_receipt(job['id'], job['expires_at']), 'That was the setup, not the change'
+    replied = start + timedelta(seconds=130)
+    assert f.store.confirm_start_receipt(job['id'], job['expires_at'], changed['condition_revision'], now=replied)
+    engine.check_once(*f.store.claim(1, now=replied))
+    for hours in (1, 2, 3):
+        engine.check_once(*f.store.claim(1, now=start + timedelta(hours=hours)))
+    assert [p['snapshot_history']['first_check_of_condition'] for p in judge.packets] == [True, True, False, False, False]
+    with f.store.connection() as db:
+        texts = [row[0] for row in db.execute("SELECT text FROM live_tracker_notifications WHERE kind='matched' ORDER BY rowid")]
+    assert len(texts) == len(alerts) and all(name in text for name, text in zip(alerts, texts, strict=True)), texts
+
+
+@pytest.mark.parametrize('minutes,waits', [(60, 180), (2, 60)])
+def test_a_first_check_comes_even_if_the_chat_never_confirms(fixture, minutes, waits):
+    start = utcnow()
+    job = create(fixture, now=start, expires_at=start + timedelta(minutes=minutes), require_start_receipt=True)
+    assert fixture.store.claim(1, now=start + timedelta(seconds=waits - 1)) is None
+    checked = start + timedelta(seconds=waits + 1)
+    current, token = fixture.store.claim(1, now=checked)
+    assert current['id'] == job['id'] and current['require_start_receipt']
+    assert fixture.store.finish(job['id'], token, Observation('matched', 'Open', match_keys=('a',)), now=checked)
+    # What holds an alert back is this flag, so the alert goes out within its minute.
+    assert not fixture.store.get(job['id'])['require_start_receipt']
+    assert fixture.store.claim_notice(now=checked + timedelta(seconds=1))['kind'] == 'matched'
+
+
+def test_a_change_that_the_chat_never_confirms_still_alerts(fixture):
+    start = utcnow()
+    old = {'kind': 'semantic', 'history_mode': 'snapshot', 'instruction': 'Only the late entry.'}
+    job = create(fixture, now=start, expires_at=start + timedelta(hours=9), matcher=old, stop_after_match=False)
+    fixture.store.update_window(job['id'], job['workspace_id'], job['conversation_id'], request_key='wider',
+        matcher={**old, 'instruction': 'Every entry.'}, require_start_receipt=True, now=start)
+    held = []
+
+    def ready(current):
+        held.append(current['require_start_receipt'])
+        return not current['require_start_receipt']
+
+    sent = []
+    engine = LiveTrackerEngine(fixture.store, registry=fixture.registry, runtime_store=fixture.runtime.store,
+        model_client=None, deliver=lambda *args: sent.append(args) or True, ready_to_deliver=ready)
+    current, token = fixture.store.claim(1, now=start + timedelta(minutes=3, seconds=1))
+    fixture.store.finish(job['id'], token, Observation('matched', 'Open', match_keys=('a',)))
+    engine._send(fixture.store.claim_notice())
+    assert held == [False] and len(sent) == 1
+
+
+@pytest.mark.parametrize('one_shot', [True, False])
+def test_a_state_that_is_met_at_setup_is_not_lost(fixture, one_shot):
+    from nullion.live_tracking_tools import register_live_tracker_tools
+    f = fixture
+    register_live_tracker_tools(f.registry)
+    f.registry.live_tracker_store_path = f.store.path
+    f.registry.live_tracker_model_client_getter = lambda: _StateJudge(False)
+    result = f.registry.invoke(ToolInvocation('create', 'create_live_tracker', 'web:alpha', {
+        'name': 'Entries', 'duration_seconds': 600, 'probe': [{'tool_name': 'sensor_read', 'arguments': {}}],
+        'stop_after_match': one_shot,
+        'matcher': {'kind': 'semantic', 'history_mode': 'snapshot', 'instruction': 'Every open entry.'}}, flow_context={
+            'conversation_id': 'web:alpha', 'prepared_observations': {
+                json.dumps({'tool_name': 'sensor_read', 'arguments': {}}, sort_keys=True): _tickets(Early='open')}}))
+    assert result.status == 'completed' and result.output['state'] == ('already_met' if one_shot else 'active'), result
+    if one_shot:
+        assert 'Early' in result.output['current_result']
+    else:
+        assert f.store.list('workspace_admin')[0]['condition_unchecked']

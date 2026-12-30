@@ -174,7 +174,7 @@ def format_assistant_turn_for_telegram(snapshot: dict[str, object]) -> str:
     if isinstance(skill_execution_plan, dict):
         plan_title = skill_execution_plan.get("title")
         if plan_title:
-            lines.append("Using learned skill")
+            lines.append("Using skill")
             lines.append(format_skill_usage_activity_line({"title": str(plan_title)}) or f"  ⧁ {plan_title}")
         plan_steps = skill_execution_plan.get("steps")
         if isinstance(plan_steps, list) and plan_steps:
@@ -182,7 +182,7 @@ def format_assistant_turn_for_telegram(snapshot: dict[str, object]) -> str:
     elif isinstance(applied_skill, dict):
         applied_title = applied_skill.get("title")
         if applied_title:
-            lines.append("Using learned skill")
+            lines.append("Using skill")
             lines.append(format_skill_usage_activity_line({"title": str(applied_title)}) or f"  ⧁ {applied_title}")
         applied_steps = applied_skill.get("steps")
         if isinstance(applied_steps, list) and applied_steps:

@@ -20,6 +20,7 @@ from nullion.agent_turn.policy import (
     _public_read_request,
     _state_is_scheduled_task_run,
     _tool_registry_names,
+    _words_of_the_person,
 )
 from nullion.agent_turn.state import preference_attempted, _agent_turn_was_cancelled, _ControlHandoff
 from nullion.public_reading import only_reads_public_pages, reads_public_pages
@@ -29,6 +30,7 @@ from nullion.search_coverage import (
     public_search_term,
     public_source_url,
 )
+from nullion.skill_library import SKILL_TOOL
 from nullion.tools import (
     MAX_PUBLIC_SEARCH_BATCH,
     ToolResult,
@@ -59,6 +61,28 @@ def _normalized_read_target(url):
 
 def _explicit_read_targets(request):
     return {url for token in str(request or "").split() if (url := _normalized_read_target(token))}
+
+
+def _supplied_pages(state):
+    """The pages that the request itself names as its source, so searches do not take their place.
+
+    If the plan asks for searches, only the person's own words name a source, not a link of an earlier answer.
+    A page from an earlier message that was opened then has served its purpose (`opened_links`).
+    """
+    pages = _explicit_read_targets(_public_read_request(state))
+    if not pages or not _plan_asks_for_searches(state.get("tool_results") or ()):
+        return pages
+    context = state.get("tool_flow_context")
+    opened = context.get("opened_links") if isinstance(context, Mapping) else None
+    return _explicit_read_targets(_words_of_the_person(state)) - set(opened or ())
+
+
+def _plan_asks_for_searches(results):
+    """Also when its output leaves them out, as it does for a message that brings a link along."""
+    if (_publication_scope(results) or {}).get("initial_public_search"):
+        return True
+    plan = next((row for row in reversed(tuple(results)) if row.tool_name == "request_tool_scope" and row.status == "completed"), None)
+    return bool(plan and ((plan.response_requirements or {}).get("_planned_reads") or {}).get("search"))
 
 
 def _current_completed_receipts(results):
@@ -499,7 +523,7 @@ def _planned_empty_comparison_source_read(state, new_results, workflow, *, publi
         )
         or _state_is_scheduled_task_run(state)
         or _turn_has_artifact_delivery_contract(state)
-        or _explicit_read_targets(_public_read_request(state))
+        or _supplied_pages(state)
     ):
         return None
     read_urls = {
@@ -543,6 +567,16 @@ def _links_below_results(records):
             below.add(url)
     # What one search lists below a result can be a result of another search.
     return below - results
+
+
+def _videos_after_the_first(records, destinations):
+    """Results that show a running time on their first line, except the one an engine puts first.
+
+    Engines show a row of videos above the pages, and there is little to read on them. One is still opened, for a request that wants it.
+    """
+    videos = {hit.get("canonical_url") or hit.get("url") for hit in records if isinstance(hit.get("title"), str)
+              and re.match(r"\s*\d{1,2}:\d{2}(?::\d{2})?[^\S\n]*\n", hit["title"])}
+    return set([url for url in destinations if url in videos][1:])
 
 
 def _itemized_search_result_read(state, result, targets, workflow, *, page_limit=None, page_goal=None, subjects=()):
@@ -635,7 +669,7 @@ def _itemized_search_result_read(state, result, targets, workflow, *, page_limit
         wanted.update(requested_publisher_leads([url for url in group if url not in below], plans, query))
     destinations = dict.fromkeys(roundrobin(*groups))
     # Every result goes before the links below results. A link the request itself asks for keeps its place.
-    destinations = dict.fromkeys(sorted(destinations, key=(below - wanted).__contains__))
+    destinations = dict.fromkeys(sorted(destinations, key=((below | _videos_after_the_first(records, destinations)) - wanted).__contains__))
     if page_limit is None:
         # Extend the prefix for requested publishers without promoting a
         # later hit. A domain is a lead, never verification.
@@ -980,7 +1014,7 @@ def _without_an_unused_helper(results, index):
         return None
     # A program's own calls stand here as receipts too. The program itself and a look into saved results open no source.
     later = results[index + 1:]
-    if any(not public(row.tool_name) and row.tool_name not in {"request_tool_scope", "code_mode", INSPECT_TOOL} for row in later):
+    if any(not public(row.tool_name) and row.tool_name not in {"request_tool_scope", "code_mode", INSPECT_TOOL, SKILL_TOOL} for row in later):
         return None
     failed = {_normalized_read_target(page.get("requested_url")) for row in results[:index] if browser_page_collection(row)
               for page in row.output.get("pages") or () if isinstance(page, Mapping) and page.get("status") == "failed"} | {
@@ -1121,7 +1155,7 @@ def _companion_discovery_allowed(scope, results):
                     if row.get("operation_kind", "read") != "read":
                         return False
                     names.add(row["tool_name"])
-        elif result.tool_name != "request_tool_scope":
+        elif result.tool_name not in {"request_tool_scope", SKILL_TOOL}:
             names.add(result.tool_name)
     return names - readers <= {
         name for cap in capabilities - {"web"} for name in _exact_scope_tools_for_capability(cap, names)
@@ -1717,7 +1751,6 @@ def _planned_initial_public_search(state, new_results, checkpoint):
         or not isinstance(scope := new_results[0].output, Mapping)
         or not only_reads_public_pages(scope)
         or scope.get("evidence_policy") == "retained"
-        or scope.get("learned_browser_skill")
         or scope.get("browser_only")
         or "web_search" not in (scope.get("selected_tool_names") or ())
         or not _public_source_scope_ready(scope)
@@ -1753,7 +1786,7 @@ def _planned_initial_public_search(state, new_results, checkpoint):
     open_results = (checkpoint is not None and "browser_read_pages" in scope["selected_tool_names"]
                     and scope.get("public_source_scope") != "supplied_only"
                     # A page the request names is read first. Search results must not close the research without it.
-                    and not _explicit_read_targets(_public_read_request(state))
+                    and not _supplied_pages(state)
                     and _public_batch_reader(registry)
                     and _public_discovery_outcomes(scope, checkpoint.outcomes))
     return _itemized_search_call(queries, dict.fromkeys(queries) if open_results else {})
@@ -1787,7 +1820,7 @@ def _browser_discovery_plan(scope, outcomes):
     return (set(scope.get("selected_tool_names") or ()) == {"browser_read_pages"}
             and _plans_new_public_reads(scope)
             and not any(scope.get(key) for key in (
-                "public_source_scope", "listing_snapshot", "learned_browser_skill", "initial_public_pages",
+                "public_source_scope", "listing_snapshot", "initial_public_pages",
                 "source_artifact_delivery_requested", "connector_source_user_requested", "include_local_path_details"))
             and _public_discovery_outcomes(scope, outcomes))
 
@@ -2045,7 +2078,7 @@ def _remaining_planned_read(state, new_results, checkpoint):
         else "a source has to be chosen first" if any(scope.get(key) for key in (
             "source_selection_required", "source_resolution_required", "missing_connector_app_scope"))
         else "the request names its source" if (planned.get("named_source") or scope.get("listing_snapshot")
-            or scope.get("learned_browser_skill") or _explicit_read_targets(request))
+            or _supplied_pages(state))
         else "saved pages only" if scope.get("evidence_policy") == "retained"
         else "research is closed" if budget is None or budget.reason
         else None)
@@ -2126,12 +2159,10 @@ def _planned_explicit_read_batches(state, new_results, checkpoint):
         spec = registry.get_spec(PAGE_READ_TOOLS[read_kind])
         if spec.side_effect_class != ToolSideEffectClass.READ or spec.requires_approval:
             return ()
-    skill = scope.get("learned_browser_skill")
     if (not urls and scope.get("initial_public_pages") and not scope.get("initial_public_search")
             and scope.get("public_source_scope") != "supplied_only" and not _explicit_read_targets(request)
             and "browser_read_pages" in scope.get("selected_tool_names", ())
             and _public_source_scope_ready(scope)
-            and (not skill or isinstance(skill, Mapping) and scope["initial_public_pages"] == [skill.get("start_url")])
             and not scope.get("listing_snapshot")):
         urls = scope["initial_public_pages"]
         # An address that cannot be opened does not take the others with it.
@@ -2176,7 +2207,7 @@ def _planned_explicit_read_batches(state, new_results, checkpoint):
             return (batch,) if batch else ()
     selected = (state.get("tool_flow_context") or {}).get("selected_request_context") or {}
     searching = False
-    if (not urls and scope.get("initial_public_search") and not _explicit_read_targets(request)
+    if (not urls and scope.get("initial_public_search") and not _supplied_pages(state)
             and _browser_discovery_plan(scope, checkpoint.outcomes)):
         queries = _initial_public_discovery_queries(scope["initial_public_search"], checkpoint.outcomes, request=request)
         if queries:

@@ -312,18 +312,20 @@ def test_a_job_started_by_hand_from_telegram_reports_to_the_person_who_started_i
 
 
 @pytest.mark.parametrize("conversation", ["web:operator", f"telegram:{ADMIN}", "cron:job-1", f"telegram:{ANA}"])
-def test_a_failed_continuation_never_starts_over_as_the_admin(lane, monkeypatch, conversation):
-    """A job started by the admin can be paused in the admin's own chat."""
+def test_a_failed_continuation_never_starts_over(lane, monkeypatch, conversation):
+    """A job started by the admin can be paused in the admin's own chat. The member still gets the answer, as themselves."""
     import nullion.workspace_notifications as notifications
     from nullion import chat_operator
+    from nullion.approval_continuation import ASK_AGAIN
     from nullion.approval_decisions import approve_request_with_mode
     from nullion.member_approvals import resume_member_request
     from nullion.runtime_store import SuspendedTurn
 
-    replayed, told = [], []
+    replayed, resumed, told = [], [], []
 
     class Orchestrator:
         def resume_turn(self, **kwargs):
+            resumed.append(kwargs["principal_id"])
             raise RuntimeError("model unavailable")
 
     def replay(runtime, *, chat_id, **kwargs):
@@ -342,11 +344,11 @@ def test_a_failed_continuation_never_starts_over_as_the_admin(lane, monkeypatch,
     decision = approve_request_with_mode(lane.runtime, approval_id, mode="once", source="test")
     asyncio.run(resume_member_request(
         lane.runtime, decision.approval, orchestrator=Orchestrator(), settings=lane.settings))
+    assert replayed == [] and resumed == ["user:member_ana"]
     if conversation == f"telegram:{ANA}":
-        assert replayed == ["user:member_ana"] and [chat for chat, *_ in lane.sent] == [ANA]
+        assert told == [] and [chat for chat, *_ in lane.sent] == [ANA] and "Please ask again" in lane.sent[0][1]
         return
-    assert replayed == [] and lane.sent == []
-    assert told == [(ANA, chat_operator._MEMBER_RESUME_FAILED)]
+    assert lane.sent == [] and told == [(ANA, ASK_AGAIN)]
 
 
 def ask_from(lane, monkeypatch, conversation, *, web=False):

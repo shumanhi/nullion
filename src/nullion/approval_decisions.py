@@ -224,6 +224,8 @@ def approve_request_with_mode(
     if approval.action == "use_tool" and approval.resource == "delete_live_tracker":
         mode = normalize_approval_mode(mode, allowed=("once",))
         allow_redecide_denied = False
+    if approval_context(approval).get("asks_each_time") is True:
+        mode = normalize_approval_mode(mode, allowed=("once",))
     from nullion.approvals import is_calendar_change_approval
     if is_calendar_change_approval(approval):
         mode = normalize_approval_mode(mode, allowed=("once", "always"))
@@ -252,7 +254,7 @@ def approve_request_with_mode(
     status = approval_status_value(approval)
     if status == ApprovalStatus.DENIED.value:
         if not allow_redecide_denied:
-            raise ValueError("This request was already denied.")
+            raise ApprovalDecisionConflict("This request was already denied.")
     if status == ApprovalStatus.APPROVED.value:
         committed_mode = approval_context(approval).get("decision_mode")
         if exact_budget and committed_mode and committed_mode != normalized_mode:

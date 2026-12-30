@@ -135,6 +135,7 @@ EXPECT
     test -x "$HOME/.nullion/venv/bin/nullion-web"
     test -x "$HOME/.nullion/venv/bin/nullion-tray"
     test -x "$HOME/.nullion/venv/bin/nullion-webview"
+    grep -q "nullion.webview_app" "$HOME/.local/share/applications/nullion.desktop"
     test -x "$HOME/.nullion/venv/bin/nullion-telegram"
     test -x "$HOME/.nullion/venv/bin/nullion-slack"
     test -x "$HOME/.nullion/venv/bin/nullion-discord"
@@ -244,6 +245,7 @@ EXPECT
     printf "999999\n" > "$HOME/.nullion/webview.pid"
     "$HOME/.nullion/venv/bin/nullion" uninstall --yes
     test ! -d "$HOME/.nullion"
+    test ! -e "$HOME/.local/share/applications/nullion.desktop"
 
     run_installer y y
     assert_installed_entrypoints system

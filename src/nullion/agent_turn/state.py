@@ -256,6 +256,7 @@ class _AgentTurnGraphState(TypedDict, total=False):
     written_tool_call_retried: bool
     answered_menu_retried: bool
     single_cron_nudged: bool
+    personal_lookup_nudged: bool
     refused_proof_warned: str
     refused_alert_proof: dict[str, object]
     public_destination_recovery_attempted: bool
@@ -328,6 +329,7 @@ class _AgentTurnGraphState(TypedDict, total=False):
     doctor_threshold: int
     next_doctor_notice_at: int
     post_tool_delivery_nudged: bool
+    short_answer_asked: bool
     delivery_retry_keys: tuple[str, ...]
     delivery_retry_focus: tuple[int, tuple[str, ...]]
     artifact_tool_delivery_nudged: bool
@@ -337,9 +339,9 @@ class _AgentTurnGraphState(TypedDict, total=False):
     message_only_reply_repair: Literal["pending", "attempted"]
     scheduled_verified_delivery: bool
     verified_artifact_summary: bool
-    browser_terminal_revalidation_attempt_keys: list[str]
     terminal_recovery_code: str
     scope_stall_repair_key: str
+    file_held_back: list[int]
     source_continuation_nudges: int
     source_resolution_nudge_count: int
     scheduled_read_retried: bool

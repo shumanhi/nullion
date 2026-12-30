@@ -148,7 +148,7 @@ def test_research_source_groups_publish_exact_values_for_each_subject():
 @pytest.mark.parametrize('scoped', [False, True])
 def test_account_evidence_stays_out_of_visible_source_groups(scoped):
     from nullion.agent_turn.context import _tool_result_message_payload
-    from nullion.chat_operator import _ToolRegistryAllowedNames
+    from nullion.agent_turn.recovery import _FocusedRecoveryToolRegistry
     from nullion.request_outcomes import apply_research_answer, research_answer_definition, research_has_account_reads
     from nullion.tools import ToolRegistry, register_email_plugin
 
@@ -161,7 +161,7 @@ def test_account_evidence_stays_out_of_visible_source_groups(scoped):
     checkpoint.outcomes = apply_scope({}, {'required_outcomes': [
         {'id': 'digest', 'description': 'Resume mi correo reciente'}]}, [])
     if scoped:
-        registry = _ToolRegistryAllowedNames(registry, allowed_tool_names=())
+        registry = _FocusedRecoveryToolRegistry(registry, set())
     assert research_has_account_reads([read], lambda _: True, registry)
     assert 'source_groups' not in research_answer_definition(checkpoint, account_reads=True)['input_schema']['properties']
     display = json.loads(_tool_result_message_payload(read))['output']['results'][0]

@@ -109,13 +109,14 @@ GOALS = {"send": {"kind": "action", "description": "Отправить пись�
          "done": {"kind": "fact", "description": "Адрес", "required": True, "status": "verified"}}
 
 
-def _reply(text, goals, *, reason="question_limit", findings=(), **state):
+def _reply(text, goals, *, reason="question_limit", findings=(), late=False, **state):
     state = {"research_final_text": reason == "question_limit", **state}
     from nullion.agent_turn.completion import _TurnCompletion
 
     turn = SimpleNamespace(final_text=text, raw_tool_payload_blocked=False, model_timed_out=False, model_response_failed=False,
                            state=state, research_submission={"reason": reason, "findings": list(findings)},
-                           workflow=SimpleNamespace(outcomes=goals), tool_registry=None)
+                           workflow=SimpleNamespace(outcomes=goals), tool_registry=None,
+                           budget=ResearchBudget(left_unfinished=late))
     return _TurnCompletion._reply_at_a_limit(turn)
 
 
@@ -144,6 +145,24 @@ def test_a_finished_action_is_not_called_undone():
     ("", "question_limit", {}, False), (None, "question_limit", {}, False)])
 def test_only_something_usable_replaces_the_question(text, reason, state, usable):
     assert bool(_reply(text, GOALS, reason=reason, **state)) is usable
+
+
+@pytest.mark.parametrize("late, found, warned", [(True, False, True), (True, True, False), (False, False, False)])
+def test_an_unconfirmed_answer_keeps_its_warning_if_the_total_limit_came_later(late, found, warned):
+    goals = {**GOALS, "find": {**GOALS["find"], "status": "verified" if found else "pending"}}
+    reply = _reply("Открыто до шести.", goals, late=late)
+    assert reply.startswith("Not done: Отправить письмо")
+    assert ("not confirmed against the sources" in reply) is warned
+
+
+@pytest.mark.parametrize("reason, late", [("question_limit", False), ("question_limit", True), ("native_call_limit", True)])
+@pytest.mark.parametrize("findings", [(), ("Музей открыт до шести.",)])
+def test_a_list_in_plain_text_stays_at_a_limit_with_one_warning(reason, late, findings):
+    from nullion.agent_turn.completion import unconfirmed_answer
+
+    reply = _reply(unconfirmed_answer("| Музей | 10 € |"), GOALS, reason=reason, late=late, findings=findings, research_final_text=True)
+    assert reply.count("not confirmed against the sources") == 1 and "| Музей | 10 € |" in reply
+    assert "Музей открыт" not in reply
 
 
 def test_proven_findings_are_enough():

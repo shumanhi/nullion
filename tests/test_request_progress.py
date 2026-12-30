@@ -440,24 +440,6 @@ async def test_typing_recovers_after_transient_failure_and_stops_on_cancel(monke
 
 
 @pytest.mark.asyncio
-async def test_background_typing_reuses_one_bot_connection_pool(monkeypatch):
-    from nullion import telegram_app
-    entered=[];exited=[];actions=[];ready=asyncio.Event()
-    class Bot:
-        async def __aenter__(self):entered.append(self);return self
-        async def __aexit__(self,*args):exited.append(self)
-        async def send_chat_action(self,**kwargs):
-            actions.append(kwargs)
-            if len(actions)>=3:ready.set()
-    monkeypatch.setattr(telegram_app,'build_telegram_bot',lambda *args:Bot())
-    monkeypatch.setattr(telegram_app,'_TYPING_KEEPALIVE_INTERVAL_SECONDS',.01)
-    task=asyncio.create_task(telegram_app._run_telegram_chat_typing_keepalive('fixture',chat_id='77',runtime=None,text='確認'))
-    await asyncio.wait_for(ready.wait(),.3)
-    await telegram_app._stop_typing_keepalive(task)
-    assert len(entered)==1 and exited==entered and len(actions)>=3
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize('revoked', [False, True])
 async def test_optional_progress_failure_never_retries_a_send_or_controls_final_delivery(revoked):
     from nullion.request_progress import RequestProgressDelivery
@@ -539,3 +521,94 @@ def test_model_round_after_an_opaque_step_keeps_current_activity_visible():
     assert events[-1]['text'].startswith('Reviewing results and planning the next step')
     assert '1 step completed' in events[-1]['text']
     assert events[-1]['phase_id']=='phase-process-results'
+
+
+def shown(events, **options):
+    from nullion.request_progress import RequestProgress
+
+    seen = []
+    progress = RequestProgress(seen.append, **options)
+    for number, facts in enumerate(events):
+        progress.emit({'id': 'source-progress', 'status': 'running', 'operation_id': 'read',
+            'source_progress': facts.get('source_progress'), 'current_sources': facts.get('current_sources'),
+            'observed_progress': {key: facts[key] for key in ('pages_checked', 'findings_found')}})
+    assert not any('current_sources' in event for event in seen)
+    return [event['text'] for event in seen if event.get('status_kind') == 'request_progress']
+
+
+def read_events():
+    from types import SimpleNamespace
+    from nullion.request_progress import current_sources, publish_current_sources, publish_source_progress
+
+    events = []
+    invocation = SimpleNamespace(progress_callback=events.append)
+    pages = ['https://www.haus.example/a', 'https://garten.example/x?token=geheim', 'https://www.haus.example/b',
+             'https://see.example/']
+    publish_current_sources(invocation, current_sources(pages))
+    publish_source_progress(invocation, unit='pages', completed=3, failed=0, total=4, records=0,
+                            current=current_sources(pages[3:]))
+    publish_source_progress(invocation, unit='pages', completed=4, failed=0, total=4, records=0,
+                            current=current_sources([]))
+    return events
+
+
+def test_the_notice_names_the_sites_that_are_still_being_read():
+    assert shown(read_events(), names_sources=True) == [
+        'Reading haus.example, garten.example and 1 more', 'Reading see.example · 3/4 pages read',
+        'Checking sources · 4 pages read']
+
+
+def test_a_chat_with_other_readers_gets_no_site_and_no_search_words():
+    from nullion.request_progress import current_sources
+
+    searching = {'pages_checked': 0, 'findings_found': 0, 'current_sources': current_sources(searches=['Geheimes'])}
+    texts = shown([*read_events(), searching])
+    assert texts == ['Checking sources · 3/4 pages read', 'Checking sources · 4 pages read']
+
+
+@pytest.mark.parametrize('words,line', [
+    (['Museen in Köln'], 'Searching for “Museen in Köln”'),
+    (['हिन्दी समाचार', '甲'], 'Searching for “हिन्दी समाचार” and 1 more'),
+    (['*a* [b](c) <i>`d`'], 'Searching for “a b (c) i d”'),
+    (['x' * 90], 'Searching for “' + 'x' * 59 + '…”'),
+])
+def test_search_words_are_shown_short_and_without_formatting(words, line):
+    from nullion.request_progress import current_sources
+
+    assert shown([{'pages_checked': 0, 'findings_found': 0, 'current_sources': current_sources(searches=words)}],
+                 names_sources=True) == [line]
+
+
+@pytest.mark.parametrize('chat_id,named', [('web:operator', True), ('telegram:-100200', False),
+    ('slack:C1:user:U1', False), (None, False)])
+def test_only_a_chat_with_one_reader_names_its_sources(monkeypatch, chat_id, named):
+    from types import SimpleNamespace
+    from nullion import chat_operator, request_progress
+    from nullion.runtime_store import RuntimeStore
+
+    options = []
+
+    class Stop(Exception):
+        pass
+
+    def progress(callback, **kwargs):
+        options.append(kwargs)
+        raise Stop
+
+    monkeypatch.setenv('NULLION_MEMORY_ENABLED', 'false')
+    monkeypatch.setattr(request_progress, 'RequestProgress', progress)
+    with pytest.raises(Stop):
+        chat_operator._render_chat_turn(SimpleNamespace(store=RuntimeStore()), message='甲', chat_id=chat_id,
+                                        activity_callback=lambda event: None)
+    assert options == [{'names_sources': named}]
+
+
+@pytest.mark.parametrize('named', [True, False])
+def test_a_skill_title_stays_beside_the_phase(named):
+    from nullion.request_progress import RequestProgress
+
+    seen = []
+    progress = RequestProgress(seen.append, names_sources=named)
+    progress.emit({'id': 'phase-start-model', 'status': 'running'})
+    progress.emit({'id': 'skill', 'status': 'running', 'skill_titles': ['Gartenbericht']})
+    assert seen[-1]['text'] == 'Planning the next step · Using skill: Gartenbericht'

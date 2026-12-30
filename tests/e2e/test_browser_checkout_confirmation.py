@@ -35,7 +35,6 @@ def test_prepared_checkout_resumes_on_same_tab_or_stops(tmp_path, monkeypatch, c
         "NULLION_BROWSER_BLOCK_PRIVATE": "false",
         "NULLION_TASK_DECOMPOSITION_ENABLED": "0",
         "NULLION_MULTI_AGENT_ENABLED": "0",
-        "NULLION_SKILL_LEARNING_ENABLED": "0",
     }.items():
         monkeypatch.setenv(name, value)
     visits, submissions = [], []

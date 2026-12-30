@@ -91,6 +91,117 @@ def test_unread_mail_never_ends_as_nothing_found(reason, sent):
     assert (result['cron_alert_delivery_decision'] == 'send') is sent
 
 
+@pytest.mark.parametrize('reason, goals, sent', [
+    # Everything was proven, but the decision can't tell. The person gets what was found, never the run's own "nothing due".
+    ('insufficient_evidence', [], True), ('no_verified_match', [], False), ('insufficient_evidence', [OPEN], False),
+    # A weaker model can answer in prose, or the call can fail. Neither throws the finished check away.
+    ('prose', [], True), ('failed call', [], True)])
+def test_a_proven_check_that_stays_undecided_shows_what_it_found(reason, goals, sent):
+    mail, prompts = _mail(False), []
+
+    def create(**request):
+        prompts.append(request['messages'][0]['content'][0]['text'])
+        assert request['system'].startswith('Classify delivery for a scheduled alert whose check is finished.')
+        assert 'something missing that should be there' in request['system']
+        assert "absence_verified is false, that doesn't mean" in request['system']
+        if reason == 'failed call':
+            raise TimeoutError
+        text = 'たぶん不要です。' if reason == 'prose' else json.dumps({'decision': 'silent', 'reason': reason})
+        return {'content': [{'type': 'text', 'text': text}]}
+
+    job = SimpleNamespace(id='job', task='未払いの請求', delivery_channel='telegram', delivery_target='1',
+                          artifact_delivery_options=JOB.artifact_delivery_options)
+    draft = '本日お支払いはありません。'
+    due = {**_proof(mail), 'status': 'verified', 'description': '電気代の支払期限'}
+    result = {'response_fulfilled': not goals, 'tool_results': [mail], 'text': draft, 'final_text': draft}
+    _apply_cron_alert_delivery_policy(job, result, model_client=SimpleNamespace(create=create),
+                                      workflow_checkpoint={'outcomes': dict(enumerate([due, *goals]))})
+    assert (result.get('cron_alert_delivery_decision') == 'send') is sent
+    assert bool(result.get('cron_report_failed')) is bool(goals)
+    if prompts:
+        shown = prompts[0].split('Goals of this run', 1)[1].split('Verified compact', 1)[0]
+        assert '電気代の支払期限' in shown and '"status": "verified"' in shown
+    if sent:
+        assert draft not in result['text'] and '電気代の支払期限' in result['text'] and '“電気代 5,300円 1月9日まで”' in result['text']
+        assert result['cron_alert_delivery_reason'] == 'insufficient_evidence' and result['response_fulfilled'] is True
+        assert not result.get('cron_alert_delivery_policy_failed')
+    elif not goals:
+        assert result['text'] == ''
+
+
+def test_the_decision_learns_when_a_proof_is_left_out():
+    from nullion.cron_delivery import _cron_alert_selected_evidence, _run_goals, _undecided_alert_text
+
+    mail = _mail(False)
+    for shown in (True, False):
+        if not shown:  # A text this long is never shown to the decision. One with private data isn't either.
+            mail.output['messages'][0]['output']['message']['body'] *= 200
+        checkpoint = {'outcomes': {'due': {**_proof(mail), 'status': 'verified'}}}
+        goal, = _run_goals(checkpoint, _cron_alert_selected_evidence(checkpoint, [mail]))
+        assert goal['proof_shown'] is shown and goal['status'] == 'verified'
+        text = _undecided_alert_text(checkpoint, _cron_alert_selected_evidence(checkpoint, [mail]), [mail])
+        assert '電気代' in text if shown else 'New events' in text and '電気代' not in text
+        assert ('aren’t shown here' in text) is not shown
+
+
+@pytest.mark.parametrize('quote, shown', [('電気代 5,300円', True), ('fixture-secret-value', False),
+                                          ('refresh_token=fixture-secret-value', False)])
+def test_a_quote_never_shows_what_is_hidden_in_its_mail(quote, shown):
+    from nullion.cron_delivery import _cron_alert_selected_evidence, _undecided_alert_text
+
+    mail, body = _mail(False), '電気代 5,300円\nrefresh_token=fixture-secret-value\n1月9日まで'
+    mail.output['messages'][0]['output']['message']['body'] = body
+    goal = _proof(mail)
+    goal['evidence'][0].update(value=quote, offset=body.index(quote))
+    checkpoint = {'outcomes': {'due': {**goal, 'status': 'verified'}}}
+    selected = _cron_alert_selected_evidence(checkpoint, [mail])
+    text = _undecided_alert_text(checkpoint, selected, [mail])
+    assert text and 'fixture-secret-value' not in selected + text
+    assert (quote in selected and quote in text) is shown
+
+
+def test_an_undecided_message_is_no_earlier_alert_and_says_what_it_leaves_out():
+    from nullion.cron_delivery import _UNDECIDED_NOTICE, _cron_prior_delivery_context, _open_parts_note
+
+    job = SimpleNamespace(id='j', name='請求', delivery_channel='telegram', delivery_target='1',
+                          artifact_delivery_options=JOB.artifact_delivery_options)
+    rows = [{'cron_id': 'j', 'event_id': str(index), 'created_at': f'2026-12-2{index}T14:00:00+00:00', 'assistant_reply': text}
+            for index, text in enumerate((f'請求\n\n{_UNDECIDED_NOTICE}\n\n“電気代”', '電気代は1月9日まで'))]
+    store = SimpleNamespace(list_recent_conversation_events=lambda *_, **__: rows)
+    context = _cron_prior_delivery_context(job, SimpleNamespace(store=store), 'telegram:1',
+                                           run_context={'current_datetime': '2026-12-20T20:00:00+00:00', 'timezone': 'America/New_York'})
+    assert [row['report'] for row in context['receipts']] == ['電気代は1月9日まで']
+    assert '電気代”' in context['_undecided_today'][0] and len(context['_undecided_today']) == 1
+    note = _open_parts_note([f'請求 {number}' for number in range(7)], heading='Checked')
+    assert '請求 4' in note and '請求 5' not in note and 'and 2 more' in note
+
+
+def test_the_same_undecided_message_goes_out_once_a_day():
+    from nullion.cron_delivery import _cron_prior_delivery_context, scheduled_task_delivery_text
+
+    job = SimpleNamespace(**vars(JOB) | {'id': 'j', 'name': '請求', 'delivery_channel': 'telegram', 'delivery_target': '1'})
+    client = SimpleNamespace(create=lambda **_: {'content': [{'type': 'text', 'text': 'わかりません'}]})
+    rows, sent = [], []
+    for day, hour, passage in ((20, 14, None), (20, 15, None), (20, 16, '水道代'), (21, 14, None)):
+        now = f'2026-12-{day}T{hour}:00:00+00:00'
+        mail = _mail(False)
+        if passage:
+            mail.output['messages'][0]['output']['message']['body'] = passage
+        context = _cron_prior_delivery_context(
+            job, SimpleNamespace(store=SimpleNamespace(list_recent_conversation_events=lambda *_, **__: list(rows))), 'telegram:1',
+            run_context={'current_datetime': now, 'timezone': 'America/New_York'})
+        result = {'text': '下書き', 'response_fulfilled': True, 'tool_results': [mail],
+                  '_cron_undecided_today': context.pop('_undecided_today'), 'cron_prior_delivery_history': context}
+        _apply_cron_alert_delivery_policy(job, result, model_client=client, workflow_checkpoint={
+            'outcomes': {'due': {**_proof(mail), 'status': 'verified'}}})
+        sent.append(result['cron_alert_delivery_decision'] == 'send')
+        assert bool(result.get('cron_report_failed')) is not sent[-1]
+        if sent[-1]:
+            rows.append({'cron_id': 'j', 'event_id': now, 'created_at': now,
+                         'assistant_reply': scheduled_task_delivery_text(job, result['text']) + '\n\n⏱ 40 s'})
+    assert sent == [True, False, True, True]
+
+
 @pytest.mark.parametrize('case, reason, sent', [
     ('question', 'verified_match', True), ('question', 'no_verified_match', False), ('question', 'insufficient_evidence', False),
     # The run can hand in nothing or other words. Only the saved ones are sent.

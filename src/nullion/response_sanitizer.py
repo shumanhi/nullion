@@ -16,7 +16,6 @@ import re
 import unicodedata
 from collections.abc import Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass
 from datetime import datetime
 from difflib import SequenceMatcher
 from functools import lru_cache
@@ -65,7 +64,10 @@ _LOCAL_PATH_DETAIL_EVIDENCE: ContextVar[frozenset[str]] = ContextVar(
     "local_path_detail_evidence", default=frozenset())
 _RAW_FUNCTION_CALL_RE = re.compile(
     r"<\s*(?:function|tool_request|tool_call|tool_use|request_tool_scope)\b[\s\S]*?</\s*(?:function|tool_request|tool_call|tool_use|request_tool_scope)\s*>"
-    r"|#\{\s*<\s*(?:function|tool_request|tool_call|tool_use|request_tool_scope)\b[\s\S]*?</\s*(?:function|tool_request|tool_call|tool_use|request_tool_scope)\s*>\s*\}",
+    r"|#\{\s*<\s*(?:function|tool_request|tool_call|tool_use|request_tool_scope)\b[\s\S]*?</\s*(?:function|tool_request|tool_call|tool_use|request_tool_scope)\s*>\s*\}"
+    # One tag alone: with an attribute or JSON behind it, or in a short form. The bare name can be an explanation.
+    r"|<\s*(?:tool_request|tool_call|tool_use|request_tool_scope)\b(?:[^<>]*=[^<>]*>|\s*>\s*\{)"
+    r"|<\s*request_tool_scope\s*/>|<tool:[\w-]+\s*/?>",
     flags=re.IGNORECASE,
 )
 # A tool call the model wrote out as text: a call address followed by its JSON arguments,
@@ -77,23 +79,20 @@ BROKEN_REPLY = "I couldn’t finish this answer. Something went wrong while I wa
 UNFINISHED_REPLY = "I couldn’t finish the rest of this answer."
 
 
-def _written_tool_call(text, tags=False):
+def _written_tool_call(text):
     # Blank out code at the same length, so positions still match the reply.
     prose = _CODE_TEXT_RE.sub(lambda code: " " * len(code.group()), text)
-    return _WRITTEN_TOOL_CALL_RE.search(prose) or (tags and _RAW_FUNCTION_CALL_RE.search(prose)) or None
+    return _WRITTEN_TOOL_CALL_RE.search(prose) or _RAW_FUNCTION_CALL_RE.search(prose)
 
 
-def holds_written_tool_call(text: str | None, *, tags: bool = False) -> bool:
-    """Whether a reply holds a tool call as text. Code shown on purpose is left alone.
-
-    `tags` includes calls between tags such as `tool_request`, for a turn without its own recovery for them.
-    """
-    return bool(text) and _written_tool_call(text, tags) is not None
+def holds_written_tool_call(text: str | None) -> bool:
+    """Whether a reply holds a tool call as text. Code shown on purpose is left alone."""
+    return bool(text) and _written_tool_call(text) is not None
 
 
-def without_written_tool_call(*texts: str, tags: bool = False) -> str:
+def without_written_tool_call(*texts: str) -> str:
     """Keep each part's finished lines before a written tool call. The rest of that part can't be trusted."""
-    calls = [_written_tool_call(text, tags) for text in texts]
+    calls = [_written_tool_call(text) for text in texts]
     if not any(calls):
         return "\n\n".join(texts)
     kept = "\n\n".join(part for text, call in zip(texts, calls)
@@ -148,18 +147,6 @@ _BROWSER_DERIVED_EVIDENCE_TRUST = object()
 _STRUCTURED_SOURCE_RECORD_KEYS = ("items", "results", "selected_results", "records")
 _STRUCTURED_SOURCE_RANK_KEYS = ("source_index", "source_rank")
 _SOURCE_RANK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9/_?=&%.-])#(?P<rank>[1-9][0-9]*)")
-
-
-@dataclass(frozen=True, slots=True)
-class BrowserTerminalRevalidationContext:
-    """Exact browser state needed for one bounded terminal evidence refresh."""
-
-    session_id: str
-    page_url: str
-    selector: str | None
-    required: tuple[str, ...]
-    forbidden: tuple[str, ...]
-    invalidating_invocation_id: str | None
 
 
 def _tool_result_completed(result: ToolResult) -> bool:
@@ -1017,81 +1004,6 @@ def _browser_reply_claims_stale_result_list(normalized_text: str) -> bool:
     )
 
 
-def _browser_reply_over_forbidden_page_evidence(
-    text: str,
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-) -> str | None:
-    """Rebuild a browser reply when it repeats typed page-assertion exclusions."""
-
-    assertion = _latest_browser_assert_page_state(results)
-    assertion_session_id = _browser_tool_session_id(assertion) if assertion is not None else ""
-    scoped_results = [
-        result
-        for result in results
-        if not result.tool_name.startswith("browser_")
-        or not assertion_session_id
-        or not _browser_tool_session_id(result)
-        or _browser_tool_session_id(result) == assertion_session_id
-    ]
-    forbidden_labels = _browser_forbidden_assertion_labels(scoped_results)
-    if not forbidden_labels:
-        return None
-    covered_scoped_record = any(
-        _reply_covers_verified_browser_record(text, record)
-        for record in _completed_browser_detail_record_candidates(scoped_results)
-    )
-    covered_other_session_record = any(
-        _reply_covers_verified_browser_record(text, record)
-        for result in results
-        if assertion_session_id
-        and _browser_tool_session_id(result)
-        and _browser_tool_session_id(result) != assertion_session_id
-        for record in _completed_browser_detail_record_candidates([result])
-    )
-    if covered_other_session_record and not covered_scoped_record:
-        return None
-    promotes_forbidden_record = any(
-        any(
-            _browser_text_satisfies_probe(
-                _browser_result_record_forbidden_text(record),
-                label,
-            )
-            for label in forbidden_labels
-        )
-        and _reply_covers_verified_browser_record(text, record)
-        for record in _completed_browser_detail_record_candidates(scoped_results)
-    )
-    repeats_forbidden_label = any(
-        _browser_text_satisfies_probe(text, label) for label in forbidden_labels
-    )
-    if covered_other_session_record and not promotes_forbidden_record:
-        repeats_forbidden_label = False
-    repeats_superseded_evidence = _browser_reply_repeats_superseded_forbidden_detail(
-        text,
-        scoped_results,
-        forbidden_labels=tuple(forbidden_labels),
-    )
-    if not repeats_forbidden_label and not repeats_superseded_evidence and not promotes_forbidden_record:
-        return None
-    replacement = _browser_extract_items_reply_over_blocker(
-        scoped_results,
-        user_message=user_message,
-    )
-    if not replacement or any(
-        _browser_text_satisfies_probe(replacement, label)
-        for label in forbidden_labels
-    ):
-        if promotes_forbidden_record:
-            return _browser_unverified_search_result_blocker(
-                results,
-                user_message=user_message,
-            )
-        return None
-    return replacement
-
-
 def _browser_visible_evidence_text_from_mapping(value: Mapping[str, Any]) -> str:
     parts: list[str] = []
 
@@ -1294,8 +1206,30 @@ def _reply_contains_action_receipt(text: str, receipt_text: str, *, enough=any) 
     return False
 
 
+def _answer_restates_receipt(text: str, result: ToolResult, results: list[ToolResult]) -> bool:
+    """Whether the answer says the same in its own words.
+
+    Its numbers alone prove nothing. A goal of the plan must also have been proven by exactly this change.
+    """
+    groups = result.output["action_receipt"].get("restated_by")
+    numbers = {int(number) for number in re.findall(r"\d+", text) if len(number) < 10}
+    if not groups or not all(numbers.intersection(group) for group in groups):
+        return False
+    for scope in results:
+        if scope.tool_name != "request_tool_scope" or not isinstance(scope.output, dict):
+            continue
+        record = scope.output.get("terminal_request_outcomes") or scope.output.get("request_outcomes") or {}
+        if any(row.get("status") == "verified" and any(
+                proof.get("invocation_id") == result.invocation_id for proof in row.get("evidence") or ())
+               for row in record.get("outcomes") or ()):
+            return True
+    return False
+
+
 def _required_action_receipt_reply(text: str, results: list[ToolResult]) -> str | None:
     receipts: list[str] = []
+    restated: set[str] = set()
+    whole: set[str] = set()
     seen: set[tuple[str, str]] = set()
     for result in reversed(results):
         if result.status != "completed":
@@ -1315,9 +1249,18 @@ def _required_action_receipt_reply(text: str, results: list[ToolResult]) -> str 
             continue
         formatted = _format_action_receipt(output)
         if formatted:
+            if must_say := str(receipt.get("must_say") or "").strip():
+                receipts.append(must_say)
+                whole.add(must_say)
             receipts.append(formatted)
+            if _answer_restates_receipt(text, result, results):
+                restated.add(formatted)
     receipts.reverse()
-    missing = [receipt for receipt in receipts if not _reply_contains_action_receipt(text, receipt)]
+    missing = [receipt for receipt in receipts
+               if receipt not in restated and not (
+                   # Its first line alone could hide the question below it.
+                   _normalized_reply_text(receipt) in _normalized_reply_text(text) if receipt in whole
+                   else _reply_contains_action_receipt(text, receipt))]
     if not missing:
         return None
     # Required receipts supplement a synthesized answer. Replacing it loses
@@ -2071,67 +2014,6 @@ def _browser_detail_record_evidence(
     return _clip_browser_extract_item_text(candidate, max_chars=180)
 
 
-def _browser_reply_repeats_superseded_forbidden_detail(
-    text: str,
-    results: list[ToolResult],
-    *,
-    forbidden_labels: tuple[str, ...],
-) -> bool:
-    records = _completed_browser_detail_record_candidates(results)
-    latest_by_identity: dict[str, tuple[int, Mapping[str, Any]]] = {}
-    for index, record in enumerate(records):
-        identity = _browser_record_identity(record)
-        if identity:
-            latest_by_identity[identity] = (index, record)
-    for index, record in enumerate(records):
-        identity = _browser_record_identity(record)
-        latest = latest_by_identity.get(identity)
-        if not identity or latest is None or latest[0] <= index:
-            continue
-        latest_text = "\n".join(_browser_detail_record_text_candidates(latest[1]))
-        for candidate in _browser_detail_record_text_candidates(record):
-            if not any(
-                _browser_text_satisfies_probe(candidate, label)
-                for label in forbidden_labels
-            ):
-                continue
-            if _browser_reply_has_unique_evidence_window(
-                text,
-                candidate=candidate,
-                latest_text=latest_text,
-            ):
-                return True
-    return False
-
-
-def _browser_reply_has_unique_evidence_window(
-    text: str,
-    *,
-    candidate: str,
-    latest_text: str,
-) -> bool:
-    reply_tokens = _browser_evidence_window_tokens(text)
-    candidate_tokens = _browser_evidence_window_tokens(candidate)
-    latest_tokens = _browser_evidence_window_tokens(latest_text)
-    if len(reply_tokens) < 4 or len(candidate_tokens) < 4:
-        return False
-    reply_normalized = " ".join(reply_tokens)
-    latest_normalized = " ".join(latest_tokens)
-    window_size = min(6, len(candidate_tokens))
-    for start in range(len(candidate_tokens) - window_size + 1):
-        window = " ".join(candidate_tokens[start : start + window_size])
-        if window in reply_normalized and window not in latest_normalized:
-            return True
-    return False
-
-
-def _browser_evidence_window_tokens(value: object) -> list[str]:
-    return [
-        str(int(token)) if token.isdecimal() else token
-        for token in re.findall(r"[^\W_]+", str(value or "").casefold(), flags=re.UNICODE)
-    ]
-
-
 def _browser_record_id(item: Mapping[str, Any]) -> str | None:
     """None means legacy input. An unscoped native ID cannot match a sibling."""
     if capture := item.get("capture_row_id"):
@@ -2171,65 +2053,6 @@ def _browser_record_claim_identity(item: Mapping[str, Any]) -> str:
     title = _structured_output_item_title(item, kind="browser_item")
     normalized_title = _normalized_reply_text(title).casefold() if title else ""
     return f"title:{normalized_title}" if normalized_title else ""
-
-
-def _browser_record_normalized_fingerprint(item: Mapping[str, Any]) -> str:
-    """Return a stable, schema-neutral identity for one extracted record.
-
-    Candidate completeness is a record-level invariant: a verified assertion
-    for one row cannot silently validate a sibling row produced by the same
-    extraction.  The fingerprint therefore retains the complete typed record
-    shape while normalizing mapping order, Unicode/whitespace presentation,
-    and URL transport syntax.  Runtime-derived display evidence is excluded
-    because bindings may add it after selecting the original producer row.
-    """
-
-    excluded_keys = {
-        _BROWSER_DERIVED_EVIDENCE_KEY,
-        _BROWSER_DERIVED_EVIDENCE_TRUST_KEY,
-    }
-
-    def _normalize(value: object, *, field_name: str = "") -> object:
-        if field_name in _ACTION_URL_FIELD_KEYS:
-            url_identity = _browser_url_identity(value)
-            if url_identity:
-                return {"url_identity": list(url_identity)}
-        if isinstance(value, Mapping):
-            normalized_items: list[tuple[str, object]] = []
-            for raw_key, nested in value.items():
-                key = unicodedata.normalize("NFKC", str(raw_key)).strip().casefold()
-                if not key or key in excluded_keys:
-                    continue
-                normalized_items.append((key, _normalize(nested, field_name=key)))
-            normalized_items.sort(key=lambda pair: pair[0])
-            return {key: nested for key, nested in normalized_items}
-        if isinstance(value, (list, tuple)):
-            return [_normalize(nested) for nested in value]
-        if isinstance(value, (set, frozenset)):
-            normalized_values = [_normalize(nested) for nested in value]
-            return sorted(
-                normalized_values,
-                key=lambda nested: json.dumps(
-                    nested,
-                    ensure_ascii=True,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ),
-            )
-        if value is None or isinstance(value, (bool, int, float)):
-            return value
-        return re.sub(
-            r"\s+",
-            " ",
-            unicodedata.normalize("NFKC", str(value)),
-        ).strip().casefold()
-
-    return json.dumps(
-        _normalize(item),
-        ensure_ascii=True,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
 
 
 def _browser_url_identity(value: object) -> tuple[str, ...]:
@@ -2486,152 +2309,6 @@ def _browser_detail_record_bindings_for_verified_sessions(
             )
             verified_bindings.append((result_index, record))
     return sorted(verified_bindings, key=lambda binding: binding[0])
-
-
-def browser_terminal_revalidation_contexts(
-    tool_results: Iterable[ToolResult | Mapping[str, Any] | object] | None,
-) -> tuple[BrowserTerminalRevalidationContext, ...]:
-    """Return exact typed browser states that need terminal refreshes.
-
-    This never revives stale evidence. It only identifies a runtime-owned
-    detail record and a verified assertion that referred to the same physical
-    session and page, but could not bind because their selectors differed or a
-    same-session browser mutation separated or followed them. At most one
-    context is returned per physical browser session.
-    """
-
-    results = _browser_results_with_typed_page_assertions(_coerce_tool_results(tool_results))
-    if not results:
-        return ()
-    current_binding_sessions = {
-        _browser_tool_session_id(results[result_index])
-        for result_index, _record in _browser_detail_record_bindings_for_verified_sessions(
-            results,
-            user_message=None,
-        )
-        if 0 <= result_index < len(results)
-    }
-    source_candidates = _completed_browser_detail_record_candidates_with_sources(results)
-    if not source_candidates:
-        return ()
-
-    latest_assertion_index_by_session: dict[str, int] = {}
-    latest_sessionless_assertion_index = -1
-    for result_index, result in enumerate(results):
-        if result.tool_name != "browser_assert_page_state":
-            continue
-        session_id = _browser_tool_session_id(result)
-        if session_id:
-            latest_assertion_index_by_session[session_id] = result_index
-        else:
-            latest_sessionless_assertion_index = result_index
-
-    contexts: list[BrowserTerminalRevalidationContext] = []
-    context_sessions: set[str] = set()
-    for assertion_index in range(len(results) - 1, -1, -1):
-        assertion = results[assertion_index]
-        if assertion.tool_name != "browser_assert_page_state" or not _browser_assertion_verified_outcome(assertion):
-            continue
-        session_id = _browser_tool_session_id(assertion)
-        if session_id in current_binding_sessions or session_id in context_sessions:
-            continue
-        # A newer assertion is authoritative even when it failed.  Falling
-        # through to an older, weaker verified contract would resurrect stale
-        # evidence and can incorrectly complete the turn after a mutation.
-        if latest_assertion_index_by_session.get(session_id) != assertion_index:
-            continue
-        # A sessionless assertion cannot safely be assigned to one of several
-        # physical sessions.  When it is newer, fail closed for every older
-        # scoped contract instead of guessing and reviving stale evidence.
-        if latest_sessionless_assertion_index > assertion_index:
-            continue
-        asserted_page_url = _browser_assertion_page_url(assertion)
-        asserted_url = _browser_url_identity(asserted_page_url)
-        if not session_id or not asserted_url:
-            continue
-        selector = _browser_assertion_scope_selector(assertion)
-        output = assertion.output if isinstance(assertion.output, Mapping) else {}
-        required: list[str] = []
-        for key in ("result", "state"):
-            payload = output.get(key)
-            if isinstance(payload, Mapping):
-                required = _browser_assertion_confirmed_labels(payload)
-                if required:
-                    break
-        forbidden = _browser_assertion_declared_forbidden_labels(assertion)
-
-        for source_index, record in reversed(source_candidates):
-            source_result = results[source_index]
-            if _browser_tool_session_id(source_result) != session_id:
-                continue
-            record_urls = {
-                identity
-                for key in _ACTION_URL_FIELD_KEYS
-                if (identity := _browser_url_identity(record.get(key)))
-            }
-            if asserted_url not in record_urls:
-                continue
-            record_text = _browser_result_record_constraint_text(record)
-            if required and not all(
-                _browser_text_satisfies_probe(record_text, label)
-                for label in required
-            ):
-                continue
-            if any(
-                _browser_text_satisfies_probe(
-                    _browser_result_record_forbidden_text(record),
-                    label,
-                )
-                for label in forbidden
-            ):
-                continue
-
-            lower = min(assertion_index, source_index) + 1
-            upper = max(assertion_index, source_index)
-            intervening_mutations = [
-                candidate
-                for candidate in results[lower:upper]
-                if _browser_mutation_applies_to_session(candidate, session_id=session_id)
-            ]
-            later_mutations = [
-                candidate
-                for candidate in results[max(assertion_index, source_index) + 1 :]
-                if _browser_mutation_applies_to_session(candidate, session_id=session_id)
-            ]
-            selector_mismatch = bool(
-                selector
-                and _browser_detail_extraction_selector(source_result) != selector
-            )
-            invalidating_mutations = [*intervening_mutations, *later_mutations]
-            if not selector_mismatch and not invalidating_mutations:
-                continue
-            latest_mutation = invalidating_mutations[-1] if invalidating_mutations else None
-            contexts.append(
-                BrowserTerminalRevalidationContext(
-                    session_id=session_id,
-                    page_url=asserted_page_url,
-                    selector=selector,
-                    required=tuple(required),
-                    forbidden=tuple(forbidden),
-                    invalidating_invocation_id=(
-                        str(latest_mutation.invocation_id or "").strip() or None
-                        if latest_mutation is not None
-                        else None
-                    ),
-                )
-            )
-            context_sessions.add(session_id)
-            break
-    return tuple(contexts)
-
-
-def browser_terminal_revalidation_context(
-    tool_results: Iterable[ToolResult | Mapping[str, Any] | object] | None,
-) -> BrowserTerminalRevalidationContext | None:
-    """Return the newest exact browser state that needs a terminal refresh."""
-
-    contexts = browser_terminal_revalidation_contexts(tool_results)
-    return contexts[0] if contexts else None
 
 
 def browser_page_state_assertion_is_verified(
@@ -3106,61 +2783,6 @@ def _browser_detail_records_for_latest_verified_assertion(
     )
 
 
-def _browser_post_assertion_mutation_blocker(
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-) -> str | None:
-    """Reject a verified page claim after an unresolved browser mutation."""
-
-    assertion = _latest_verified_browser_assert_page_state(results)
-    if assertion is None:
-        return None
-    assertion_index = _tool_result_identity_index(results, assertion)
-    if assertion_index is None:
-        return None
-    assertion_session_id = _browser_tool_session_id(assertion)
-    mutations = [
-        (index, result)
-        for index, result in enumerate(results[assertion_index + 1 :], start=assertion_index + 1)
-        if _browser_mutation_applies_to_session(
-            result,
-            session_id=assertion_session_id,
-        )
-    ]
-    if not mutations:
-        return None
-    latest_mutation_index = mutations[-1][0]
-    current_page_observations: list[ToolResult] = []
-    for result in results[latest_mutation_index + 1 :]:
-        if not _tool_result_completed(result):
-            continue
-        result_session_id = _browser_tool_session_id(result)
-        if assertion_session_id and result_session_id and assertion_session_id != result_session_id:
-            continue
-        if _completed_browser_detail_record_candidates([result]):
-            current_page_observations.append(result)
-    if not current_page_observations:
-        # A bare click does not prove navigation. Preserve action receipts and
-        # fresh extract evidence unless a typed current-page observation shows
-        # that the verified state no longer applies.
-        return None
-    bindings = _browser_detail_record_bindings_for_verified_sessions(
-        results,
-        user_message=user_message,
-    )
-    if any(result_index > latest_mutation_index for result_index, _record in bindings):
-        return None
-    lines = [
-        "Live-search blocker: the browser moved after the last verified page state, "
-        "and the current page did not produce a matching verified detail record."
-    ]
-    request_context = _compact_browser_request_context(user_message)
-    if request_context:
-        lines.extend(["", f"Requested task: {request_context}"])
-    return "\n".join(lines)
-
-
 def _reply_covers_verified_browser_record(text: object, record: Mapping[str, Any]) -> bool:
     normalized_reply = _normalized_reply_text(text).casefold()
     if not normalized_reply:
@@ -3210,49 +2832,6 @@ def _browser_verified_records_prefer_latest(
         deduped_reversed.append(item)
     deduped_reversed.reverse()
     return deduped_reversed
-
-
-def _browser_result_records(
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-) -> list[Mapping[str, Any]]:
-    detail_records = _completed_browser_detail_records(results, user_message=user_message)
-    verified_detail_bindings = _browser_detail_record_bindings_for_verified_sessions(
-        results,
-        user_message=user_message,
-    )
-    extract_records = _completed_browser_extract_item_records(results)
-    verified_extract_bindings = _browser_extract_item_bindings_for_latest_verified_assertion(results)
-    verified_records_conflict = _browser_verified_record_bindings_conflict(
-        [*verified_detail_bindings, *verified_extract_bindings]
-    )
-    verified_detail_records = [record for _index, record in verified_detail_bindings]
-    verified_extract_records = [record for _index, record in verified_extract_bindings]
-    has_assertions = any(result.tool_name == "browser_assert_page_state" for result in results)
-    if verified_records_conflict:
-        records = []
-    elif _browser_verified_session_ids(results):
-        records = _browser_verified_records_prefer_latest(
-            verified_detail_records or verified_extract_records
-        )
-    elif has_assertions:
-        records = []
-    elif detail_records and _browser_forbidden_assertion_labels(results):
-        records = detail_records
-    else:
-        records = [*detail_records, *extract_records]
-    records = _browser_records_allowed_by_assertion(results, records)
-    deduped: list[Mapping[str, Any]] = []
-    seen: set[str] = set()
-    for item in records:
-        identity = _browser_record_identity(item)
-        if identity and identity in seen:
-            continue
-        if identity:
-            seen.add(identity)
-        deduped.append(item)
-    return deduped
 
 
 def _completed_web_search_result_records(results: list[ToolResult]) -> list[Mapping[str, Any]]:
@@ -4576,10 +4155,6 @@ def _browser_unverified_search_result_blocker(
     return "\n".join(lines)
 
 
-def _browser_extract_item_line(item: Mapping[str, Any]) -> str:
-    return _structured_output_item_line(1, item, kind="browser_item").removeprefix("1. ").strip()
-
-
 def _clip_browser_extract_item_text(value: object, *, max_chars: int) -> str:
     text = _compact_account_text(value)
     if not text:
@@ -4660,92 +4235,6 @@ def _minimum_browser_item_query_matches(query_terms: tuple[str, ...]) -> int:
     if len(query_terms) <= 5:
         return 2
     return 3
-
-
-def _browser_extract_items_reply_over_blocker(
-    results: list[ToolResult],
-    *,
-    user_message: str | None,
-) -> str | None:
-    records = _browser_result_records(results, user_message=user_message)
-    if not records:
-        return None
-    verified_page_records = _browser_detail_records_for_latest_verified_assertion(
-        results,
-        records,
-    )
-    query_terms = _browser_query_terms(user_message)
-    ranked = _rank_structured_output_items(records, kind="browser_item")
-    if ranked and query_terms and not verified_page_records:
-        scored_ranked: list[tuple[int, int, Mapping[str, Any]]] = []
-        for index, item in enumerate(ranked):
-            compact_text = _browser_extract_item_query_text(item)
-            normalized_text = _normalized_reply_text(compact_text).casefold()
-            content_text = _browser_extract_item_content_query_text(item)
-            normalized_content = _normalized_reply_text(content_text).casefold()
-            content_matches = {
-                term
-                for term in query_terms
-                if term and term in normalized_content
-            }
-            matched_terms = {
-                term
-                for term in query_terms
-                if term and term in normalized_text
-            }
-            if not content_matches:
-                matched_terms.clear()
-            scored_ranked.append((len(matched_terms), index, item))
-        if any(score > 0 for score, _index, _item in scored_ranked):
-            minimum_matches = _minimum_browser_item_query_matches(query_terms)
-            eligible = [
-                (score, index, item)
-                for score, index, item in scored_ranked
-                if score >= minimum_matches
-            ]
-            if not eligible:
-                return None
-            eligible.sort(key=lambda value: (-value[0], value[1]))
-            ranked = [item for _score, _index, item in eligible]
-    if not ranked:
-        scored: list[tuple[int, int, Mapping[str, Any]]] = []
-        for index, item in enumerate(records):
-            compact_text = _browser_extract_item_query_text(item)
-            normalized_text = _normalized_reply_text(compact_text).casefold()
-            if len(normalized_text) < 40:
-                continue
-            source_depth = _structured_output_item_url_path_depth(item)
-            if source_depth < 2:
-                continue
-            matched_terms = {
-                term
-                for term in query_terms
-                if term and term in normalized_text
-            }
-            if query_terms and len(matched_terms) < min(2, len(query_terms)):
-                continue
-            scored.append((len(matched_terms), index, item))
-        scored.sort(key=lambda value: (-value[0], value[1]))
-        ranked = [item for _score, _index, item in scored]
-    if not ranked:
-        return None
-    lines: list[str] = []
-    seen: set[str] = set()
-    for item in ranked:
-        line = _browser_extract_item_line(item)
-        if not line:
-            continue
-        key = _normalized_reply_text(line[:180])
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        lines.append(line)
-        if len(lines) >= 3:
-            break
-    if not lines:
-        return None
-    rendered = ["- " + line.replace("\n   ", "\n  ") for line in lines]
-    return "Here are the most relevant public-source results I could verify:\n\n" + "\n\n".join(rendered)
 
 
 def _browser_catalog_signal_score(text: str) -> int:
@@ -4944,107 +4433,6 @@ def _browser_catalog_label_score(candidate: object) -> int:
     if len(words) == 1 and len(text) <= 12:
         score -= 1
     return max(score, 0)
-
-
-def browser_tool_evidence_is_unfulfilled(
-    tool_results: Iterable[ToolResult | Mapping[str, Any] | object] | None,
-) -> bool:
-    """Return an incomplete browser outcome from typed runtime evidence only.
-
-    Product routing must not depend on the language used in the final reply.
-    This predicate therefore considers current page-state assertions, terminal
-    refresh requirements, and verified record conflicts rather than prose.
-    """
-
-    results = _browser_results_with_typed_page_assertions(
-        _coerce_tool_results(tool_results)
-    )
-    if not results:
-        return False
-    if browser_terminal_revalidation_contexts(results):
-        return True
-    observation = _latest_browser_page_state_observation(results)
-    if observation is not None and not observation[2]:
-        assertion = observation[1]
-        missing = _browser_assertion_missing_required_labels(assertion)
-        if not (
-            missing
-            and _browser_missing_required_state_superseded_by_later_extract(
-                results,
-                assertion=assertion,
-                missing=missing,
-            )
-        ):
-            return True
-    detail_bindings = _browser_detail_record_bindings_for_verified_sessions(
-        results,
-        user_message=None,
-    )
-    extract_bindings = _browser_extract_item_bindings_for_latest_verified_assertion(
-        results
-    )
-    bindings = [*detail_bindings, *extract_bindings]
-    if _browser_verified_record_bindings_conflict(bindings):
-        return True
-    detail_candidates = _completed_browser_detail_record_candidates_with_sources(
-        results
-    )
-    extract_candidates = [
-        (result_index, record)
-        for result_index, result in enumerate(results)
-        for record in _completed_browser_extract_item_records([result])
-    ]
-    candidates_by_session_and_producer: dict[
-        tuple[str, int], list[Mapping[str, Any]]
-    ] = {}
-    latest_candidate_producer_by_session: dict[str, int] = {}
-    for result_index, record in [*detail_candidates, *extract_candidates]:
-        session_id = _browser_tool_session_id(results[result_index])
-        candidates_by_session_and_producer.setdefault(
-            (session_id, result_index),
-            [],
-        ).append(record)
-        latest_candidate_producer_by_session[session_id] = max(
-            result_index,
-            latest_candidate_producer_by_session.get(session_id, -1),
-        )
-
-    bindings_by_producer: dict[int, list[Mapping[str, Any]]] = {}
-    for result_index, record in bindings:
-        bindings_by_producer.setdefault(result_index, []).append(record)
-
-    for session_id, producer_index in latest_candidate_producer_by_session.items():
-        candidates = candidates_by_session_and_producer.get(
-            (session_id, producer_index),
-            [],
-        )
-        scoped_results = (
-            [
-                result
-                for result in results
-                if _browser_tool_session_id(result) == session_id
-            ]
-            if session_id
-            else results
-        )
-        allowed_candidates = _browser_records_allowed_by_assertion(
-            scoped_results,
-            candidates,
-        )
-        candidate_counts: dict[str, int] = {}
-        for record in allowed_candidates:
-            fingerprint = _browser_record_normalized_fingerprint(record)
-            candidate_counts[fingerprint] = candidate_counts.get(fingerprint, 0) + 1
-        binding_counts: dict[str, int] = {}
-        for record in bindings_by_producer.get(producer_index, []):
-            fingerprint = _browser_record_normalized_fingerprint(record)
-            binding_counts[fingerprint] = binding_counts.get(fingerprint, 0) + 1
-        if any(
-            binding_counts.get(fingerprint, 0) < count
-            for fingerprint, count in candidate_counts.items()
-        ):
-            return True
-    return False
 
 
 def _browser_verified_scoped_text_reply(extracted_text: str | None, results: list[ToolResult]) -> str | None:
@@ -5904,32 +5292,6 @@ def _browser_items_satisfy_labels(results: list[ToolResult], labels: Iterable[st
         return False
     text = "\n".join(_browser_extract_item_query_text(item) for item in records)
     return all(_browser_text_satisfies_probe(text, label) for label in labels)
-
-
-def _browser_missing_required_state_superseded_by_later_extract(
-    results: list[ToolResult],
-    *,
-    assertion: ToolResult,
-    missing: list[str],
-) -> bool:
-    if not missing:
-        return False
-    assertion_index = _tool_result_identity_index(results, assertion)
-    if assertion_index is None:
-        return False
-    later_texts: list[str] = []
-    for result in results[assertion_index + 1 :]:
-        if result.tool_name != "browser_extract_text" or not _tool_result_completed(result):
-            continue
-        output = result.output if isinstance(result.output, dict) else {}
-        if value := _browser_text_value_from_output(output, max_chars=20000):
-            later_texts.append(value)
-    if not later_texts:
-        return False
-    combined = "\n".join(later_texts)
-    if not all(_browser_text_satisfies_probe(combined, label) for label in missing):
-        return False
-    return True
 
 
 def _tool_result_identity_index(results: list[ToolResult], target: ToolResult) -> int | None:

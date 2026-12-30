@@ -76,7 +76,8 @@ def test_the_opened_pages_decide_after_an_empty_answer(tmp_path, monkeypatch, ca
     assert len(prompts) == 1 and END in prompts[0], result
     assert status['last_outcome'] == outcome, (status, result)
     if case == 'proven':
-        assert len(deliveries) == 1 and NEWS in deliveries[0]['text'] and PAGE in deliveries[0]['text']
+        assert len(deliveries) == 1 and 'Noticias nuevas' in deliveries[0]['text'] and PAGE in deliveries[0]['text']
+        assert NEWS not in deliveries[0]['text']
         assert 'couldn’t finish' not in deliveries[0]['text']
     else:
         assert deliveries == [] and result['cron_delivery_status'] == 'silent'

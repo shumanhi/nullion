@@ -25,7 +25,7 @@ SCHEMA = 2
 MODULE = '<module>'
 WHOLE_FILE = '<file>'
 # These can change any result, so every test file depends on them.
-SHARED_INPUTS = ('pyproject.toml', 'uv.lock', 'conftest.py', 'tests/conftest.py',
+SHARED_INPUTS = ('pyproject.toml', 'requirements.in', 'conftest.py', 'tests/conftest.py',
                  'docker/e2e.Dockerfile')
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 

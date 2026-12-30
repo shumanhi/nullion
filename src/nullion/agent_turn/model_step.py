@@ -27,7 +27,7 @@ from nullion.agent_turn.completion import (
 )
 from nullion.agent_turn.context import _tool_result_message_payload
 from nullion.agent_turn.destinations import (
-    _explicit_read_targets,
+    _supplied_pages,
     _fresh_public_link_research,
 )
 from nullion.agent_turn.limits import _agent_turn_graph_config
@@ -41,7 +41,6 @@ from nullion.agent_turn.native import (
 )
 from nullion.agent_turn.policy import (
     _completion_review_original_request,
-    _public_read_request,
     _failed_tool_result_count,
     _missing_scope_action_final_reply,
     _scheduler_action_contract_missing,
@@ -55,6 +54,7 @@ from nullion.agent_turn.prepare import (
     _assess_public_reads,
     _configure_attempt,
     _configure_provider,
+    _check_before_writing,
     _prepare_read_tools,
     _source_context,
 )
@@ -96,6 +96,7 @@ from nullion.agent_turn.request import (
 from nullion.agent_turn.selection import (
     _artifact_packaging_recovery_active,
     _artifact_selection_update,
+    _only_finished_file,
     _planned_delivery_paths,
     _select_turn_delivery_paths,
 )
@@ -165,6 +166,17 @@ _SEARCH_UNAVAILABLE = (
     "so I stopped instead of guessing. This usually clears up after a while. You can also name a website "
     "for me to look on, or choose another search provider in Settings."
 )
+
+
+def _search_unavailable_reply(results):
+    """Also names what was looked for. A detail from memory, such as which gym is meant, shows only there."""
+    from nullion.redaction import redact_text
+
+    asked = next((queries for row in reversed(tuple(results or ()))
+                  if (queries := ((getattr(row, "response_requirements", None) or {}).get("_planned_reads") or {}).get("search"))), ())
+    words = [str((row.get("query") or "") if isinstance(row, dict) else row).split() for row in asked]
+    looked_for = list(dict.fromkeys(redact_text(" ".join(row))[:200] for row in words if row))[:3]
+    return _SEARCH_UNAVAILABLE + ("\n\nI was looking for: " + "; ".join(looked_for) if looked_for else "")
 
 
 # After this many programs that show nothing new, Nullion stops reading and writes.
@@ -250,6 +262,15 @@ def _answer_sent_back(state):
     return None
 
 
+def _prepared_end(state, compact_listing=None):
+    """End with the listing or the checked report that is already there when no further model call can run."""
+    if compact_listing is not None:
+        return _complete_listing_selection(state, compact_listing)
+    if state.get("scheduled_verified_delivery") is True:
+        return _complete_verified_scheduled_summary(state, None)
+    return None
+
+
 def _model_preflight(state: _AgentTurnGraphState):
     state = state.copy()
     from nullion.research_budget import prepare_model
@@ -261,8 +282,9 @@ def _model_preflight(state: _AgentTurnGraphState):
         listing_selection if listing_selection is not None and not listing_selection.optional else None
     )
     scheduled_verified_delivery = state.get("scheduled_verified_delivery") is True
-    if scheduled_verified_delivery and research_budget is not None and research_budget.exhausted_writer():
-        return _complete_verified_scheduled_summary(state, None)
+    if (research_budget is not None and research_budget.exhausted_writer()
+            and (done := _prepared_end(state)) is not None):
+        return done
     scheduled_recovery = state.get("scheduled_artifact_recovery")
     pending_report_outcomes = _scheduled_report_pending_outcomes(state) if scheduled_recovery else set()
     if (
@@ -303,14 +325,15 @@ def _model_preflight(state: _AgentTurnGraphState):
                 }
                 return _ResumeModel(update)
             selected = {**state, "artifact_terminal_selection_only": True}
-            return _ResumeModel(
-                {
-                    "artifact_terminal_selection_only": True,
-                    **_artifact_selection_update(
-                        selected, list(completed), _completed_required_artifact_reply(completed)
-                    ),
-                }
-            )
+            selection = {
+                "artifact_terminal_selection_only": True,
+                **_artifact_selection_update(
+                    selected, list(completed), _completed_required_artifact_reply(completed)
+                ),
+            }
+            if chosen := _only_finished_file({**selected, **selection}):
+                return {**selection, **chosen}
+            return _ResumeModel(selection)
         state = {
             **state,
             "response_presentation": {
@@ -358,8 +381,8 @@ def _model_preflight(state: _AgentTurnGraphState):
             # tools, and any subsequent repair remains local and bounded.
             selection = _artifact_selection_update(state, candidates, "The prepared files are ready for delivery.")
             return _ResumeModel(selection)
-        if compact_listing is not None and not _agent_turn_was_cancelled(state):
-            return _complete_listing_selection(state, compact_listing)
+        if not _agent_turn_was_cancelled(state) and (done := _prepared_end(state, compact_listing)) is not None:
+            return done
         prepared = _current_prepared_answer(state)
         message = prepared.outcome.user_visible_message if prepared else None
         if message is None and (written := _answer_sent_back(state)):
@@ -375,6 +398,10 @@ def _model_preflight(state: _AgentTurnGraphState):
                     "scheduled_artifact_writer_exhausted": True,
                 },
             }
+        if message is None and not _state_is_scheduled_task_run(state) and not _turn_has_artifact_delivery_contract(state):
+            from nullion.request_outcomes import found_links_reply
+
+            message = found_links_reply(state.get("tool_results")) or None
         return _complete_agent_turn(
             state,
             final_text=message
@@ -389,9 +416,10 @@ def _model_preflight(state: _AgentTurnGraphState):
     if (research_budget is not None and research_budget.reason == "public_search_unavailable"
             and not _state_is_scheduled_task_run(state) and not _turn_has_artifact_delivery_contract(state)):
         # Nothing was read, so another model call could only guess.
+        reply = _search_unavailable_reply(state.get("tool_results"))
         return _complete_agent_turn(
-            state, final_text=_SEARCH_UNAVAILABLE, response_fulfilled=False,
-            completion_failure_reply=_SEARCH_UNAVAILABLE, retain_verified_partial=True,
+            state, final_text=reply, response_fulfilled=False,
+            completion_failure_reply=reply, retain_verified_partial=True,
         )
     if listing := _native_listing_reply(state):
         final_text, updated_outcomes = listing
@@ -410,7 +438,7 @@ def _model_preflight(state: _AgentTurnGraphState):
             preparation_applied=True,
         )
     if compact_listing is not None and not compact_listing.choices:
-        return _complete_listing_selection(state, compact_listing)
+        return _prepared_end(state, compact_listing)
     iterations = int(state.get("iterations") or 0)
     max_iterations = state.get("max_iterations")
     turn_limit = max_iterations
@@ -425,10 +453,8 @@ def _model_preflight(state: _AgentTurnGraphState):
         )
         turn_limit = max_iterations
     if max_iterations is not None and iterations >= max_iterations and not state.get("artifact_selection_pending"):
-        if compact_listing is not None:
-            return _complete_listing_selection(state, compact_listing)
-        if scheduled_verified_delivery:
-            return _complete_verified_scheduled_summary(state, None)
+        if (done := _prepared_end(state, compact_listing)) is not None:
+            return done
         logger.warning(
             "Agent orchestrator reached max_iterations (conversation_id=%s, tool_results=%s)",
             state.get("conversation_id"),
@@ -624,7 +650,7 @@ def _recover_model_scope(turn: _ModelRequest):
             ends_in_answer
             and checkpoint is not None
             and not page_reads
-            and not _explicit_read_targets(_public_read_request(turn.state))
+            and not _supplied_pages(turn.state)
             and _fresh_public_link_research(turn.results, checkpoint.outcomes, include_listed_links=True)
             and research_recovery_documents(current_page_results, turn.budget.source_completed)
         ):
@@ -711,10 +737,8 @@ def _model_call_exhausted(
     prepared: _PreparedModel,
 ):
     turn = prepared.turn
-    if turn.compact_listing is not None:
-        return _complete_listing_selection(turn.state, turn.compact_listing)
-    if turn.verified_delivery:
-        return _complete_verified_scheduled_summary(turn.state, None)
+    if (done := _prepared_end(turn.state, turn.compact_listing)) is not None:
+        return done
     if retained := _retained_research_failure(prepared, timed_out=False, exhausted=True):
         return retained
     return _complete_agent_turn(
@@ -805,15 +829,20 @@ def _provider_failure(plan: _PreparedModel, exc: Exception):
     )
 
 
-def _retry_after_timeout(plan: _PreparedModel, attempt: _ModelAttempt, number: int, limit: int):
-    """Return the type of the next provider call, or the terminal graph update."""
+def _ran_out_while_writing(attempt: _ModelAttempt, elapsed: float) -> bool:
+    """Whether the answer was still arriving when its time ended. A silent call ends earlier."""
+    return attempt.writing_limit is not None and elapsed >= attempt.writing_limit - .5 > attempt.timeout
+
+
+def _retry_after_timeout(plan: _PreparedModel, attempt: _ModelAttempt, number: int, limit: int, elapsed: float):
+    """Return the type of the next provider call, a finished native answer, or None when no other call fits."""
     turn = plan.turn
     logger.warning(
         "agent model timeout conversation_id=%s iteration=%s attempt=%s timeout_seconds=%s",
         turn.state.get("conversation_id"),
         turn.iterations,
         number,
-        attempt.timeout,
+        attempt.timeout if attempt.writing_limit is None else attempt.writing_limit,
     )
     if not (turn.checkpoint and turn.checkpoint.findings) and (
         native := _complete_native_read_presentation(turn.state, turn.checkpoint, recovery_reason="timeout")
@@ -829,12 +858,17 @@ def _retry_after_timeout(plan: _PreparedModel, attempt: _ModelAttempt, number: i
             return _RetryModel.RESUME
     remaining = turn.budget.writing_remaining() if turn.budget is not None else None
     if remaining is not None and not plan.prompt.production:
+        if _ran_out_while_writing(attempt, elapsed) and number < limit and not plan.writer.required_action:
+            # The same answer would run out of time again.
+            plan.prompt.options = {**plan.prompt.options, "system": str(plan.prompt.options.get("system") or "") + (
+                "\nYour first answer was too long for the time there is. Write a much shorter one now, with the most important "
+                "part of what was asked first. Say in one sentence what you left out.")}
         if attempt.phase == "writing" and remaining and number <= limit and not plan.prompt.message_only_repair:
             return _RetryModel.PUBLISH
         seconds = turn.budget.answer_seconds(plan.prompt.options.get("timeout"))
         if seconds is not None:
             if remaining < seconds:
-                return _complete_after_timeout(plan)
+                return None
             if (
                 number == limit
                 and attempt.phase in {"research", "writing"}
@@ -842,8 +876,8 @@ def _retry_after_timeout(plan: _PreparedModel, attempt: _ModelAttempt, number: i
             ):
                 return _RetryModel.PUBLISH
             if turn.budget.exhausted_writer():
-                return _complete_after_timeout(plan)
-    return _RetryModel.RESUME if number < limit else _complete_after_timeout(plan)
+                return None
+    return _RetryModel.RESUME if number < limit else None
 
 
 class _RetryModel(Enum):
@@ -857,14 +891,13 @@ def _handle_attempt_failure(plan, attempt, exc, started, number, limit):
     if _agent_turn_was_cancelled(turn.state):
         return _cancelled_agent_turn_update(turn.state)
     _record_model_failure(plan, attempt, exc, started, number)
-    if turn.compact_listing is not None:
-        return _complete_listing_selection(turn.state, turn.compact_listing)
-    if turn.verified_delivery:
-        return _complete_verified_scheduled_summary(turn.state, None)
+    if (done := _prepared_end(turn.state, turn.compact_listing)) is not None:
+        return done
     if turn.budget is not None and turn.budget.second_round_over() and turn.state.get("retained_itemized_results"):
         return _finish_itemized_research(_inline_terminal_state(turn, plan.writer), turn.budget.source_completed)
     if is_model_timeout_error(exc) and not isinstance(exc, ModelClientResponseError):
-        return _retry_after_timeout(plan, attempt, number, limit)
+        return (_retry_after_timeout(plan, attempt, number, limit, time.monotonic() - started)
+                or _complete_after_timeout(plan))
     if number < limit and not isinstance(exc, ModelClientResponseError) and model_failure_notice(exc) is None:
         return _RetryModel.RESUME
     return _provider_failure(plan, exc)
@@ -916,6 +949,7 @@ def _execute_model_request(turn: _ModelRequest):
     _assess_public_reads(turn, source)
     prompt = _ModelPrompt()
     _prepare_read_tools(turn, source, prompt)
+    _check_before_writing(turn, source, prompt)
     _apply_model_instructions(turn, source, prompt)
     plan = _PreparedModel(turn, source, prompt, _WriterPlan(), _ModelProvider())
     _configure_provider(plan)

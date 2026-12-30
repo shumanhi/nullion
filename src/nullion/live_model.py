@@ -19,6 +19,7 @@ MODEL_ENV_NAMES = (
     "NULLION_MODEL_PROVIDER", "NULLION_MODEL", "NULLION_OPENAI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
     "NULLION_OPENAI_BASE_URL", "OPENAI_BASE_URL", "NULLION_REASONING_EFFORT",
 )
+_CHECK_SECONDS = 15.0
 logger = logging.getLogger(__name__)
 _running: ContextVar[tuple[object, object] | None] = ContextVar("nullion_running_model", default=None)
 
@@ -102,10 +103,14 @@ def key_variables(provider: str, key: str | None, *, switched: bool) -> dict[str
 
 
 def cannot_use(provider, model, *, api_key=None, stored=None) -> str | None:
-    """Why this choice cannot answer yet, or None. It builds the connection and asks the model nothing."""
+    """Why this choice cannot answer yet, or None. The provider is asked once whether it accepts the model.
+
+    Being offline, a used-up allowance or no answer in time is no reason against a model.
+    """
     from nullion.auth import load_stored_credentials
     from nullion.config import load_settings, provider_environment
     from nullion.credential_store import model_setup_error
+    from nullion.health_probes import confirm_model_health
     from nullion.model_clients import build_model_client_from_settings
 
     settings = None
@@ -113,12 +118,16 @@ def cannot_use(provider, model, *, api_key=None, stored=None) -> str | None:
         stored = dict(load_stored_credentials() or {} if stored is None else stored)
         keep_active_key(stored)
         settings = load_settings(env=provider_environment(provider, model, api_key=api_key, stored=stored))
-        build_model_client_from_settings(settings)
+        client = build_model_client_from_settings(settings)
     except Exception:
         known = model_setup_error(settings.model) if settings is not None else None
         return known or (
             "The Codex sign-in is missing. Use Re-authenticate under Settings → Model first." if provider == "codex" else
             f"{provider} can't be used yet. Check its API key and model under Settings → Model.")
+    if hasattr(getattr(client, "client", None), "with_options"):
+        client.client = client.client.with_options(max_retries=0)  # Someone waits for this answer.
+    if (confirm_model_health(client, timeout=_CHECK_SECONDS).details or {}).get("category") == "model":
+        return f"{provider} does not accept the model {model or client.model} with this sign-in or key. Choose another one."
     return None
 
 

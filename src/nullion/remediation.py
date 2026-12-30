@@ -32,7 +32,7 @@ class RemediationPlaybook:
 
 
 _PLAYBOOKS: dict[str, RemediationPlaybook] = {}
-MODEL_FAILURE_PLAYBOOKS = {"auth": "model_auth", "quota": "model_quota"}
+MODEL_FAILURE_PLAYBOOKS = {"auth": "model_auth", "quota": "model_quota", "model": "model_refused"}
 
 
 def model_failure_category(recommendation_code: object) -> str | None:
@@ -210,6 +210,15 @@ register_playbook(RemediationPlaybook(
     service_id="model_auth",
     recommendation_code="model_auth_failed",
     summary="The model provider rejected authentication. Sign in again or switch models.",
+    issue_type=HealthIssueType.ERROR,
+    button_labels=["Switch model", "Retry later"],
+    button_commands=["doctor:switch_fallback_model", "doctor:retry_later"],
+))
+
+register_playbook(RemediationPlaybook(
+    service_id="model_refused",
+    recommendation_code="model_not_accepted",
+    summary="The model provider does not accept the configured model. Choose another one.",
     issue_type=HealthIssueType.ERROR,
     button_labels=["Switch model", "Retry later"],
     button_commands=["doctor:switch_fallback_model", "doctor:retry_later"],

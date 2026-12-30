@@ -15,6 +15,7 @@ Only ``THIS`` proves that a value is the item's own.
 from __future__ import annotations
 
 from functools import lru_cache
+from urllib.parse import urlsplit
 
 THIS, ANOTHER, UNCLEAR = "this", "another", "unclear"
 # What a mark is, as the page capture numbers them.
@@ -42,9 +43,10 @@ def page_marks(text, captured):
 
     marks = captured.get("marks") or ()
     subject, words, links = captured.get("subject"), captured.get("words") or (), captured.get("links") or ()
+    places = captured.get("addresses") or ()
     subject = tuple(spans([subject[:2], subject[2:]])) if subject else None
     named = subject and subject[0] and text[slice(*subject[0])].split()
-    return {
+    page = {
         "marks": [(*span, *mark[2:]) for mark, span in zip(marks, spans([mark[:2] for mark in marks])) if span],
         "columns": [(head, [cell for cell in spans(cells) if cell]) for head, cells in (
             (spans([head])[0], cells) for head, cells in captured.get("columns") or ()) if head],
@@ -56,7 +58,9 @@ def page_marks(text, captured):
         "again": [span for span in spans([word[:2] for word in words]) if span and named and text[slice(*span)].split() == named],
         # Links to other addresses below the heading, each with a number for its address and whether it can be about this item.
         "links": [(*span, *link[2:]) for link, span in zip(links, spans([link[:2] for link in links])) if span],
+        "addresses": [(*span, place[1]) for place, span in zip(places, spans([place[2] for place in places])) if span],
     }
+    return {**page, "details": _details(page)}
 
 
 def _holds(outer, inner):
@@ -99,17 +103,52 @@ def _record(page, item, field=None):
     return None, inside
 
 
+def _details(page):
+    """The rows of each list of details, such as the day, the promoter and the price of an event.
+
+    Rows of other items lead to the same kind of address, and some to none, such as a sold out one. Details lead to
+    different kinds: the day to a calendar, the promoter to a profile. Their labels look alike and are not linked.
+    One linked row alone could also be the last item on sale, so it shows nothing.
+    """
+    lists = {}
+    for mark in page["marks"]:
+        if mark[3] in (CARD, LIST_ROW, TABLE_ROW):
+            lists.setdefault(mark[2], []).append(mark)
+    found = []
+    for rows in lists.values():
+        linked = [row for row in rows if any(_holds(row, link) for link in page["links"])]
+        if len(linked) < 2 or 2 * len(linked) > len(rows):
+            continue
+        labels = [min((word for word in page["words"] if _holds(row, word)), default=None) for row in rows]
+        if None in labels or len({label[2] for label in labels}) > 1 or any(
+                _holds(link, label) for label in labels for link in page["links"]):
+            continue
+        kinds = [{_kind(place[2]) for place in page["addresses"] if _holds(row, place)} for row in linked]
+        if all(kinds) and sum(map(len, kinds)) == len(set().union(*kinds)):
+            found += rows
+    return found
+
+
+def _kind(address):
+    """Addresses of one site with equally many parts can be of one kind, such as two products."""
+    parts = urlsplit(address)
+    return parts.netloc, len([part for part in parts.path.split("/") if part])
+
+
 def _leads_elsewhere(page, item, field):
     """Whether a row or card around the field, without the item, is about something else on a page about one item.
 
     A card with others of its kind beside it, such as a similar product or a room, leads to an address of its own. A time,
     a size or a line of the address does not. Any other part of the page can hold a whole list, with a link in each row.
-    What stands above them all is about the page.
+    What stands above them all is about the page. A link in a list of details does not lead to another item.
     """
-    if any(_holds(link, field) and not link[3] for link in page["links"]):
+    details, marks = page["details"], page["marks"]
+    listed = any(_holds(row, field) for row in details)
+    if not listed and any(_holds(link, field) and not link[3] for link in page["links"]):
         return True
-    marks = page["marks"]
     for mark in _around(marks, field):
+        if any(_holds(row, mark) for row in details):
+            continue
         links = [link for link in page["links"] if _holds(mark, link)]
         away = [link for link in links if not link[3]]
         if _holds(mark, item):
@@ -123,7 +162,8 @@ def _leads_elsewhere(page, item, field):
             if away or not any(_holds(mark, name) for name in page["again"]):
                 return True
         elif away:  # The closest one decides. Around it stands a larger part of the page.
-            return len({link[2] for link in away}) < 3 or any(link[0] < field[1] for link in away)
+            away = [link for link in away if not any(_holds(row, link) for row in details)]
+            return bool(away) and (len({link[2] for link in away}) < 3 or any(link[0] < field[1] for link in away))
     return False
 
 

@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 USAGE_KEYS = ("input_tokens", "cached_input_tokens", "cache_write_tokens", "output_tokens", "total_tokens", "reasoning_tokens")
 BROWSER_METRICS = frozenset({
     *USAGE_KEYS, *(key + "_reported_calls" for key in USAGE_KEYS),
-    "model_calls", "capture_ms", "model_ms", "usage_reported_calls", "planner_input_chars",
+    "model_calls", "request_checks", "request_check_wait_ms", "capture_ms", "model_ms", "usage_reported_calls", "planner_input_chars",
     "evidence_input_chars", "scoped_planner_calls", "reused_captures", "attach_attempts", "attach_ms",
     "navigation_controls", "decision_errors", "decision_repairs", "unconfirmed_dispatches",
     "stagehand_attached", "stagehand_attach_ms", "stagehand_observations", "stagehand_targets",

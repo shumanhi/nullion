@@ -120,6 +120,11 @@ def _by_code(code: str, action: dict[str, Any], facts: dict[str, str]) -> Doctor
             "The AI model needs you to sign in again",
             "The provider no longer accepts the saved sign-in, so chats and jobs can't be answered.",
             "I can't sign in for you. Please do it in Settings under Model.", (_SWITCH_MODEL, _CLOSE))
+    if code == "model_not_accepted":
+        return DoctorNotice(
+            "The AI provider doesn't accept the chosen model",
+            "The provider answers, but not with this model, so chats and jobs can't be answered.",
+            "Please choose another model in Settings under Model.", (_SWITCH_MODEL, _CLOSE))
     if code == "model_api_unreachable":
         return DoctorNotice(
             "The AI model isn't answering",
@@ -191,7 +196,7 @@ def doctor_notice(action: dict[str, Any], *, settings=None) -> DoctorNotice:
         from nullion.health_probes import recorded_model_error_details
 
         # Older records used one code for every model fault.
-        code = {"quota": "model_quota_exhausted", "auth": "model_auth_failed"}.get(
+        code = {"quota": "model_quota_exhausted", "auth": "model_auth_failed", "model": "model_not_accepted"}.get(
             recorded_model_error_details(action).get("category"), code)
     if source in _NOTED_SOURCES:
         return _noted(*_NOTED_SOURCES[source])

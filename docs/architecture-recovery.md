@@ -2,6 +2,10 @@
 
 Part of [Runtime architecture](architecture.md), which holds the core rules.
 
+A bare "Done." after finished work is not raw tool text. `agent_turn/finalize.py` asks the model
+once for the result. It then keeps the short answer only if every step completed and the last one
+was not a page or mail read (`_short_answer_stands` in `agent_turn/receipts.py`).
+
 ## Shared workflow recovery state
 
 Report-recovery evidence budgets reserve space for later source families and

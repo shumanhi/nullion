@@ -28,7 +28,6 @@ from nullion.messaging_adapters import (
     execute_platform_reply_delivery,
     formatted_reply_chunks,
     handle_messaging_ingress_result,
-    platform_plain_format_fallback_text,
     principal_id_for_messaging_identity,
     require_authorized_ingress,
     retry_messaging_delivery_operation,
@@ -48,7 +47,7 @@ from nullion.platform_activity import (
 )
 from nullion.chat_operator import activity_trace_enabled_for_chat
 from nullion.session_stop import stop_session_async, stop_session_reply
-from nullion.chat_streaming import LatestTextUpdateQueue
+from nullion.answer_preview import AnswerPreview, ChangeRefused
 from nullion.turn_dispatch_graph import GLOBAL_TURN_DISPATCH_TRACKER, TurnPublicationRevoked
 from nullion.turn_relationship_evidence import has_structured_turn_relationship_evidence
 from nullion.users import messaging_target, resolve_messaging_user
@@ -135,10 +134,6 @@ def _slack_reply_chunks(text: str | None, *, limit: int = _SLACK_TEXT_LIMIT) -> 
     return formatted_reply_chunks(text, limit=limit, formatter=_format_slack_reply)
 
 
-def _slack_plain_format_fallback_text(plain_text: str) -> str:
-    return platform_plain_format_fallback_text("Slack", plain_text)
-
-
 async def _post_slack_message_with_plain_fallback(client, *, channel: str, formatted_text: str, plain_text: str):
     return await send_with_plain_text_fallback(
         platform="Slack",
@@ -221,63 +216,36 @@ async def _update_slack_message(client, *, channel: str, ts: str, text: str | No
         return False
 
 
-class _SlackTextDeltaStreamer:
-    def __init__(self, *, loop, client, channel: str, ts: str | None, publication_gate=None) -> None:
-        self._loop = loop
-        self._client = client
-        self._publication_gate = publication_gate
-        self._channel = channel
-        self._ts = ts
-        self._parts: list[str] = []
-        self._last_update_at = 0.0
-        self._last_text = ""
-        self._updates = LatestTextUpdateQueue(loop, self._publish_draft)
+# Slack takes longer new messages, but refuses to change one to more than 4,000 characters, links included.
+_SLACK_EDIT_LIMIT = 3900
 
-    @property
-    def text(self) -> str:
-        return "".join(self._parts)
 
-    def emit(self, delta: str) -> None:
-        if not delta or self._client is None or not self._channel or not self._ts:
-            return
-        self._parts.append(delta)
-        if self._publication_gate is not None and not self._publication_gate.can_publish():
-            return
-        text = self.text
-        now = time.monotonic()
-        if self._last_text and now - self._last_update_at < 0.35 and len(text) - len(self._last_text) < 48:
-            return
-        self._last_update_at = now
-        self._updates.submit(text)
+def _slack_answer_preview(*, loop, client, channel: str, topic: dict, publication_gate, **chat) -> AnswerPreview:
+    async def send(text):
+        if not callable(client.chat_postMessage):
+            return None
+        response = await client.chat_postMessage(channel=channel, text=_format_slack_reply(text),
+                                                 unfurl_links=False, unfurl_media=False, **topic)
+        return _slack_response_field(response, "ts") if _slack_response_ok(response) else None
 
-    async def _publish_draft(self, text: str) -> None:
-        if self._publication_gate is not None and not await self._publication_gate.wait():
-            return
-        formatted = _format_slack_reply(text)
-        if len(formatted) > _SLACK_TEXT_LIMIT:
-            return
-        delivered = await _update_slack_message(
-            self._client, channel=self._channel, ts=self._ts, text=formatted,
-        )
-        if delivered:
-            self._last_text = text
-
-    async def finish(self, final_text: str | None) -> bool:
+    async def edit(ts, text):
         try:
-            await self._updates.drain()
-        except Exception:
-            logger.warning("Draft update failed before finalization", exc_info=True)
-        if self._publication_gate is not None and not await self._publication_gate.wait():
-            return False
-        text = str(final_text or "")
-        if not self._client or not self._channel or not self._ts or not text:
-            return False
-        if self._last_text == text:
-            return True
-        formatted = _format_slack_reply(text)
-        if len(formatted) > _SLACK_TEXT_LIMIT:
-            return False  # Let normal chunked delivery update the draft first.
-        return await _update_slack_message(self._client, channel=self._channel, ts=self._ts, text=formatted)
+            response = await client.chat_update(channel=channel, ts=ts, text=_format_slack_reply(text))
+        except Exception as exc:
+            # Slack's library raises a clear "no" as an error with status 200.
+            if _slack_response_ok(getattr(exc, "response", None)):
+                raise
+            raise ChangeRefused() from exc
+        if not _slack_response_ok(response):
+            raise ChangeRefused()
+
+    async def remove(ts):
+        if not _slack_response_ok(await client.chat_delete(channel=channel, ts=ts)):
+            raise RuntimeError("Slack did not remove the message")
+
+    # Slack allows about 50 changes a minute for a whole workspace.
+    return AnswerPreview(loop=loop, send=send, edit=edit, remove=remove, publication_gate=publication_gate, interval=2.0,
+                         fits=lambda text: len(_format_slack_reply(text)) <= _SLACK_EDIT_LIMIT, **chat)
 
 
 async def _deliver_slack_task_status(
@@ -623,7 +591,8 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
     guarded_say = gate.guard(say, withdraw=withdraw_sent)
     from nullion.request_progress import RequestProgressDelivery
     async def send_progress(text):
-        return await delivery_client.chat_postMessage(channel=working_channel, text=_format_slack_reply(text), **topic)
+        return await delivery_client.chat_postMessage(channel=working_channel, text=_format_slack_reply(text),
+            unfurl_links=False, unfurl_media=False, **topic)
     async def edit_progress(sent, text):
         # The notice also tells that this request was stopped, which its own delivery no longer may.
         return await _update_slack_message(client, channel=working_channel,
@@ -635,8 +604,11 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
     progress_delivery = RequestProgressDelivery(loop=asyncio.get_running_loop(),
         send=send_progress, edit=edit_progress, remove=remove_progress, publication_gate=gate,
         on_published=lambda fact: _mark_timing('progress_'+fact['operation']+'_'+fact['phase_id']))
-    text_streamer = _SlackTextDeltaStreamer(loop=asyncio.get_running_loop(), client=delivery_client,
-        channel=working_channel, ts=working_ts, publication_gate=gate)
+    # A stopped request removes its preview, which its own delivery no longer may.
+    preview = _slack_answer_preview(loop=asyncio.get_running_loop(), channel=working_channel, topic=topic, publication_gate=gate,
+        client=SimpleNamespace(chat_postMessage=delivery_client.chat_postMessage, chat_update=delivery_client.chat_update,
+                               chat_delete=getattr(client, "chat_delete", None)),
+        service=service, chat_id=ingress.operator_chat_id)
     _mark_timing("turn_registered")
     reports = ScheduledReportPublication("slack", ingress.delivery_target_id)
     result = None
@@ -649,8 +621,8 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
             ingress,
             turn_dispatch_decision=turn_registration.decision,
             cancellation_checker=turn_registration.is_cancelled,
-            text_delta_callback=text_streamer.emit,
-            activity_callback=progress_delivery.emit,
+            text_delta_callback=preview.emit,
+            activity_callback=preview.activity_callback(progress_delivery.emit),
         )
         await progress_delivery.freeze()
         _mark_timing("handler_completed")
@@ -780,7 +752,7 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
             reply_already_sent=reply_already_sent,
             publication_gate=turn_registration.publication_gate,
             send_text=_send_text,
-            finalize_stream=None if table_reply or hard_limit_card or getattr(turn_result, 'access_review', None) else text_streamer.finish,
+            finalize_stream=None if table_reply or hard_limit_card or getattr(turn_result, 'access_review', None) else preview.finish,
             separate_caption=_separate_slack_caption,
             send_attachments=lambda initial_comment, paths: _upload_slack_reply_files(
                 delivery_client,
@@ -808,6 +780,7 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
         _mark_timing("delivery_complete")
         _log_turn_timing(turn_outcome)
     finally:
+        await preview.discard()
         await progress_delivery.finish()
         await turn_registration.finish()
         await reports.finish(result.publication_receipt if result is not None else None)
@@ -880,6 +853,16 @@ async def handle_slack_command(service, settings: NullionSettings, *, command: d
 async def send_slack_update_notice(client, target: str, text: str) -> bool:
     response = await client.chat_postMessage(channel=target, text=_format_slack_reply(text))
     return bool(response.get('ok'))
+
+
+async def send_owner_message(settings: NullionSettings, text: str, tips: str = "") -> bool:
+    """One message to the owner's private chat, from a program that doesn't run the Slack app itself."""
+    from slack_sdk.web.async_client import AsyncWebClient
+
+    if not settings.slack.operator_user_id:
+        return False
+    client = AsyncWebClient(token=settings.slack.bot_token, retry_handlers=[])
+    return await send_slack_update_notice(client, settings.slack.operator_user_id, "\n\n".join(filter(None, (text, tips))))
 
 
 async def run_slack_app(

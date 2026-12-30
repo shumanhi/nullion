@@ -210,10 +210,11 @@ def _search_graph():
 
 
 async def _collect_queries(graph, invocation, single_search, queries, remaining):
-    from nullion.request_progress import publish_source_progress
+    from nullion.request_progress import current_sources, publish_current_sources, publish_source_progress
     from nullion.tools import tool_execution_cancelled
 
     results = {}
+    publish_current_sources(invocation, current_sources(searches=queries))
     executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='nullion-public-search')
     context = _SearchContext(invocation, single_search, executor, monotonic() + remaining)
 
@@ -226,7 +227,9 @@ async def _collect_queries(graph, invocation, single_search, queries, remaining)
                         completed=sum(row.status == 'completed' for row in results.values()),
                         failed=sum(row.status != 'completed' for row in results.values()),
                         records=sum(len(row.output.get('results', ())) for row in results.values()
-                                    if row.status == 'completed'))
+                                    if row.status == 'completed'),
+                        current=current_sources(searches=[query for index, query in enumerate(queries)
+                                                          if index not in results]))
 
     async def wait_for_cancel():
         while not tool_execution_cancelled():

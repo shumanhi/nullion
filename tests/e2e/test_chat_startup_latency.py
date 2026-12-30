@@ -124,17 +124,17 @@ def test_background_learning_never_serializes_chat_history(tmp_path, monkeypatch
 
     for step in ("記事を読む", "確認する", "確認する"):
         before = time.perf_counter()
-        runtime.learn_builder_skill(BuilderProposal(
+        runtime.accept_builder_skill_proposal_result(BuilderProposal(
             BuilderDecisionType.SKILL_PROPOSAL, "資料整理", "手順", .91,
             "skill", "資料整理", "手順", (step,), ("skill",),
-        ))
+        ), actor="operator")
         result = capture_turn_memory_claims(runtime, Provider(), owner="workspace:fixture",
             user_message="Utiliser un ton formel.", assistant_reply="Entendu.")
         samples.append(time.perf_counter() - before)
         assert result.written == 1
     restored = load_runtime_store(runtime.checkpoint_path)
     assert restored.get_user_memory_entry("workspace:fixture:tone").value == "Utiliser un ton formel."
-    assert len(restored.skills) == len(restored.builder_proposals) == 1
+    assert len(restored.skills) == 1
     skill, = restored.skills.values()
     assert {"記事を読む", "確認する"} <= set(skill.steps)
     assert sum(samples) / len(samples) < .8 and max(samples) < 1.4, samples

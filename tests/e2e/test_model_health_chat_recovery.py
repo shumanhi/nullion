@@ -18,7 +18,7 @@ def test_web_chat_recovers_persisted_model_alert_with_valid_provider_request(tmp
     from nullion.runtime_persistence import load_runtime_store
     from nullion.tools import ToolRegistry
 
-    for key in ('NULLION_TASK_DECOMPOSITION_ENABLED', 'NULLION_MULTI_AGENT_ENABLED', 'NULLION_SKILL_LEARNING_ENABLED'):
+    for key in ('NULLION_TASK_DECOMPOSITION_ENABLED', 'NULLION_MULTI_AGENT_ENABLED'):
         monkeypatch.setenv(key, '0')
     monkeypatch.setenv('NULLION_HOME', str(tmp_path/'home'))
     monkeypatch.setenv('NULLION_ENV_FILE', str(tmp_path/'missing.env'))
@@ -150,7 +150,7 @@ def test_web_quota_warning_has_one_visible_and_durable_turn(tmp_path, monkeypatc
             page=context.new_page();posts=[]
             page.on('request',lambda r:posts.append(r.post_data_json) if r.method=='POST' and r.url.endswith('/api/chat') else None)
             page.goto(server.base_url,wait_until='domcontentloaded')
-            if transport=='websocket':expect(page.get_by_text('Connected',exact=True)).to_be_visible(timeout=10000)
+            if transport=='websocket':expect(page.locator('#status-dot')).to_have_class('connected',timeout=10000)
             page.locator('#user-input').fill('続けてください')
             page.locator('#send-btn').click()
             bubbles=page.locator('.msg.bot .bubble[data-turn-id]')

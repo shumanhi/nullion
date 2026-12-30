@@ -127,17 +127,16 @@ def test_selected_recovery_cursor_eventually_repairs_more_than_one_batch_and_lat
     assert len([m for m in store.load_messages('web:owner') if m['role']=='bot']) == 20
 
 
-@pytest.mark.parametrize('pending,reply,typed_state',[
-    (True,'確認をお願いします。',None),
-    (True,'Se requiere autorización.',None),
-    (True,'継続の確認が必要です。','suspended'),
-    (False,'Tool approval requested is a literal quote in this completed report.','terminal'),
+@pytest.mark.parametrize('pending,reply',[
+    (True,'確認をお願いします。'),
+    (True,'Se requiere autorización.'),
+    (False,'Tool approval requested is a literal quote in this completed report.'),
 ])
-def test_resume_completion_uses_native_state_instead_of_reply_prefix(tmp_path,monkeypatch,pending,reply,typed_state):
+def test_resume_completion_uses_native_state_instead_of_reply_prefix(tmp_path,monkeypatch,pending,reply):
     from nullion import chat_operator,chat_store
     from nullion.approvals import create_approval_request
     from nullion.suspended_turns import SuspendedTurn
-    from nullion.tools import ToolResult
+    from nullion.tools import ToolRegistry,ToolResult,ToolRiskLevel,ToolSideEffectClass,ToolSpec
     from tests.e2e.test_quoted_reply_review_and_cleanup import isolate
     runtime = isolate(tmp_path,monkeypatch)
     mirror = chat_store.ChatStore(tmp_path/'chat.db',key_path=tmp_path/'chat.key')
@@ -150,29 +149,29 @@ def test_resume_completion_uses_native_state_instead_of_reply_prefix(tmp_path,mo
         chat_id='native-state',message='/chat 資料',request_id=None,message_id=None,created_at=datetime.now(UTC),
         messages_snapshot=[],resume_token={'conversation_turn_id':turn_id}))
     next_approval=[]
-    def native_runner(owner,**kwargs):
-        assert kwargs['chat_id']==conversation and kwargs['turn_id']==turn_id
-        results=[]
-        if pending:
-            following=create_approval_request(conversation,'use_tool','opaque_next_tool')
-            owner.store.add_approval_request(following);next_approval.append(following)
-            results=[ToolResult('next','opaque_next_tool','denied',{'reason':'approval_required',
-                'requires_approval':True,'approval_id':following.approval_id})]
-            if typed_state == 'suspended':
-                results=[]  # Budget pauses need no denied native tool result.
-        chat_operator._remember_chat_turn(owner,chat_id=conversation,conversation_id=conversation,
-            user_message='資料',assistant_reply=reply,conversation_turn_id=turn_id,tool_results=results,
-            history_state=typed_state)
-        return reply
-    monkeypatch.setattr(chat_operator,'_render_chat_turn',native_runner)
-    assert chat_operator.resume_approved_telegram_request(runtime,approval_id=approval.approval_id,chat_id='operator') == reply
+    class Orchestrator:
+        model_client=None
+        def resume_turn(self,**kwargs):
+            from nullion.agent_orchestrator import TurnResult
+            assert kwargs['conversation_id']==conversation
+            if pending:
+                following=create_approval_request(conversation,'use_tool','opaque_next_tool')
+                runtime.store.add_approval_request(following);next_approval.append(following)
+                return TurnResult(turn_id,reply,suspended_for_approval=True,approval_id=following.approval_id)
+            return TurnResult(turn_id,reply)
+    runtime.active_tool_registry=ToolRegistry()
+    runtime.active_tool_registry.register(ToolSpec('opaque_tool','Look something up',ToolRiskLevel.LOW,
+        ToolSideEffectClass.READ,False,5),lambda call:ToolResult(call.invocation_id,call.tool_name,'completed',{}))
+    answer=chat_operator.resume_approved_telegram_request(runtime,approval_id=approval.approval_id,chat_id='operator',
+        agent_orchestrator=Orchestrator())
     events=runtime.store.list_conversation_events(conversation,event_types=('conversation.chat_turn',))
     if pending:
+        assert next_approval[0].approval_id in answer
         assert all(e.get('history_state')!='terminal' for e in events)
         assert mirror.load_messages(conversation)==[]
         assert runtime.store.get_approval_request(next_approval[0].approval_id).status.value=='pending'
     else:
-        assert events[-1]['history_state']=='terminal'
+        assert answer==reply and events[-1]['history_state']=='terminal'
         assert mirror.load_messages(conversation)[-1]['text']==reply
 
 

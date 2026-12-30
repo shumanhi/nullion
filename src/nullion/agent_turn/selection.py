@@ -564,6 +564,24 @@ def _pending_artifact_outcomes_for_selection(state):
     }
 
 
+def _only_finished_file(state):
+    """The choice when production has stopped and one finished file is there. A model asked about it could only discard it."""
+    if len(state.get("artifact_selection_candidates") or ()) != 1:
+        return None
+    pending = list(_pending_artifact_outcomes_for_selection(state))
+    choice = {
+        "status": "selected",
+        "selected_ids": ["a0"],
+        "required_html_variants": [],
+        "reason": "The only finished file.",
+        "artifact_outcome_bindings": [{"outcome_id": pending[0], "candidate_id": "a0"}] if len(pending) == 1 else [],
+    }
+    return {
+        "content": [{"type": "tool_use", "id": "only-finished-file", "name": _ARTIFACT_DELIVERY_SELECTION_TOOL, "input": choice}],
+        "stop_reason": "tool_use",
+    }
+
+
 def _artifact_delivery_selection_request(state):
     from nullion.scheduled_artifact_contract import scoped_deliverables
 

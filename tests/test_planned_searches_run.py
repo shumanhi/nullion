@@ -90,6 +90,40 @@ def test_an_api_search_leaves_a_named_page_to_be_read(plan, request_text, opens)
     assert bool(targets) is opens
 
 
+@pytest.mark.parametrize("in_scope", [True, False])  # The plan's output leaves them out for a message that brings a link along.
+@pytest.mark.parametrize("said, before, opened, runs", [
+    ("Et les ingrédients des trois ?", "Trouve mieux que https://boutique.test/p/1", True, True),
+    ("3つの成分を比べて", "https://boutique.test/p/1 より良い物は？", True, True),
+    # Nobody read it yet, or it is named again: that page comes first.
+    ("Et les ingrédients des trois ?", "Trouve mieux que https://boutique.test/p/1", False, False),
+    ("Et sur https://boutique.test/p/1 ?", "Trouve mieux que https://boutique.test/p/1", True, False),
+    # The message carries the last answer with its links. The person named none of them.
+    ("1", "Trouve mieux", False, True)])
+def test_only_a_page_that_the_person_names_now_comes_before_the_searches(clock, said, before, opened, runs, in_scope):
+    from nullion.agent_turn.destinations import _planned_explicit_read_batches, _remaining_planned_read
+    from nullion.request_lineage import links_read_before
+    from nullion.research_budget import research_context
+
+    answer = "[Un](https://boutique.test/p/1)\nhttps://boutique.test/p/2"
+    turn = {**plan_turn([], {"initial_public_search": QUERIES} if in_scope else {}),
+            "user_message": f"{said}\n{answer}" if said == "1" else said,
+            "tool_flow_context": {"person_words": said,
+                "opened_links": links_read_before(["https://boutique.test/p/1"] if opened else (), said),
+                "selected_request_context": {"parent_turn_id": "t", "original_request": before,
+                                             "turns": [{"turn_id": "t", "user": before, "assistant": answer}]}}}
+    plan, workflow = turn["tool_results"][0], SimpleNamespace(outcomes={"o": goal()})
+    plan.response_requirements = {"_planned_reads": {"search": QUERIES, "pages": [], "named_source": False}}
+    if in_scope:
+        with research_context() as budget:
+            budget.activate()
+            batches = _planned_explicit_read_batches(turn, [plan], workflow)
+        assert ([page["url"] for call in batches or () for page in call["input"]["pages"]] == pages(QUERIES)) is runs
+    with research_context() as budget:
+        budget.activate()
+        read = _remaining_planned_read(turn, [plan], workflow)
+    assert ([page["url"] for page in read["input"]["pages"]] if read else []) == (pages(QUERIES) if runs else [])
+
+
 def test_a_search_that_does_not_fit_costs_no_other(clock):
     assert first_pages({"o": goal()}, reads=2) == pages(QUERIES[:2])
 

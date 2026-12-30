@@ -386,6 +386,30 @@ def format_mini_agent_activity_detail(
     return ""
 
 
+def loaded_skills(tool_results: Iterable[Any]) -> tuple[str, ...]:
+    """The skills whose text was really read, by the name they carry."""
+    names = []
+    for result in tool_results or ():
+        output = _tool_field(result, "output", None)
+        if (_tool_field(result, "tool_name", "") == "skill_pack_read"
+                and _tool_field(result, "status", "") == "completed" and isinstance(output, dict)):
+            name = " ".join(str(output.get("skill") or "").split())[:80]
+            if name:
+                names.append(name)
+    return tuple(dict.fromkeys(names))
+
+
+def skill_activity_event(titles: Iterable[str]) -> dict[str, object]:
+    titles = tuple(dict.fromkeys(titles))
+    return {
+        "id": "skill",
+        "label": "Using skill",
+        "status": "done",
+        "detail": format_skill_usage_activity_detail(titles),
+        "skill_titles": titles,
+    }
+
+
 def format_run_activity_trace(
     *,
     tool_results: Iterable[Any] = (),
@@ -394,7 +418,7 @@ def format_run_activity_trace(
     label: str = "Activity",
 ) -> str:
     results = list(tool_results or ())
-    skill_detail = format_skill_usage_activity_detail(skill_uses or ())
+    skill_detail = format_skill_usage_activity_detail([*(skill_uses or ()), *loaded_skills(results)])
     mini_agent_results = [
         result
         for result in results
@@ -403,7 +427,7 @@ def format_run_activity_trace(
     regular_results = [result for result in results if result not in mini_agent_results]
     lines = [label, "✓ Preparing request"]
     if skill_detail:
-        lines.append("✓ Using learned skill")
+        lines.append("✓ Using skill")
         lines.extend(skill_detail.splitlines())
     if regular_results:
         lines.append("✓ Running model and tools")
@@ -466,6 +490,8 @@ __all__ = [
     "format_tool_activity_line",
     "format_mini_agent_activity_detail",
     "format_run_activity_trace",
+    "loaded_skills",
+    "skill_activity_event",
     "ACTIVITY_GROUP_ICON",
     "format_tool_inventory_activity_detail",
     "format_tool_results_activity_detail",

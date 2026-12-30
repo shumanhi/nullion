@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import tempfile
 import zipfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -26,8 +28,9 @@ from urllib.request import urlopen
 logger = logging.getLogger(__name__)
 _PACK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._/-]*$")
 _SKILL_PACK_INDEX_CACHE_NAMESPACE = "skill_pack.compact_index"
-_SKILL_PACK_INDEX_CACHE_VERSION = "v1"
+_SKILL_PACK_INDEX_CACHE_VERSION = "v2"
 _SKILL_PACK_INDEX_CACHE_TTL_SECONDS = 24 * 60 * 60
+_MANIFEST_NAME = "nullion-skill-pack.json"
 _SUSPICIOUS_PATTERNS = (
     "curl ",
     "wget ",
@@ -206,12 +209,36 @@ def skill_pack_path(pack_id: str, *, root: Path | None = None) -> Path:
     return base.joinpath(*normalized.split("/"))
 
 
+def _manifest_paths(base: Path) -> list[Path]:
+    """The manifest of each pack, however many parts its name has. A pack's own folders are not searched."""
+    found = set(base.glob(f"*/*/{_MANIFEST_NAME}"))
+    for folder, names, files in os.walk(base):
+        depth = len(Path(folder).relative_to(base).parts)
+        if depth >= 2 and _MANIFEST_NAME in files:
+            found.add(Path(folder) / _MANIFEST_NAME)
+            names.clear()
+        else:
+            names[:] = sorted(name for name in names if not name.startswith(".")) if depth < 8 else []
+    return sorted(found)
+
+
+def skill_files(pack_path: Path) -> list[Path]:
+    """The skill files that really lie inside the pack. A link to a file elsewhere on the computer is none."""
+    root = pack_path.resolve()
+    return [path for path in sorted(root.rglob("SKILL.md"))
+            if path.is_file() and path.resolve().is_relative_to(root)]
+
+
+def installed_from_the_web(pack: InstalledSkillPack) -> bool:
+    return _looks_like_git_source(pack.source)
+
+
 def list_installed_skill_packs(*, root: Path | None = None) -> tuple[InstalledSkillPack, ...]:
     base = root or default_skill_pack_root()
     if not base.exists():
         return ()
     packs: list[InstalledSkillPack] = []
-    for manifest_path in sorted(base.glob("*/*/nullion-skill-pack.json")):
+    for manifest_path in _manifest_paths(base):
         try:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
             packs.append(
@@ -506,6 +533,7 @@ def format_compact_enabled_skill_packs_for_prompt(
         "Use skill_pack_read for detailed installed-pack docs when a structured tool plan needs service-specific steps.",
     ]
     total_chars = sum(len(line) for line in lines)
+    left_out = 0
     for raw_pack_id in enabled_pack_ids:
         try:
             pack_id = normalize_pack_id(str(raw_pack_id))
@@ -539,10 +567,12 @@ def format_compact_enabled_skill_packs_for_prompt(
         if detail_hint:
             line += f" ({detail_hint})"
         if total_chars + len(line) > max_total_chars:
-            lines.append("- additional enabled skill packs omitted from compact prompt; use /skill-packs or skill_pack_read when needed")
-            break
+            left_out += 1
+            continue
         lines.append(line)
         total_chars += len(line)
+    if left_out:
+        lines.append(f"- {left_out} more are switched on but not listed here")
     return "\n".join(lines).strip() if len(lines) > 2 else ""
 
 
@@ -629,14 +659,68 @@ def install_skill_pack(
     pack_id: str | None = None,
     root: Path | None = None,
     force: bool = False,
+    same_source: bool = False,
+    files_seen: str | None = None,
 ) -> InstalledSkillPack:
     normalized_id = normalize_pack_id(pack_id) if pack_id else derive_pack_id_from_source(source)
+    raw_source = source.strip()
+    return place_skill_pack(normalized_id, raw_source, lambda destination: _copy_source(raw_source, destination),
+                            root=root, force=force, same_source=same_source, files_seen=files_seen)
+
+
+def packs_share_source(pack: InstalledSkillPack, source: str) -> bool:
+    """Different sources can get the same short id. Only the same source is another version of a pack."""
+    from nullion.skill_library import WRITTEN_HERE
+
+    def plain(text: str) -> str:
+        return text.strip().rstrip("/").removesuffix(".git")
+
+    return pack.source != WRITTEN_HERE and plain(pack.source) == plain(source)
+
+
+def pack_files(folder: Path) -> list[Path]:
+    root = folder.resolve()
+    return sorted(path for path in root.rglob("*") if (path.is_symlink() or path.is_file())
+                  and ".git" not in path.relative_to(root).parts)
+
+
+def pack_files_hash(folder: Path) -> str:
+    """One value for all names and contents, to tell whether a source changed after somebody looked at it."""
+    root, total = folder.resolve(), sha256()
+    for path in pack_files(root):
+        content = b"link " + os.readlink(path).encode() if path.is_symlink() else b"file " + path.read_bytes()
+        total.update(sha256(path.relative_to(root).as_posix().encode()).digest() + sha256(content).digest())
+    return total.hexdigest()
+
+
+def place_skill_pack(
+    normalized_id: str,
+    source: str,
+    build: Callable[[Path], None],
+    *,
+    root: Path | None = None,
+    force: bool = False,
+    same_source: bool = False,
+    files_seen: str | None = None,
+) -> InstalledSkillPack:
+    """Put a pack into its folder in one step. ``build`` writes its files into the folder it is given.
+
+    With ``same_source`` a pack from elsewhere, or one written here, is never replaced. With ``files_seen``,
+    a value from ``pack_files_hash``, nothing is installed when the files are not those.
+    """
+    normalized_id = normalize_pack_id(normalized_id)
+    base = root or default_skill_pack_root()
     destination = skill_pack_path(normalized_id, root=root)
+    for parent in destination.parents:
+        if parent == base:
+            break
+        if (parent / _MANIFEST_NAME).exists():
+            raise ValueError(f"{parent.relative_to(base).as_posix()} is a skill pack itself. Please choose another name.")
     from nullion.entrypoint_guard import SingleInstanceLock
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     lock = SingleInstanceLock("skill-pack-" + sha256(str(destination.resolve()).encode()).hexdigest(),
-                              lock_dir=(root or default_skill_pack_root()) / ".locks")
+                              lock_dir=base / ".locks")
     if not lock.acquire():
         raise RuntimeError("This skill pack is already being installed.")
     previous = destination.with_name("." + destination.name + ".previous")
@@ -644,11 +728,18 @@ def install_skill_pack(
         # A process interrupted between renames leaves a recoverable old pack.
         if previous.exists() and not destination.exists():
             previous.replace(destination)
-        if destination.exists() and not force:
+        if destination.exists() and not (force and (destination / _MANIFEST_NAME).exists()):
             raise FileExistsError(f"skill pack already installed: {normalized_id}")
+        if destination.exists() and same_source:
+            there = get_installed_skill_pack(normalized_id, root=root)
+            if there is None or not packs_share_source(there, source):
+                raise FileExistsError(f"You already have another skill saved as {normalized_id}. It was not replaced.")
         with tempfile.TemporaryDirectory(prefix=".install-", dir=destination.parent) as staging:
             candidate = Path(staging) / "pack"
-            pack = _install_skill_pack_candidate(source, normalized_id, candidate)
+            build(candidate)
+            if files_seen is not None and pack_files_hash(candidate) != files_seen:
+                raise ValueError("This skill changed since you looked at it. Please look inside again.")
+            pack = _describe_candidate(source, normalized_id, candidate)
             if previous.exists():
                 shutil.rmtree(previous)
             if destination.exists():
@@ -661,18 +752,36 @@ def install_skill_pack(
                 raise
             if previous.exists():
                 shutil.rmtree(previous, ignore_errors=True)
-        try:
-            from nullion import runtime_cache
-            runtime_cache.invalidate_prefix("stable_context")
-        except Exception:
-            logger.debug("Could not invalidate stable context cache after skill pack install", exc_info=True)
+        _forget_cached_packs()
         return replace(pack, path=str(destination))
     finally:
         lock.release()
 
 
-def _install_skill_pack_candidate(source: str, normalized_id: str, destination: Path) -> InstalledSkillPack:
-    raw_source = source.strip()
+def _forget_cached_packs() -> None:
+    try:
+        from nullion import runtime_cache
+        from nullion.skill_library import forget_library
+
+        forget_library()
+        runtime_cache.invalidate_prefix("stable_context")
+    except Exception:
+        logger.debug("Could not invalidate stable context cache after a skill pack change", exc_info=True)
+
+
+@contextmanager
+def fetch_skill_source(source: str, *, pack_id: str | None = None) -> Iterator[tuple[str, Path]]:
+    """Copy a source into a folder that is deleted afterwards, by the same rules as an installation."""
+    normalized_id = normalize_pack_id(pack_id) if pack_id else derive_pack_id_from_source(source)
+    with tempfile.TemporaryDirectory(prefix="nullion-skill-preview-") as folder:
+        candidate = Path(folder) / "pack"
+        _copy_source(source.strip(), candidate)
+        if not skill_files(candidate):
+            raise ValueError("no SKILL.md files found in source")
+        yield normalized_id, candidate
+
+
+def _copy_source(raw_source: str, destination: Path) -> None:
     github_source = _parse_github_source_url(raw_source)
     if github_source is not None:
         _install_github_archive_source(github_source, destination)
@@ -681,33 +790,79 @@ def _install_skill_pack_candidate(source: str, normalized_id: str, destination: 
     else:
         source_path = Path(raw_source).expanduser()
         if not source_path.exists():
-            raise FileNotFoundError(f"source path not found: {source}")
+            raise FileNotFoundError(f"source path not found: {raw_source}")
         if source_path.is_file():
             raise ValueError("source must be a directory or git repository URL")
-        shutil.copytree(source_path, destination, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
+        # Copied as links, so the text of a file outside the folder never becomes a file of the pack.
+        shutil.copytree(source_path, destination, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store"))
+    _drop_links_out(destination)
 
-    skill_files = sorted(destination.rglob("SKILL.md"))
-    if not skill_files:
-        shutil.rmtree(destination, ignore_errors=True)
+
+def _drop_links_out(pack_path: Path) -> None:
+    """Remove every link that leads out of the copied pack, whatever kind of source it came from."""
+    root = pack_path.resolve()
+    for path in list(root.rglob("*")):
+        if path.is_symlink():
+            try:
+                inside = path.resolve(strict=True).is_relative_to(root)
+            except (OSError, RuntimeError):
+                inside = False
+            if not inside:
+                path.unlink()
+
+
+def _describe_candidate(source: str, normalized_id: str, destination: Path) -> InstalledSkillPack:
+    from nullion.skill_library import read_skill
+
+    # Only the manifest written here counts. One that came with the files could pose as another pack.
+    for manifest in destination.rglob(_MANIFEST_NAME):
+        manifest.unlink()
+    files = skill_files(destination)
+    if not files:
         raise ValueError("no SKILL.md files found in source")
-    warnings = _scan_skill_files(skill_files)
-    installed_at = datetime.now(UTC).isoformat()
-    manifest = {
-        "pack_id": normalized_id,
-        "source": raw_source,
-        "installed_at": installed_at,
-        "skills_count": len(skill_files),
-        "warnings": warnings,
-    }
-    (destination / "nullion-skill-pack.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    return InstalledSkillPack(
+    warnings = _scan_skill_files(files)
+    problems = []
+    for file in files:
+        path = file.relative_to(destination.resolve()).as_posix()
+        text = file.read_text(encoding="utf-8", errors="replace")
+        if problem := read_skill(text, pack_id=normalized_id, path=path).problem:
+            problems.append(f"{path}: {problem}")
+    if len(problems) == len(files):
+        raise ValueError(problems[0].partition(": ")[2] if len(files) == 1 else
+                         "None of the skills can be used. " + " ".join(problems[:3]))
+    pack = InstalledSkillPack(
         pack_id=normalized_id,
-        source=raw_source,
-        installed_at=installed_at,
-        skills_count=len(skill_files),
-        warnings=tuple(warnings),
+        source=source,
+        installed_at=datetime.now(UTC).isoformat(),
+        skills_count=len(files),
+        warnings=tuple([*warnings, *problems]),
         path=str(destination),
     )
+    _write_manifest(pack)
+    return pack
+
+
+def _write_manifest(pack: InstalledSkillPack) -> None:
+    manifest = {
+        "pack_id": pack.pack_id,
+        "source": pack.source,
+        "installed_at": pack.installed_at,
+        "skills_count": pack.skills_count,
+        "warnings": list(pack.warnings),
+    }
+    path = Path(str(pack.path)) / _MANIFEST_NAME
+    draft = path.with_name("." + _MANIFEST_NAME + ".new")
+    draft.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    draft.replace(path)
+
+
+def refresh_pack_manifest(pack: InstalledSkillPack) -> tuple[str, ...]:
+    """Look again at what the files of a changed pack mention."""
+    files = skill_files(Path(str(pack.path)))
+    warnings = tuple(_scan_skill_files(files))
+    _write_manifest(replace(pack, warnings=warnings, skills_count=len(files)))
+    _forget_cached_packs()
+    return warnings
 
 
 def uninstall_skill_pack(
@@ -726,12 +881,12 @@ def uninstall_skill_pack(
     except ValueError as exc:
         raise ValueError("installed skill pack path is outside the configured skill pack root") from exc
     shutil.rmtree(destination)
-    try:
-        from nullion import runtime_cache
-
-        runtime_cache.invalidate_prefix("stable_context")
-    except Exception:
-        logger.debug("Could not invalidate stable context cache after skill pack uninstall", exc_info=True)
+    # An empty folder left behind would block another pack of that name.
+    for parent in destination.parents:
+        if parent == base or any(parent.iterdir()):
+            break
+        parent.rmdir()
+    _forget_cached_packs()
     return pack
 
 
@@ -855,16 +1010,20 @@ def _clone_git_source(source: str, destination: Path) -> None:
     )
 
 
-def _scan_skill_files(skill_files: list[Path]) -> list[str]:
+def scan_skill_text(text: str, label: str) -> list[str]:
+    lowered = text.lower()
+    hits = sorted({pattern.strip() for pattern in _SUSPICIOUS_PATTERNS if pattern in lowered})
+    return [f"{label} mentions: {', '.join(hits[:5])}"] if hits else []
+
+
+def _scan_skill_files(files: list[Path]) -> list[str]:
     warnings: list[str] = []
-    for skill_file in skill_files:
+    for skill_file in files:
         try:
-            text = skill_file.read_text(encoding="utf-8", errors="replace").lower()
-        except Exception:
+            text = skill_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
             continue
-        hits = sorted({pattern.strip() for pattern in _SUSPICIOUS_PATTERNS if pattern in text})
-        if hits:
-            warnings.append(f"{skill_file.parent.name}/SKILL.md mentions: {', '.join(hits[:5])}")
+        warnings.extend(scan_skill_text(text, f"{skill_file.parent.name}/SKILL.md"))
     return warnings
 
 
@@ -878,11 +1037,17 @@ __all__ = [
     "format_enabled_skill_packs_for_prompt",
     "get_installed_skill_pack",
     "enabled_skill_pack_signature",
+    "fetch_skill_source",
     "install_skill_pack",
+    "installed_from_the_web",
     "list_installed_skill_packs",
     "list_skill_pack_reference_paths",
     "normalize_pack_id",
+    "place_skill_pack",
     "read_skill_pack_reference",
+    "refresh_pack_manifest",
+    "scan_skill_text",
+    "skill_files",
     "skill_pack_path",
     "uninstall_skill_pack",
 ]

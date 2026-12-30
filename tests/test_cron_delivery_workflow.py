@@ -2341,6 +2341,35 @@ def test_cron_replaces_unsafe_caption_without_discarding_verified_attachment(tmp
     assert cron_delivery_block_reason(result, text, files) is not None
 
 
+@pytest.mark.parametrize('goals', [('Zahlen im Verlauf speichern', '訪問者数を確認'), ()])
+@pytest.mark.parametrize('footer', ['_Performance · 6m 37.7s · Total tokens 1,034,835_', None])
+def test_a_partial_report_file_names_its_open_goals_and_keeps_the_usage_line(tmp_path, goals, footer):
+    from nullion.cron_delivery import _cron_run_presses_left_node
+    from nullion.report_completion import bind_report_outcome
+
+    request, path = 'Bericht als HTML senden.', tmp_path / 'bericht.html'
+    path.write_text('<!doctype html><html><body><h1>Bericht</h1><p>43 Besuche</p></body></html>')
+    files = [str(path)]
+    rows = [{'id': f'g{index}', 'description': text, 'required': True, 'status': 'pending'} for index, text in enumerate(goals)]
+    rows.append({'id': 'done', 'description': 'Schon belegt', 'required': True, 'status': 'verified'})
+    result = {'text': 'Bericht liegt bei.', 'cron_report_request': request, 'artifacts': files, 'cron_report_partial': True,
+              'artifact_delivery_required': True, 'required_artifact_extensions': ['.html'],
+              'artifact_delivery_satisfied': True, 'response_fulfilled': False, '_turn_performance_footer': footer,
+              'response_presentation': {'request_outcomes': {'outcomes': rows}},
+              'tool_results': [ToolResult('write', 'file_write', 'completed', {'path': str(path), 'artifact_path': str(path)})],
+              'cron_report_content_receipt': bind_report_outcome(
+                  request, {'status': 'unknown', 'remaining_work': ['private repair step']}, files)}
+    callbacks = SimpleNamespace(silent_delivery_text=None, block_reason=lambda *_: None)
+    prepared = _cron_run_presses_left_node({'job': Job(task=request), 'result': result, 'callbacks': callbacks})
+    text = prepared['text']
+    assert prepared['block_reason'] is None and text.startswith('Partial report attached.')
+    assert all(text.count(goal) == 1 for goal in goals) and 'Schon belegt' not in text and 'private repair step' not in text
+    assert ('checks remain incomplete' in text) is (not goals)
+    lines = [line for line in text.split('\n') if line]
+    assert lines[-1] == f'MEDIA:{path}' and text.count('_Performance') == bool(footer)
+    assert not footer or lines[-2] == footer
+
+
 def test_matches_only_alert_suppresses_a_late_rejected_reply():
     from nullion.cron_delivery import _cron_run_prepare_delivery_node
 

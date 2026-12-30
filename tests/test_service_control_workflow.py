@@ -120,10 +120,10 @@ def test_launchd_restart_kills_stale_tray_and_webview_processes(monkeypatch, tmp
             return subprocess.CompletedProcess(args, 0, stdout="state = running\npid = 999\n", stderr="")
         if args[:2] == ["ps", "-axo"]:
             stdout = ""
-            if ps_remaining:
+            if ps_remaining:  # Numbers above any real one, or the test could name its own process.
                 stdout = (
-                    f"111 {tray} --port 8742\n"
-                    f"112 {python} -m nullion.webview_app --port 8742\n"
+                    f"9000111 {tray} --port 8742\n"
+                    f"9000112 {python} -m nullion.webview_app --port 8742\n"
                 )
             return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
         if args[:1] == ["kill"]:
@@ -141,8 +141,8 @@ def test_launchd_restart_kills_stale_tray_and_webview_processes(monkeypatch, tmp
     message = service_control.restart_managed_service("tray", manager="launchd")
 
     assert message == "Restarted the Tray service (com.nullion.tray)."
-    assert ["kill", "-TERM", "111"] in killed
-    assert ["kill", "-TERM", "112"] in killed
+    assert ["kill", "-TERM", "9000111"] in killed
+    assert ["kill", "-TERM", "9000112"] in killed
 
 
 @pytest.mark.parametrize('service,label', [('telegram', 'ai.nullion.telegram'), ('web', 'com.nullion.web'),

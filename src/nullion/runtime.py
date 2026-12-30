@@ -118,6 +118,7 @@ from nullion.policy import (
     PolicyMode,
     evaluate_boundary_request,
     normalize_outbound_network_selector,
+    recorded_site,
     boundary_permission_principal,
     boundary_rules_for_principal,
     permission_grant_principal,
@@ -208,7 +209,6 @@ from nullion.skill_planner import (
 from nullion.skills import (
     BrowserSkillSource,
     SkillRecord,
-    SkillRevision,
     SkillWorkflowSignal,
     ensure_skill_write_delete_consent_step,
 )
@@ -234,9 +234,8 @@ from nullion.tool_boundaries import extract_boundary_facts
 logger = logging.getLogger(__name__)
 
 BUILDER_PROPOSAL_COOLDOWN = timedelta(hours=1)
-MAX_SKILL_REVISION_HISTORY = 20
 TRUSTED_MUTATION_ACTORS = frozenset(
-    {"runtime", "operator", "builder_reflector", "builder_auto", "auto-skill", "web-auto-skill"}
+    {"runtime", "operator", "builder_reflector"}
 )
 SKILL_RECOMMENDATION_SCORE = 4
 STRONG_SKILL_APPLICATION_SCORE = 6
@@ -654,7 +653,7 @@ class PersistentRuntime:
                 self.store, self.checkpoint_path, approval_id, decide, require_continuation=True)
             if (approval.status is not ApprovalStatus.APPROVED
                     or (approval.context or {}).get("decision_mode") != decision_mode):
-                raise ValueError("This research approval already has a different decision.")
+                raise ApprovalDecisionConflict("This research approval already has a different decision.")
             return approval
 
         expected = expected_approval or self.store.get_approval_request(approval_id)
@@ -702,7 +701,7 @@ class PersistentRuntime:
             approval, retired_turn = checkpoint_research_budget_decision(
                 self.store, self.checkpoint_path, approval_id, stop, require_continuation=False)
             if approval.status is not ApprovalStatus.DENIED:
-                raise ValueError("This research approval already has a different decision.")
+                raise ApprovalDecisionConflict("This research approval already has a different decision.")
             if retired_turn is not None:
                 cleanup = RuntimeStore()
                 cleanup._memory_checkpoint_path = self.checkpoint_path
@@ -799,20 +798,6 @@ class PersistentRuntime:
             result = operation(self.store, *args, **kwargs)
             self.checkpoint()
             return result
-
-    def learn_builder_skill(self, proposal: BuilderProposal) -> SkillMutationResult | None:
-        def learn(store):
-            record = store_builder_proposal(store, proposal, actor="builder_reflector")
-            if record.status == "pending":
-                return accept_stored_builder_skill_proposal_result(store, record.proposal_id, actor="builder_auto")
-            return None
-
-        return self._mutate_skills(learn)
-
-    def record_site_result(self, **result) -> SkillRecord | None:
-        from nullion.skill_usage import record_site_result
-
-        return self._mutate_skills(record_site_result, **result)
 
     def create_skill(
         self,
@@ -1062,52 +1047,6 @@ class PersistentRuntime:
         mission = advance_mission(self.store, mission_id, actor=actor)
         self.checkpoint()
         return mission
-
-    def update_skill(
-        self,
-        skill_id: str,
-        *,
-        title: str | None = None,
-        summary: str | None = None,
-        trigger: str | None = None,
-        steps: list[str] | None = None,
-        tags: list[str] | None = None,
-        actor: str = "runtime",
-    ) -> SkillRecord:
-        return self._mutate_skills(update_skill,
-            skill_id,
-            title=title,
-            summary=summary,
-            trigger=trigger,
-            steps=steps,
-            tags=tags,
-            actor=actor,
-        )
-
-    def promote_skill_replacement(
-        self,
-        skill_id: str,
-        *,
-        replacement_summary: str,
-        replacement_trigger: str,
-        replacement_steps: list[str],
-        failed_workflow_summary: str,
-        successful_workflow_summary: str,
-        replacement_title: str | None = None,
-        replacement_tags: list[str] | None = None,
-        actor: str = "builder_auto",
-    ) -> SkillRecord:
-        return self._mutate_skills(promote_skill_replacement,
-            skill_id,
-            replacement_summary=replacement_summary,
-            replacement_trigger=replacement_trigger,
-            replacement_steps=replacement_steps,
-            failed_workflow_summary=failed_workflow_summary,
-            successful_workflow_summary=successful_workflow_summary,
-            replacement_title=replacement_title,
-            replacement_tags=replacement_tags,
-            actor=actor,
-        )
 
     def accept_builder_skill_proposal(
         self,
@@ -3062,9 +3001,7 @@ def run_request(
                 ";".join(packet.recent_sentinel_signals),
             ]
         )
-        record = store_builder_proposal(store, proposal, context_key=context_key, actor="runtime")
-        if record.status == "pending" and _builder_proposal_is_auto_acceptable_skill(record.proposal):
-            accept_stored_builder_skill_proposal(store, record.proposal_id, actor="builder_auto")
+        store_builder_proposal(store, proposal, context_key=context_key, actor="runtime")
 
     return RuntimeResult(turn=turn, store=store)
 
@@ -4713,7 +4650,6 @@ def bootstrap_runtime_store(path: str | Path) -> RuntimeStore:
         return RuntimeStore()
     store = load_runtime_store(source)
     changed = _import_legacy_json_records_if_needed(store, source)
-    changed = bool(deduplicate_skills(store, actor="runtime")) or changed
     if changed:
         save_runtime_store(store, source)
     return store
@@ -6100,28 +6036,11 @@ def _append_skill_workflow_signal(
         skill.workflow_signals[:] = skill.workflow_signals[-max_signals:]
 
 
-AUTO_SKILL_ACTORS = frozenset({"auto-skill", "web-auto-skill", "builder_reflector", "builder_auto"})
-
-
 @dataclass(frozen=True, slots=True)
 class SkillMutationResult:
     skill: SkillRecord
     created: bool
     merged_duplicate: bool = False
-
-
-def builder_auto_approve_skill_proposals_enabled() -> bool:
-    raw = os.environ.get("NULLION_BUILDER_AUTO_APPROVE_SKILLS")
-    if raw is None or raw.strip() == "":
-        return True
-    return raw.strip().lower() not in {"0", "false", "no", "off"}
-
-
-def _builder_proposal_is_auto_acceptable_skill(proposal: BuilderProposal) -> bool:
-    return (
-        builder_auto_approve_skill_proposals_enabled()
-        and _builder_proposal_has_skill_fields(proposal)
-    )
 
 
 def _builder_proposal_has_skill_fields(proposal: BuilderProposal) -> bool:
@@ -6243,27 +6162,6 @@ def _skill_candidate_from_fields(
     )
 
 
-def deduplicate_skills(store: RuntimeStore, *, actor: str = "runtime") -> int:
-    groups: dict[tuple[str, BrowserSkillSource | None], list[SkillRecord]] = {}
-    for skill in store.skills.values():
-        groups.setdefault((_skill_record_duplicate_key(skill), skill.browser_source), []).append(skill)
-    removed = 0
-    for records in groups.values():
-        if len(records) < 2:
-            continue
-        records.sort(key=lambda s: ((s.created_at or datetime.min.replace(tzinfo=UTC)), s.skill_id))
-        primary = records[0]
-        for duplicate in records[1:]:
-            _merge_skill_contents(primary, duplicate)
-            store.skills.pop(duplicate.skill_id, None)
-            removed += 1
-    if removed:
-        details = {"removed": str(removed)}
-        store.add_event(make_event(event_type="skill.duplicates_merged", actor=actor, payload=details))
-        store.add_audit_record(make_audit_record(action="skill.duplicates_merged", actor=actor, details=details))
-    return removed
-
-
 def create_skill_result(
     store: RuntimeStore,
     *,
@@ -6290,8 +6188,6 @@ def create_skill_result(
     if not normalized_steps:
         raise ValueError("at least one step is required")
     normalized_tags = _normalize_skill_tags(tags)
-    if normalized_actor in AUTO_SKILL_ACTORS:
-        normalized_steps = ensure_skill_write_delete_consent_step(normalized_steps)
     duplicate = _find_duplicate_skill(
         store,
         title=normalized_title,
@@ -6646,144 +6542,6 @@ def archive_stored_builder_proposal(
     return updated
 
 
-def update_skill(
-    store: RuntimeStore,
-    skill_id: str,
-    *,
-    title: str | None = None,
-    summary: str | None = None,
-    trigger: str | None = None,
-    steps: list[str] | None = None,
-    tags: list[str] | None = None,
-    actor: str = "runtime",
-) -> SkillRecord:
-    normalized_actor = _require_trusted_mutation_actor(actor=actor, action="update_skill")
-    skill = store.skills.get(skill_id)
-    if skill is None:
-        raise KeyError(skill_id)
-
-    next_title = skill.title if title is None else title.strip()
-    next_summary = skill.summary if summary is None else summary.strip()
-    next_trigger = skill.trigger if trigger is None else trigger.strip()
-    next_steps = skill.steps if steps is None else _normalize_skill_steps(steps)
-    next_tags = skill.tags if tags is None else _normalize_skill_tags(tags)
-
-    if not next_title:
-        raise ValueError("title is required")
-    if not next_summary:
-        raise ValueError("summary is required")
-    if not next_trigger:
-        raise ValueError("trigger is required")
-    if not next_steps:
-        raise ValueError("at least one step is required")
-
-    if (
-        next_title == skill.title
-        and next_summary == skill.summary
-        and next_trigger == skill.trigger
-        and next_steps == skill.steps
-        and next_tags == skill.tags
-    ):
-        return skill
-
-    previous_revision = SkillRevision(
-        revision=skill.revision,
-        title=skill.title,
-        summary=skill.summary,
-        trigger=skill.trigger,
-        steps=list(skill.steps),
-        tags=list(skill.tags),
-        updated_at=skill.updated_at,
-    )
-    now = datetime.now(UTC)
-    skill.title = next_title
-    skill.summary = next_summary
-    skill.trigger = next_trigger
-    skill.steps = list(next_steps)
-    skill.tags = list(next_tags)
-    skill.revision += 1
-    skill.revision_history.append(previous_revision)
-    if len(skill.revision_history) > MAX_SKILL_REVISION_HISTORY:
-        skill.revision_history[:] = skill.revision_history[-MAX_SKILL_REVISION_HISTORY:]
-    skill.updated_at = now
-    _append_skill_workflow_signal(
-        skill,
-        source="skill_update",
-        summary=f"Converged workflow at revision {skill.revision} via skill update",
-        recorded_at=now,
-    )
-
-    payload = {
-        "skill_id": skill.skill_id,
-        "revision": str(skill.revision),
-    }
-    store.add_event(make_event(event_type="skill.updated", actor=normalized_actor, payload=payload))
-    store.add_audit_record(make_audit_record(action="skill.updated", actor=normalized_actor, details=payload))
-    return skill
-
-
-def promote_skill_replacement(
-    store: RuntimeStore,
-    skill_id: str,
-    *,
-    replacement_summary: str,
-    replacement_trigger: str,
-    replacement_steps: list[str],
-    failed_workflow_summary: str,
-    successful_workflow_summary: str,
-    replacement_title: str | None = None,
-    replacement_tags: list[str] | None = None,
-    actor: str = "builder_auto",
-) -> SkillRecord:
-    """Make a successful replacement workflow the active skill revision.
-
-    The previous workflow is preserved in revision_history, but it no longer
-    remains in the active trigger/steps that future skill matching uses.
-    """
-    normalized_actor = _require_trusted_mutation_actor(actor=actor, action="promote_skill_replacement")
-    failed_summary = failed_workflow_summary.strip()
-    success_summary = successful_workflow_summary.strip()
-    if not failed_summary:
-        raise ValueError("failed_workflow_summary is required")
-    if not success_summary:
-        raise ValueError("successful_workflow_summary is required")
-
-    if skill_id not in store.skills:
-        raise KeyError(skill_id)
-
-    updated = update_skill(
-        store,
-        skill_id,
-        title=replacement_title,
-        summary=replacement_summary,
-        trigger=replacement_trigger,
-        steps=replacement_steps,
-        tags=replacement_tags,
-        actor=normalized_actor,
-    )
-    now = datetime.now(UTC)
-    updated.updated_at = now
-    _append_skill_workflow_signal(
-        updated,
-        source="skill_replacement",
-        summary=f"Promoted replacement after failure: {success_summary}",
-        recorded_at=now,
-    )
-    _append_skill_workflow_signal(
-        updated,
-        source="deprecated_workflow",
-        summary=f"Deprecated previous workflow: {failed_summary}",
-        recorded_at=now,
-    )
-    payload = {
-        "skill_id": updated.skill_id,
-        "revision": str(updated.revision),
-    }
-    store.add_event(make_event(event_type="skill.replacement_promoted", actor=normalized_actor, payload=payload))
-    store.add_audit_record(make_audit_record(action="skill.replacement_promoted", actor=normalized_actor, details=payload))
-    return updated
-
-
 def get_skill(store: RuntimeStore, skill_id: str) -> SkillRecord | None:
     return store.skills.get(skill_id)
 
@@ -6987,17 +6745,6 @@ def render_skill_recommendations_for_telegram(skills: list[SkillRecord]) -> str:
         lines.append(f"{index}. {skill.title} (/skill {skill.skill_id})")
         lines.append(f"   Trigger: {skill.trigger}")
     return "\n".join(lines)
-
-
-def build_skill_snapshot(skill: SkillRecord) -> dict[str, object]:
-    return {
-        "skill_id": skill.skill_id,
-        "title": skill.title,
-        "summary": skill.summary,
-        "trigger": skill.trigger,
-        "steps": list(skill.steps),
-        "tags": list(skill.tags),
-    }
 
 
 def _dominant_workflow_sources(skill: SkillRecord) -> tuple[str, ...]:
@@ -7320,12 +7067,10 @@ def _record_wildcard_boundary_permit_accesses(
             )
             if evaluate_boundary_request(request, rules=[permit_rule]) is not PolicyDecision.ALLOW:
                 continue
-            domain = (
-                normalize_outbound_network_selector(fact.target)
-                if fact.kind is BoundaryKind.OUTBOUND_NETWORK
-                else fact.target
-            )
-            key = (permit.permit_id, domain, fact.target)
+            network = fact.kind is BoundaryKind.OUTBOUND_NETWORK
+            target = recorded_site(fact.target) if network else fact.target
+            domain = normalize_outbound_network_selector(target) if network else target
+            key = (permit.permit_id, domain, target)
             if key in seen:
                 continue
             seen.add(key)
@@ -7337,7 +7082,7 @@ def _record_wildcard_boundary_permit_accesses(
                 "boundary_kind": permit.boundary_kind.value,
                 "selector": permit.selector,
                 "domain": domain,
-                "target": fact.target,
+                "target": target,
                 "operation": fact.operation,
                 "tool_name": invocation.tool_name,
                 "invocation_id": invocation.invocation_id,
@@ -7469,7 +7214,6 @@ __all__ = [
     "build_progress_update_snapshot",
     "build_runtime_status_snapshot",
     "build_skill_refinement_snapshot",
-    "build_skill_snapshot",
     "build_system_context_snapshot",
     "build_tool_result_snapshot",
     "cancel_doctor_action",
@@ -7486,7 +7230,6 @@ __all__ = [
     "create_mission",
     "create_skill",
     "create_skill_result",
-    "deduplicate_skills",
     "deny_approval_request",
     "diagnose_runtime_health",
     "DoctorDiagnosisReport",
@@ -7547,7 +7290,6 @@ __all__ = [
     "reconcile_effectively_approved_pending_approvals",
     "reconcile_stale_mini_agent_runs",
     "process_conversation_message",
-    "promote_skill_replacement",
     "list_conversation_chat_turns",
     "plan_mission",
     "reject_stored_builder_proposal",
@@ -7581,5 +7323,4 @@ __all__ = [
     "transition_skill_execution_plan_for_mini_agent_run",
     "transition_skill_execution_plan_for_progress_update",
     "transition_skill_execution_plan_for_step_completion",
-    "update_skill",
 ]

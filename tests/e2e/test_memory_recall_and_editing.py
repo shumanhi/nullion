@@ -368,14 +368,14 @@ def test_the_app_shows_edits_and_deletes_saved_facts(many_facts):
     with _UvicornThread(app, _free_port()) as server:
         playwright, browser, page, errors = _open_page(server.base_url)
         try:
-            page.locator("button", has_text="View all memories").click()
+            page.locator("#sidebar [data-view='memory']").click()
             row = page.locator(".memory-row", has_text="Dr Vellum")
             expect(page.locator(".memory-row")).to_have_count(40)
-            expect(row).to_contain_text("Used when it matches your question")
             expect(row).to_contain_text("tooth teeth checkup muela")
-            expect(page.locator(".memory-row", has_text=CONSENT)).to_contain_text("Always included")
+            expect(page.locator(".memory-row", has_text=CONSENT)).to_contain_text("Always used")
             expect(page.locator(".memory-row", has_text="taquilla")).to_contain_text("Kept until")
             expect(page.locator(".memory-row", has_text="taquilla")).to_contain_text("2099")
+            expect(page.locator("#memory-list .list-group", has_text="About you").locator(".memory-row", has_text="Dr Vellum")).to_be_visible()
             expect(row).not_to_contain_text("Kept until")
             row.get_by_role("button", name="Edit").click()
             page.locator(".memory-edit textarea").fill("Goes to <b>Dr Maren</b>")

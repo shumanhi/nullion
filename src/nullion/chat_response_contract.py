@@ -76,8 +76,6 @@ _UNGROUNDED_APPROVAL_CLAIM_REPLY = (
 )
 
 
-def text_mentions_approval_claim(text: str | None) -> bool:
-    return False
 _UNGROUNDED_OPERATIONAL_NARRATION_REPLY = (
     "I haven't actually run that tool path in this turn yet. "
     "If you want, I can try it now or draft the exact next step first."
@@ -363,13 +361,11 @@ def _completed_tool_reply_with_preserved_media(text: str) -> str:
     return _COMPLETED_TOOL_WITH_STALE_APPROVAL_REPLY + _draft_media_suffix(text)
 
 
-
 def _latest_completed_tool_fact(state: ChatTurnStateSnapshot) -> Mapping[str, Any] | None:
     for fact in reversed(state.facts):
         if fact.kind is OperationalFactKind.TOOL_COMPLETED:
             return fact.payload
     return None
-
 
 
 def _completed_tool_reply(
@@ -389,7 +385,6 @@ def _completed_tool_reply(
     if _draft_media_suffix(text):
         return _completed_tool_reply_with_preserved_media(text)
     return f"I completed {tool_name} in this turn."
-
 
 
 def _draft_conflicts_with_completed_tool(text: str) -> bool:
@@ -465,7 +460,6 @@ def is_canonical_deferred_runtime_offer_reply(reply: str | None) -> bool:
         _UNGROUNDED_OPERATIONAL_NARRATION_REPLY,
         _UNGROUNDED_TOOL_SUCCESS_REPLY,
     }
-
 
 
 def render_chat_response_for_telegram(contract: ChatResponseContract) -> str:

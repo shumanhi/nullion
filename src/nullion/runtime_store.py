@@ -1,6 +1,6 @@
 """In-memory runtime store for Project Nullion."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -289,6 +289,8 @@ class RuntimeStore:
     _saved_history: Any = field(default=None, init=False, repr=False)
     # A save could not read what other processes saved. The next one has to.
     _merge_owed: bool = field(default=False, init=False, repr=False)
+    # How many deletions this store has already followed, see `chat_deletion`.
+    _deleted_messages: int = field(default=0, init=False, repr=False)
     # (database path, ids of the Doctor findings known to be saved there). A known one that is gone was deleted.
     _saved_doctor_actions: Any = field(default=None, init=False, repr=False)
     _removed_doctor_actions: set[str] = field(default_factory=set, init=False, repr=False)
@@ -311,11 +313,21 @@ class RuntimeStore:
     def __post_init__(self) -> None:
         self._rebuild_conversation_event_index()
 
-    def _rebuild_conversation_event_index(self) -> None:
+    def remove_conversation_events(self, is_gone: Callable[[dict[str, Any]], bool]) -> None:
+        with _CONVERSATION_INDEX:
+            remaining = [row for row in self.conversation_events if not is_gone(row)]
+            if len(remaining) == len(self.conversation_events):
+                return
+            self.conversation_events[:] = remaining
+            # Records of another process stand at the end of the list, however old they are.
+            self._rebuild_conversation_event_index(sorted(remaining, key=lambda row: str(row.get("created_at") or "")))
+            self._saved_history = None
+
+    def _rebuild_conversation_event_index(self, events: Iterable[dict[str, Any]] | None = None) -> None:
         index: dict[str, list[dict[str, Any]]] = {}
         latest = {}
         session_settings: dict[str, dict[str, Any]] = {}
-        for event in self.conversation_events:
+        for event in self.conversation_events if events is None else events:
             if not isinstance(event, dict):
                 continue
             conversation_id = event.get("conversation_id")

@@ -2310,11 +2310,11 @@ def answer_with_missing_file(answer, tool_results, *, default="", user_message=N
         return answer
     reason = recorded or artifact_delivery_failure_reply(tool_results, default=default)
     if reason:
-        from nullion.response_sanitizer import _coerce_tool_results, is_raw_tool_payload_reply
-        # Neither raw tool text nor Nullion's own line about the attached file is an answer.
+        from nullion.response_sanitizer import BROKEN_REPLY, _coerce_tool_results, is_raw_tool_payload_reply
+        # Neither raw tool text, its notice nor Nullion's own line about the attached file is an answer.
         answer = split_media_reply_attachments(answer, is_safe_attachment_path=lambda _: False)[0] or ""
         receipts = _coerce_tool_results(tool_results)
-        answer = "" if is_raw_tool_payload_reply(reply=answer, tool_results=receipts) else (
+        answer = "" if answer == BROKEN_REPLY or is_raw_tool_payload_reply(reply=answer, tool_results=receipts) else (
             _DELIVERED_FILE_TEXT.sub("", answer).strip())
     if not any(char.isalnum() for char in answer):
         return reason or answer or None
@@ -2370,6 +2370,14 @@ def _reply_is_failed_artifact_producer_setup_reply(
     return False
 
 
+def met_limit_reply(result: ToolResult) -> str:
+    """Say that a command probably met Nullion's own limits. Empty for every other result."""
+    if not isinstance(result.output, dict) or not result.output.get("nullion_limits"):
+        return ""
+    return ("The last command seems to have met one of Nullion's own limits, so it wasn't completed. Commands can't read "
+            "Nullion's keys and settings, change its own files, open its pages or start another browser.")
+
+
 def operation_failure_reply(tool_results: Iterable[ToolResult], *, required_tool_names=None) -> str:
     """Explain typed failures without leaking provider payloads or promising a retry."""
     from nullion.browser_capture_contract import repaired_browser_results
@@ -2406,7 +2414,9 @@ def operation_failure_reply(tool_results: Iterable[ToolResult], *, required_tool
         if "browser_action_failed" in reasons:
             return "I couldn't finish because the page interaction failed. The requested result wasn't confirmed."
         return "I couldn't finish because the browser operation failed. The requested result wasn't confirmed."
-    if any(normalize_tool_status(result.status) == "denied" for result in failures):
+    if failures and (limit := met_limit_reply(failures[-1])):
+        return limit
+    if any(normalize_tool_status(result.status) == "denied" for result in {row.tool_name: row for row in failures}.values()):
         return "I couldn't complete the request because the required action wasn't authorized."
     from nullion.tool_partial_capture import has_native_partial_capture
     captures = [result for result in failures if has_native_partial_capture(result)]
@@ -2741,6 +2751,9 @@ def _evaluate_fulfillment(
         from nullion.source_context_projection import current_partial_mail
         captured_tools = {result.tool_name for result, _ in normalized_results
                           if has_native_partial_capture(result) or current_partial_mail(result)}
+        # The model has seen the note about the limit, which says how to ask, and still wrote its report.
+        captured_tools |= {name for name, result in {row.tool_name: row for row, _ in normalized_results}.items()
+                           if met_limit_reply(result)}
         has_publishable_output = has_completed_output or bool(captured_tools)
         capture_only_gap = bool(captured_tools) and all(
             item.startswith('tool:') and item[5:] in captured_tools for item in missing)

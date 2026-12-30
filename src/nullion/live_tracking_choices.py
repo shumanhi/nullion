@@ -5,7 +5,7 @@ selection. All other turns keep their existing route.
 """
 
 from nullion.cron_changes import recorded_from
-from nullion.live_tracking import ContinuationWindowEnded, local_time, public_tracker
+from nullion.live_tracking import ContinuationWindowEnded, interval_text, local_time, public_tracker
 from nullion.sqlite_connections import is_storage_busy
 from nullion.tools import ToolResult, _action_receipt
 
@@ -240,7 +240,7 @@ def _expiry_choice_reply(runtime, *, prompt, conversation_id, principal_id, repl
         else:
             summary = (
                 f"Live tracker “{job['name']}” is active again until {local_time(job['expires_at'])}. "
-                f"Checking every {job['interval_seconds']} seconds. "
+                f"Checking every {interval_text(job['interval_seconds'])}. "
                 + ('Stopping after the first match. I’ll offer to continue after that match. '
                    if job.get('stop_after_match', True) else
                    'I’ll keep checking and alert on new changes until the end time. ')

@@ -16,6 +16,8 @@ from nullion.agent_turn.completion import (
     _complete_agent_turn,
     _complete_empty_answer,
     _finish_itemized_research,
+    is_written_answer,
+    unconfirmed_answer,
 )
 from nullion.agent_turn.destinations import (
     _bounded_inspection_targets_read,
@@ -32,6 +34,7 @@ from nullion.agent_turn.discovery import (
     _research_transition,
     _one_more_look,
 )
+from nullion.agent_turn.list_plan import plan_lists
 from nullion.agent_turn.listings import _LISTING_SELECTION_TOOL, _selected_listing_rows
 from nullion.agent_turn.native import (
     _complete_listing_selection,
@@ -61,6 +64,7 @@ from nullion.agent_turn.writer import (
     answer_stands_alone,
 )
 from nullion.next_steps import menu_below
+from nullion.personal_sources import look_first_message
 from nullion.research_budget import ROUND_LOOKED_UP, ROUND_PLANNED
 from nullion.public_reading import only_reads_public_pages, reads_public_pages
 from nullion.research_item_review import RankingCoverage
@@ -105,6 +109,7 @@ def _consume_model_reply(
         if split is not None:
             attempt.response, indexed.metrics["browser_read_batch_split"] = split
     _record_model_timing(prepared, attempt, attempt.response)
+    plan_lists(prepared, attempt)
     if turn.compact_listing is not None:
         if _agent_turn_was_cancelled(turn.state):
             return _cancelled_agent_turn_update(turn.state)
@@ -187,6 +192,16 @@ def _consume_model_reply(
                         "single_cron_nudged": True,
                         "messages": [*turn.state["messages"], nudge],
                     }
+                if not turn.state.get("personal_lookup_nudged") and (look_first := look_first_message(
+                        choice_calls[0].get("input") or {}, turn.results, turn.registry)) is not None:
+                    return {
+                        "iterations": turn.iterations,
+                        "work_usage": turn.usage,
+                        "tool_results": turn.results,
+                        "completion_recovery_pending": True,
+                        "personal_lookup_nudged": True,
+                        "messages": [*turn.state["messages"], look_first],
+                    }
                 presentation = {
                     **dict(turn.state.get("response_presentation") or {}),
                     "kind": "clarification",
@@ -208,15 +223,13 @@ def _consume_model_reply(
         # executing actions co-emitted with them. Any ordinary draft can finish.
         parsed.content = [block for block in parsed.content if block not in calls]
         parsed.stop_reason = "end_turn"
-    from nullion.response_sanitizer import holds_written_tool_call, without_written_tool_call
+    from nullion.response_sanitizer import BROKEN_REPLY, holds_written_tool_call, without_written_tool_call
 
-    # The recovery after a turn needs a decided scope. Here the model still has to choose it.
-    tags = bool(prompt.deferred_observation)
     broken = [block for block in parsed.content if isinstance(block, Mapping) and block.get("type") == "text"
-              and holds_written_tool_call(str(block.get("text") or ""), tags=tags)]
+              and holds_written_tool_call(str(block.get("text") or ""))]
     if broken:
         kept = without_written_tool_call(*(str(block.get("text") or "") for block in parsed.content
-                                           if isinstance(block, Mapping) and block.get("type") == "text"), tags=tags)
+                                           if isinstance(block, Mapping) and block.get("type") == "text"))
         # Never publish it, store it as a draft or show it to the model again.
         parsed.content = [block for block in parsed.content if block not in broken]
         attempt.response = {**attempt.response, "content": parsed.content}
@@ -224,8 +237,10 @@ def _consume_model_reply(
             current_state = {**turn.state, "iterations": turn.iterations, "work_usage": turn.usage,
                              "tool_results": turn.results}
             if turn.state.get("written_tool_call_retried"):
+                # A job must not send a file with this as its caption, so it has to know.
                 return _complete_agent_turn(current_state, final_text=kept, response_fulfilled=False,
-                                            completion_failure_reply=kept)
+                                            completion_failure_reply=kept,
+                                            raw_tool_payload_blocked=kept == BROKEN_REPLY)
             return {
                 "iterations": turn.iterations,
                 "work_usage": turn.usage,
@@ -236,6 +251,19 @@ def _consume_model_reply(
                     "Your last message was discarded because it held a tool call written as text. Call an offered tool "
                     "properly, or write the answer in plain words from the completed evidence and say what is missing."}]}],
             }
+    if (not turn.state.get("personal_lookup_nudged") and not turn.state.get("is_request_recovery")
+            and not _state_is_scheduled_task_run(turn.state)
+            and any(tool.get("name") == "request_tool_scope" for tool in attempt.options.get("tools", ()))
+            and not any(isinstance(block, Mapping) and block.get("type") == "tool_use" for block in parsed.content)
+            and (look_further := look_first_message(None, turn.results, turn.registry)) is not None):
+        return {
+            "iterations": turn.iterations,
+            "work_usage": turn.usage,
+            "tool_results": turn.results,
+            "completion_recovery_pending": True,
+            "personal_lookup_nudged": True,
+            "messages": [*turn.state["messages"], look_further],
+        }
     if turn.listing is not None:
         calls = [
             block for block in parsed.content if isinstance(block, Mapping) and block.get("type") == "tool_use"
@@ -600,7 +628,8 @@ class _ResearchReply:
             "research_final_text": False,
         }
 
-    def _finish_items(self, reply=None, *, submitted=False):
+    def _finish_items(self, reply=None, *, submitted=False, written=None):
+        """``written`` is a list in plain text. Like any other text that ends the request, it also counts at a limit."""
         turn = self.prepared.turn
         return _finish_itemized_research(
             {
@@ -608,13 +637,33 @@ class _ResearchReply:
                 "itemized_layout": self.layout,
                 **self._progress(),
                 "research_answer_applied": submitted,
+                "research_final_text": bool(written),
             },
             turn.budget.source_completed,
-            reply=reply,
+            reply=written or reply,
             reached_call_limit=turn.budget.reached_call_limit,
             submitted=submitted,
             reviewed_items=self.items if submitted else None,
         )
+
+    def _written_list(self) -> str | None:
+        """The list that the writer sent as text instead of the form, once research is closed. It proves no goal."""
+        from nullion.page_answer import link_page_marks
+        from nullion.request_outcomes import ground_research_links
+
+        turn, pages = self.prepared.turn, self.attempt.evidence.pages
+        text = _closing_text(self.attempt, self.parsed)
+        if (
+            not text or not is_written_answer(text)
+            or turn.state.get("retained_itemized_results")
+            # A job sends only what was checked.
+            or _state_is_scheduled_task_run(turn.state)
+        ):
+            return None
+        if pages is not None:
+            text = link_page_marks(text, pages, {row.invocation_id: row for row in turn.results})
+        return unconfirmed_answer(ground_research_links(
+            text, turn.results, turn.budget.source_completed, turn.checkpoint.discovered_sources))
 
     def resolve(self) -> dict | None:
         from nullion.request_outcomes import RESEARCH_ANSWER_TOOL
@@ -810,15 +859,18 @@ class _ResearchReply:
                 turn.results, turn.state.get("publication_after_controls")):
             # The page can still show what it said before the last action, so the reply names that instead.
             return None
-        if (self.items or not self.standalone or pages is None or not pages.pages or turn.budget.past_question_limit()
+        if (self.items or turn.budget.list_given_up or not self.standalone or pages is None or not pages.pages
+                or turn.budget.past_question_limit()
                 or (turn.max_iterations is not None and turn.iterations + 1 >= turn.max_iterations)
                 or remaining_execution_calls({**turn.state, "work_usage": turn.usage}) in (0, 1)
                 or not answer_from_whole_pages(turn, self.prepared.source.scope)):
             return None
         self._record("conversation.research_next_step", next_step="write_from_pages")
         turn.budget.finish_research("items_unproven")
+        turn.budget.list_given_up = True
+        # Only the writer goes on. Without the flag, the last calls run once more, and a plan among them brings the list back.
         return {**self._progress(), "retained_itemized_results": (), "itemized_search_plan": (),
-                "itemized_lookup_requested": False, "itemized_fact_read_ids": ()}
+                "itemized_lookup_requested": False, "itemized_fact_read_ids": (), "completion_recovery_pending": True}
 
     def _ask_first(self, pages):
         """The writer named what it still needs, so nothing is written yet."""
@@ -826,7 +878,7 @@ class _ResearchReply:
 
         turn = self.prepared.turn
         reads = ask_first({**turn.state, "tool_results": turn.results, "tool_registry": turn.registry},
-                          pages.open_first, pages.search_first, turn.budget, site=pages.site_first, page=pages.site_page,
+                          pages.open_first, pages.search_first, turn.budget, site=pages.site_first, page=pages.site_page, wanted=pages.more_wanted,
                           saved=bool(pages.site_first and pages.places_of(pages.site_first)), outcomes=turn.checkpoint.outcomes)
         batch = reads.pop("pending_tool_batch", None)
         self._record("conversation.research_next_step", next_step="saved_pages" if reads.get("missing_part") else "ask_first",
@@ -978,21 +1030,6 @@ class _ResearchReply:
             if outcomes[error["id"]]["required"] or outcomes[error["id"]]["kind"] not in _LINK_KINDS
         ]
         remaining = [row for row in outcomes.values() if row["required"] and row["status"] != "verified"]
-        if remaining and self.can_follow_up and self.attempt.response.get("cited_section_publication"):
-            from nullion.retained_work_context import INSPECT_TOOL
-
-            inspections = [block for block in self.parsed.content if isinstance(block, dict)
-                           and block.get("type") == "tool_use" and block.get("name") == INSPECT_TOOL]
-            if inspections:
-                # The submission has already gone through apply_research_answer.
-                # Carry accepted findings across the read, never the raw draft.
-                supported = self.verified_drafts if self.parsed.errors else self.findings
-                notebook.keep(self.prepared.turn.checkpoint, supported)
-                step = self._read_step(inspections[0], draft=self.destination_draft)
-                step["content"] = [block for block in self.parsed.content if isinstance(block, dict)
-                                   and (block.get("type") == "thinking" or block in inspections)]
-                return step
-        self._keep_section_excerpt(remaining)
         unresolved_links_only = (
             bool(remaining)
             and all(row["kind"] in _LINK_KINDS for row in remaining)
@@ -1046,31 +1083,6 @@ class _ResearchReply:
         if recovery:
             notebook.keep(turn.checkpoint, self.verified_drafts)
             return {**self._progress(), **recovery, "completion_recovery_pending": True}
-
-    def _keep_section_excerpt(self, remaining):
-        from nullion.request_outcomes import (
-            append_verified_source_links,
-            incomplete_research_reply,
-        )
-
-        turn = self.prepared.turn
-        indexed = self.attempt.evidence
-        if self.attempt.response.get("cited_section_publication") and (remaining or self.parsed.errors):
-            from nullion.llama_research_writer import cited_source_excerpt
-
-            pending_facts = [row["description"] for row in remaining if row["kind"] == "fact"]
-            excerpt = cited_source_excerpt(indexed.displayed, pending_facts) if pending_facts else ""
-            self.partial_reply = "\n\n".join(
-                filter(
-                    None,
-                    (
-                        self.answer if self.findings and not self.parsed.errors else "",
-                        excerpt,
-                        incomplete_research_reply(turn.checkpoint, ()),
-                    ),
-                )
-            )
-            self.partial_reply = append_verified_source_links(self.partial_reply, turn.checkpoint, turn.results)
 
     def _keep_proven_text(self, prior_outcomes, unresolved_links_only):
         from nullion.request_outcomes import (
@@ -1391,7 +1403,7 @@ class _ResearchReply:
             and not self.parsed.accepted
             and (submissions or publication_only or self.parsed.stop_reason != "tool_use")
         ):
-            return self._finish_items()
+            return self._finish_items(written=None if submissions or publication_only else self._written_list())
         if step := self._correct_alert_proof(submissions):
             return step
         return self._unsubmitted(submissions, publication_only)
@@ -1647,6 +1659,19 @@ class _ResearchReply:
         return None
 
 
+def _closing_text(attempt: _ModelAttempt, parsed: _ModelAnswer) -> str:
+    """The plain text that ends the request once research is closed. It is an answer too, but nothing checked it."""
+    completion = attempt.response.get("completion")
+    if (
+        attempt.phase not in {"writing", "final_answer"} or parsed.accepted or parsed.errors
+        or isinstance(completion, Mapping) and completion.get("status") == "incomplete"
+        or any(isinstance(block, Mapping) and block.get("type") == "tool_use" for block in parsed.content)
+    ):
+        return ""
+    return "\n".join(str(block.get("text") or "") for block in parsed.content
+                     if isinstance(block, Mapping) and block.get("type") == "text").strip()
+
+
 def _model_result(
     prepared: _PreparedModel,
     attempt: _ModelAttempt,
@@ -1693,6 +1718,7 @@ def _model_result(
         ):
             terminal_state = _inline_terminal_state(turn, writer)
             checkpoint = terminal_state["workflow_checkpoint"]
+            reply, complete = public, False
             if missing_rows:
                 partial = {**writer.sections, "sections": missing_rows}
                 findings = incomplete_research_reply(checkpoint, notebook.kept(checkpoint, turn.results))
@@ -1701,25 +1727,19 @@ def _model_result(
                     for part in (public if authored_rows else "", findings, _render_captured_rows(turn, partial))
                     if part
                 )
-                return _complete_agent_turn(
-                    terminal_state,
-                    final_text=reply,
-                    response_fulfilled=False,
-                    completion_failure_reply=reply,
-                    preparation_applied=True,
+            else:
+                complete = (
+                    writer.sections["complete"]
+                    and research_answer_complete(checkpoint, turn.results, turn.budget.source_completed, turn.registry)
+                    and section_research_values_present(public, checkpoint)
                 )
-            complete = (
-                writer.sections["complete"]
-                and research_answer_complete(checkpoint, turn.results, turn.budget.source_completed, turn.registry)
-                and section_research_values_present(public, checkpoint)
-            )
             return _complete_agent_turn(
                 terminal_state,
-                final_text=public,
+                final_text=reply,
                 response_fulfilled=complete,
-                completion_failure_reply=None if complete else public,
+                completion_failure_reply=None if complete else reply,
                 preparation_applied=True,
-                normal_finalization=True,
+                normal_finalization=not missing_rows,
             )
     final_closed_tools = set()
     if attempt.phase == "final_answer" and not parsed.errors:
@@ -1780,6 +1800,7 @@ def _model_result(
         **(_research_transition(turn.state, browser_calls=parsed.content)
            if writer.browser_lookup and attempt.planning_lookup else {}),
         "scope_stall_repair_key": turn.state.get("scope_stall_repair_key", ""),
+        "file_held_back": turn.state.get("file_held_back", []),
         "work_usage": dict(turn.usage),
         "retained_inspection_available": source.inspection_available,
         "completion_requirement_contract_cache": dict(
@@ -1797,14 +1818,7 @@ def _model_result(
         "scheduled_verified_delivery": turn.verified_delivery,
         "verified_artifact_summary": False,
         "research_answer_applied": parsed.accepted,
-        # Once research is closed, plain text that ends the request is an answer too, but nothing checked it.
-        "research_final_text": bool(attempt.phase in {"writing", "final_answer"}
-                                    and not parsed.accepted and not parsed.errors
-                                    and any(isinstance(block, Mapping) and block.get("type") == "text"
-                                            and str(block.get("text") or "").strip() for block in parsed.content)
-                                    and not any(isinstance(block, Mapping) and block.get("type") == "tool_use"
-                                                for block in parsed.content)
-                                    and not (isinstance(completion, Mapping) and completion.get("status") == "incomplete")),
+        "research_final_text": bool(_closing_text(attempt, parsed)),
         "response_presentation": {
             **(turn.state.get("response_presentation") or {}),
             # Always written, so the menu of an earlier draft never stands below another answer.

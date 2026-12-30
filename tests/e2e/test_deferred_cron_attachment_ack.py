@@ -19,7 +19,7 @@ def test_real_http_cron_dispatch_ack_is_not_a_missing_attachment_and_final_file_
     monkeypatch.setenv('NULLION_HOME',str(tmp_path/'home'))
     monkeypatch.setenv('NULLION_ENV_FILE',str(tmp_path/'missing.env'))
     monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT',str(tmp_path/'workspaces'))
-    for name in ('NULLION_MEMORY_ENABLED','NULLION_TASK_DECOMPOSITION_ENABLED','NULLION_MULTI_AGENT_ENABLED','NULLION_SKILL_LEARNING_ENABLED'):
+    for name in ('NULLION_MEMORY_ENABLED','NULLION_TASK_DECOMPOSITION_ENABLED','NULLION_MULTI_AGENT_ENABLED'):
         monkeypatch.setenv(name,'0')
     monkeypatch.setenv('NULLION_TASK_PLANNER_FEED_MODE','off')
     db=tmp_path/'runtime.db';monkeypatch.setattr(crons,'_RUNTIME_DB_PATH',db)

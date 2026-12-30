@@ -1,5 +1,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
 
@@ -167,3 +169,28 @@ def test_update_git_commands_have_a_timeout(monkeypatch, tmp_path):
         return SimpleNamespace(returncode=0, stdout='ok', stderr='')
     monkeypatch.setattr(updater.subprocess, 'run', run)
     assert updater._git('status', cwd=tmp_path) == (0, 'ok')
+
+
+@pytest.mark.parametrize("old, new, expected", [
+    ("v1.0.0", "v1.2.0", ["C", "A", "B"]),  # Over several versions: by weight, three at most.
+    ("v1.1.0", "v1.2.0", ["C", "D"]),
+    ("v1.1.0-2-gabc1234-dirty", "v1.2.0", ["C", "D"]),
+    ("", "v1.2.0", ["C", "D"]),
+    ("v1.2.0", "v1.2.0", []),
+    ("v1.2.0", "v1.3.0", []),
+    ("v1.1.0", "abc1234", []),
+])
+def test_an_update_shows_the_tips_of_the_versions_it_brings(tmp_path, monkeypatch, old, new, expected):
+    folder = tmp_path / "docs/releases"
+    folder.mkdir(parents=True)
+    (folder / "tips.json").write_text(json.dumps([
+        {"version": version, "text": f"Tip {name}"} for name, version in
+        {"C": "v1.2.0", "Old": "v1.0.0", "A": "v1.1.0", "B": "v1.1.0", "D": "v1.2.0"}.items()]))
+    monkeypatch.setattr(notices.updater, "_src_dir", lambda: tmp_path)
+    assert [line.rpartition("Tip ")[2] for line in notices.update_tips(old, new).splitlines()] == expected
+
+
+def test_every_tip_belongs_to_a_version_and_is_short():
+    tips = json.loads((Path(__file__).resolve().parents[1] / "docs/releases/tips.json").read_text(encoding="utf-8"))
+    for tip in tips:
+        assert notices.RELEASE_TAG.fullmatch(tip["version"]) and 0 < len(tip["text"]) <= 200

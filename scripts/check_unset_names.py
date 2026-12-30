@@ -7,7 +7,9 @@ harmless: look at it, and set the name where the function starts if it isn't obv
 and can't happen are listed in known_unset_names.txt, so only new ones are reported.
 """
 import ast
+import builtins
 import pathlib
+import symtable
 import sys
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
@@ -200,7 +202,26 @@ def new_hits(root, known=KNOWN):
             if f"{path.as_posix()} {function}: {name}" not in seen]
 
 
+def unknown_names(source, name="<text>"):
+    """Names that a file uses but neither imports nor sets anywhere, for example after code moved to another file."""
+    top = symtable.symtable(source, name, "exec")
+    scopes = [top]
+    for scope in scopes:
+        scopes.extend(scope.get_children())
+    known = {*dir(builtins), "__file__", "__path__"} | {
+        symbol.get_name() for scope in scopes for symbol in scope.get_symbols()
+        if (symbol.is_assigned() or symbol.is_imported() or symbol.is_namespace())
+        and (scope is top or symbol.is_declared_global())}
+    return sorted({f"{name}:{scope.get_name()} {symbol.get_name()}" for scope in scopes for symbol in scope.get_symbols()
+                   if symbol.is_global() and symbol.is_referenced() and symbol.get_name() not in known})
+
+
+def all_unknown_names(folder):
+    return [hit for path in sorted(pathlib.Path(folder).rglob("*.py"))
+            for hit in unknown_names(path.read_text(encoding="utf-8"), path.relative_to(folder).as_posix())]
+
+
 if __name__ == "__main__":
-    hits = new_hits(sys.argv[1])
+    hits = new_hits(sys.argv[1]) + all_unknown_names(sys.argv[1])
     print("\n".join(hits) or "No new hits.")
     raise SystemExit(bool(hits))

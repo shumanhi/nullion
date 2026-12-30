@@ -55,19 +55,7 @@ def _publication_request(
     indexed = attempt.evidence
     if writer.tool is None or not any(tool["name"] == writer.tool["name"] for tool in options.get("tools", ())):
         return None
-    from nullion.llama_research_writer import prepare_cited_sections, prepare_research
-
-    if indexed.section_refs is not None:
-        facts, source_ids, source_urls = writer.cited_scope
-        return prepare_cited_sections(
-            options,
-            writer.tool,
-            passages=indexed.displayed,
-            source_ref=(source_ids, indexed.section_refs) if source_ids else None,
-            outcomes=facts,
-            batch=len(source_urls) > 1,
-            diagnostics=indexed.metrics,
-        )
+    from nullion.llama_research_writer import prepare_research
 
     from nullion.agent_turn.discovery import may_ask_first
     from nullion.agent_turn.writer import answer_stands_alone
@@ -326,8 +314,11 @@ def _page_reader_ready_for_plan(turn: _ModelRequest, attempt: _ModelAttempt):
 
 def _submit_attempt(plan: _PreparedModel, attempt: _ModelAttempt) -> None:
     """One submission boundary for both chat and workflow profiles."""
-    from nullion.agent_turn.early_answer import early_answer
-    from nullion.agent_turn.writer import may_show_early
+    from nullion.agent_turn.early_answer import ReadTogether, early_answer, early_reply, take_back_reply
+    from nullion.agent_turn.early_search import plan_reader
+    from nullion.agent_turn.link_lookup import WrittenNames, lookup_fields
+    from nullion.agent_turn.own_page_lookup import wanted as wants_own_pages
+    from nullion.agent_turn.writer import may_show_early, may_show_reply_early
     from nullion.model_clients import follow_tool_arguments, model_prompt_context, model_silence_limit
     from nullion.research_budget import call_model
     from nullion.preferences import build_presentation_prompt, load_preferences
@@ -342,15 +333,27 @@ def _submit_attempt(plan: _PreparedModel, attempt: _ModelAttempt) -> None:
     from nullion.research_recording import record, snapshot_exchange
 
     exchanges = []
+    budget = current_budget()  # The first step of a request has it before `turn` does.
+    take_back_reply(provider, budget)  # Another step follows, so the words of the one before were not the answer.
     shows_early = (provider.progress is not None and attempt.phase == "final_answer"
                    and _only_answers(plan, attempt.options.get("tools")) and may_show_early(turn, plan.writer, plan.source.scope))
     reader = early_answer(turn, provider, plan.writer.tool["name"]) if shows_early else None
+    planning = plan_reader(turn, attempt) if reader is None else None
+    if (reader is None and plan.writer.tool is None and provider.progress is not None
+            and may_show_reply_early(turn, plan.prompt, attempt.options, budget)):
+        reader = early_reply(turn, provider, budget)
+    # The names in a list are looked up while the rest of it is written, only when the plan wants a link for each or a
+    # search engine stopped before its results could be opened.
+    named = WrittenNames(plan.writer.tool["name"], lambda name: attempt.preferred_links and attempt.preferred_links.add_name(name)) if (
+        plan.writer.tool is not None and plan.writer.itemized and plan.writer.item_links
+        and (lookup_fields(turn.checkpoint.outcomes) or wants_own_pages(turn))) else None
+    readers = [one for one in (reader, planning, named) if one is not None]
+    followed = ReadTogether(*readers) if len(readers) > 1 else next(iter(readers), None)
     # A step that can only answer has its own short instructions and tools, so it does not
     # share the start. The answer form beside other tools joins the list like any tool.
     offered = {tool["name"] for tool in attempt.options.get("tools") or ()}
     working = plan.writer.tool is None or not (
         plan.writer.tool["name"] in offered and offered <= {plan.writer.tool["name"], INSPECT_TOOL})
-    budget = current_budget()
 
     def send(**options):
         with model_prompt_context(
@@ -359,7 +362,7 @@ def _submit_attempt(plan: _PreparedModel, attempt: _ModelAttempt) -> None:
             profile=attempt.profile,
             completed_history=turn.state.get("completed_history", ()),
             request_start=budget.request_start if working and budget is not None else None,
-        ), follow_tool_arguments(reader):
+        ), follow_tool_arguments(followed):
             publication = _publication_request(plan, attempt, options, early=shows_early)
             if reader is not None and publication:
                 reader.preview = publication.preview
@@ -400,6 +403,9 @@ def _submit_attempt(plan: _PreparedModel, attempt: _ModelAttempt) -> None:
                         silence = limit
                     else:
                         payload["timeout"] = min(payload["timeout"], limit)
+            if attempt.writing_limit is not None:
+                # What this step would get as its whole time only counts while nothing arrives.
+                silence = min(attempt.timeout, silence or attempt.timeout)
             with _page_reader_ready_for_plan(turn, attempt), model_silence_limit(silence):
                 response = client.create(**payload)
             if snapshot := snapshot_exchange(turn, payload, response):
@@ -410,6 +416,8 @@ def _submit_attempt(plan: _PreparedModel, attempt: _ModelAttempt) -> None:
                 response, attempt.next_steps = take_next_steps(response, form, attempt.evidence.metrics)
             return publication.decode(response)
 
+    if attempt.writing_limit is not None:
+        attempt.options = {**attempt.options, "timeout": attempt.writing_limit}
     turn.usage["model_calls"] = turn.usage.get("model_calls", 0) + 1
     provider.calls += 1
     attempt.started = time.perf_counter()
@@ -419,7 +427,7 @@ def _submit_attempt(plan: _PreparedModel, attempt: _ModelAttempt) -> None:
             attempt.options,
             cancellation_checker=turn.state.get("cancellation_checker"),
             production=bool(plan.prompt.production),
-            time_limit=attempt.timeout,
+            time_limit=attempt.timeout if attempt.writing_limit is None else attempt.writing_limit,
             # The final step says from its start that the answer is being written. Not every connection
             # can tell when the first words arrive, so a long wait doesn't change that.
             on_slow_wait=(lambda: _report_model_wait(turn, provider))
@@ -433,17 +441,26 @@ def _submit_attempt(plan: _PreparedModel, attempt: _ModelAttempt) -> None:
             attempt.preferred_links = None
         raise
     finally:
+        if planning is not None:
+            planning.close()
+        if named is not None:
+            named.close()
         if reader is not None:
             # Also ends the display of a call that nobody waits for anymore.
             reader.close()
-            attempt.evidence.metrics.update(early_chars=len(reader.shown), early_stop=reader.stopped)
-            record(turn.state, "shown_early", results=turn.results, iteration=turn.iterations, text=reader.shown, stop=reader.stopped)
+            if plan.writer.tool is None:
+                logger.info("A reply was shown while it was written: %d characters, %s", len(reader.shown), reader.stopped)
+            else:
+                attempt.evidence.metrics.update(early_chars=len(reader.shown), early_stop=reader.stopped)
+                record(turn.state, "shown_early", results=turn.results, iteration=turn.iterations, text=reader.shown, stop=reader.stopped)
         for snapshot in exchanges:
             record(turn.state, "exchange", results=turn.results, snapshot=snapshot,
                    iteration=turn.iterations, phase=attempt.phase)
     if not isinstance(response, dict):
         raise TypeError("Model client returned an invalid response schema")
     attempt.response = response
+    if any(isinstance(block, Mapping) and block.get("type") == "tool_use" for block in response.get("content") or ()):
+        take_back_reply(provider, budget)
 
 
 def _requires_workflow_profile(plan: _PreparedModel, attempt: _ModelAttempt) -> bool:

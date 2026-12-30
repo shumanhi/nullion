@@ -51,7 +51,7 @@ class Booking:
         for name, value in {
             "NULLION_CODE_MODE": "off", "NULLION_BROWSER_BACKEND": "playwright", "NULLION_BROWSER_HEADLESS": "true",
             "NULLION_BROWSER_BLOCK_PRIVATE": "false", "NULLION_TASK_DECOMPOSITION_ENABLED": "0",
-            "NULLION_MULTI_AGENT_ENABLED": "0", "NULLION_SKILL_LEARNING_ENABLED": "0",
+            "NULLION_MULTI_AGENT_ENABLED": "0",
         }.items():
             monkeypatch.setenv(name, value)
         visits, bookings = self.visits, self.bookings = [], []

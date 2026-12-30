@@ -353,25 +353,20 @@ def _without_items(goal, request):
             for number, name in enumerate(names, 1)]
 
 
-def _with_details_named(row):
-    """A list's goal in words, with the details that it asked for each item. Proof of single items doesn't carry over."""
-    fields = (row.get('itemized') or {}).get('fields') or ()
-    labels = [field['label'] for field in fields if field.get('required', True) and field.get('label')]
-    words = row['description']
-    missing = [label for label in dict.fromkeys(labels) if label.casefold() not in words.casefold()]
-    return {**row, 'evidence': [], 'description': (f"{words} ({', '.join(missing)})" if missing else words)[:1200]}
-
-
 def without_item_lists(checkpoint, request):
     """Ask for every open list as plain facts from now on. Returns whether there was one."""
     if not any(row.get('itemized') and row['status'] != 'verified' for row in checkpoint.outcomes.values()):
         return False
+    from nullion.request_outcomes import list_goal_in_words
+
     outcomes = {}
     for key, row in checkpoint.outcomes.items():
         if not row.get('itemized') or row['status'] == 'verified':
             outcomes[key] = row
             continue
-        outcomes.update((fact.pop('id'), fact) for fact in _without_items({**_with_details_named(row), 'id': key}, request))
+        # Proof of single items doesn't carry over.
+        goal = {**list_goal_in_words(row), 'evidence': [], 'id': key}
+        outcomes.update((fact.pop('id'), fact) for fact in _without_items(goal, request))
     checkpoint.outcomes = outcomes
     checkpoint.revision += 1
     return True
@@ -518,9 +513,22 @@ class WorkflowCheckpoint:
         """
         from copy import deepcopy
 
-        before, after = old['itemized'], dict(new['itemized'])
+        from nullion.request_outcomes import list_goal_in_words
+
+        before = old['itemized']
         rows = plan.get('required_outcomes')
         said = next(row['itemized'] for row in rows if isinstance(row, Mapping) and row.get('id') == name)
+        if 'itemized' not in new:
+            # More items than a list holds became one answer with a table, so the limits stand in its words.
+            days = () if said.get('timing') or _day_fields(said) else _day_fields(before)
+            limits = [field['date_window'].get(key) for field in days for key in ('start', 'end')]
+            if not said.get('named_sources'):
+                limits += [source['name'] for source in before.get('named_sources', ())]
+            if not said.get('exact_format_excerpt'):
+                limits.append(before.get('exact_format_excerpt'))
+            lost = sum(field.get('qualifies_item') is True and not field.get('date_window') for field in before['fields'])
+            return list_goal_in_words(new, *filter(None, limits)), lost, []
+        after = dict(new['itemized'])
         if not {'minimum', 'requested_count'} & said.keys() and 'minimum' in before:
             after.update({key: before[key] for key in ('minimum', 'minimum_stated') if key in before})
         for key in ('named_sources', 'exact_format_excerpt'):

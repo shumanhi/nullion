@@ -4373,9 +4373,8 @@ def _run_structured_tool_id_boundary_guards(
     stage_python = _isolated_probe_python(scenario)
     probe = r'''
 import json
-from types import SimpleNamespace
 from dataclasses import dataclass
-from nullion import chat_operator, tools
+from nullion import tools
 from nullion.agent_turn.receipts import _terminal_tool_failure_text
 from nullion.runtime_store import RuntimeStore
 from nullion.tools import ToolInvocation, ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
@@ -4413,46 +4412,6 @@ reminder = registry.invoke(inv("delete_reminder", {"task_id": "?unknown"}))
 tools.register_cron_tools(registry, cron_runner=lambda job, invocation=None: "ok")
 cron = registry.invoke(inv("run_cron", {"ids": ["cron-1", "?unknown"]}))
 
-retry_registry = ToolRegistry()
-for tool_spec in (
-    spec("email_search", ("email", "connector", "account_read")),
-    spec("email_read", ("email", "connector", "account_read")),
-):
-    retry_registry.register(
-        tool_spec,
-        lambda invocation: ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {}),
-    )
-initial_read = SimpleNamespace(
-    tool_results=[
-        ToolResult(
-            "read-1",
-            "email_read",
-            "failed",
-            {"reason": "invalid_message_id", "required_source_tool": "email_search"},
-            error="Invalid email message id.",
-        )
-    ],
-    artifacts=[],
-    suspended_for_approval=False,
-    final_text="I need the exact email message ID.",
-)
-retry_visible_tools = []
-def run_retry(_history, scoped_registry):
-    retry_visible_tools.append(sorted(definition["name"] for definition in scoped_registry.list_tool_definitions()))
-    return SimpleNamespace(
-        tool_results=[ToolResult("search-1", "email_search", "completed", {"results": [{"id": "msg-1"}]})],
-        artifacts=[],
-        suspended_for_approval=False,
-        final_text="Searched email.",
-    )
-retry_result, retry_tool_registry, retried_source_search = chat_operator._run_chat_turn_schema_followup_tool_retry(
-    initial_result=initial_read,
-    base_history=[],
-    active_tool_registry=retry_registry,
-    evidence=chat_operator.build_turn_tool_evidence(user_message="check more", conversation_result=None),
-    run_turn=run_retry,
-)
-
 media_registry = ToolRegistry()
 media_registry.register(spec("audio_transcribe", ("media",)), lambda invocation: ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {}))
 media_registry.register(spec("image_extract_text", ("media",)), lambda invocation: ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {}))
@@ -4482,12 +4441,6 @@ print(json.dumps({
     "email": {"status": email.status, "reason": email.output.get("reason"), "terminal": _terminal_tool_failure_text(email)},
     "reminder": {"status": reminder.status, "reason": reminder.output.get("reason"), "terminal": _terminal_tool_failure_text(reminder)},
     "cron": {"status": cron.status, "reason": cron.output.get("reason"), "invalid_ids": cron.output.get("invalid_ids"), "terminal": _terminal_tool_failure_text(cron)},
-    "email_read_recovery": {
-        "retried": retried_source_search,
-        "final_text": retry_result.final_text,
-        "visible_tools": retry_visible_tools,
-        "retry_registry_tools": sorted(definition["name"] for definition in retry_tool_registry.list_tool_definitions()),
-    },
     "plain_media_tools": sorted(definition["name"] for definition in plain_media_scope.list_tool_definitions()),
     "attachment_media_tools": sorted(definition["name"] for definition in attachment_media_scope.list_tool_definitions()),
 }, sort_keys=True))
@@ -4516,9 +4469,6 @@ print(json.dumps({
     assert payload["cron"]["reason"] == "invalid_cron_id"
     assert payload["cron"]["invalid_ids"] == ["?unknown"]
     assert "scheduled-task id" in payload["cron"]["terminal"]
-    assert payload["email_read_recovery"]["retried"] is True
-    assert payload["email_read_recovery"]["visible_tools"] == [["email_search"]]
-    assert payload["email_read_recovery"]["retry_registry_tools"] == ["email_search"]
     assert "audio_transcribe" not in payload["plain_media_tools"]
     assert "image_extract_text" not in payload["plain_media_tools"]
     assert "audio_transcribe" in payload["attachment_media_tools"]
@@ -4535,7 +4485,6 @@ print(json.dumps({
             "email_read",
             "run_cron",
             "delete_reminder",
-            "email_read_source_search_recovery",
             "plain_text_media_scope_guard",
         ],
     }
@@ -4846,14 +4795,11 @@ def history_sequence(history):
     ]
 
 
-chat_operator._telegram_screenshot_reply_if_requested = lambda *args, **kwargs: None
-chat_operator.run_pre_chat_artifact_workflow = lambda *args, **kwargs: SimpleNamespace(kind="none", image_result=None)
 chat_operator._chat_capability_inventory_prompt = lambda runtime, **kwargs: None
 chat_operator._enabled_skill_pack_prompt = lambda settings: None
 chat_operator._enabled_skill_pack_index_prompt = lambda settings: None
 chat_operator._build_skill_hint = lambda runtime, user_message: None
 chat_operator._broadcast_new_workspace_approvals = lambda *args, **kwargs: None
-chat_operator._needs_required_attachment_repair = lambda *args, **kwargs: False
 chat_operator._enforce_chat_response_fulfillment = lambda runtime, **kwargs: kwargs["reply"]
 chat_operator._try_builder_reflection = lambda *args, **kwargs: None
 

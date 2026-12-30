@@ -5,9 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 import asyncio
-import re
 import threading
-from typing import Awaitable, Callable, Iterable
+from typing import Awaitable, Callable
 
 
 class LatestTextUpdateQueue:
@@ -144,32 +143,3 @@ def select_chat_streaming_mode(
     return ChatStreamingMode.FINAL_ONLY
 
 
-def chunk_chat_text(text: str, *, max_chars: int = 56) -> list[str]:
-    """Split text into display-friendly chunks without losing whitespace."""
-
-    if not text:
-        return []
-    if max_chars < 8:
-        raise ValueError("max_chars must be at least 8")
-
-    tokens = re.findall(r"\S+\s*", text)
-    chunks: list[str] = []
-    current = ""
-    for token in tokens:
-        if current and len(current) + len(token) > max_chars:
-            chunks.append(current)
-            current = token
-        else:
-            current += token
-        while len(current) > max_chars * 2:
-            chunks.append(current[:max_chars])
-            current = current[max_chars:]
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-def iter_chat_text_chunks(text: str, *, max_chars: int = 56) -> Iterable[str]:
-    """Yield chunks for callers that prefer an iterator interface."""
-
-    yield from chunk_chat_text(text, max_chars=max_chars)

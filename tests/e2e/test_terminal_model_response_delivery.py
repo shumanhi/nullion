@@ -46,7 +46,7 @@ def test_real_web_chat_recovers_failed_stream_and_keeps_plain_turns_fast(tmp_pat
     from nullion.tools import ToolRegistry
     monkeypatch.setenv('NULLION_HOME',str(tmp_path/'home'))
     monkeypatch.setenv('NULLION_ENV_FILE',str(tmp_path/'missing.env'))
-    for name in ('NULLION_TASK_DECOMPOSITION_ENABLED','NULLION_MULTI_AGENT_ENABLED','NULLION_SKILL_LEARNING_ENABLED','NULLION_MEMORY_ENABLED'):
+    for name in ('NULLION_TASK_DECOMPOSITION_ENABLED','NULLION_MULTI_AGENT_ENABLED','NULLION_MEMORY_ENABLED'):
         monkeypatch.setenv(name,'0')
     def boundary(count,body):
         if count==1:

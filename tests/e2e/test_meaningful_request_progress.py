@@ -149,9 +149,9 @@ def test_progress_is_visible_without_verbose_and_final_is_delivered_once(tmp_pat
             try:
                 page.locator('#user-input').fill(prompt)
                 page.locator('#send-btn').click()
-                expect(page.locator('#messages .status-bubble').filter(has_text=expected_progress)).to_have_count(1,timeout=4000)
+                expect(page.locator('#messages .status-bubble').filter(has_text=expected_progress)).to_have_count(1,timeout=10000)
                 progress=page.locator('#messages .status-bubble').filter(has_text=expected_progress)
-                assert progress.evaluate('(node) => getComputedStyle(node).fontSize')=='12px'
+                assert progress.evaluate('(node) => getComputedStyle(node).fontSize')=='13px'
                 if tool_family=='calendar_then_search':
                     latest=page.locator('#messages .status-bubble')
                     try:

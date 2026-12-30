@@ -355,14 +355,17 @@ def hard_limit_checkpoint_matches(approval, turn):
                  or turn.resume_token.get("conversation_turn_id") == checkpoint["conversation_turn_id"]))
 
 
-def _with_personal_tools(registry, runtime, turn, scope):
-    """Give a continued request back the history, memory and to-do tools it had, and only then."""
+def resumed_personal_tools(registry, runtime, turn):
+    """Give a paused request back its history, memory and own-page tools, with the limits its saved copy shows."""
     from nullion.conversation_history_tools import with_conversation_history_tool
 
-    if scope.get("personal_data") is not True:
-        return registry
     return with_conversation_history_tool(registry, runtime=runtime, conversation_id=turn.conversation_id,
-                                          user_message=str(turn.message or "").removeprefix("/chat "))
+                                          user_message=str(turn.message or "").removeprefix("/chat "), resumed_turn=turn)
+
+
+def _with_personal_tools(registry, runtime, turn, scope):
+    """Only a request that had them gets them back."""
+    return resumed_personal_tools(registry, runtime, turn) if scope.get("personal_data") is True else registry
 
 
 def restore_hard_limit_approval(runtime, turn, registry):
@@ -383,7 +386,7 @@ def restore_hard_limit_approval(runtime, turn, registry):
         raise ValueError("Hard limit checkpoint binding failed")
     result = restore_budget_result(checkpoint["result"], turn.messages_snapshot)
     registry = _with_personal_tools(registry, runtime, turn, checkpoint["scope"])
-    return (result, restore_research_scope(registry, checkpoint["scope"], store=runtime.store, principal_id=checkpoint["principal_id"]), checkpoint["principal_id"],
+    return (result, restore_research_scope(registry, checkpoint["scope"]), checkpoint["principal_id"],
             checkpoint["execution_request"])
 
 
@@ -500,7 +503,7 @@ def restore_research_budget_approval(runtime, turn, registry):
         result.research_browser_resume = (browser_session["lease_id"], browser_session["scope"])
     result.expired_browser_receipts = tuple(pause.get("expired_browser_receipts") or ())
     registry = _with_personal_tools(registry, runtime, turn, pause)
-    return result, restore_research_scope(registry, pause, store=runtime.store, principal_id=checkpoint["principal_id"]), checkpoint["principal_id"]
+    return result, restore_research_scope(registry, pause), checkpoint["principal_id"]
 
 
 def attach_research_budget_approval(runtime, result, *, conversation_id, principal_id, message,

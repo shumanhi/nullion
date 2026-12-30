@@ -9,7 +9,6 @@ Slash commands available during a session:
     /new      Clear conversation history and start fresh
     /status   Show active task frames, pending approvals, reminders
     /tools    List registered tools and their risk levels
-    /skills   List learned skills
     /quit     Exit
     /help     Show this command list
 """
@@ -17,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import html
 import os
 import shutil
 import subprocess
@@ -45,7 +45,6 @@ Commands:
   /new      Clear conversation history and start fresh
   /status   Show active task frames, pending approvals, reminders
   /tools    List registered tools and their risk levels
-  /skills   List learned skills
   /quit     Exit (/exit also works)
   /help     Show this help
 """
@@ -157,9 +156,6 @@ def _cli_impl() -> None:
             elif cmd == "/tools":
                 _print_tools(registry)
                 continue
-            elif cmd == "/skills":
-                _print_skills(runtime)
-                continue
             else:
                 print(f"  Unknown command: {cmd}  (try /help)")
                 continue
@@ -190,43 +186,6 @@ def _cli_impl() -> None:
 
 
 # ── update command ───────────────────────────────────────────────────────────
-
-def _wait_for_web_health(
-    port: int = 8742,
-    *,
-    timeout: float = 45.0,
-    interval: float = 1.5,
-    expected_commit: str | None = None,
-) -> bool:
-    import json
-    import urllib.request
-    from nullion.service_control import wait_for_readiness
-
-    health_url = f"http://127.0.0.1:{port}/api/health"
-    version_url = f"http://127.0.0.1:{port}/api/version"
-    expected = (expected_commit or "").strip().lower()
-    def ready():
-        try:
-            with urllib.request.urlopen(health_url, timeout=min(interval, 2.0)) as response:
-                if getattr(response, "status", 200) >= 400:
-                    return False
-                payload = json.loads(response.read())
-                if payload.get("status") == "ok" and not expected:
-                    return True
-            if expected:
-                with urllib.request.urlopen(version_url, timeout=min(interval, 2.0)) as response:
-                    if getattr(response, "status", 200) >= 400:
-                        return False
-                    version_payload = json.loads(response.read())
-                    current = str(version_payload.get("current") or "").strip().lower()
-                    if current and (current == expected or current.startswith(expected) or expected.startswith(current)):
-                        return True
-        except Exception:
-            return False
-        return False
-
-    return wait_for_readiness(ready, timeout=timeout, interval=interval)
-
 
 def _run_update_cli(
     port: int = 8742,
@@ -341,23 +300,10 @@ def _enable_skill_pack_id(pack_id: str) -> str:
     normalized = normalize_pack_id(pack_id)
     if get_installed_skill_pack(normalized) is None and normalized != "google/skills" and normalized not in BUILTIN_SKILL_PACK_PROMPTS:
         raise SystemExit(f"Skill pack is not installed: {normalized}")
-    env_path = Path(os.environ.get("NULLION_ENV_FILE") or os.path.expanduser("~/.nullion/.env"))
-    env_path.parent.mkdir(parents=True, exist_ok=True)
-    from nullion.config import read_env_file_values
+    from nullion.skill_library import set_pack_enabled
 
-    saved = read_env_file_values(env_path).get("NULLION_ENABLED_SKILL_PACKS", "")
-    current = [item.strip() for item in saved.split(",") if item.strip()]
-    if normalized not in current:
-        current.append(normalized)
-    _merge_env_updates(env_path, {"NULLION_ENABLED_SKILL_PACKS": ", ".join(current)})
-    os.environ["NULLION_ENABLED_SKILL_PACKS"] = ", ".join(current)
+    set_pack_enabled(normalized, True)
     return normalized
-
-
-def _merge_env_updates(env_path: Path, updates: dict[str, str]) -> None:
-    from nullion.admin_settings import write_env_updates
-
-    write_env_updates(env_path, updates)
 
 
 # ── core send ─────────────────────────────────────────────────────────────────
@@ -615,18 +561,6 @@ def _print_tools(registry) -> None:
     print()
 
 
-def _print_skills(runtime) -> None:
-    skills = list(runtime.store.skills.values())
-    if not skills:
-        print("  No skills learned yet.")
-        return
-    print(f"\n  {len(skills)} skills:\n")
-    for skill in sorted(skills, key=lambda s: s.title):
-        print(f"    {skill.title}")
-        print(f"      Trigger: {skill.trigger}")
-    print()
-
-
 # ── bootstrap ─────────────────────────────────────────────────────────────────
 
 def _load_env(env_file: str | None, *, override: bool = False) -> None:
@@ -870,7 +804,7 @@ def _nullion_ctl_impl() -> None:
     group.add_argument("--stop",    action="store_true", help="Stop the background service and tray icon")
     group.add_argument("--restart", action="store_true", help="Restart the service, tray icon, and Web UI")
     group.add_argument("--status",  action="store_true", help="Show service and tray status")
-    group.add_argument("--model",   metavar="MODEL",     help="Switch model (e.g. gpt-5.5, gpt-5.6-sol)")
+    group.add_argument("--model",   metavar="MODEL",     help="Switch to a model of the chosen provider")
     group.add_argument("--provider",metavar="PROVIDER",  help="Switch provider (openai, anthropic, codex)")
 
     sub = parser.add_subparsers(dest="command")
@@ -1000,12 +934,22 @@ def _nullion_ctl_impl() -> None:
 
 def _run_uninstall_cli(*, yes: bool = False, dry_run: bool = False, keep_data: bool = False) -> None:
     """Remove installer-managed Nullion services, local files, and package hooks."""
+    from nullion import app_launcher
+    from nullion.runtime_home import check_installation
+
+    try:
+        check_installation(_NULLION_HOME)
+    except RuntimeError as exc:
+        raise SystemExit(f"  Nothing was removed. This command removes {_NULLION_HOME}, but the settings of this terminal "
+                         f"name another installation: {exc}") from None
+
     print()
     print("  Nullion uninstall")
     print()
     print("  This will remove:")
     print("   - launchd/systemd services or Windows scheduled tasks for Nullion")
     print("   - any open Nullion desktop webview window")
+    print("   - the Nullion icon in Applications, the Start menu or the app menu")
     print("   - installer-managed tray/web launcher files")
     if keep_data:
         print("   - installed package entry points when they are outside ~/.nullion")
@@ -1028,6 +972,17 @@ def _run_uninstall_cli(*, yes: bool = False, dry_run: bool = False, keep_data: b
     actions.extend(_remove_systemd_services(dry_run=dry_run))
     actions.extend(_remove_windows_tasks(dry_run=dry_run))
     actions.append(_close_webview_for_uninstall(dry_run=dry_run))
+    if not keep_data:
+        for folder in app_launcher.window_data(_NULLION_HOME):  # Before the icon goes, because the icon names its home.
+            try:
+                actions.append(_remove_path(folder, dry_run=dry_run))
+            except OSError as exc:
+                actions.append(f"Could not remove {folder} ({exc.strerror or exc})")
+    if icon := app_launcher.installed(_NULLION_HOME):
+        try:
+            actions.append(_remove_path(icon, dry_run=dry_run))
+        except OSError as exc:
+            actions.append(f"Could not remove the Nullion icon. Please delete it yourself: {icon} ({exc.strerror or exc})")
     actions.extend(_remove_managed_launcher_files(dry_run=dry_run))
     if not keep_data:
         actions.append(_remove_path(_NULLION_HOME, dry_run=dry_run))
@@ -1103,6 +1058,20 @@ def _repair_windows_install(
     start: bool = True,
     dry_run: bool = False,
 ) -> list[str]:
+    from nullion import updater
+
+    actions = _stop_windows_repair_services(dry_run=dry_run)
+    lock = updater.update_lock(wait_seconds=10.0)  # An update that ran in a stopped service has released it by now.
+    if not dry_run and not lock.acquire():
+        raise SystemExit("An update of this installation is running, so nothing was repaired. Nullion's services are stopped. "
+                         "Wait for the update to end and run the repair again.")
+    try:
+        return actions + _repair_stopped_windows_install(ref=ref, fetch=fetch, start=start, dry_run=dry_run)
+    finally:
+        lock.release()
+
+
+def _repair_stopped_windows_install(*, ref: str, fetch: bool, start: bool, dry_run: bool) -> list[str]:
     actions: list[str] = []
     home = _NULLION_HOME
     logs = _LOG_DIR
@@ -1114,7 +1083,6 @@ def _repair_windows_install(
 
     if not dry_run:
         logs.mkdir(parents=True, exist_ok=True)
-    actions.extend(_stop_windows_repair_services(dry_run=dry_run))
     actions.extend(_clean_windows_pip_leftovers(site_packages, dry_run=dry_run))
     actions.extend(_reset_windows_repair_source(source, ref=ref, fetch=fetch, dry_run=dry_run))
     actions.append(_write_windows_repair_pth(site_packages=site_packages, source=source, dry_run=dry_run))
@@ -1655,19 +1623,10 @@ def _kill_existing_webview(*, pid_file: Path | None = None) -> None:
 def _open_native_webview(*, port: int = 8742, force_reload: bool = False) -> bool:
     if force_reload:
         _kill_existing_webview()
-    # Keep launch behavior deterministic across lanes and environments by
-    # invoking the active interpreter module entrypoint directly.
-    command = [
-        sys.executable,
-        "-m",
-        "nullion.webview_app",
-        "--port",
-        str(port),
-        "--browser-fallback",
-    ]
-    command.extend(["--env-file", str(_active_env_file())])
+    from nullion.desktop_entrypoint import open_window
+
     try:
-        subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        open_window(port=port, env_file=_active_env_file(), reload=force_reload)
         return True
     except Exception:
         return False
@@ -1753,6 +1712,21 @@ def _tray_status() -> None:
         print("  Tray status is only managed automatically on macOS and Windows.")
 
 
+def _ask_service_manager(command: list[str]) -> str:
+    """Return what the service manager says about one service, or nothing if it has none of that name."""
+    # Windows writes piped console output in the console's own character set.
+    encoding = "oem" if sys.platform == "win32" else "utf-8"
+    try:
+        result = subprocess.run(command, check=False, capture_output=True, encoding=encoding, errors="replace", timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout if result.returncode == 0 else ""
+
+
+def _runs_from(definition: str, path: Path) -> bool:
+    return bool(definition.strip()) and Path(definition.strip()).resolve() == path.resolve()
+
+
 def _remove_launchd_services(*, dry_run: bool) -> list[str]:
     actions: list[str] = []
     installed_services = [
@@ -1766,8 +1740,14 @@ def _remove_launchd_services(*, dry_run: bool) -> list[str]:
     has_launchctl = shutil.which("launchctl") is not None
     for label, plist in installed_services:
         if has_launchctl and uid is not None:
-            _run_uninstall_subprocess(["launchctl", "bootout", f"gui/{uid}/{label}"], dry_run=dry_run)
-            _run_uninstall_subprocess(["launchctl", "unload", str(plist)], dry_run=dry_run)
+            # A trial with its own home folder uses the same service names. Stop only what was started from this file.
+            loaded = _ask_service_manager(["launchctl", "print", f"gui/{uid}/{label}"])
+            source = next((line.split("=", 1)[1] for line in loaded.splitlines() if line.strip().startswith("path =")), "")
+            if _runs_from(source, plist):
+                _run_uninstall_subprocess(["launchctl", "bootout", f"gui/{uid}/{label}"], dry_run=dry_run)
+                _run_uninstall_subprocess(["launchctl", "unload", str(plist)], dry_run=dry_run)
+            elif loaded:
+                actions.append(f"Left {label} running; it was not started from {plist}")
         actions.append(_remove_path(plist, dry_run=dry_run))
     return actions
 
@@ -1780,7 +1760,9 @@ def _remove_systemd_services(*, dry_run: bool) -> list[str]:
         return actions
     removed_service = False
     for service, path in zip(_SYSTEMD_SERVICES, service_paths, strict=True):
-        if has_systemctl:
+        if has_systemctl and _runs_from(
+            _ask_service_manager(["systemctl", "--user", "show", "--property=FragmentPath", "--value", service]), path
+        ):
             _run_uninstall_subprocess(["systemctl", "--user", "disable", "--now", service], dry_run=dry_run)
         if path.exists():
             actions.append(_remove_path(path, dry_run=dry_run))
@@ -1794,7 +1776,18 @@ def _remove_windows_tasks(*, dry_run: bool) -> list[str]:
     actions: list[str] = []
     if os.name != "nt" and shutil.which("schtasks") is None:
         return actions
+    ours = str(_NULLION_HOME / "start-nullion").casefold()
     for task in _WINDOWS_TASKS:
+        definition = html.unescape(_ask_service_manager(["schtasks", "/Query", "/TN", task, "/XML"]))
+        if not definition:
+            # The list of all tasks tells a missing task from one that gave no answer. Windows itself always has some.
+            tasks = _ask_service_manager(["schtasks", "/Query", "/FO", "CSV", "/NH"])
+            if not tasks or f"\\{task}\"".casefold() in tasks.casefold():
+                actions.append(f"Couldn't check the Windows scheduled task {task}. If it exists, please delete it yourself")
+            continue
+        if ours not in definition.casefold():
+            actions.append(f"Left Windows scheduled task {task}; it does not start a program in {_NULLION_HOME}")
+            continue
         _run_uninstall_subprocess(["schtasks", "/Delete", "/TN", task, "/F"], dry_run=dry_run)
         prefix = "Would delete" if dry_run else "Deleted"
         actions.append(f"{prefix} Windows scheduled task {task}")
@@ -1938,6 +1931,9 @@ def _uninstall_python_package(*, dry_run: bool, keep_data: bool) -> list[str]:
     executable = Path(sys.executable)
     if _path_is_inside(executable, _NULLION_HOME) and not keep_data:
         return [f"Skipped pip uninstall; removing {_NULLION_HOME} removes the bundled venv"]
+    owner = Path(sys.prefix).parent
+    if (owner / ".env").exists() and owner.resolve() != _NULLION_HOME.resolve():
+        return [f"Skipped pip uninstall; this Python belongs to the installation in {owner}"]
     command = [sys.executable, "-m", "pip", "uninstall", "-y", "project-nullion"]
     _run_uninstall_subprocess(command, dry_run=dry_run)
     prefix = "Would run" if dry_run else "Ran"

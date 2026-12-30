@@ -146,3 +146,14 @@ def test_refused_searches_use_the_plans_own_site_or_end_early(tmp_path, monkeypa
         # The planning call is the only one. Nothing was read, so no answer is written.
         assert first.startswith(_SEARCH_UNAVAILABLE) and first_calls == 1, replies
         assert second.startswith(_SEARCH_UNAVAILABLE) and second_calls == 1, replies
+        # What was looked for is named, because a detail from memory shows only there.
+        assert all("I was looking for: 展覧会 会場" in reply for reply in (first, second)), replies
+
+
+def test_a_secret_in_a_planned_search_is_not_shown():
+    from types import SimpleNamespace
+    from nullion.agent_turn.model_step import _search_unavailable_reply
+
+    plan = SimpleNamespace(response_requirements={"_planned_reads": {"search": ["会場 https://a.test/?token=abc123def456ghi789"]}})
+    reply = _search_unavailable_reply([plan])
+    assert "会場" in reply and "abc123def456ghi789" not in reply

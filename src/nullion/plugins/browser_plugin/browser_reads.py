@@ -2092,6 +2092,12 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
 
                         data.update(await asyncio.to_thread(
                             captured_text_window, text, room, request.research_query))
+                    boxes = getattr(backend, "embedded_text", None)
+                    if boxes and atomic_text and links.get("url") == current_url and not (request.selector or engine_of(request)):
+                        # After the page's own text and its limit, so that a long page cannot push it out.
+                        inside, missing = await boxes(session)
+                        data.update(text=data["text"] + inside, text_length=data["text_length"] + len(inside) + missing,
+                                    truncated=data["truncated"] or missing > 0)
                     if isinstance(links, dict):
                         references = links.get("reference_markup") if links.pop("has_tables", False) else None
                         parse_page_references(links)
@@ -2171,6 +2177,10 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
                         and not (request.selector or request.ready_selector or request.ready_text)
                         and empty_atomic_text_capture(data)
                     )
+                    # Nothing but a sign-in form, at an address that stayed the same.
+                    if (empty_page and flow_context.get("_own_page_read") is True
+                            and await backend.run_js(session, _PASSWORD_FIELD_SHOWN)):
+                        return auth_failure()
                     if (scope_missing or empty_page
                             or (data.get("detail_extraction") and not str(data.get("text") or "").strip())):
                         return {"status": "failed", "failure_scope": "invocation", "requested_url": request.url, "page_url": current_url,
@@ -2207,6 +2217,9 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
                     "data": data}
                 if request.read_kind == "listing":
                     result["atomic_listing_capture"] = True
+                # Asked for only by own_page_read. A signed-out page can keep its address and show the sign-in form there.
+                if flow_context.get("_own_page_read") is True and await backend.run_js(session, _PASSWORD_FIELD_SHOWN):
+                    result["password_field_shown"] = True
                 if followed_link:
                     result["followed_link"] = followed_link
                 if listing_schema_status:
@@ -2328,7 +2341,8 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
                 observed = [task.result() for task in completed if not task.cancelled()]
                 on_progress(completed=sum(r.get('status') == 'completed' for r in observed),
                     failed=sum(r.get('status') != 'completed' for r in observed),
-                    records=sum(len(r.get('data', {}).get('items', ())) for r in observed if r.get('status') == 'completed'))
+                    records=sum(len(r.get('data', {}).get('items', ())) for r in observed if r.get('status') == 'completed'),
+                    waiting=[index for index, task in tasks.items() if not task.done()])
         # Keep already observed pages if another source stalls. Cancellation
         # only closes the task-owned tabs, never the managed browser.
         for task in pending:
@@ -2356,6 +2370,10 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
         for task in tasks.values():
             if not task.done():
                 task.cancel()
+
+
+_PASSWORD_FIELD_SHOWN = """() => [...document.querySelectorAll('input[type="password"]')].some(
+    field => field.getClientRects().length > 0 && getComputedStyle(field).visibility === 'visible')"""
 
 
 def read_pages(owner, invocation):
@@ -2426,10 +2444,16 @@ def read_pages(owner, invocation):
         with owner._cleanup_lock:
             owner._sessions_by_scope.setdefault(owner._cleanup_scope(invocation), set()).add(session)
 
-    from nullion.request_progress import publish_source_progress
+    from nullion.request_progress import current_sources, publish_current_sources, publish_source_progress
 
-    def progress(**counts):
-        publish_source_progress(invocation, unit='pages', total=len(batch.pages) - len(reused_pages), **counts)
+    def reading(waiting):
+        return current_sources(batch.pages[index].url for index in waiting if index < len(batch.pages))
+
+    def progress(*, waiting=(), **counts):
+        publish_source_progress(invocation, unit='pages', total=len(batch.pages) - len(reused_pages),
+                                current=reading(waiting), **counts)
+
+    publish_current_sources(invocation, reading([index for index in range(len(batch.pages)) if index not in reused_pages]))
 
     use_layout_model = public_read and any(index not in reused_pages and page.layout_goal
                                           for index, page in enumerate(batch.pages))
@@ -2447,7 +2471,7 @@ def read_pages(owner, invocation):
         args = dict(parent_session=parent_session, invocation_id=invocation.invocation_id,
                     reused_pages=reused_pages, budget=budget, allow_private=allow_private,
                     focus_public_text=public_read and flow_context.get('_public_research_page_read') is True,
-                    flow_context={key: flow_context[key] for key in ('_listing_candidate_capture', '_native_preflight_readiness',
+                    flow_context={key: flow_context[key] for key in ('_listing_candidate_capture', '_own_page_read', '_native_preflight_readiness',
                                                                    '_public_research_page_read', '_browser_listing_extraction',
                                                                    '_search_result_sites', '_listing_coverage_need')
                                   if key in flow_context})

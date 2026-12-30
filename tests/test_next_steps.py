@@ -4,27 +4,24 @@ from types import SimpleNamespace as Row
 
 import pytest
 
-from nullion.next_steps import FIELD, NOTHING_NEXT, OPTED_OUT, ask_for_next_steps, menu_below, offer_next_steps, take_next_steps, written_options
+from nullion.next_steps import FIELD, GO_ON, NOTHING_NEXT, OPTED_OUT, ask_for_next_steps, menu_below, offer_next_steps, take_next_steps, written_options
 
 MENU = {'question': '¿Qué sigue?', 'options': ['Reservarlo', 'Ver otras horas', 'Crear un recordatorio']}
 FACT = {'slot': {'kind': 'fact', 'description': 'Hora libre', 'required': True, 'status': 'pending'}}
 
 
 def forms():
-    """Each of the four answer forms with a draft that it accepts."""
-    from nullion.llama_research_writer import prepare_cited_sections, prepare_research
+    """Each of the three answer forms with a draft that it accepts."""
+    from nullion.llama_research_writer import prepare_research
     from nullion.page_answer import PageEvidence, prepare_items, prepare_prose
     from nullion.request_outcomes import research_answer_definition
 
     tool = research_answer_definition(Row(outcomes=FACT))
     options = {'tools': [tool], 'system': 'Rules', 'messages': []}
-    passage = 'E0123456789abcdef'
     listed = {'slot': {**FACT['slot'], 'itemized': {'fields': [], 'count': 1}}}
     return {
         'plain question': (prepare_prose(options, tool, outcomes=FACT, evidence=PageEvidence(()), native={}), {'answer': 'Mié 9:00', 'outcomes': []}),
         'general answer': (prepare_research(options, tool), {'answer': 'Mié 9:00', 'outcome_updates': []}),
-        'sections': (prepare_cited_sections(options, tool, passages={passage: 'Mié 9:00'}, source_ref=None, outcomes=FACT),
-                     {'sections': [{'text': 'Mié 9:00', 'refs': [passage], 'outcomes': ['slot']}]}),
         'list': (prepare_items(options, tool, outcomes=listed, evidence=PageEvidence(()), native={}), {'items': []}),
     }
 
@@ -33,7 +30,7 @@ def answered(form, **fields):
     return {'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'c', 'name': form, 'input': fields}]}
 
 
-@pytest.mark.parametrize('way', ['plain question', 'general answer', 'sections', 'list'])
+@pytest.mark.parametrize('way', ['plain question', 'general answer', 'list'])
 def test_every_answer_form_asks_for_the_menu_and_keeps_its_answer(way):
     request, draft = forms()[way]
     form = 'present_research_answer'
@@ -92,16 +89,18 @@ def test_a_question_that_needs_an_answer_comes_before_the_menu(waiting):
     assert reply == '1. 候補' if waiting else reply.count('1. ') == 1
 
 
-def completion(text='Mié 9:00', *, menu=MENU, **fields):
+def completion(text='Mié 9:00', *, menu=MENU, registry=None, results=(), flow=None, resumed=False, **fields):
     from nullion.agent_turn.completion import _TurnCompletion
 
     turn = object.__new__(_TurnCompletion)
     presentation = {'next_steps': menu_below(menu, text), **fields.pop('presentation', {})}
     values = {'final_text': text, 'completion_failure_reply': None, 'native_failure_reply': None, 'research_submission': None,
-              'source_selection': None, 'suspended_for_approval': False, **fields}
+              'source_selection': None, 'suspended_for_approval': False, 'retain_verified_partial': False, 'research_fallback': False,
+              'stopped_with_open_work': False, 'response_fulfilled': None, 'artifact_delivery_required': False, **fields}
     for name, value in values.items():
         setattr(turn, name, value)
-    turn.state = {'response_presentation': presentation, 'tool_results': []}
+    turn.tool_registry = registry
+    turn.state = {'response_presentation': presentation, 'tool_results': list(results), 'tool_flow_context': flow or {}, 'research_resume': resumed}
     turn._offer_next_steps()
     return turn
 
@@ -121,6 +120,53 @@ def test_no_menu_beside_another_choice_or_without_a_result(case):
     text = case.get('text', 'Mié 9:00')
     turn = completion(**{'text': text, **case})
     assert turn.final_text == text and 'next_steps' not in turn.state['response_presentation']
+
+
+@pytest.mark.parametrize('case, shown', [
+    # The total limit ended the request: this menu alone, whatever the writer or the answer brought.
+    ({'stopped_with_open_work': True}, GO_ON), ({'stopped_with_open_work': True, 'menu': None}, GO_ON),
+    ({'stopped_with_open_work': True, 'text': 'Hay dos.\n\n¿Cuál?\n\n1. Jay\n2. Leo'}, GO_ON),
+    # An unfinished answer from the web: only if there is no other menu, and not after a limit, which has its own rule.
+    ({'research_fallback': True, 'response_fulfilled': False, 'menu': None}, GO_ON),
+    ({'research_fallback': True, 'response_fulfilled': False}, MENU),
+    ({'research_fallback': True, 'response_fulfilled': False, 'menu': None, 'artifact_delivery_required': True}, None),
+    ({'research_fallback': True, 'response_fulfilled': False, 'menu': None,
+      'presentation': {'partial_research_limit': 'question_limit'}}, None),
+    ({'research_fallback': True, 'response_fulfilled': True, 'menu': None}, None), ({'menu': None}, None)])
+def test_continue_or_stop_uses_the_same_menu(case, shown):
+    turn = completion(**case)
+    saved = turn.state['response_presentation']
+    assert saved.get('numbered_choices') == (tuple(shown['options']) if shown else None)
+    assert ('pending_request' in saved) is (shown is GO_ON)
+    if shown is GO_ON:
+        assert saved['pending_request']['research_stop_option'] == 2
+        assert turn.final_text.endswith('1. Continue with the same requirements\n2. Stop here') and turn.final_text.count('1. ') == 1
+
+
+@pytest.mark.parametrize('at_the_limit', [True, False])
+@pytest.mark.parametrize('tool, flow, output, offered', [
+    ('browser_click', None, {}, True), ('pdf_create', None, {}, True), ('notes_read', None, {}, True),
+    ('reminder_set', None, {}, False), ('gone_tool', None, {}, False),
+    ('browser_click', {'browser_action_confirmed': 'lease'}, {}, False),
+    # An earlier message of the same request could have changed something, unless this menu was offered after it.
+    ('notes_read', {'selected_request_context': {'turns': [{'turn_id': 'a'}]}}, {}, False),
+    ('notes_read', {'selected_request_context': {'turns': [{'turn_id': 'a'}]}, 'pending_request': {'research_stop_option': 2}}, {}, True),
+    ('browser_run_task', None, {'continuation': {'reason': 'possibly_submitted', 'failed_source_url': 'https://a.example'}}, False)])
+def test_nothing_that_could_happen_twice_is_offered_again(at_the_limit, tool, flow, output, offered):
+    from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+
+    registry = ToolRegistry()
+    for name, effect, more in (('browser_click', 'WRITE', {}), ('browser_run_task', 'WRITE', {}), ('reminder_set', 'WRITE', {}),
+                               ('notes_read', 'READ', {}), ('pdf_create', 'WRITE', {'produced_artifact_extensions': ('.pdf',)})):
+        registry.register(ToolSpec(name, name, ToolRiskLevel.LOW, ToolSideEffectClass[effect], False, 2, **more), lambda call: None)
+    turn = completion(menu=None, registry=registry, flow=flow, results=[ToolResult('r1', tool, 'completed', output)],
+                      **({'stopped_with_open_work': True} if at_the_limit else {'research_fallback': True, 'response_fulfilled': False}))
+    assert ('pending_request' in turn.state['response_presentation']) is offered
+
+
+def test_no_new_start_after_a_card_was_answered():
+    turn = completion(menu=None, stopped_with_open_work=True, resumed=True)
+    assert 'pending_request' not in turn.state['response_presentation']
 
 
 def test_the_options_an_answer_ends_with_keep_their_numbers():

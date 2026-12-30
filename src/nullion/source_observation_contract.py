@@ -419,6 +419,7 @@ def compact_source_observations(output: object, *, max_chars: int = 12_000, reta
         'result_kind', 'report_status', 'continuation', 'goal_status', 'next_action', 'listing_coverage', 'read_on_another_site',
         'page_url', 'current_source_id', 'omitted_unknown_count', 'completion_scope', 'source_record_binding', 'failure_reason',
         'artifact_delivery_manifest', 'artifact_producer_receipt_id', 'press_left_to_person',
+        'cart_left_unchanged',
     ) if key in output}
     if worker_tab_closed(output):
         compact['worker_tab_closed'] = True

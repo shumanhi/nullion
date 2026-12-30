@@ -164,6 +164,19 @@ def _render_scheduled_report_presentation(state, final_text):
     return state, rendered
 
 
+def is_written_answer(text):
+    """Whether text that ends a request is an answer, not broken form data or a written-out tool request."""
+    from nullion.response_sanitizer import holds_written_tool_call
+
+    return not text.startswith(("{", "[{", "```")) and not holds_written_tool_call(text)
+
+
+def unconfirmed_answer(text):
+    """An answer that nothing checked is shown, never dropped. The reader learns once what it is."""
+    note = "This answer is not confirmed against the sources."
+    return text if text.startswith(note) else f"{note}\n\n{text}"
+
+
 def _finish_itemized_research(state, source_completed, *, reply=None, submitted=False, reviewed_items=None,
                               reached_call_limit=False, **failure):
     """Publish the committed items when tools or the writer reach a terminal result."""
@@ -293,7 +306,8 @@ def _complete_verified_scheduled_summary(state: _AgentTurnGraphState, text: str 
             presentation_metadata=state.setdefault("response_presentation", {}),
             defer_action_receipts=True,
         )
-    if not text or unsafe or (state.get("response_presentation") or {}).get("fulfillment_satisfied") is False:
+    unavailable = not text or unsafe or (state.get("response_presentation") or {}).get("fulfillment_satisfied") is False
+    if unavailable:
         text = "Report attached. The chat summary could not be delivered."
         state = {
             **state,
@@ -302,8 +316,8 @@ def _complete_verified_scheduled_summary(state: _AgentTurnGraphState, text: str 
                 "report_summary_unavailable": True,
             },
         }
-        return _complete_agent_turn(state, final_text=text, response_fulfilled=False, normal_finalization=True)
-    return _complete_agent_turn(state, final_text=text, normal_finalization=True)
+    return _complete_agent_turn(
+        state, final_text=text, response_fulfilled=False if unavailable else None, normal_finalization=True)
 
 
 @dataclass(slots=True)
@@ -341,6 +355,7 @@ class _TurnCompletion:
     artifact_delivery_satisfied: bool = field(init=False)
     retained_destination_reply: str | None = field(init=False)
     budget_continuation_scope: dict = field(init=False)
+    stopped_with_open_work: bool = field(init=False, default=False)
     results: list[ToolResult] = field(init=False)
     research_submission: dict | None = field(init=False)
 
@@ -1481,8 +1496,9 @@ class _TurnCompletion:
                 self.budget_continuation_scope = {}
                 self.research_submission = None
         if self.research_submission is not None and (reply := self._reply_at_a_limit()):
-            # What is there is delivered. Continue or Stop is only asked if nothing usable came out.
+            # What is there is delivered. Doctor's card only comes if nothing usable came out.
             self.final_text = self.completion_failure_reply = reply
+            self.stopped_with_open_work = self.research_submission["reason"] == QUESTION_LIMIT
             self.state = {**self.state, "response_presentation": {
                 **(self.state.get("response_presentation") or {}), "partial_research_limit": self.budget.reason}}
             self.research_submission = None
@@ -1504,22 +1520,23 @@ class _TurnCompletion:
         """The answer in hand, or the proven findings, with what is missing. An action that was not done comes first."""
         from nullion.code_mode import _changes_so_far
         from nullion.request_outcomes import (
-            RESEARCH_ANSWER_OUTCOME_KINDS, _observed_browser_blocker_findings, incomplete_research_reply,
+            RESEARCH_ANSWER_OUTCOME_KINDS, _observed_browser_blocker_findings, incomplete_research_reply, pending,
         )
-        from nullion.response_sanitizer import holds_written_tool_call
 
         answer = self.final_text.strip() if isinstance(self.final_text, str) else ""
         # The answer is what the writer handed in, or the text that ended the request. A text beside another step is
         # not, nor broken form data, a written-out tool request, or Nullion's own words in place of an answer.
-        written = (self.state.get("research_final_text") and not answer.startswith(("{", "[{", "```"))
-                   and not (self.state.get("response_presentation") or {}).get("empty_answer")
-                   and not holds_written_tool_call(answer, tags=True))
+        written = (self.state.get("research_final_text") and is_written_answer(answer)
+                   and not (self.state.get("response_presentation") or {}).get("empty_answer"))
         if (self.raw_tool_payload_blocked or self.model_timed_out or self.model_response_failed
                 or not (written or self.state.get("research_answer_applied"))):
             answer = ""
-        elif (answer and not self.state.get("research_answer_applied")
-                and self.research_submission["reason"] != QUESTION_LIMIT):
-            answer = f"This answer is not confirmed against the sources.\n\n{answer}"
+        elif answer and not self.state.get("research_answer_applied") and (
+                self.research_submission["reason"] != QUESTION_LIMIT
+                # The total limit came later. What was read before it still left a question open.
+                or self.budget.left_unfinished and any(row["kind"] in RESEARCH_ANSWER_OUTCOME_KINDS
+                                                      for row in pending(self.workflow.outcomes).values())):
+            answer = unconfirmed_answer(answer)
         findings = () if answer else self.research_submission.get("findings") or ()
         # What stopped a site is worth telling, but it is no result.
         if not (answer or set(findings) - set(_observed_browser_blocker_findings(self.state.get("tool_results") or ()))):
@@ -1602,7 +1619,7 @@ class _TurnCompletion:
 
     def _offer_next_steps(self):
         """The one place that shows or saves a menu. It comes last, below every note, and never beside another choice."""
-        from nullion.next_steps import offer_next_steps, written_options
+        from nullion.next_steps import GO_ON, STOP_OPTION, menu_below, offer_next_steps, written_options
 
         presentation = dict(self.state.get("response_presentation") or {})
         menu = presentation.pop("next_steps", None)
@@ -1616,15 +1633,51 @@ class _TurnCompletion:
             and not _agent_turn_was_cancelled(self.state)
             and not _state_is_scheduled_task_run(self.state)
         ):
-            # Options that the reply itself ends with come first. A second menu would take their numbers.
-            options = written_options(self.final_text)
-            if not options:
-                self.final_text, options = offer_next_steps(self.final_text, menu, self.state.get("tool_results") or ())
+            results = self.state.get("tool_results") or ()
+            options = ()
+            offers_to_go_on = ((self.stopped_with_open_work or self._can_look_further(presentation))
+                               and not self._could_happen_twice())
+            if not (self.stopped_with_open_work and offers_to_go_on):
+                # Options that the reply itself ends with come first. A second menu would take their numbers.
+                options = written_options(self.final_text)
+                if not options:
+                    self.final_text, options = offer_next_steps(self.final_text, menu, results)
+            if not options and offers_to_go_on:
+                self.final_text, options = offer_next_steps(self.final_text, menu_below(GO_ON, self.final_text), results)
+                if options:
+                    same = True
+                    presentation["pending_request"] = {
+                        "original_request": _completion_review_original_request(self.state), "research_stop_option": STOP_OPTION}
             if options:
                 presentation["numbered_choices"] = options
         if same:
             self.completion_failure_reply = self.final_text
         self.state = {**self.state, "response_presentation": presentation}
+
+    def _could_happen_twice(self):
+        """Whether starting the request again could repeat something it did or may have done.
+
+        A new file is only the request's own result. In the browser each press that could buy, book, pay or send waits for a yes.
+        Whoever gave that yes in this request, or saw a form fail halfway, gets no offer to start again. Nor does a request whose
+        earlier part is not known here: it follows an earlier message, or it went on after a card. Only a menu that was offered
+        before has settled this for everything up to it.
+        """
+        from nullion.code_mode import _changes_so_far
+        from nullion.tools import _changes_something, native_tool_metadata
+
+        flow = self.state.get("tool_flow_context") or {}
+        settled = type((flow.get("pending_request") or {}).get("research_stop_option")) is int
+        if (self.state.get("research_resume") or flow.get("browser_action_confirmed") or self._possible_submission_warnings()
+                or (flow.get("selected_request_context") or {}).get("turns") and not settled):
+            return True
+        specs = [native_tool_metadata(self.tool_registry, row.tool_name) for rows in _changes_so_far(
+            self.state.get("tool_results"), self.tool_registry, self.state.get("invocation_metadata")) for row in rows]
+        return any(spec is None or _changes_something(spec) for spec in specs)
+
+    def _can_look_further(self, presentation):
+        """Whether an unfinished answer from the web may offer to go on. What a limit left has its own rule."""
+        return ((self.retain_verified_partial or self.research_fallback) and not presentation.get("partial_research_limit")
+                and self.response_fulfilled is False and not self.artifact_delivery_required)
 
     def _publish(self):
         from nullion.request_outcomes import without_issued_references
@@ -1725,38 +1778,6 @@ class _TurnCompletion:
                 },
             }
         self._offer_next_steps()
-        if (
-            (self.retain_verified_partial or self.research_fallback)
-            # What a limit left is delivered without a question.
-            and not (self.state.get("response_presentation") or {}).get("partial_research_limit")
-            and self.response_fulfilled is False
-            and self.final_text
-            and self.research_submission is None
-            and self.source_selection is None
-            and not self.suspended_for_approval
-            and not _agent_turn_was_cancelled(self.state)
-            and not _state_is_scheduled_task_run(self.state)
-            and not self.artifact_delivery_required
-            and not self.awaiting_input
-        ):
-            from nullion.chat_text import UserMessage, render_user_message
-            from nullion.intent_router import has_unambiguous_numbered_selection
-
-            if not has_unambiguous_numbered_selection("1", self.final_text):
-                options = ("Keep looking with the same requirements", "Stop here")
-                choices = render_user_message(UserMessage(paragraphs=("Reply with a number",), choices=options))
-                self.final_text = self.completion_failure_reply = f"{self.final_text.rstrip()}\n\n{choices}"
-                self.state = {
-                    **self.state,
-                    "response_presentation": {
-                        **(self.state.get("response_presentation") or {}),
-                        "numbered_choices": options,
-                        "pending_request": {
-                            "original_request": _completion_review_original_request(self.state),
-                            "research_stop_option": 2,
-                        },
-                    },
-                }
         presentation = self.state.get("response_presentation") or {}
         pending_reply = presentation.get("pending_request") or {}
         if (

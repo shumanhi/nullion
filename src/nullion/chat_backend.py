@@ -532,6 +532,11 @@ def _build_orchestrator_conversation_history(
     return [{"role": "system", "content": [{"type": "text", "text": prompt}]}]
 
 
+def _skill_tool_was_planned(tool_registry: object) -> bool:
+    decision = getattr(tool_registry, "turn_tool_scope_decision", None)
+    return decision is None or decision.allow_skill_pack_tools or decision.allow_connector_tools
+
+
 def _registry_has_connector_context_tools(tool_registry: object | None) -> bool:
     if tool_registry is None:
         return False
@@ -543,6 +548,9 @@ def _registry_has_connector_context_tools(tool_registry: object | None) -> bool:
         if not isinstance(definition, dict):
             continue
         name = str(definition.get("name") or "").strip()
+        if name == "skill_pack_read" and not _skill_tool_was_planned(tool_registry):
+            # A person's own skills keep this tool in view. That alone asks for no account details.
+            continue
         if name in {"connector_request", "skill_pack_read"}:
             return True
         tags = {

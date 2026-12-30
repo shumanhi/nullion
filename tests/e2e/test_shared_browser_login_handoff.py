@@ -277,3 +277,127 @@ def test_interrupted_controller_uses_the_same_signed_in_browser(tmp_path, monkey
         release_results.set()
         site.shutdown();site.server_close();proxy.shutdown();proxy.server_close()
         if stalled_server is not None:stalled_server.shutdown()
+
+
+class Shop(BaseHTTPRequestHandler):
+    cookies = []
+
+    def do_GET(self):
+        if self.path == "/api/session":
+            return self.send_error(404)
+        if self.path == "/basket":
+            self.cookies.append(self.headers.get("Cookie"))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Set-Cookie", "basket=7")
+        self.end_headers()
+        self.wfile.write("<title>かご</title><h1>かご</h1>".encode())
+
+    def log_message(self, *_):
+        pass
+
+
+def _tabs(endpoint):
+    with urlopen(endpoint + "/json/list", timeout=5) as answer:
+        return [row["url"] for row in json.load(answer) if row["type"] == "page"]
+
+
+@pytest.fixture
+def shop(tmp_path, monkeypatch):
+    from playwright.sync_api import sync_playwright
+
+    from nullion.plugins.browser_plugin import register_browser_tools
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.tools import ToolInvocation, ToolRegistry
+    from tests.e2e.test_web_surface_contracts import _free_port
+
+    port = _free_port()
+    endpoint = f"http://127.0.0.1:{port}"
+    for key, value in {"NULLION_HOME": str(tmp_path / "home"), "NULLION_BROWSER_BACKEND": "cdp",
+                       "NULLION_BROWSER_CDP_URL": endpoint}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("NULLION_BROWSER_HEADLESS", raising=False)
+    monkeypatch.setattr(Shop, "cookies", [])
+    policy = BrowserPolicy()
+    policy.block_private = False
+    registry = ToolRegistry()
+    register_browser_tools(registry, policy=policy)
+    tools = registry.get_resumable_resource("browser_plugin")
+    call = ToolInvocation("open", "browser_run_task", "fixture", {}, flow_context={"browser_session_scope": "s"})
+    with ThreadingHTTPServer(("127.0.0.1", 0), Shop) as server, sync_playwright() as playwright:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        context = playwright.chromium.launch_persistent_context(
+            tmp_path / "browser", headless=True, channel="chromium", args=[f"--remote-debugging-port={port}"])
+        yield tools, registry, call, endpoint, f"http://127.0.0.1:{server.server_port}"
+        context.close()
+        server.shutdown()
+
+
+def _looks_visible(monkeypatch):
+    """The container has no screen. Only what the browser says about that differs from a person's computer."""
+    from nullion.plugins.browser_plugin import person_tab
+
+    read = person_tab._read_json_url
+    monkeypatch.setattr(person_tab, "_read_json_url", lambda url: {**read(url), "User-Agent": "Chrome"})
+
+
+def test_the_page_opens_with_the_same_cookies_and_no_cleanup_closes_it(shop, monkeypatch):
+    from nullion.tools import ToolInvocation
+
+    tools, registry, call, endpoint, site = shop
+    _looks_visible(monkeypatch)
+    before = registry.invoke(ToolInvocation("go", "browser_navigate", "fixture", {"url": site + "/item"}, flow_context=call.flow_context))
+    assert before.status == "completed", before
+    opened = tools.open_for_person(call, site + "/basket")
+    assert opened.status == "completed" and opened.output == {"opened_for_person": True, "page_url": site + "/basket"}, opened
+    after = registry.invoke(ToolInvocation("on", "browser_navigate", "fixture", {"url": site + "/next"}, flow_context=call.flow_context))
+    assert after.status == "completed", after
+    # The shared default session takes one of the person's tabs, usually the newest. Not this one.
+    shared = registry.invoke(ToolInvocation(
+        "shared", "browser_navigate", "fixture", {"url": site + "/shared", "session_id": "agent-browser-default"}))
+    assert shared.status == "completed" and site + "/shared" in _tabs(endpoint), shared
+    tools.close_tracked_sessions()
+    tabs = _tabs(endpoint)
+    assert site + "/basket" in tabs and site + "/next" not in tabs, tabs
+    assert Shop.cookies == ["basket=7"]
+
+
+def test_a_hidden_browser_says_so_and_opens_nothing(shop, monkeypatch):
+    tools, _, call, endpoint, site = shop
+    from nullion.plugins.browser_plugin import register_browser_tools
+    from nullion.plugins.browser_plugin.person_tab import open_tab_for_person
+    from nullion.tools import ToolRegistry
+
+    before = _tabs(endpoint)
+    # Tasks can run hidden although a browser also answers at the usual address. That one has another cart.
+    monkeypatch.setenv("NULLION_BROWSER_BACKEND", "auto")
+    monkeypatch.setenv("NULLION_BROWSER_HEADLESS", "true")
+    hidden = ToolRegistry()
+    register_browser_tools(hidden, policy=tools._policy)
+    for used in (tools, hidden.get_resumable_resource("browser_plugin")):
+        answer = used.open_for_person(call, site + "/basket")
+        assert answer.status == "failed" and answer.output == {"opened_for_person": False, "reason": "no_visible_browser"}, answer
+    assert open_tab_for_person(site + "/basket", "https://browser.example") == "no_visible_browser"
+    hidden.run_cleanup_hooks()
+    assert _tabs(endpoint) == before and not Shop.cookies
+
+
+def test_the_usual_address_rules_hold(shop, monkeypatch):
+    from nullion.plugins.browser_plugin import person_tab
+
+    tools, _, call, endpoint, site = shop
+    _looks_visible(monkeypatch)
+    before = _tabs(endpoint)
+    assert tools.open_for_person(call, "file:///etc/hosts").output["reason"] == "address_refused"
+
+    async def own_page(_url):
+        return "refused"
+
+    monkeypatch.setattr(person_tab, "find_own_page_refusal", own_page)
+    assert tools.open_for_person(call, site + "/settings").output["reason"] == "own_page"
+    # A link whose press waits for the person's yes is not opened this way either.
+    tools._held_links[tools._link_key(call, site + "/pay")] = {"url": site, "control": {}, "why": "pays"}
+    held = dict(tools._held_links)
+    assert tools.open_for_person(call, site + "/pay").output["reason"] == "needs_the_persons_press"
+    assert tools._held_links == held and not tools._held_presses
+    assert _tabs(endpoint) == before

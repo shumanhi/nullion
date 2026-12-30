@@ -160,13 +160,6 @@ def passage_analyzer():
     return tantivy.TextAnalyzerBuilder(tantivy.Tokenizer.simple()).filter(tantivy.Filter.lowercase()).build()
 
 
-@lru_cache(maxsize=1)
-def _word_analyzer():
-    import tantivy
-
-    return tantivy.TextAnalyzerBuilder(tantivy.Tokenizer.regex(r"[\p{L}\p{N}]+")).filter(tantivy.Filter.lowercase()).build()
-
-
 class PassageIndex:
     """One in-memory Tantivy snapshot. Hits identify input positions, never new evidence."""
 
@@ -401,24 +394,6 @@ def rank_evidence(texts, query, *, matches_only=False):
     if matches_only:
         positions = (i for i in positions if scores[i] > 0)
     return sorted(positions, key=scores.__getitem__, reverse=True)
-
-
-def diverse_passage_indices(texts, query, limit):
-    """Allocate a crowded view to relevant, complementary excerpts. Never merge records."""
-    import numpy as np
-    from langchain_core.vectorstores.utils import maximal_marginal_relevance
-
-    analyzer = _word_analyzer()
-    vocab = {}
-    token_ids = []
-    for text in (query, *texts):
-        ids = [vocab.setdefault(term, len(vocab)) for term in analyzer.analyze(normalize('NFKC', text).casefold())]
-        token_ids.append(ids)
-    # Only local term counts. These vectors are never used as evidence IDs.
-    if not token_ids[0] or not any(token_ids[1:]):
-        return range(limit)
-    vectors = np.array([np.bincount(ids, minlength=len(vocab)) for ids in token_ids], dtype=np.float32)
-    return maximal_marginal_relevance(vectors[0], vectors[1:], k=limit)
 
 
 def required_publishers(plans):

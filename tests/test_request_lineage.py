@@ -47,6 +47,29 @@ def fixture():
     return store,turn,rows
 
 
+@pytest.mark.parametrize('status',['completed','failed'])
+def test_a_follow_up_knows_which_links_of_earlier_messages_were_opened(status):
+    store,turn,rows=fixture()
+    link,other='https://haus.test/a','https://haus.test/b'
+    store.get_conversation_turn('root').user_message=f'{link} と {other} を比べて'
+    rows[1]['tool_results']=[{'tool_name':'browser_read_pages','status':'completed','output':{'pages':[
+        {'requested_url':link,'page_url':'https://haus.test/final','status':status},
+        {'requested_url':'https://haus.test/found','status':'completed'}]}}]
+    opened=selected_request_context(store,turn,'workspace-a').get('opened_links')
+    assert opened==([link] if status=='completed' else None)
+
+
+def test_a_link_of_an_option_picked_earlier_is_known_as_opened_too():
+    from nullion.request_lineage import links_read_before
+    store,turn,rows=fixture()
+    link='https://haus.test/a'
+    rows[0]['numbered_choices']=['別の家',f'{link} を見る']
+    rows[1]['tool_results']=[{'tool_name':'browser_read_pages','status':'completed',
+        'output':{'pages':[{'requested_url':link,'status':'completed'}]}}]
+    opened=selected_request_context(store,turn,'workspace-a')['opened_links']
+    assert opened==[link] and links_read_before(opened,'Und jetzt?')==[link] and links_read_before(opened,f'もう一度 {link}')==[]
+
+
 def test_original_goal_survives_multiple_identity_selected_clarifications():
     store,turn,rows=fixture()
     result=selected_request_context(store,turn,'workspace-a')

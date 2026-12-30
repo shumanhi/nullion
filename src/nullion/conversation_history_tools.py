@@ -1292,6 +1292,7 @@ class ConversationHistoryToolRegistry(ToolRegistryOverlay):
         workspace_id: str | None = None,
         user_message: str | None = None,
         personal_data_allowed: bool = True,
+        resumed_turn: object | None = None,
     ) -> None:
         from nullion.personal_tasks import PersonalTaskToolRegistry
         from nullion.memory_tools import MemoryToolRegistry
@@ -1299,10 +1300,14 @@ class ConversationHistoryToolRegistry(ToolRegistryOverlay):
         self._runtime = runtime
         self._conversation_id = conversation_id
         self._workspace_id = str(workspace_id or _workspace_id_for_conversation(conversation_id)).strip()
-        self._delegate = PersonalTaskToolRegistry(
-            MemoryToolRegistry(delegate, runtime=runtime, workspace_id=self._workspace_id,
-                               conversation_id=conversation_id, user_message=user_message),
-            runtime=runtime, workspace_id=self._workspace_id)
+        from nullion.signed_in_pages import OwnPageToolRegistry
+
+        memory = MemoryToolRegistry(delegate, runtime=runtime, workspace_id=self._workspace_id,
+                                    conversation_id=conversation_id, user_message=user_message)
+        if personal_data_allowed and self._workspace_id == "workspace_admin" and OwnPageToolRegistry.available(delegate):
+            memory._delegate = OwnPageToolRegistry(delegate, runtime=runtime, conversation_id=conversation_id,
+                                                   question=memory._source_user_message, resumed_turn=resumed_turn)
+        self._delegate = PersonalTaskToolRegistry(memory, runtime=runtime, workspace_id=self._workspace_id)
         # Saved chats, facts and tasks belong to a person, not to a chat that
         # other people can read or whose owner is not proven.
         self._blocked_tools = frozenset() if personal_data_allowed else frozenset(
@@ -1334,6 +1339,7 @@ def with_conversation_history_tool(
     workspace_id: str | None = None,
     user_message: str | None = None,
     personal_data_allowed: bool = True,
+    resumed_turn: object | None = None,
 ) -> object:
     normalized_conversation_id = str(conversation_id or "").strip()
     if registry is None or not normalized_conversation_id or getattr(runtime, "store", None) is None:
@@ -1347,6 +1353,7 @@ def with_conversation_history_tool(
         workspace_id=workspace_id,
         user_message=user_message,
         personal_data_allowed=personal_data_allowed,
+        resumed_turn=resumed_turn,
     )
 
 

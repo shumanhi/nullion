@@ -1,18 +1,18 @@
 <svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
   <defs>
     <radialGradient id="bg" cx="50%" cy="40%" r="70%">
-      <stop offset="0%" stop-color="#7dd3fc"/>
-      <stop offset="45%" stop-color="#6366f1"/>
-      <stop offset="100%" stop-color="#111827"/>
+      <stop offset="0%" stop-color="#a9c4ff"/>
+      <stop offset="45%" stop-color="#2f5fe8"/>
+      <stop offset="100%" stop-color="#0b1a45"/>
     </radialGradient>
     <linearGradient id="face" x1="25%" y1="20%" x2="75%" y2="85%">
       <stop offset="0%" stop-color="#ffffff" stop-opacity="0.96"/>
       <stop offset="100%" stop-color="#dbeafe" stop-opacity="0.94"/>
     </linearGradient>
     <radialGradient id="brandButton" cx="40%" cy="30%" r="72%">
-      <stop offset="0%" stop-color="#9b84ff"/>
-      <stop offset="55%" stop-color="#7b63ff"/>
-      <stop offset="100%" stop-color="#5b3fd4"/>
+      <stop offset="0%" stop-color="#7ea0ff"/>
+      <stop offset="55%" stop-color="#2f5fe8"/>
+      <stop offset="100%" stop-color="#1b3fae"/>
     </radialGradient>
     <linearGradient id="leftArmShadow" x1="278" y1="930" x2="360" y2="930" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#b8d4f2" stop-opacity="0.36"/>
@@ -35,12 +35,12 @@
       </feMerge>
     </filter>
     <filter id="badgeGlow" x="-70%" y="-70%" width="240%" height="240%">
-      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#7b63ff" flood-opacity="0.42"/>
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#2f5fe8" flood-opacity="0.42"/>
       <feDropShadow dx="0" dy="4" stdDeviation="4" flood-color="#020617" flood-opacity="0.24"/>
     </filter>
     <filter id="carvedMark" x="-45%" y="-45%" width="190%" height="190%">
       <feDropShadow dx="0" dy="3" stdDeviation="1.8" flood-color="#ffffff" flood-opacity="0.6"/>
-      <feDropShadow dx="0" dy="-4" stdDeviation="2.2" flood-color="#7b63ff" flood-opacity="0.46"/>
+      <feDropShadow dx="0" dy="-4" stdDeviation="2.2" flood-color="#2f5fe8" flood-opacity="0.46"/>
       <feDropShadow dx="0" dy="7" stdDeviation="6" flood-color="#020617" flood-opacity="0.24"/>
     </filter>
     <filter id="buttonShadow" x="-70%" y="-70%" width="240%" height="240%">
@@ -89,8 +89,8 @@
 
   <!-- eyes -->
   <g>
-    <ellipse cx="405" cy="468" rx="48" ry="56" fill="#111827"/>
-    <ellipse cx="619" cy="468" rx="48" ry="56" fill="#111827"/>
+    <ellipse cx="405" cy="468" rx="48" ry="56" fill="#0b1a45"/>
+    <ellipse cx="619" cy="468" rx="48" ry="56" fill="#0b1a45"/>
     <circle cx="423" cy="446" r="13" fill="#ffffff" opacity="0.95"/>
     <circle cx="637" cy="446" r="13" fill="#ffffff" opacity="0.95"/>
   </g>

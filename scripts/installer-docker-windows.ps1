@@ -130,6 +130,7 @@ if (-not (Test-Path (Join-Path $venvScripts "nullion.exe"))) { throw "Missing nu
 if (-not (Test-Path (Join-Path $venvScripts "nullion-web.exe"))) { throw "Missing nullion-web.exe" }
 if (-not (Test-Path (Join-Path $venvScripts "nullion-tray.exe"))) { throw "Missing nullion-tray.exe" }
 if (-not (Test-Path (Join-Path $venvScripts "nullion-webview.exe"))) { throw "Missing nullion-webview.exe" }
+if (-not (Test-Path (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Nullion.lnk"))) { throw "Missing Start menu entry" }
 if (-not (Test-Path (Join-Path $venvScripts "nullion-telegram.exe"))) { throw "Missing nullion-telegram.exe" }
 if (-not (Test-Path (Join-Path $venvScripts "nullion-slack.exe"))) { throw "Missing nullion-slack.exe" }
 if (-not (Test-Path (Join-Path $venvScripts "nullion-discord.exe"))) { throw "Missing nullion-discord.exe" }
@@ -547,13 +548,28 @@ function Complete-ScheduledUninstallCleanup {
     }
 }
 
+function Get-NullionTasks {
+    $names = "Nullion Web Dashboard", "Nullion Tray", "Nullion Slack", "Nullion Discord", "Nullion Recovery", "Nullion Telegram"
+    $ErrorActionPreference = "Continue"
+    foreach ($name in $names) {
+        & schtasks /Query /TN $name 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) { $name }
+    }
+}
+
 function Invoke-InstalledUninstall {
     $installDir = Join-Path $env:USERPROFILE ".nullion"
+    $tasks = @(Get-NullionTasks)
+    if ($tasks) { Write-Host "Scheduled tasks before uninstall: $($tasks -join ', ')" }
+    else { Write-Host "NOT CHECKED: the installer registered no scheduled task here, so their removal is not tested." }
     Set-Content -Path (Join-Path $installDir "webview.pid") -Value "999999" -Encoding ASCII
     & (Join-Path $installDir "venv\Scripts\nullion.exe") uninstall --yes
     if ($LASTEXITCODE -ne 0) { throw "Installed nullion.exe uninstall failed." }
+    $left = @(Get-NullionTasks)
+    if ($left) { throw "Uninstall left scheduled tasks behind: $($left -join ', ')" }
     Complete-ScheduledUninstallCleanup -InstallDir $installDir
     if (Test-Path $installDir) { throw "Uninstall left install directory behind: $installDir" }
+    if (Test-Path (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Nullion.lnk")) { throw "Uninstall left the Start menu entry behind" }
 }
 
 function Invoke-SmokeStep {

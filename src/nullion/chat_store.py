@@ -38,6 +38,7 @@ import logging
 import os
 import sqlite3
 import threading
+from collections.abc import Callable, Collection
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -762,39 +763,44 @@ class ChatStore:
             cur = conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
             return cur.rowcount > 0
 
-    def delete_conversations_for_channel_date(self, channel: str, date: str, *, return_ids: bool = False) -> int | list[str]:
-        """Hard-delete conversations on ``channel`` with messages on ``date``.
+    def delete_messages(
+        self, belongs: Callable[[datetime], bool], *, channel: str | None = None,
+        gone: Collection[tuple[str, str]] = (), kept: Collection[tuple[str, str]] = (),
+    ) -> tuple[int, list[str]]:
+        """Hard-delete messages by their time. Return how many, and the chats that are empty now and gone too.
 
-        Returns the number of conversation records removed.
+        A saved turn decides for its messages: those in ``gone`` go and those in ``kept`` stay, so that a question
+        and its answer are never separated.
         """
-        target_date = datetime.strptime(date, "%Y-%m-%d")
-        expanded_start = (target_date - timedelta(days=1)).date().isoformat()
-        expanded_end = (target_date + timedelta(days=2)).date().isoformat()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
-                """SELECT DISTINCT c.id
-                   FROM conversations c
-                   JOIN messages m ON m.conversation_id = c.id
+                """SELECT m.id, m.conversation_id, m.created_at, m.runtime_turn_id
+                   FROM messages m JOIN conversations c ON c.id = m.conversation_id
                    WHERE c.id NOT LIKE 'web:live-stage-contract:%'
-                     AND (c.channel = ? OR (? = 'web' AND c.channel LIKE 'web:%'))
-                     AND m.created_at >= ? AND m.created_at < ?""",
-                (channel, channel, expanded_start, expanded_end),
+                     AND (? IS NULL OR c.channel = ? OR (? = 'web' AND c.channel LIKE 'web:%'))""",
+                (channel, channel, channel),
             ).fetchall()
-            tz = _local_history_timezone()
-            conv_ids = []
+            chosen = []
             for row in rows:
-                hit = conn.execute(
-                    """SELECT created_at FROM messages
-                       WHERE conversation_id = ?
-                         AND created_at >= ? AND created_at < ?""",
-                    (row["id"], expanded_start, expanded_end),
-                ).fetchall()
-                if any(_local_date_for_timestamp(item["created_at"], tz) == date for item in hit):
-                    conv_ids.append(row["id"])
-            for conv_id in conv_ids:
-                conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conv_id,))
-                conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
-            return conv_ids if return_ids else len(conv_ids)
+                turn = row["conversation_id"], row["runtime_turn_id"]
+                moment = _parse_iso_datetime(row["created_at"])
+                if turn in gone or turn not in kept and moment is not None and belongs(moment):
+                    chosen.append(row)
+            conn.executemany("DELETE FROM messages WHERE id = ?", [(row["id"],) for row in chosen])
+            empty = []
+            for conv_id in dict.fromkeys(row["conversation_id"] for row in chosen):
+                last = conn.execute("SELECT MAX(created_at) FROM messages WHERE conversation_id = ?", (conv_id,)).fetchone()[0]
+                if last is None:
+                    conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+                    empty.append(conv_id)
+                    continue
+                first = conn.execute("SELECT text FROM messages WHERE conversation_id = ? AND role = 'user' "
+                                     "ORDER BY created_at, id LIMIT 1", (conv_id,)).fetchone()
+                # The title was the start of the first question, which may be gone.
+                title = self._encrypt_text(_make_title(self._decrypt_text(first["text"]) or "")) if first else None
+                conn.execute("UPDATE conversations SET title = ?, last_message_at = ? WHERE id = ?", (title, last, conv_id))
+            return len(chosen), empty
 
     # ── Message management ────────────────────────────────────────────────────
 

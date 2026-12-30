@@ -677,22 +677,22 @@ def test_rendered_scheduler_health_and_optout_preserve_match_policy(tmp_path,mon
             # The page and the tab each load the list. Use the row that the tab draws, not the earlier one.
             row=page.locator('#crow-'+j.id);expect(row).to_be_attached()
             row.evaluate("row => row.dataset.earlier = '1'")
-            page.locator("#settings-btn").click()
-            page.locator(".settings-nav button",has_text="Crons").click()
+            page.locator('#sidebar [data-view="scheduled"]').click()
             expect(page.locator('#crow-'+j.id+':not([data-earlier])')).to_be_visible()
             return row
         page.goto(server.base_url)
         row=open_jobs()
+        row.locator('summary',has_text='Details').click()
         expect(row.locator('.cron-health')).to_have_text('Checked — no match')
-        expect(row).to_contain_text('Last successful check:')
-        expect(row).to_contain_text('1 successful · 0 incomplete')
-        row.locator('summary',has_text='Doctor monitoring').click()
+        expect(row).to_contain_text('Last time it worked:')
+        expect(row).to_contain_text('1 worked, 0 did not finish')
+        row.locator('summary',has_text='Tell me when it fails').click()
         checkbox=row.locator('#cron-doctor-'+j.id)
         expect(checkbox).to_be_checked()
         with page.expect_response(lambda response: response.request.method=='PATCH' and response.url.endswith('/api/crons/'+j.id)) as saved:
             checkbox.uncheck()
             row.locator('#cron-limit-'+j.id).fill('5')
-            row.get_by_role('button',name='Save monitoring').click()
+            row.get_by_role('button',name='Save',exact=True).click()
         assert saved.value.ok and saved.value.json()['ok']
         expect(page.locator('#cron-doctor-'+j.id)).not_to_be_checked()
         updated=get_cron(j.id)
@@ -706,11 +706,12 @@ def test_rendered_scheduler_health_and_optout_preserve_match_policy(tmp_path,mon
         row=page.locator('#crow-'+j.id)
         with page.expect_response(lambda response: response.request.method=='PATCH' and response.url.endswith('/api/crons/'+j.id)):
             row.locator('#cron-doctor-'+j.id).check()
-            row.get_by_role('button',name='Save monitoring').click()
+            row.get_by_role('button',name='Save',exact=True).click()
         assert app.state.tracker_status_tick(load_crons(refresh_next_runs=False),now+timedelta(minutes=7))==1
         page.reload()
         row=open_jobs()
-        row.locator('summary',has_text='Doctor monitoring').click()
+        row.locator('summary',has_text='Details').click()
+        row.locator('summary',has_text='Tell me when it fails').click()
         expect(row.locator('#cron-doctor-'+j.id)).to_be_checked()
         expect(row.locator('#cron-limit-'+j.id)).to_have_value('5')
         assert page.request.get(server.base_url+'/api/crons').json()[0]['tracker_status']['no_match_checks_24h']==1
@@ -827,11 +828,10 @@ def test_rendered_delayed_check_has_no_failure_label(tmp_path,monkeypatch):
     with _UvicornThread(app,_free_port()) as server,sync_playwright() as pw:
         browser=pw.chromium.launch(headless=True);page=browser.new_page()
         page.goto(server.base_url)
-        page.locator('#settings-btn').click()
-        page.locator('.settings-nav button',has_text='Crons').click()
+        page.locator('#sidebar [data-view="scheduled"]').click()
         row=page.locator('#crow-'+j.id)
         expect(row.locator('.cron-health')).to_have_text('Check delayed')
-        expect(row).to_contain_text('1 successful · 0 incomplete')
+        expect(row).to_contain_text('1 worked, 0 did not finish')
         assert 'Needs attention' not in row.inner_text()
         assert page.request.patch(server.base_url+'/api/crons/'+j.id,data={'enabled':False}).ok
         browser.close()

@@ -105,6 +105,60 @@ def test_code_mode_and_scope_share_artifact_producer_precedence(monkeypatch):
     assert 'terminal_exec for rendering with installed Python libraries' not in description
 
 
+def _signatures(monkeypatch, *, results=(), scheduled=False, **scope):
+    import json
+
+    from nullion.turn_context_policy import TurnToolScopeDecision
+
+    monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    reg = ToolRegistry()
+    nested = {'type': 'object', 'required': ['place'], 'properties': {
+        'place': {'type': 'string'}, 'day': {'type': 'string', 'pattern': '^[0-9-]+$'}, 'count': {'type': 'integer', 'maximum': 5},
+        'due': {'type': ['string', 'null']},
+        'rows': {'type': 'array', 'items': {'type': 'object', 'properties': {'place': {'type': 'string'}}}},
+        'order': {'type': 'string', 'enum': ['newest', 'oldest']}, 'free': {'anyOf': [{'type': 'string'}, {'type': 'null'}]}}}
+    for name, formats in (('picked', ()), ('other', ()), ('strict', ()), ('tied', ()), ('writer', ('.pdf',))):
+        reg.register(ToolSpec(name, name, ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 5,
+                              input_schema={**nested, **{'strict': {'required': ['rows']}, 'tied': {'anyOf': [{'required': ['day']}]}}.get(name, {})},
+                              code_mode_allowed=True, produced_artifact_extensions=formats), lambda i: None)
+    if scope:
+        reg.turn_tool_scope_decision = TurnToolScopeDecision(valid=True, **scope)
+    program = code_mode.offer_code_mode(reg.list_tool_definitions(), reg, state={
+        'tool_flow_context': {'scheduled_task_run': scheduled}, 'tool_results': list(results)})[-1]
+    return json.loads(program['description'].split('Compact scoped signatures: ', 1)[1]), program['description']
+
+
+SHORT = {'place': 'string', 'day': 'string, see describe_tool', 'count': 'integer, see describe_tool', 'due': 'string or null',
+         'rows': 'array, see describe_tool', 'order': ['newest', 'oldest'], 'free': 'see describe_tool'}
+
+
+@pytest.mark.parametrize('scheduled', [True, False], ids=['job', 'chat'])
+def test_a_tool_nobody_picked_goes_out_with_its_arguments_in_short_form(monkeypatch, scheduled):
+    signatures, description = _signatures(monkeypatch, scheduled=scheduled, requested_tool_names=('picked',))
+    assert 'input_schema' in signatures['picked']
+    assert signatures['other']['arguments'] == SHORT and signatures['other']['required'] == ['place']
+    assert 'input_schema' not in signatures['other'] and 'call describe_tool(name) first' in description
+    # A chat gets the whole form where the first call could not be written from the short one. A job looks it up once.
+    assert all(('input_schema' in signatures[name]) is not scheduled for name in ('strict', 'tied'))
+
+
+def test_a_chat_that_picked_nothing_gets_every_tool_whole(monkeypatch):
+    signatures, _ = _signatures(monkeypatch)
+    assert all('input_schema' in signature for signature in signatures.values())
+
+
+def test_the_writer_of_a_requested_file_stays_whole(monkeypatch):
+    signatures, _ = _signatures(monkeypatch, requested_tool_names=('picked',), requested_artifact_extensions=('.pdf',))
+    assert 'input_schema' in signatures['writer'] and 'arguments' in signatures['other']
+
+
+def test_a_call_with_wrong_arguments_brings_the_whole_form(monkeypatch):
+    from tests.test_browser_repair_contract import repair_result
+
+    signatures, _ = _signatures(monkeypatch, requested_tool_names=('picked',), results=[repair_result('other', kind='correct_arguments')])
+    assert 'input_schema' in signatures['other'] and 'arguments' in signatures['writer']
+
+
 def test_compact_browser_batch_signature_keeps_argument_constraints(monkeypatch):
     import json
 
@@ -1473,7 +1527,7 @@ def test_approval_checkpoint_uses_outer_receipts():
     from hypothesis import given, settings, strategies as st
     from nullion.agent_orchestrator import TurnResult
     from nullion.code_mode import _paused_program_result
-    from nullion.completion_pipeline import publish_completion, recovery_closed
+    from nullion.completion_pipeline import publish_completion, published_completion
     from nullion.tools import ToolResult
 
     @settings(deadline=None)
@@ -1487,12 +1541,12 @@ def test_approval_checkpoint_uses_outer_receipts():
         receipts = [ToolResult(str(i), tool, 'completed', {}) for i in range(count)]
         rows = [*receipts, native, ToolResult('outer', 'code_mode', 'failed', {})]
         result = _paused_program_result(dict(result=terminal, tool_results=rows, invocation_metadata={}), 's')
-        assert recovery_closed(result, prompt, pending_tool_names=('code_mode',))
         assert result.tool_results == rows
         if not legacy:
-            assert not recovery_closed(result, prompt + '?')
+            assert published_completion(result, prompt)
+            assert not published_completion(result, prompt + '?')
             result.tool_results.pop()
-            assert not recovery_closed(result, prompt)
+            assert not published_completion(result, prompt)
     check()
 
 

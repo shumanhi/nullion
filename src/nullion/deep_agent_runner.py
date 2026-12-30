@@ -2238,18 +2238,6 @@ def _evidence_fallback_timeout_seconds() -> float:
     )
 
 
-async def _scheduled_task_completion_decision(
-    config,
-    *,
-    output_text: str,
-    tool_results: list[Any],
-    model_client: Any,
-    report_presentation: dict | None = None,
-) -> dict[str, Any] | None:
-    """Retired scheduled quality-grading compatibility hook."""
-    return None
-
-
 async def _fallback_answer_from_tool_evidence(
     config,
     *,

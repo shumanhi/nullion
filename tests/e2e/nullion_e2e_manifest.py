@@ -267,7 +267,7 @@ E2E_COVERAGE_MANIFEST: tuple[CoverageRow, ...] = (
             "test_browser_ui_settings_execution_tab_persistence",
             "test_browser_ui_settings_doctor_tab_persistence",
             "test_browser_ui_settings_security_tab_persistence",
-            "test_browser_ui_settings_builder_tab_persistence",
+            "test_a_skill_from_a_folder_is_shown_before_it_is_installed",
         ),
     ),
     CoverageRow(
@@ -284,7 +284,7 @@ E2E_COVERAGE_MANIFEST: tuple[CoverageRow, ...] = (
             "test_browser_ui_settings_security_domain_policy_add_and_remove",
             "test_browser_ui_settings_security_sentinel_modes_and_permissions_are_saved",
             "test_browser_ui_settings_setup_tab_search_keys_and_media_modes_are_saved",
-            "test_browser_ui_settings_builder_tab_skill_pack_install_action",
+            "test_a_written_skill_is_saved_changed_switched_off_and_removed",
             "test_browser_ui_settings_messaging_tab_restart_services_action",
             "test_browser_ui_settings_doctor_tab_run_diagnose_action",
             "test_browser_ui_settings_doctor_tab_cleanup_uses_retention_controls",

@@ -592,7 +592,6 @@ def test_last_mile_retrieval_repair_keeps_read_scope_and_human_evidence(tmp_path
 
 
 def test_existing_delivery_drops_hidden_creator_requirement_before_repair(tmp_path):
-    from nullion.chat_operator import _existing_source_retrieval_scope
     from nullion.tools import create_plugin_tool_registry
     base=register_workspace_plugin(create_plugin_tool_registry(workspace_root=tmp_path),workspace_root=tmp_path)
     prompt='保存したcedar.pdfを送ってください。'
@@ -605,7 +604,6 @@ def test_existing_delivery_drops_hidden_creator_requirement_before_repair(tmp_pa
     assert 'pdf_create' not in result.output['required_tool_names']
     assert 'pdf_create' not in result.output['requested_required_tool_names']
     assert set(result.output['required_tool_names']).issubset(result.output['available_tools'])
-    assert _existing_source_retrieval_scope([result]) is not None
 
 
 def test_temporary_memory_requires_user_evidence_and_never_promotes(tmp_path):

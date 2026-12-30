@@ -46,7 +46,7 @@ def test_a_missing_page_is_opened_before_the_answer_is_written(tmp_path, monkeyp
                 forms.append(list(form))
                 # A stubborn writer asks for the same page again and again.
                 if "open_first" in form and (stubborn or len(forms) == 1):
-                    return call("present_research_answer", {"open_first": ["P1-1"], "search_first": [], "answer": "", "outcomes": []})
+                    return call("present_research_answer", {"pages_answer": "part_missing", "asked_words": "Was kostet", "open_first": ["P1-1"], "search_first": [], "answer": "", "outcomes": []})
                 known = "16,00" in str(kw["messages"])
                 return call("present_research_answer", {"answer": "Die Fahrt kostet 16,00 Euro." if known else "Der Preis ist offen.",
                     "outcomes": [{"id": "preis", "complete": known, "evidence": [
@@ -61,5 +61,5 @@ def test_a_missing_page_is_opened_before_the_answer_is_written(tmp_path, monkeyp
     with TestClient(create_app(runtime, AgentOrchestrator(model_client=Model()), registry)) as client:
         reply = client.post("/api/chat", json={"text": "Was kostet die Linie 7?", "conversation_id": "web:preis"}).json()["text"]
     assert ("16,00 Euro" if opens else "Der Preis ist offen.") in reply, (reply, forms, reads)
-    assert forms[0][0] == "open_first" and sum(LIST in asked for asked in reads) == 1, (forms, reads)
+    assert forms[0][:3] == ["pages_answer", "asked_words", "open_first"] and sum(LIST in asked for asked in reads) == 1, (forms, reads)
     assert len(forms) == (3 if stubborn else 2) and ("open_first" in forms[-1]) is False or not stubborn, forms

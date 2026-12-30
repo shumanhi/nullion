@@ -168,3 +168,122 @@ def test_question_that_could_not_be_saved_still_takes_its_number(chat, monkeypat
     chat.offers("trains")
     monkeypatch.setattr(persistence, "checkpoint_runtime_conversation_events", save)
     assert chat.picks("2").extension == "html"
+
+
+def _reply(markdown, turn="trains", results=(), platform="telegram"):
+    from nullion.messaging_turn_graph import project_table_reply
+
+    return project_table_reply(markdown, results, platform=platform, conversation_id=CHAT, turn_id=turn, request_id=turn,
+                               scope=TableDeliveryScope(platform, "42", "42"))
+
+
+SMALL = "| 列車 | 注記 |\n|---|---|\n" + "\n".join(f"| 号{n} | {'長い説明 ' * 60}|" for n in range(3))
+LARGE = "| 列車 | 注記 |\n|---|---|\n" + "\n".join(f"| 号{n} | 短い |" for n in range(30))
+
+
+@pytest.mark.parametrize("menu", [[], HIDDEN])
+def test_a_small_table_is_shown_whole_and_each_number_means_one_thing(chat, menu):
+    chat.begins("trains")
+    answer = "\n\n".join(filter(None, (SMALL, "\n".join(f"{n}. {label}" for n, label in enumerate(menu, 1)))))
+    chat.answers("trains", answer, menu or None)
+    reply = _reply(answer)
+    first = len(menu) + 1
+    assert all(f"号{n}" in reply.text for n in range(3)) and "Show the rows" not in reply.text
+    assert f"{first}. HTML file" in reply.text and f"{first + 3}. PDF" in reply.text
+    state = reply.table_delivery_state
+    replace_answer_with_offer(chat.runtime.store, state, reply.text)
+    settle_table_delivery(chat.runtime, state, chat.receipt("trains", "77"))
+    # The answer was not replaced, so its own menu still counts.
+    question, _ = conversation_choice_event(chat.runtime.store, CHAT, "1")
+    assert question.get("numbered_choices") == (menu or None) and "shown_instead" not in question
+    for number in range(1, first):
+        assert not is_table_choice(chat.runtime.store, CHAT, str(number)) and chat.picks(str(number)) is None
+    assert not is_table_choice(chat.runtime.store, CHAT, str(first + 4))
+    assert is_table_choice(chat.runtime.store, CHAT, str(first + 1)) and chat.picks(str(first + 1)).extension == "csv"
+
+
+def test_no_file_choices_where_the_chat_alone_was_asked_for():
+    from nullion.tools import ToolResult
+
+    plan = ToolResult("p", "request_tool_scope", "completed", {"table_delivery": "inline"})
+    assert _reply(SMALL, results=[plan]).table_delivery_state is None
+
+
+def test_no_file_choices_if_their_numbers_could_not_be_picked():
+    reply = _reply(SMALL + "\n\n2026. Das war ein gutes Jahr.")
+    assert reply.table_delivery_state is None and "HTML file" not in reply.text and "号2" in reply.text
+
+
+@pytest.mark.parametrize("shown", [
+    "| 列車 | 注記 |\n|---|---|\n| 号0 | veraltet |",
+    LARGE + "\n\n1. " + HIDDEN[0],
+])
+def test_finished_answer_takes_the_place_of_a_shown_large_table(chat, shown):
+    from nullion.table_delivery import answer_for_screen
+
+    chat.begins("trains")
+    answer = LARGE + "\n\nHinweis: ohne Gewähr\n\n1. " + HIDDEN[0] + "\n2. " + HIDDEN[1]
+    chat.answers("trains", answer, HIDDEN)
+    reply = _reply(answer)
+    replace_answer_with_offer(chat.runtime.store, reply.table_delivery_state, reply.text)
+    text, state = answer_for_screen(reply.text, reply.table_delivery_state, shown)
+    assert all(f"号{n}" in text for n in range(30)) and "Hinweis: ohne Gewähr" in text
+    assert "How would you like" not in text and "veraltet" not in text and "3. HTML file" in text
+    settle_table_delivery(chat.runtime, state, chat.receipt("trains", "88"))
+    question, _ = conversation_choice_event(chat.runtime.store, CHAT, "1")
+    assert question["numbered_choices"] == HIDDEN and "shown_instead" not in question
+    assert chat.picks("1") is None and chat.picks("3").extension == "html"
+
+
+@pytest.mark.parametrize("shown", ["", "Nur die Einleitung."])
+def test_a_large_table_that_nobody_saw_yet_still_gets_the_question(shown):
+    from nullion.table_delivery import answer_for_screen
+
+    reply = _reply(LARGE)
+    assert "1. Show the rows in chat" in reply.text
+    assert answer_for_screen(reply.text, reply.table_delivery_state, shown) == (reply.text, reply.table_delivery_state)
+
+
+@pytest.mark.parametrize("quoted, found", [("501", True), ("503", True), ("999", False)])
+def test_every_part_of_a_long_answer_can_be_quoted(chat, quoted, found):
+    from dataclasses import replace
+
+    chat.begins("trains")
+    chat.answers("trains", SMALL)
+    state = _reply(SMALL).table_delivery_state
+    receipt = replace(chat.receipt("trains", "501"), delivery_progress={"message_ids": ["501", "502", "503"]})
+    settle_table_delivery(chat.runtime, state, receipt)
+    choice = chat.picks("2", quoted=quoted)
+    assert (choice.extension if choice else None) == ("csv" if found else None)
+
+
+def test_a_stopped_preview_tells_what_is_on_the_screen_and_shows_nothing_more():
+    from nullion.answer_preview import AnswerPreview
+
+    async def run():
+        screen = []
+
+        async def send(text):
+            await asyncio.sleep(.05)  # The first message is still on its way.
+            screen.append(text)
+            return "handle"
+
+        async def edit(handle, text):
+            screen.append(text)
+
+        async def remove(handle):
+            screen.clear()
+
+        preview = AnswerPreview(loop=asyncio.get_running_loop(), send=send, edit=edit, remove=remove,
+                                fits=lambda text: True, interval=.1)
+        preview.show("Einleitung")
+        await asyncio.sleep(.01)
+        preview.show(LARGE)  # Waits for the interval.
+        shown = await preview.stop()
+        assert shown == screen[-1]
+        await asyncio.sleep(.2)
+        assert shown == screen[-1]
+        await preview.discard()
+        assert not screen
+
+    asyncio.run(run())

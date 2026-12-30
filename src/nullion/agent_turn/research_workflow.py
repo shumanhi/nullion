@@ -10,12 +10,12 @@ import logging
 
 from nullion.agent_turn.context import _offered_tool_names, _untrusted_inventory
 from nullion.agent_turn.destinations import (
-    _control_discovery, _explicit_read_targets, _new_gap_destinations, _public_destination_candidates,
+    _control_discovery, _new_gap_destinations, _public_destination_candidates, _supplied_pages,
     _RETAINED_PUBLIC_RECOVERY_SCOPE,
 )
 from nullion.agent_turn.discovery import _item_details_ready, _itemized_gap_tool
 from nullion.agent_turn.plan_form import form_without
-from nullion.agent_turn.policy import _public_read_request, _state_is_scheduled_task_run, tool_request_brought_nothing
+from nullion.agent_turn.policy import _state_is_scheduled_task_run, tool_request_brought_nothing
 from nullion.agent_turn.request import _ModelAttempt, _PreparedModel
 from nullion.agent_turn.state import _agent_turn_was_cancelled
 from nullion.agent_turn.writer import _retained_research_failure
@@ -66,17 +66,11 @@ def _research_tools(prepared: _PreparedModel, attempt: _ModelAttempt):
         tools.pop(INSPECT_TOOL, None)
     elif indexed.inspectable:
         tools.setdefault(INSPECT_TOOL, INSPECT_DEFINITION)
-    # Section publication is available only for the complete set of
-    # requested source references. Otherwise continue normal research.
-    if writer.cited_scope and indexed.displayed and not attempt.planning_lookup:
-        _, source_ids, urls = writer.cited_scope
-        refs = [key for key, row in (indexed.catalog or {}).items()
-                if row["kind"] == "source_link" and row["url"] in urls]
-        if not source_ids or len(refs) == len(urls):
-            indexed.section_refs = refs
-            if (len(urls) > 1 or indexed.metrics.get("inspectable_pages")) and INSPECT_TOOL in tools:
-                return [writer.tool, tools[INSPECT_TOOL]]
-            return [writer.tool]
+    if (research and writer.prose_pages and indexed.pages is not None and source.supplied_pages_read
+            and source.public_read_ready and not (source.recovery_pending or source.untried_source or source.control_handoff)):
+        # Every address of the request is read, and no visit or selected source is still open. The form of the writer
+        # can still ask for what these pages leave open.
+        return [writer.tool, *((tools[INSPECT_TOOL],) if INSPECT_TOOL in tools else ())]
     # A scoped reader can be wrapped in Code Mode. When narrowing to
     # native discovery, retain that reader without exposing sibling tools.
     reader = tools.get("browser_read_pages")
@@ -96,7 +90,7 @@ def _research_tools(prepared: _PreparedModel, attempt: _ModelAttempt):
     elif (research and indexed.compact and source.public_read_ready and writer.fresh_links
           and INSPECT_TOOL in tools and "browser_read_pages" in tools
           and set(source.scope.get("selected_tool_names") or ()) <= {"browser_read_pages", "web_search"}
-          and not _explicit_read_targets(_public_read_request(turn.state))):
+          and not _supplied_pages(turn.state)):
         tools.pop("code_mode", None)
 
     discover_item_destinations = attempt.phase == "research" and writer.discovery_ready
@@ -285,7 +279,7 @@ def _route_research(
         and not indexed.compact
         and turn.state.get("retained_itemized_results")
         and indexed.metrics.get("packet_status") == "incomplete_projection"
-        and not _explicit_read_targets(_public_read_request(turn.state))
+        and not _supplied_pages(turn.state)
     ):
         if partial := _retained_research_failure(prepared, timed_out=False):
             return partial

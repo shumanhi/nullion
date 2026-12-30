@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -56,7 +55,6 @@ def test_runtime_config_snapshot_prompt_and_persistence(tmp_path, monkeypatch) -
         "NULLION_TERMINAL_ENABLED",
         "NULLION_MEMORY_ENABLED",
         "NULLION_DOCTOR_ENABLED",
-        "NULLION_SKILL_LEARNING_ENABLED",
         "NULLION_TASK_DECOMPOSITION_ENABLED",
         "NULLION_MULTI_AGENT_ENABLED",
     ]:
@@ -672,39 +670,3 @@ def test_image_generation_delivery_paths(tmp_path, monkeypatch) -> None:
     assert "not configured" in unconfigured.error
     assert "💡 Setup tip:" in unconfigured.error
     assert images.generate_image_artifact(SimpleNamespace(store=object()), prompt="hello", registry=registry, principal_id="operator").matched is False
-
-
-def test_web_control_plane_authorization_and_routes(monkeypatch) -> None:
-    from nullion import web_control_plane as control
-    from nullion.runtime_store import RuntimeStore
-    from nullion.skills import SkillRecord
-
-    monkeypatch.setattr(control, "build_runtime_status_snapshot", lambda store: {"approval_requests": [{"id": "ap"}], "permission_grants": [{"id": "grant"}]})
-    monkeypatch.setattr(control, "list_skills", lambda store: [SkillRecord("skill", "Title", "Summary", "trigger", ["step"], [], datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 1, tzinfo=UTC))])
-    monkeypatch.setattr(control, "build_skill_snapshot", lambda skill: {"skill_id": skill.skill_id})
-
-    with pytest.raises(ValueError):
-        control.create_web_control_plane_app(RuntimeStore(), bearer_token=" ")
-
-    app = control.create_web_control_plane_app(RuntimeStore(), bearer_token="token")
-    responses = []
-
-    def start_response(status, headers):
-        responses.append((status, headers))
-
-    body = app({"PATH_INFO": "/api/status", "HTTP_AUTHORIZATION": "Bearer token"}, start_response)[0]
-    assert responses[-1][0] == "200 OK"
-    assert json.loads(body) == {"approval_requests": [{"id": "ap"}], "permission_grants": [{"id": "grant"}]}
-
-    app({"PATH_INFO": "/api/status", "REQUEST_METHOD": "POST", "HTTP_AUTHORIZATION": "Bearer token"}, start_response)
-    assert responses[-1][0] == "405 Method Not Allowed"
-    app({"PATH_INFO": "/api/approvals", "HTTP_AUTHORIZATION": "Bearer token"}, start_response)
-    assert responses[-1][0] == "200 OK"
-    app({"PATH_INFO": "/api/grants", "HTTP_AUTHORIZATION": "Bearer token"}, start_response)
-    assert responses[-1][0] == "200 OK"
-    app({"PATH_INFO": "/api/skills", "HTTP_AUTHORIZATION": "Bearer token"}, start_response)
-    assert responses[-1][0] == "200 OK"
-    app({"PATH_INFO": "/missing", "HTTP_AUTHORIZATION": "Bearer token"}, start_response)
-    assert responses[-1][0] == "404 Not Found"
-    app({"PATH_INFO": "/api/status", "HTTP_AUTHORIZATION": "Bearer wrong"}, start_response)
-    assert responses[-1][0] == "401 Unauthorized"

@@ -137,6 +137,28 @@ def update_text(step: str, *, current='', latest='', channel='telegram', detail=
     return finish_chat_reply('\n'.join(line for line in lines if line), message_kind=kind)
 
 
+def update_tips(old: str, new: str) -> str:
+    """What the owner should know after an update from ``old`` to ``new``, or nothing.
+
+    docs/releases/tips.json lists the tips, the most important first. Each has the version that brought it. An update
+    over several versions shows those of all of them, three at most.
+    """
+    def number(label):
+        found = RELEASE_TAG.match(label or '')
+        return tuple(map(int, found[0][1:].split('.'))) if found else None
+
+    after, until = number(old), number(new)
+    if until is None:
+        return ''
+    texts = []
+    for tip in json.loads((updater._src_dir() / 'docs/releases/tips.json').read_text(encoding='utf-8')):
+        version = number(tip['version'])
+        # Without a known old version, only the new one's own tips are certain to be news.
+        if after < version <= until if after else version == until:
+            texts.append(finish_chat_reply(tip['text'], message_kind='tip'))
+    return '\n'.join(texts[:3])
+
+
 def update_notice_text(availability: UpdateAvailability, *, channel: str) -> str:
     return update_text('available', latest=availability.latest, channel=channel, current=updater._version_label())
 

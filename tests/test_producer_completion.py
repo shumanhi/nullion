@@ -54,15 +54,6 @@ def test_compatibility_result_preserves_missing_file_failure_and_valid_outputs()
     assert result.response_fulfilled is False and result.artifacts==['valid.html'] and result.suspended_for_approval
 
 
-def test_quality_hook_has_no_model_or_permission_authority():
-    from nullion.workflow_reasoning import assess_action
-    class Forbidden:
-        def create(self, **kwargs): raise AssertionError('Retired action reviewer called')
-    result=assess_action(model_client=Forbidden(),request='変更して', context={}, invocation=None, spec=None,
-        evidence=None, now='2026-11-12')
-    assert result.decision=='proceed'  # Actual execution still requires native admission.
-
-
 def test_source_delivery_cannot_be_requested_by_an_incidental_capture():
     scope=SimpleNamespace(valid=True, source_artifact_delivery_requested=False,
         requested_tool_names=('file_read',), required_tool_names=(), requested_artifact_extensions=('.png',))

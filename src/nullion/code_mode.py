@@ -121,6 +121,31 @@ def _compact_schema(schema):
             for key,item in schema.items() if key not in {'description','title','examples'}}
 
 
+_SEE_FORM = 'see describe_tool'
+
+
+def _short_form(schema):
+    """The arguments of a tool with their type or choices, and which are required. What it leaves out is marked.
+
+    Also gives whether a call can be written from it: no required argument has more to it, and no rule ties them together.
+    """
+    schema = _compact_schema(schema)
+    required = schema.get('required', [])
+
+    def short(field):
+        rest, kinds = field.keys() - {'type', 'enum', 'default'}, field.get('type') or []
+        kinds = [kinds] if isinstance(kinds, str) else kinds
+        kind = ' or '.join(kinds)  # Never a list, which gives choices.
+        if rest or {'object', 'array'} & {*kinds} or not field.get('enum') and not kind:
+            return ', '.join(filter(None, (kind, _SEE_FORM)))
+        return field.get('enum') or kind
+
+    arguments = {name: short(field) if isinstance(field, dict) else _SEE_FORM for name, field in schema['properties'].items()}
+    enough = not schema.keys() - {'type', 'properties', 'required', 'additionalProperties', '$defs', 'definitions'} and not any(
+        str(arguments.get(name, _SEE_FORM)).endswith(_SEE_FORM) for name in required)
+    return {'arguments': arguments, 'required': required}, enough
+
+
 def observation_ready(registry, name, results):
     """Adapter-declared prerequisites keep broad controllers from replacing reads."""
     from nullion.tools import normalize_tool_status, ToolSideEffectClass
@@ -433,25 +458,25 @@ def offer_code_mode(definitions, registry, *, state=None, defer_control_visibili
         cache['_code_mode_schemas'] = {d['name']: {'name':d['name'],
             'description':d.get('description',''), 'input_schema':d.get('input_schema')}
             for d in definitions if d['name'] in names}
-    # An unselected scheduled tool remains callable. Its complete schema is
+    # A tool that nobody picked remains callable, and goes out with its arguments in short form. Its complete schema is
     # available locally via describe_tool in the same program, without a model turn.
     scheduled = bool(((state or {}).get('tool_flow_context') or {}).get('scheduled_task_run'))
+    from nullion.agent_turn.recovery import _scheduled_recovery_artifact_slots
+    from nullion.scheduled_artifact_contract import extension_requirements
+    from nullion.tool_repair_contract import tool_repair_kind
+
     focused = requested | required | selected
-    if scheduled:
-        from nullion.agent_turn.recovery import _scheduled_recovery_artifact_slots
-        from nullion.scheduled_artifact_contract import extension_requirements
-
-        from nullion.tool_repair_contract import tool_repair_kind
-
-        # Include nested constraints for the next correction, even if the
-        # scoped tool was originally advertised with just argument names.
-        latest = {row.tool_name: row for row in results if row.tool_name in specs}
-        focused.update(name for name, row in latest.items() if tool_repair_kind(row) == 'correct_arguments')
-        # Keep the nested schema of a requested document available on the
-        # first write, even when the latest selection only names reads.
-        formats = set(extension_requirements(_scheduled_recovery_artifact_slots(state)))
-        focused.update(name for name, spec in specs.items()
-                       if formats.intersection(getattr(spec, 'produced_artifact_extensions', ())))
+    shorten = scheduled or bool(focused)
+    # Include nested constraints for the next correction, even if the
+    # scoped tool was originally advertised in short form.
+    latest = {row.tool_name: row for row in results if row.tool_name in specs}
+    focused.update(name for name, row in latest.items() if tool_repair_kind(row) == 'correct_arguments')
+    # Keep the nested schema of a requested document available on the
+    # first write, even when the latest selection only names reads.
+    formats = {*extension_requirements(_scheduled_recovery_artifact_slots(state or {})),
+               *(getattr(scope, 'requested_artifact_extensions', ()) or ())}
+    focused.update(name for name, spec in specs.items()
+                   if formats.intersection(getattr(spec, 'produced_artifact_extensions', ())))
     signatures = {}
     for definition in definitions:
         name = definition['name']
@@ -459,9 +484,10 @@ def offer_code_mode(definitions, registry, *, state=None, defer_control_visibili
             continue
         schema = definition.get('input_schema') or {}
         signature = {'description': definition.get('description', '')[:200]}
-        if scheduled and name not in focused and schema.get('properties'):
-            signature['arguments'] = list(schema['properties'])
-            signature['required'] = schema.get('required', [])
+        short, enough = _short_form(schema) if schema.get('properties') else ({}, False)
+        # A job sends its tools with dozens of calls and looks a form up once. A chat gets what its first call needs.
+        if shorten and name not in focused and (enough or scheduled and short):
+            signature.update(short)
         else:
             signature['input_schema'] = _compact_schema(schema)
         if fields := getattr(specs[name], 'output_fields', None):
@@ -580,7 +606,7 @@ def offer_code_mode(definitions, registry, *, state=None, defer_control_visibili
                "call_tools([{'name': ..., 'arguments': {...}}, ...], on_error=\"return\"). They run at the same time and "
                'return one receipt per call in the same order. Each counts toward the call limit. '
                if (concurrent := [name for name in names if allows_concurrent_read(registry, name)]) else '')
-            + ('For arguments listed by name only, inspect describe_tool(name) in the same program. '
+            + ('arguments lists the type or choices of each argument. One marked "see describe_tool" has more rules: to use it, call describe_tool(name) first. '
                if any('arguments' in sig for sig in signatures.values()) else '')
             + 'An input_schema shown here is complete in its fields and types, so call that tool without looking it up first. '
             + ('output names where a receipt[\'output\'] keeps its fields. A field that the source did not give is missing, so read it with get. '

@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .browser_policy import BrowserPolicyViolation, _is_private_host
 from .browser_reads import LISTING_EXTRACTION_TIMEOUT_SECONDS, browser_read_expression, pdf_document
 from .crawl4ai_records import RenderedDetailSchema, RenderedItemSchema
+from .embedded_pages import embedded_text
 from .own_pages import find_own_page_refusal, own_page_refusal
 
 logger = logging.getLogger(__name__)
@@ -134,6 +135,7 @@ class _PageReadProgress(BaseModel):
     completed: int = Field(ge=0)
     failed: int = Field(ge=0)
     records: int = Field(ge=0)
+    waiting: list[int] = Field(default_factory=list)
 
 
 class _PageReadWorkerReply(BaseModel):
@@ -563,6 +565,21 @@ class PublicReadBackend:
                 if tab.denied_navigation:
                     raise BrowserPolicyViolation("The page redirected to a blocked destination.") from failure
                 document = tab.document
+
+    async def embedded_text(self, session):
+        """What stands in boxes on this page, such as its ticket list. A page read through one of its panels has none.
+
+        With it the number of characters that are missing."""
+        tab = self.tabs[session]
+
+        async def allowed(url):
+            try:
+                await asyncio.to_thread(self.policy.check_url, url, allow_private_host=self.allow_private)
+            except BrowserPolicyViolation:
+                return False
+            return True
+
+        return ("", 0) if tab.document is not tab.page else await embedded_text(tab.page, allowed)
 
     async def extract_text(self, session, selector):
         page = self.tabs[session].document

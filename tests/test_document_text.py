@@ -117,9 +117,14 @@ def _with_body(xml):
     '<w:tbl><w:tr><w:tc><w:tcPr><w:gridSpan w:val="3000000"/></w:tcPr><w:p><w:r><w:t>Preis</w:t></w:r></w:p></w:tc></w:tr></w:tbl>',
 ])
 def test_a_tiny_file_cannot_keep_nullion_busy(xml):
-    data, started = _with_body(xml), time.monotonic()
-    text, details = office_text(data, '.docx')
-    assert len(data) < 100_000 and len(text) <= KEPT_TEXT_CHARS and time.monotonic() - started < 8
+    def seconds(source):
+        started = time.process_time()
+        return office_text(source, '.docx'), time.process_time() - started
+
+    # A tenth of the long file is the measure, so that a slow computer gets more time.
+    data, (_, measure) = _with_body(xml), seconds(_with_body('<w:p/>' * 70_000))
+    (text, details), used = seconds(data)
+    assert len(data) < 100_000 and len(text) <= KEPT_TEXT_CHARS and used < measure * 25
     assert details['truncated'] is (len(xml) > 1_000)
 
 

@@ -34,18 +34,9 @@ def test_review_binding_changes_with_request_context_evidence_and_file(tmp_path)
     assert original != binding()
 
 
-def test_plain_direct_and_backend_calls_share_reasoning_contract():
-    from nullion.chat_operator import _plain_no_tool_direct_model_reply
+def test_backend_calls_carry_the_reasoning_contract():
     from nullion.chat_backend import _build_system_prompt
-    calls = []
-    class Provider:
-        def create(self, **kw):
-            calls.append(kw)
-            return {'content': [{'type': 'text', 'text': 'Bonjour.'}]}
-    assert _plain_no_tool_direct_model_reply(model_client=Provider(), prompt='Bonjour',
-        memory_context=None, conversation_context=None) == 'Bonjour.'
-    assert len(calls) == 1
-    assert WORKFLOW_REASONING_INSTRUCTION in calls[0]['system']
+
     assert WORKFLOW_REASONING_INSTRUCTION in _build_system_prompt()
 
 
@@ -176,25 +167,6 @@ def test_transient_interactions_are_not_reused_as_committed_writes(effect, durab
     assert durable_action_receipt(spec, result) is expected
 
 
-def test_action_preflight_receives_registered_argument_semantics():
-    import json
-    from nullion.workflow_reasoning import assess_action
-    from nullion.tools import ToolInvocation, ToolSpec, ToolRiskLevel, ToolSideEffectClass
-    schema = {'type': 'object', 'properties': {'mode': {'type': 'string', 'enum': ['reuse', 'refresh'],
-        'description': 'Reuse the live session; both modes read a fresh observation.', 'default': 'reuse'}}}
-    spec = ToolSpec('opaque_watch', 'Accept selected observation', ToolRiskLevel.LOW,
-        ToolSideEffectClass.WRITE, False, 2, input_schema=schema)
-    class Provider:
-        def create(self, **kw):
-            packet = json.loads(kw['messages'][0]['content'][0]['text'])
-            assert packet['proposed_action']['input_schema'] == schema
-            assert 'ordinary declared default' in kw['system']
-            return {'content': [{'type': 'text', 'text': '{"decision":"proceed","issues":[]}'}]}
-    review = assess_action(model_client=Provider(), request='選択した条件を監視して。', context={},
-        invocation=ToolInvocation('a', spec.name, 'p', {'mode': 'reuse'}), spec=spec, evidence=[], now='2026-10-26')
-    assert review.decision == 'proceed'
-
-
 @pytest.mark.parametrize('reply', ['Observed value: 7.', '観測された値は7です。'])
 def test_required_receipt_preserves_synthesis_and_is_idempotent(reply):
     from nullion.response_sanitizer import sanitize_user_visible_reply
@@ -204,21 +176,6 @@ def test_required_receipt_preserves_synthesis_and_is_idempotent(reply):
     rendered = sanitize_user_visible_reply(user_message='指定された観測を確認して開始して。', reply=reply, tool_results=[result])
     assert reply in rendered and rendered.count('Configured the selected observation.') == 1
     assert sanitize_user_visible_reply(user_message='指定された観測を確認して開始して。', reply=rendered, tool_results=[result]) == rendered
-
-
-@pytest.mark.parametrize('name', ['browser_extract_items', 'opaque_collection', 'inventory_read'])
-def test_action_evidence_preserves_contract_fields_around_large_collections(name):
-    from nullion.workflow_reasoning import action_review_evidence
-    output = {'items': [{'title': 'x' * 5000, 'url': '/selected'} for _ in range(100)],
-        'item_count': 100, 'coverage': {'scope_found': True, 'candidate_count': 100,
-            'returned_count': 100, 'truncated': False},
-        'source_record_collections': [{'path': ['items'], 'change_identity_fields': ['url']} ]}
-    packet = action_review_evidence([ToolResult('source', name, 'completed', output)])[0]
-    assert packet['output']['item_count'] == 100
-    assert packet['output']['coverage'] == output['coverage']
-    assert packet['output']['source_record_collections'] == output['source_record_collections']
-    assert ['items'] in packet['omitted_paths']
-    assert len(packet['output']['items']) <= 3
 
 
 def test_blocked_read_is_retired_after_later_scope_changes_but_mutation_is_not():

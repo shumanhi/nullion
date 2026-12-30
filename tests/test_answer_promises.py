@@ -168,8 +168,8 @@ def test_another_kind_is_left_out_and_an_unstated_kind_is_not_claimed():
     kind = {'id': 'requested_kind', 'label': 'Dokumentarfilm', 'kind': 'fact', 'required': False, 'requested_kind': True,
             'role': 'optional_if_available'}
     rows = [item(name, ('note', 'Text', f'P{number}', 'Text')) for number, name in enumerate(('Nord', 'Süd', 'West'), 1)]
-    rows[0]['facts'].append({'field': 'requested_kind', 'text': 'Dokumentarfilm', 'page': 'P1', 'quote': 'Dokumentarfilm'})
-    rows[1]['facts'].append({'field': 'requested_kind', 'text': 'Drama', 'page': 'P2', 'quote': 'Drama', 'status': 'contradicted'})
+    for row, judged in zip(rows, ('yes', 'no', 'unclear')):
+        row['is_requested_kind'] = judged
     pages = [page(f'{name}\nText\n{word}', url=SITE + str(number), title=name)
              for number, (name, word) in enumerate((('Nord', 'Dokumentarfilm'), ('Süd', 'Drama'), ('West', '')))]
     found = {row.presentation.title: row for row in answer(plan(NOTE, kind), rows, read(*pages))}

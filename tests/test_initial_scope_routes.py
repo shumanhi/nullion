@@ -4,7 +4,6 @@ import pytest
 from hypothesis import given, strategies as st
 
 from nullion import turn_context_policy as policy
-from nullion.chat_operator import _preserve_progress_in_scope_clarification
 
 
 @given(names=st.sets(st.sampled_from(["calendar_list", "email_search", "pdf_create",
@@ -434,19 +433,6 @@ def test_conflicting_page_plan_uses_only_confirmed_registered_writer(mode, ext):
         offered = offer_code_mode([{"name": "visual"}, {"name": "writer"}], reg, state={"tool_results": [result]})
     assert ("inside the file content" in offered[0]["description"]) == (mode == "new")
     assert [d["name"] for d in offered] == (["writer", "code_mode"] if mode == "new" else ["code_mode"])
-
-
-def test_first_menu_keeps_learned_browser_skills():
-    from nullion import turn_context_policy as policy
-
-    skill = {"type": "string", "enum": ["skill-1"], "description": "Learned skills"}
-    schema = {"properties": {
-        "capabilities": {"type": "array"}, "artifact_extensions": {"type": "array"},
-        "tool_names": {"type": "array", "items": {"enum": ["browser_click_element"]}},
-        "learned_skill_id": skill,
-    }}
-    offered = policy.compact_initial_scope({"name": "request_tool_scope", "input_schema": schema})
-    assert offered["input_schema"]["properties"]["learned_skill_id"] == skill
 
 
 @pytest.mark.parametrize("worker", [False, True])

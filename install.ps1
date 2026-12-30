@@ -1205,11 +1205,6 @@ function Install-PlaywrightRuntime {
     }
     try {
         Write-Info "Installing Playwright Chromium runtime so browser automation is ready when enabled..."
-        & $pwPython -m pip install --quiet --no-cache-dir "playwright>=1.46" "playwright-stealth>=2.0.3"
-        if ($LASTEXITCODE -ne 0) {
-            Write-Err "Could not install Playwright Python packages."
-            return $false
-        }
         & $pwExe install chromium
         if ($LASTEXITCODE -eq 0) {
             $script:PLAYWRIGHT_RUNTIME_READY = $true
@@ -1796,6 +1791,8 @@ Write-Header "Step 2 of 4 - Installing Nullion"
 
 New-Item -ItemType Directory -Path $NULLION_DIR    -Force | Out-Null
 New-Item -ItemType Directory -Path $NULLION_LOG_DIR -Force | Out-Null
+# While this file is new, a click on the icon does not start Nullion from half-replaced files.
+New-Item -ItemType File -Path (Join-Path $NULLION_DIR "installing") -Force | Out-Null
 
 # If running from inside a cloned repo, install from there. When the installer is
 # piped through `irm ... | iex`, PowerShell runs it as a script block with no
@@ -1877,6 +1874,7 @@ try {
     }
 }
 Test-NullionInstalledEntrypoints
+Remove-Item -Force (Join-Path $NULLION_DIR "installing") -ErrorAction SilentlyContinue
 Write-Ok "Nullion installed."
 Add-UserPathEntry $NULLION_SCRIPTS_DIR
 
@@ -3069,10 +3067,13 @@ $envLines | Set-Content -Path $NULLION_ENV_FILE -Encoding UTF8
 Protect-EnvFile
 
 Write-Ok "Configuration saved to $NULLION_ENV_FILE"
+# The icon exists from the next step on. A click must not open the database while it is changed.
+New-Item -ItemType File -Path (Join-Path $NULLION_DIR "installing") -Force | Out-Null
 Invoke-NullionRuntimeFinalization
 Save-ConnectorConnections
 Protect-EnvSecrets
 } finally {
+    Remove-Item -Force (Join-Path $NULLION_DIR "installing") -ErrorAction SilentlyContinue
     Return-EnvSecrets
 }
 
@@ -3276,6 +3277,9 @@ Write-Host ""
 Write-Header "All done!"
 Write-Host ""
 Write-Ok "Nullion v$NULLION_VERSION is installed."
+if (Test-Path -LiteralPath (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Nullion.lnk")) {
+    Write-Info "Open it any time with Nullion in your Start menu."
+}
 Write-Host ""
 
 if (Confirm-Prompt "Open Nullion in your browser now?") {

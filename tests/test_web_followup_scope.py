@@ -181,8 +181,7 @@ def test_only_reads_known_to_be_public_pages_count_as_public(name, inner, public
     ({"capabilities": ["scheduler_mutate"], "tool_names": ["create_cron"]}, "mixed"),
     ({"capabilities": ["browser"], "tool_names": ["browser_read_pages"], "evidence_policy": "mixed"}, "mixed"),
 ])
-def test_a_plan_for_new_pages_replaces_the_earlier_ones_also_in_a_retry(arguments, policy):
-    from nullion.chat_operator import _scoped_registry_from_completed_scope_results
+def test_a_plan_for_new_pages_replaces_the_earlier_ones(arguments, policy):
     from nullion.tools import ToolInvocation, ToolRegistry, ToolRiskLevel, ToolSideEffectClass, ToolSpec
     from nullion.turn_context_policy import earlier_web_answer_registry
 
@@ -197,8 +196,6 @@ def test_a_plan_for_new_pages_replaces_the_earlier_ones_also_in_a_retry(argument
     result, planned = started.apply_scope_request(ToolInvocation("plan", "request_tool_scope", "web:a", arguments))
     assert result.status == "completed", result
     assert planned.turn_tool_scope_decision.evidence_policy == policy
-    retried = _scoped_registry_from_completed_scope_results(planned, evidence=FOLLOW_UP, tool_results=[result])
-    assert retried.turn_tool_scope_decision.evidence_policy == policy
 
 
 def _asked(turn, status, *, fulfilled, identity="hours", required=True):

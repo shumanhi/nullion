@@ -197,13 +197,14 @@ def test_update_backup_stays_beside_configured_checkpoint_symlink(tmp_path):
 @pytest.mark.parametrize('failure',['missing','invalid','swap'])
 def test_skill_replacement_preserves_working_pack_on_failure(isolated,tmp_path,monkeypatch,failure):
     from nullion.skill_pack_installer import install_skill_pack, skill_pack_path
-    root=isolated/'packs';source=tmp_path/'source';source.mkdir();(source/'SKILL.md').write_text('Original')
+    head='---\nname: pack\ndescription: Use for tests\n---\n'
+    root=isolated/'packs';source=tmp_path/'source';source.mkdir();(source/'SKILL.md').write_text(head+'Original')
     install_skill_pack(str(source),pack_id='fixture/pack',root=root)
     destination=skill_pack_path('fixture/pack',root=root)
     replacement=tmp_path/'replacement'
     if failure!='missing': replacement.mkdir()
     if failure=='swap':
-        (replacement/'SKILL.md').write_text('Replacement')
+        (replacement/'SKILL.md').write_text(head+'Replacement')
         original=Path.replace
         def replace(path,target):
             if path.name=='pack' and path.parent.name.startswith('.install-'):
@@ -212,7 +213,7 @@ def test_skill_replacement_preserves_working_pack_on_failure(isolated,tmp_path,m
         monkeypatch.setattr(Path,'replace',replace)
     with pytest.raises((ValueError,OSError)):
         install_skill_pack(str(replacement),pack_id='fixture/pack',root=root,force=True)
-    assert (destination/'SKILL.md').read_text()=='Original'
+    assert (destination/'SKILL.md').read_text()==head+'Original'
 
 
 def test_redirect_denies_private_dns_and_strips_cross_origin_authorization(monkeypatch):

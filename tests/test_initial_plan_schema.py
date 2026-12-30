@@ -2,6 +2,7 @@
 from tests.research_review_fixtures import prior_review
 from copy import deepcopy
 
+import pytest
 from hypothesis import example, given, settings, strategies as st
 from jsonschema import Draft202012Validator
 
@@ -64,8 +65,7 @@ def test_timing_is_compiled_once_and_replayed_without_changing_eligibility(order
     from langchain_core.utils.function_calling import convert_to_openai_function
     from pydantic import RootModel
 
-    schema = _foreground_scope_definition({'input_schema': _SCOPE_REQUEST_TOOL_SPEC.input_schema},
-                                          initial=initial)['input_schema']
+    schema = _SCOPE_REQUEST_TOOL_SPEC.input_schema
     original = convert_to_openai_function(RootModel[_PlannerPlan])['parameters']
     plan = schema['properties']['required_outcomes']['items']['properties']['itemized']
     assert len(json.dumps(plan)) < len(json.dumps(original))
@@ -150,8 +150,7 @@ def test_structured_count_stays_with_its_request(n, mode, first):
         plan['requested_count'] = {'count': n, 'quote': str(n if mode == 'quoted' else n + 1)}
     args = {'capabilities': ['web'], 'required_outcomes': [
         {'id': 'cards', 'description': '提案', 'required': True, 'kind': 'fact', 'itemized': plan}]}
-    schema = _foreground_scope_definition({'input_schema': _SCOPE_REQUEST_TOOL_SPEC.input_schema},
-                                          initial=first)['input_schema']
+    schema = _SCOPE_REQUEST_TOOL_SPEC.input_schema
     Draft202012Validator(schema).validate(args)
     counts = Counter()
     got = apply_scope({}, args, [], user_message=request, field_decisions=counts)['cards']['itemized']
@@ -159,6 +158,26 @@ def test_structured_count_stays_with_its_request(n, mode, first):
     assert 'requested_count' not in got and 'minimum_request_excerpt' not in got
     if mode != 'supplied':
         assert counts[{'absent': 'count_default', 'misquoted': 'count_mismatch', 'quoted': 'count_quoted'}[mode]] == 1
+
+
+@pytest.mark.parametrize('n, as_items', [(32, True), (33, False), (50, False)])
+def test_a_longer_list_than_the_item_form_holds_becomes_one_table(n, as_items):
+    from nullion.request_outcomes import apply_scope
+
+    plan = {'answer': {'id': 'name', 'label': '名前', 'kind': 'fact'}, 'timing': [], 'fields': [],
+            'requested_count': {'count': n, 'quote': str(n)}}
+    args = {'capabilities': ['web'], 'required_outcomes': [
+        {'id': 'cards', 'description': f'{n} 件の表', 'required': True, 'kind': 'fact', 'itemized': plan}]}
+    schema = _SCOPE_REQUEST_TOOL_SPEC.input_schema
+    Draft202012Validator(schema).validate(args)
+    asked = apply_scope({}, args, [], user_message=f'{n} 件の表')
+    goal = asked['cards']
+    assert ('itemized' in goal) is as_items
+    assert goal['kind'] == 'fact' and goal['status'] == 'pending'
+    assert as_items or str(n) in goal['description'] and '名前' in goal['description']
+    # The same plan again keeps the form, and a number that the message does not have changes nothing.
+    assert apply_scope(asked, args, [], user_message=f'{n} 件の表') == asked
+    assert 'itemized' in apply_scope({}, args, [], user_message='表')['cards']
 
 
 @settings(deadline=None)
@@ -917,11 +936,11 @@ def test_one_subject_with_multiple_updates_needs_no_shortlist(subject, initial):
 
     declaration = _foreground_scope_definition({'input_schema': _SCOPE_REQUEST_TOOL_SPEC.input_schema},
                                                initial=initial)['input_schema']['properties']['required_outcomes']
-    instructions = declaration['items']['properties']['itemized']['description']
-    assert 'one subject' in instructions and 'one reason per pick' in instructions
-    facts = [{'kind': 'fact', 'description': subject, 'id': key, 'required': True}
+    assert 'one subject' in declaration['items']['properties']['is_list']['description'].casefold()
+    facts = [{'kind': 'fact', 'description': subject, 'id': key, 'required': True, 'is_list': False}
              for key in ('current', 'development', 'next')]
     Draft202012Validator(declaration).validate(facts)
+    facts = [{key: value for key, value in row.items() if key != 'is_list'} for row in facts]
     outcomes = apply_scope({}, {'required_outcomes': facts}, [], user_message=subject)
     assert len(outcomes) == len(facts)
     assert all(not row.get('itemized') for row in outcomes.values())
@@ -950,15 +969,16 @@ def test_scope_omission_keeps_the_planners_requirement(label, required, initial)
     definition = _foreground_scope_definition(
         {'input_schema': _SCOPE_REQUEST_TOOL_SPEC.input_schema}, initial=initial)
     validator = Draft202012Validator(definition['input_schema']['properties']['required_outcomes'])
+    whole = {'is_list': False}  # Taken out again before a goal is applied.
     declaration = {'id': 'a', 'description': label}
     if required is not None:
         declaration['required'] = required
-    assert validator.is_valid([declaration])
+    assert validator.is_valid([{**declaration, **whole}])
     state = apply_scope({}, {'required_outcomes': [declaration]}, [])
     expected = True if required is None else required
     assert state['a']['required'] is expected
     replay = {'id': 'a', 'description': label}
-    assert validator.is_valid([replay])
+    assert validator.is_valid([{**replay, **whole}])
     assert apply_scope(state, {'required_outcomes': [replay]}, []) == state
     assert 'required' not in replay
     assert apply_scope({}, {'required_outcomes': [declaration, replay]}, []) == state
@@ -966,7 +986,7 @@ def test_scope_omission_keeps_the_planners_requirement(label, required, initial)
     with pytest.raises(ValueError, match='redefined'):
         apply_scope({}, {'required_outcomes': [declaration, {**replay, 'required': not expected}]}, [])
     for malformed in ({'description': label}, {'id': 'a'}, {**replay, 'required': 1}, {**replay, 'required': None}):
-        assert not validator.is_valid([malformed])
+        assert not validator.is_valid([{**malformed, **whole}])
 
 
 @given(st.booleans(), st.booleans(), st.booleans(), st.booleans())
@@ -1021,41 +1041,17 @@ def test_compiled_lookup_survives_same_field_replan_without_requoting(label, ren
     assert not link["required"]
 
 
-def _selected(*capabilities, status="completed", **fields):
-    return ToolResult("scope", "request_tool_scope", status, {"capabilities": list(capabilities), **fields})
-
-
-def test_a_turn_without_the_web_is_offered_no_list_plan():
-    from nullion.agent_turn.prepare import _plans_without_lists
-
-    assert _plans_without_lists([_selected("scheduler_read")], {})
-    assert _plans_without_lists([_selected("connector"), _selected("local_files")], {"a": {"kind": "fact"}})
-    # Nothing selected yet, the web at any time, or a list that is already open keeps the whole form.
-    assert not _plans_without_lists([], {}) and not _plans_without_lists([_selected("connector", status="failed")], {})
-    assert not _plans_without_lists([_selected()], {})
-    assert not _plans_without_lists([_selected("connector"), _selected("web")], {})
-    assert not _plans_without_lists([_selected("browser")], {})
-    assert not _plans_without_lists([_selected("connector")], {"a": {"itemized": {"fields": []}}})
-    # The web counts when it is in use, whatever the selection was called.
-    assert not _plans_without_lists([_selected("connector", selected_tool_names=["email_search", "web_search"])], {})
-    assert not _plans_without_lists([_selected("connector", required_tool_names=["browser_read_pages"])], {})
-    assert not _plans_without_lists(
-        [_selected("weather"), ToolResult("page", "browser_read_pages", "completed", {})], {})
-    assert _plans_without_lists([_selected("connector", selected_tool_names=["email_search"], required_tool_names=None)], {})
-
-
-def test_the_form_without_lists_is_half_as_long_and_otherwise_the_same():
+def test_the_form_asks_only_whether_a_goal_is_a_list():
     import json
 
     tool = {"name": "request_tool_scope", "input_schema": deepcopy(_SCOPE_REQUEST_TOOL_SPEC.input_schema)}
-    whole = _foreground_scope_definition(tool, initial=False)["input_schema"]
-    short = _foreground_scope_definition(tool, initial=False, lists=False)["input_schema"]
+    short = _foreground_scope_definition(tool, initial=False)["input_schema"]
     assert tool["input_schema"] == _SCOPE_REQUEST_TOOL_SPEC.input_schema
     Draft202012Validator.check_schema(short)
-    goal, full = (schema["properties"]["required_outcomes"]["items"]["properties"] for schema in (short, whole))
-    assert "itemized" not in goal and goal == {name: value for name, value in full.items() if name != "itemized"}
-    assert {name: value for name, value in short["properties"].items() if name != "required_outcomes"} == {
-        name: value for name, value in whole["properties"].items() if name != "required_outcomes"}
+    goal = short["properties"]["required_outcomes"]["items"]
+    full = tool["input_schema"]["properties"]["required_outcomes"]["items"]
+    assert goal["properties"].keys() ^ full["properties"].keys() == {"itemized", "is_list"} and "is_list" in goal["required"]
     # Nothing that is left may point into the part that is gone.
-    assert "/itemized" not in json.dumps(short) and len(json.dumps(short)) < .65 * len(json.dumps(whole))
-    assert Draft202012Validator(short).is_valid({"capabilities": ["connector"], "required_outcomes": [{"id": "a", "description": "b"}]})
+    assert "/itemized" not in json.dumps(short) and len(json.dumps(short)) < .65 * len(json.dumps(tool["input_schema"]))
+    assert Draft202012Validator(short).is_valid(
+        {"capabilities": ["connector"], "required_outcomes": [{"id": "a", "description": "b", "is_list": False}]})
