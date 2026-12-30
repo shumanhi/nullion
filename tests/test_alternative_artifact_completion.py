@@ -166,3 +166,36 @@ def test_a_planned_command_is_not_needed_once_other_tools_made_the_file(tmp_path
     state.update(tool_results=results, workflow_checkpoint=SimpleNamespace(outcomes=outcomes))
     left = _required_delivery_tools(state, results, [] if case == 'no file' else state['artifacts'])
     assert ('terminal_exec' in left) is (case != 'unused')
+
+
+@pytest.mark.parametrize('case', ['proven', 'one plan', 'later plan has it', 'refused', 'fact open', 'other tool', 'changed source',
+                                  'half proven', 'calculation', 'action', 'job', 'no goals', 'file owed'])
+@pytest.mark.parametrize('note', ['Hafenrundfahrt: 22 Euro, 75 Minuten', '港めぐり：22ユーロ、75分'])
+def test_an_answer_proven_by_a_later_plan_does_not_miss_the_command_of_the_first(tmp_path, monkeypatch, case, note):
+    from nullion.agent_turn.artifacts import _required_delivery_tools
+    from nullion.request_outcomes import _receipt
+
+    state = state_for_output(tmp_path, monkeypatch)
+    state['tool_registry'].turn_tool_scope_decision = TurnToolScopeDecision(valid=True)
+    read = ToolResult('note', 'file_read', 'completed', {'path': 'boot.txt', 'content': note})
+    ref = {'invocation_id': 'note', 'json_pointer': '/content', 'value': note, 'receipt': _receipt(read)}
+    goals = {'trip': {'kind': 'fact', 'required': True, 'status': 'verified', 'evidence': [ref]}}
+    first = {'selected_tool_names': ['terminal_exec'], 'required_tool_names': ['terminal_exec']}
+    later = {'selected_tool_names': ['file_read'], 'required_tool_names': ['terminal_exec', 'file_read']}
+    closing = {'selected_tool_names': [], 'required_tool_names': [], 'unavailable_required_tool_names': ['terminal_exec', 'file_read']}
+    if case == 'later plan has it': later['selected_tool_names'].append('terminal_exec')
+    if case == 'other tool': later['selected_tool_names'] = ['file_search']
+    if case == 'fact open': goals['trip']['status'] = 'pending'
+    if case == 'changed source': read.output['content'] = note + ' (alt)'
+    if case == 'half proven': goals['more'] = {**goals['trip'], 'evidence': [ref, {**ref, 'invocation_id': 'gone'}]}
+    if case in {'calculation', 'action'}:
+        goals['more'] = {**goals['trip'], 'kind': {'calculation': 'computation', 'action': 'action'}[case]}
+    if case == 'no goals': goals = {}
+    if case == 'file owed': goals['more'] = {'kind': 'artifact', 'required': True, 'status': 'pending'}
+    if case == 'job': state['tool_flow_context'] = {'scheduled_task_run': True}
+    plans = [first] if case == 'one plan' else [first, later]
+    results = [*(ToolResult(f'plan-{index}', 'request_tool_scope', 'completed', plan) for index, plan in enumerate(plans)),
+               *([ToolResult('command', 'terminal_exec', 'denied', {}, 'refused')] if case == 'refused' else []),
+               read, ToolResult('closing', 'request_tool_scope', 'completed', closing)]
+    state.update(tool_results=results, artifacts=[], workflow_checkpoint=SimpleNamespace(outcomes=goals))
+    assert ('terminal_exec' in _required_delivery_tools(state, results, [])) is (case != 'proven')

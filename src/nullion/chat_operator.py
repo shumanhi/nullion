@@ -3755,7 +3755,6 @@ def _memory_context_for_chat(
     try:
         entries = memory_entries_for_owner(
             runtime.store, owner, checkpoint_path=getattr(runtime, "checkpoint_path", None),
-            principal_id=_principal_id_for_chat(chat_id, settings), calendar_query=query,
         )
     except Exception:
         logger.warning("Saved memory context could not be verified", exc_info=True)
@@ -4669,6 +4668,24 @@ def _should_auto_include_saved_chat_history(
     return False
 
 
+PICKED_RESULT_GUIDANCE = (
+    "The current number picks one item from the finished result list of the last answer, and its row is already known. "
+    "If the request says what to do with the pick, do that. Otherwise tell what the item's own source says beyond the row, "
+    "and read that source again if its text is not in view, also when earlier reads are retained. If it says nothing more, say so in one sentence. "
+)
+
+
+def _number_picks_a_result(choice_event, selected_request, prompt) -> bool:
+    """Whether a bare number names a row of a finished answer, and no recorded option, question or open part."""
+    from nullion.intent_router import has_unambiguous_numbered_selection
+
+    return bool(choice_event and "numbered_choices" not in choice_event and not choice_event.get("shown_instead")
+        and choice_event.get("response_fulfilled") is True and not choice_event.get("needs_input")
+        and selected_request.get("parent_turn_id") == choice_event.get("turn_id")
+        and not selected_request.get("goal_replaced") and not selected_request.get("required_outcomes")
+        and has_unambiguous_numbered_selection(prompt, choice_event.get("assistant_reply")))
+
+
 _NUMBERED_CHOICE_LINE_RE = re.compile(r"(?m)^\s*\d{1,2}\.\s+\S")
 
 
@@ -4743,6 +4760,20 @@ def _linked_request_user_messages(runtime, conversation_result, selected_request
         if getattr(parent, "disposition", None) in boundary:
             break
     return tuple(messages)
+
+
+def _words_for_memory(runtime, conversation_result, decision, prompt: str) -> str:
+    """The user's words that no answer covered yet. A request that joined or was changed was stopped without saving its own."""
+    if not getattr(decision, "should_wait", False) or decision.disposition is not ConversationTurnDisposition.REVISE:
+        return prompt
+    answered = {row.get("turn_id") for row in runtime.store.list_recent_conversation_events(
+        conversation_result.turn.conversation_id, event_type="conversation.chat_turn", limit=50)}
+    words = [prompt]
+    for parent in _selected_request_ancestor_turns(runtime, conversation_result):
+        if parent.turn_id in answered:
+            break
+        words.insert(0, parent.user_message)
+    return "\n\n".join(words)
 
 
 def _conversation_context_boundary_prompt(result) -> str | None:
@@ -6564,9 +6595,42 @@ class _RevisionContinuationRegistry:
         return getattr(self._registry, name)
 
 
+_READ_OVERVIEWS = frozenset({"file_search", "workspace_summary", "email_search"})
+
+
+def _reads_still_current(results, provenance, *, since) -> bool:
+    """Whether the last answer's reads can explain a picked row without a plan.
+
+    At least one file, mail or calendar was read, all of them whole and in the last minutes, and no file changed after
+    the request began. A search or an overview beside them only names sources. Any other read, above all a web page,
+    keeps the plan, because it also brings the source links.
+    """
+    from nullion.kept_reads import PRICED
+    from nullion.source_context_projection import native_mail_messages
+
+    def whole(result, output, began):
+        if output.get("truncated"):
+            return False
+        if result.tool_name == "file_read":
+            return Path(output["path"]).stat().st_mtime < began.timestamp()
+        if result.tool_name == "email_read":
+            messages = [row["message"] for _, row in native_mail_messages(output)]
+            return len(messages) == len(output.get("messages") or [output]) and not any(
+                message.get("body_truncated") for message in messages)
+        return result.tool_name == "calendar_list" and output.get("window_complete") is True
+
+    sources = [result for result in results if result.tool_name not in _READ_OVERVIEWS]
+    try:
+        return bool(sources) and all(
+            (datetime.now(UTC) - (began := min(since, datetime.fromisoformat(provenance[result.invocation_id]["observed_at"])))
+             ).total_seconds() <= PRICED and whole(result, result.output, began) for result in sources)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return False
+
+
 def _registry_with_inflight_revision_evidence(
     registry, *, runtime, conversation_id, principal_id, decision, base_registry, conversation_result=None,
-    retained_reference_available=False,
+    retained_reference_available=False, picked_result=False,
 ):
     from nullion.agent_orchestrator import TurnContinuationEvidence
     current = getattr(registry, "turn_continuation_evidence", None)
@@ -6601,7 +6665,7 @@ def _registry_with_inflight_revision_evidence(
     # Only selected parent reads contribute. A typed retained policy also
     # permits completed parents; it grants no new source calls or actions.
     # Reset, unrelated history, failures and scope grants remain excluded.
-    results, provenance = [], {}
+    results, provenance, began = [], {}, datetime.now(UTC)
     for event in runtime.store.list_recent_conversation_events_after_reset(
         conversation_id, event_type="conversation.chat_turn", limit=50,
     ):
@@ -6610,6 +6674,7 @@ def _registry_with_inflight_revision_evidence(
         if (parent is None or parent.conversation_id != conversation_id
                 or event.get("workspace_id") != workspace_id):
             continue
+        began = min(began, parent.created_at)
         for index, receipt in enumerate(event.get("tool_results") or ()):
             if (not isinstance(receipt, dict) or normalize_tool_status(receipt.get("status")) != "completed"
                     or receipt.get('error')):
@@ -6643,7 +6708,8 @@ def _registry_with_inflight_revision_evidence(
     return _RevisionContinuationRegistry(registry, TurnContinuationEvidence(
         conversation_id=conversation_id, principal_id=principal_id,
         parent_turn_ids=parent_ids, tool_results=tuple(results),
-        retained_read_context=({'evidence_policy': evidence_policy if retained else 'undecided',
+        retained_read_context=({'evidence_policy': evidence_policy if retained else 'retained'
+                                    if picked_result and _reads_still_current(results, provenance, since=began) else 'undecided',
                                 'records': provenance} if retained or reference_only else {}),
     ))
 
@@ -12721,9 +12787,9 @@ def _preferred_media_path(paths: tuple[str, ...]) -> tuple[str, ...]:
             size = 0
         pixels = 0
         try:
-            from PIL import Image
+            from nullion.picture_files import open_picture
 
-            with Image.open(path) as image:
+            with open_picture(path) as image:
                 pixels = int(image.width) * int(image.height)
         except Exception:
             pixels = 0
@@ -13546,7 +13612,8 @@ def _materialize_last_mile_pdf_artifacts(
     if not media_paths:
         return [], []
     try:
-        from PIL import Image, ImageOps
+        from PIL import ImageOps
+        from nullion.picture_files import open_picture
     except ModuleNotFoundError:
         return [], []
 
@@ -13568,7 +13635,7 @@ def _materialize_last_mile_pdf_artifacts(
                 image_path = Path(raw_path)
                 try:
                     embed_path = optimized_embedded_image_path(image_path)
-                    with Image.open(embed_path) as image:
+                    with open_picture(embed_path) as image:
                         page = ImageOps.exif_transpose(image).convert("RGB").copy()
                     pages.append(page)
                     embedded_images.append(str(image_path))
@@ -13632,6 +13699,7 @@ def _materialize_last_mile_document_artifacts(
     try:
         from docx import Document
         from docx.shared import Inches
+        from nullion.picture_files import require_picture
     except ModuleNotFoundError:
         return [], []
 
@@ -13654,7 +13722,7 @@ def _materialize_last_mile_document_artifacts(
         image_path = Path(raw_path)
         try:
             embed_path = optimized_embedded_image_path(image_path)
-            document.add_picture(str(embed_path), width=Inches(5.8))
+            document.add_picture(require_picture(embed_path), width=Inches(5.8))
             embedded_images.append(str(image_path))
             if embed_path != image_path:
                 optimized_image_paths.append(str(embed_path))
@@ -13707,6 +13775,7 @@ def _materialize_last_mile_presentation_artifacts(
     try:
         from pptx import Presentation
         from pptx.util import Inches, Pt
+        from nullion.picture_files import require_picture
     except ModuleNotFoundError:
         return [], []
     path = artifact_path_for_generated_workspace_file(
@@ -13735,7 +13804,7 @@ def _materialize_last_mile_presentation_artifacts(
         image_path = Path(raw_path)
         try:
             embed_path = optimized_embedded_image_path(image_path)
-            slide.shapes.add_picture(str(embed_path), Inches(5.1), Inches(1.0 + index * 2.7), width=Inches(4.0))
+            slide.shapes.add_picture(require_picture(embed_path), Inches(5.1), Inches(1.0 + index * 2.7), width=Inches(4.0))
             embedded_images.append(str(image_path))
             if embed_path != image_path:
                 optimized_image_paths.append(str(embed_path))
@@ -14099,7 +14168,7 @@ def _spreadsheet_workbook_file_has_rich_content(path: Path) -> bool:
     try:
         from openpyxl import load_workbook
 
-        workbook = load_workbook(path, data_only=False, read_only=False)
+        workbook = load_workbook(path, data_only=False, read_only=True)
         try:
             for worksheet in workbook.worksheets:
                 for row in worksheet.iter_rows():
@@ -14186,6 +14255,7 @@ def _materialize_last_mile_spreadsheet_artifacts(
         from openpyxl import Workbook
         from openpyxl.drawing.image import Image as WorksheetImage
         from openpyxl.styles import Font
+        from nullion.picture_files import require_picture
     except ModuleNotFoundError:
         return [], []
     path = artifact_path_for_generated_workspace_file(
@@ -14244,7 +14314,7 @@ def _materialize_last_mile_spreadsheet_artifacts(
             image_path = Path(row["image_path"]).expanduser()
             try:
                 embed_path = optimized_embedded_image_path(image_path)
-                image = WorksheetImage(str(embed_path))
+                image = WorksheetImage(require_picture(embed_path))
                 if image.width > 140:
                     scale = 140 / float(image.width)
                     image.width = int(image.width * scale)
@@ -14279,7 +14349,7 @@ def _materialize_last_mile_spreadsheet_artifacts(
             image_path = Path(raw_path)
             try:
                 embed_path = optimized_embedded_image_path(image_path)
-                image = WorksheetImage(str(embed_path))
+                image = WorksheetImage(require_picture(embed_path))
                 image.width = min(float(getattr(image, "width", 320) or 320), 420.0)
                 image.height = min(float(getattr(image, "height", 240) or 240), 280.0)
                 sheet.add_image(image, f"A{row}")
@@ -15791,9 +15861,13 @@ def _render_chat_turn(
 
     # A delivered expiry notice carries the identity of this numbered UI action.
     from nullion.live_tracking_choices import expiry_choice_reply
-    tracker_choice = expiry_choice_reply(
+    from nullion.tools import begin_request_work
+    # A number can answer such a question at once, so a message right behind it waits. It must not stop the request halfway.
+    unavailable = getattr(turn_dispatch_decision, "forwarded", False) or (
+        str(prompt or "").strip().rstrip(".").isdecimal() and not begin_request_work(cancellation_checker))
+    tracker_choice = None if unavailable else expiry_choice_reply(
         runtime, prompt=prompt, conversation_id=conversation_id,
-        principal_id=principal_id, reply_context=reply_context,
+        principal_id=principal_id, reply_context=reply_context, came_at=getattr(turn_dispatch_decision, "came_at", None),
     )
     if tracker_choice is not None:
         reply, choice_result = tracker_choice
@@ -16892,8 +16966,14 @@ def _render_chat_turn(
         active_turn_tool_registry, runtime=runtime, conversation_id=conversation_id,
         principal_id=principal_id, decision=turn_dispatch_decision, base_registry=base_tool_registry,
         conversation_result=conversation_result,
-        retained_reference_available=retained_read_available)
+        retained_reference_available=retained_read_available,
+        picked_result=bool(selected_request) and _number_picks_a_result(choice_event, selected_request, prompt))
     observation_continuation = getattr(active_turn_tool_registry, 'turn_continuation_evidence', None)
+    # A picked row gets the text at once, so nothing is left for the main model to decide about it.
+    handed_over = related_observation_scope_deferred and (
+        getattr(observation_continuation, 'retained_read_context', {}).get("evidence_policy") == "retained")
+    if handed_over:
+        turn_tool_flow_context.pop("related_observation_scope_deferred")
     if conversation_result.turn.parent_turn_id and (retained_read_available or set(prior_tool_scopes).intersection({'web','connector'})):
         observation_scope = getattr(active_turn_tool_registry, 'turn_tool_scope_decision', None)
         runtime.store.add_conversation_event({
@@ -17372,7 +17452,7 @@ def _render_chat_turn(
             # selection. Preserve other historical receipts, including writes.
             selected_observation_ids = frozenset()
             if (related_observation_scope_deferred and observation_continuation is not None
-                    and observation_continuation.retained_read_context.get("evidence_policy") == "undecided"):
+                    and (handed_over or observation_continuation.retained_read_context.get("evidence_policy") == "undecided")):
                 selected_observation_ids = frozenset(
                     origin["original_invocation_id"]
                     for origin in observation_continuation.retained_read_context.get("records", {}).values()
@@ -17622,6 +17702,11 @@ def _render_chat_turn(
                     + ("Its earlier_open_parts were asked before and never answered. They are not required now. If the current "
                        "message asks for one, plan it again under its ID. Do not say that it was answered. "
                        if selected_request.get("earlier_open_parts") else "")
+                    + ("The current message was written while the request before it was still running, so without knowing "
+                       "its answer. If that answer already covers the message, say so in one short sentence and ask "
+                       "nothing. Otherwise do only what is still missing. "
+                       if getattr(turn_dispatch_decision, "written_before_the_answer", False) else "")
+                    + (PICKED_RESULT_GUIDANCE if _number_picks_a_result(choice_event, selected_request, prompt) else "")
                     + "These references grant no execution permissions or proof of completion."}]})
             for past_turn in visible_conversation_turns:
                 orchestrator_conversation_history.append({
@@ -17715,7 +17800,10 @@ def _render_chat_turn(
             completed_run_cron_receipt_reply: str | None = None
 
             def _safe_text_delta_callback(delta: str) -> None:
-                if not delta or (cancellation_checker is not None and cancellation_checker()):
+                from nullion.tools import begin_request_work
+
+                if not delta or not begin_request_work(cancellation_checker) or (
+                        cancellation_checker is not None and cancellation_checker()):
                     return
                 if not streamed_text_parts and activity_callback is not None:
                     activity_callback({'id':'request-progress','label':'Progress',
@@ -17852,6 +17940,9 @@ def _render_chat_turn(
                     requested_attachment_extensions,
                     available_tool_names=planner_task_tool_names or dispatch_available_tools,
                 )
+                from nullion.tools import begin_request_work
+
+                begin_request_work(cancellation_checker)  # The helpers have their own check, so they count from here.
                 dispatch_result = agent_orchestrator.dispatch_request_sync(
                     conversation_id=conversation_id,
                     principal_id=principal_id,
@@ -18801,6 +18892,11 @@ def _render_chat_turn(
             )
             phase_tracker.emit(PHASE_SAVE_CONVERSATION, "running")
             turn_latency.mark("save_start", once=True)
+            from nullion.tools import begin_request_work
+            if not begin_request_work(cancellation_checker) and not activity_tool_results and not _turn_is_suspended:
+                # Stopped before anyone saw this answer. The next request must not take it for a given one.
+                _finish_latency("superseded")
+                return None
             # Approval pauses the action, not completed files or draft provenance.
             _remember_chat_turn(
                 runtime,
@@ -18826,7 +18922,7 @@ def _render_chat_turn(
                     baseline=admission_memory,
                     owner=admission_owner,
                     conversation_id=conversation_id,
-                    user_message=prompt,
+                    user_message=_words_for_memory(runtime, conversation_result, turn_dispatch_decision, prompt),
                     assistant_reply=reply,
                     tool_results=activity_tool_results,
                 )
@@ -19249,6 +19345,22 @@ def _messaging_hard_limit_choice(runtime, *, channel, conversation_id, message, 
     return None
 
 
+def _reports_its_work(handle):
+    """Every tool of a request asks whether it was stopped, also one that runs before the model. An answer counts as work."""
+    @wraps(handle)
+    def run(*args, cancellation_checker=None, **kwargs):
+        from nullion.tools import begin_request_work, tool_execution_cancellation_scope
+
+        if cancellation_checker is None:
+            return handle(*args, **kwargs)
+        with tool_execution_cancellation_scope(cancellation_checker):
+            reply = handle(*args, cancellation_checker=cancellation_checker, **kwargs)
+            begin_request_work(cancellation_checker)
+            return reply
+    return run
+
+
+@_reports_its_work
 def handle_chat_operator_message(
     runtime: PersistentRuntime,
     text: str,

@@ -81,12 +81,11 @@ def test_messaging_captures_temporary_context_web_reuses_it(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("relative", [False, True])
-def test_verified_calendar_context_survives_restart_and_disconnect(tmp_path, monkeypatch, relative):
+def test_a_calendar_question_leaves_nothing_in_memory(tmp_path, monkeypatch, relative):
     from nullion import tools, turn_context_policy, web_app
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.approvals import create_permission_grant
     from nullion.connections import ConnectionRegistry, ProviderConnection, save_connection_registry
-    from nullion.memory import memory_entries_for_owner
     from nullion.policy import OPERATOR_PERMISSION_PRINCIPAL, BoundaryKind, BoundaryPolicyRule, PolicyMode
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.runtime_checkpoints import wait_runtime_checkpoints
@@ -160,9 +159,7 @@ def test_verified_calendar_context_survives_restart_and_disconnect(tmp_path, mon
                     assert starts.strftime("%A, %B %d, %Y (%Y-%m-%d)") in messages
                     assert "results[0]:" in messages
                 return response(f"{title} in Raum Blau.")
-            if "Previously seen calendar plans" in messages and title in messages:
-                assert secret not in messages
-                return response(f"{title} in Raum Blau um {starts:%H:%M} UTC.")
+            assert "Raum Blau" not in messages and secret not in messages
             return response("Welche Besprechung meinst du?")
 
     model = Provider()
@@ -175,30 +172,11 @@ def test_verified_calendar_context_survives_restart_and_disconnect(tmp_path, mon
         assert reads[0]["params"]["timeMax"] == (midnight + timedelta(days=1)).isoformat()
     wait_runtime_checkpoints(runtime)
     restarted = bootstrap_persistent_runtime(runtime.checkpoint_path)
-    entries = memory_entries_for_owner(restarted.store, "workspace:workspace_admin")
-    assert len(entries) == 1 and title in entries[0].value and secret not in entries[0].value
-    assert entries[0].expires_at == ends + timedelta(days=1)
+    assert restarted.store.list_user_memory_entries() == []
     with TestClient(web_app.create_app(restarted, AgentOrchestrator(model_client=model), registry)) as client:
-        found = client.post("/api/chat", json={"text": followup, "conversation_id": "web:calendar-followup"})
-        assert found.status_code == 200 and f"{starts:%H:%M} UTC" in found.json()["text"], found.text
-        restarted.store.add_boundary_policy_rule(BoundaryPolicyRule(
-            "temporary-deny", OPERATOR_PERMISSION_PRINCIPAL, BoundaryKind.ACCOUNT_ACCESS, PolicyMode.DENY,
-            "example:primary:read", "fixture", datetime.now(UTC)))
-        denied = client.post("/api/chat", json={"text": followup, "conversation_id": "web:denied"})
-        assert denied.status_code == 200 and "Welche Besprechung" in denied.json()["text"], denied.text
-        restarted.store.add_boundary_policy_rule(BoundaryPolicyRule(
-            "temporary-deny", OPERATOR_PERMISSION_PRINCIPAL, BoundaryKind.ACCOUNT_ACCESS, PolicyMode.ALLOW,
-            "example:primary:read", "fixture", datetime.now(UTC)))
-        connection.active = False
-        save_connection_registry(ConnectionRegistry([connection]))
-        assert memory_entries_for_owner(restarted.store, "workspace:workspace_admin") == []
-        disconnected = client.post("/api/chat", json={"text": followup, "conversation_id": "web:disconnected"})
-        assert disconnected.status_code == 200 and "Welche Besprechung" in disconnected.json()["text"], disconnected.text
+        later = client.post("/api/chat", json={"text": followup, "conversation_id": "web:calendar-followup"})
+        assert later.status_code == 200 and "Welche Besprechung" in later.json()["text"], later.text
+        assert client.get("/api/status").json()["memory"] == []
         listed = client.post("/api/chat", json={"text": "/memory all", "conversation_id": "web:memory-list"})
         assert title not in listed.json()["text"]
-        deleted = client.delete("/api/memory")
-        assert deleted.status_code == 200 and deleted.json()["deleted"] >= 1, deleted.text
-        connection.active = True
-        save_connection_registry(ConnectionRegistry([connection]))
-        assert memory_entries_for_owner(restarted.store, "workspace:workspace_admin") == []
     assert len(reads) == 1

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import os
 import sys
 from types import SimpleNamespace
 
@@ -195,6 +196,23 @@ def test_auth_api_key_save_reauth_and_cli_token_helpers(tmp_path, monkeypatch, c
     token_path = tmp_path / "token.txt"
     auth._cli_impl(["--write-codex-access-token", str(token_path)])
     assert token_path.read_text(encoding="utf-8") == "access"
+    if os.name == "posix":
+        assert token_path.stat().st_mode & 0o777 == 0o600
+        # A file that others could read is private before the key is in it.
+        token_path.write_text("a longer old text", encoding="utf-8")
+        token_path.chmod(0o644)
+        at_chmod = []
+
+        def chmod(path, mode):
+            if path == token_path:
+                at_chmod.append(path.read_text(encoding="utf-8"))
+            os.chmod(path, mode)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(auth.Path, "chmod", chmod)
+            auth._cli_impl(["--write-codex-access-token", str(token_path)])
+        assert at_chmod == [""] and token_path.read_text(encoding="utf-8") == "access"
+        assert token_path.stat().st_mode & 0o777 == 0o600
     auth._cli_impl(["--print-codex-access-token"])
     assert "access" in capsys.readouterr().out
 

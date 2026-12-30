@@ -941,6 +941,29 @@ def test_outcome_only_scope_reuses_native_read_selection_and_skips_packaging(mon
     assert widened.turn_tool_scope_decision.research_effort == effort
 
 
+@pytest.mark.parametrize("name", ["terminal_exec", "file_read"])
+def test_a_report_that_changes_the_scope_keeps_the_open_tools(name) -> None:
+    """Such a report takes the long way. The tools it does not name are not missing."""
+    scoped = ScopedTurnToolRegistry(_registry(), evidence=TurnToolEvidence(current_user_message="確認。"),
+        tool_scope_decision=TurnToolScopeDecision(valid=True, requested_tool_names=(name,), required_tool_names=(name,)))
+    report = {"capabilities": [], "evidence_policy": "fresh", "outcome_updates": [{"id": "x", "status": "pending"}]}
+    receipt, widened = scoped.apply_scope_request(ToolInvocation("report", "request_tool_scope", "telegram:1", report))
+    assert receipt.status == "completed" and receipt.output.get("scope_changed") is not False
+    assert widened.can_invoke_tool(name)
+    assert receipt.output["unavailable_required_tool_names"] == []
+    assert receipt.output["required_tool_names"] == receipt.output["requested_required_tool_names"] == [name]
+    assert "No registered tools matched" not in receipt.output["message"]
+
+
+def test_a_request_for_an_unknown_capability_still_says_that_nothing_matched() -> None:
+    scoped = ScopedTurnToolRegistry(_registry(), evidence=TurnToolEvidence(current_user_message="確認。"),
+        tool_scope_decision=TurnToolScopeDecision(valid=True))
+    receipt, _ = scoped.apply_scope_request(ToolInvocation("unknown", "request_tool_scope", "telegram:1",
+        {"capabilities": ["not_there"]}))
+    assert receipt.output["available_tools"] == []
+    assert "No registered tools matched" in receipt.output["message"]
+
+
 def test_scheduler_run_exact_scope_keeps_list_crons_dependency() -> None:
     scoped = scoped_turn_tool_registry(
         _registry(),

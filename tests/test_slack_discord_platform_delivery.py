@@ -461,3 +461,41 @@ async def test_discord_chunks_normalize_quote_fenced_code_blocks():
 
 class _FormattingRejected(RuntimeError):
     status_code = 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raises", [True, False])
+@pytest.mark.parametrize("answer,refused", [({"ok": False, "error": "some_code"}, True), ({"ok": False, "error": "internal_error"}, False),
+    ({"ok": False, "error": "fatal_error"}, False), ({}, False)])
+async def test_a_refused_slack_status_card_can_be_sent_again(answer, refused, raises):
+    """Slack's library raises a clear "no" as an error with status 200. Only an unknown end blocks the next try."""
+    from nullion.delivery_acknowledgement import UnconfirmedDelivery
+    from nullion.platform_activity import PlatformTaskCardStore, platform_activity_capabilities
+
+    class SlackError(Exception):
+        response = answer
+
+    posts, messages, locks = [], {}, {}
+    store = PlatformTaskCardStore(platform_activity_capabilities("slack"))
+
+    async def post(**kwargs):
+        posts.append(kwargs)
+        if len(posts) == 1:
+            if raises:
+                raise SlackError()
+            return answer
+        return {"ok": True, "ts": "7.1"}
+
+    async def card():
+        return await slack_app._deliver_slack_task_status(client=SimpleNamespace(chat_postMessage=post), channel="C1",
+            group_id="g", text="Planner: Mission * 1 task\n→ 確認", status_kind="task_summary", activity_id="",
+            activity_label="", task_card_store=store, status_messages=messages, status_locks=locks,
+            planner_feed_enabled=True, include_activity=False)
+
+    if not refused:
+        with pytest.raises(UnconfirmedDelivery):
+            await card()
+        return
+    assert await card() is False
+    assert await card() is True
+    assert len(posts) == 2 and messages == {("C1", "g"): "7.1"}

@@ -159,6 +159,22 @@ def test_marks_for_quoted_passages_never_reach_the_reader(mark):
     assert without_issued_references(None, results) is None
 
 
+@pytest.mark.parametrize("address", ["[[{0}]]", "cite:{0}", "cite:[[{0}]]", "[[{0}]][[{0}]]"])
+def test_a_link_with_only_a_mark_as_its_address_never_reaches_the_reader(address):
+    """A file or an email has no web address, so nothing is left to open once the mark is gone."""
+    from nullion.request_outcomes import without_issued_references
+
+    results = [read("E28b6b2fba8b3e5be")]
+    link = lambda label, mark="E28b6b2fba8b3e5be": f"[{label}]({address.format(mark)})"
+    rows = f"1. Tour — 22 €. {link('Source')}\n2. Fahrt — 34 €. {link('Source')}\nIn der {link('Notiz')} steht 22 €."
+    assert without_issued_references(rows, results) == "1. Tour — 22 €.\n2. Fahrt — 34 €.\nIn der Notiz steht 22 €."
+    # Words that say something always stay, also after the full stop of a list number or an abbreviation.
+    titles = f"1. {link('Tour')} — 22 €\n2. {link('Fahrt')}\n3. {link('Fahrt')}\nEs gibt eine. {link('Tour')}\nMit Dr. {link('Meyer')} um 9"
+    assert without_issued_references(titles, results) == "1. Tour — 22 €\n2. Fahrt\n3. Fahrt\nEs gibt eine. Tour\nMit Dr. Meyer um 9"
+    kept = f"[Page](https://a.test/) {link('Other', 'E1111111111111111')}"
+    assert without_issued_references(kept, results) == kept
+
+
 def scope(*required):
     return ToolResult("s", "request_tool_scope", "completed", {"requested_required_tool_names": list(required),
         "required_tool_names": [], "scheduler_action": "mutate", "capabilities": ["scheduler_mutate"]})

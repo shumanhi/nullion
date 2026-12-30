@@ -163,7 +163,6 @@ _DEFAULTS: dict = {
     # Sentinel
     "sentinel_mode":         "risk_based", # allow_all | risk_based | ask_all
     "sentinel_risk_level":   4,            # 3-10; risk_based asks at or above this score
-    "outbound_request_mode": "risk_based", # allow_all | risk_based | ask_all
     # Time & locale
     "timezone":    detect_system_timezone(),
     "date_format": "YYYY-MM-DD",         # MM/DD/YYYY | DD/MM/YYYY | YYYY-MM-DD
@@ -188,7 +187,6 @@ class Preferences:
     code_examples:         str  = "relevant"
     sentinel_mode:         str  = "risk_based"
     sentinel_risk_level:   int  = 4
-    outbound_request_mode: str  = "risk_based"
     timezone:              str  = field(default_factory=detect_system_timezone)
     date_format:           str  = "YYYY-MM-DD"
     time_format:           str  = "12h"
@@ -210,7 +208,6 @@ class Preferences:
             "code_examples":         self.code_examples,
             "sentinel_mode":         self.sentinel_mode,
             "sentinel_risk_level":   self.sentinel_risk_level,
-            "outbound_request_mode": self.outbound_request_mode,
             "timezone":              self.timezone,
             "date_format":           self.date_format,
             "time_format":           self.time_format,
@@ -236,9 +233,6 @@ def load_preferences() -> Preferences:
     sentinel_mode = str(data.get("sentinel_mode", _DEFAULTS["sentinel_mode"]))
     if sentinel_mode not in {"allow_all", "risk_based", "ask_all"}:
         sentinel_mode = str(_DEFAULTS["sentinel_mode"])
-    outbound_request_mode = str(data.get("outbound_request_mode", _DEFAULTS["outbound_request_mode"]))
-    if outbound_request_mode not in {"allow_all", "risk_based", "ask_all"}:
-        outbound_request_mode = str(_DEFAULTS["outbound_request_mode"])
     approval_strictness = str(data.get("approval_strictness", _DEFAULTS["approval_strictness"]))
     if approval_strictness not in {"strict", "balanced", "relaxed"}:
         approval_strictness = str(_DEFAULTS["approval_strictness"])
@@ -259,7 +253,6 @@ def load_preferences() -> Preferences:
         code_examples         = str(data.get("code_examples",         _DEFAULTS["code_examples"])),
         sentinel_mode         = sentinel_mode,
         sentinel_risk_level   = sentinel_risk_level,
-        outbound_request_mode = outbound_request_mode,
         timezone              = _validated_timezone_name(data.get("timezone")) or detect_system_timezone(),
         date_format           = str(data.get("date_format",           _DEFAULTS["date_format"])),
         time_format           = '24h' if data.get('time_format') == '24h' else '12h',

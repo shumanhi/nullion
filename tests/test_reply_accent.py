@@ -110,18 +110,19 @@ def test_a_streamed_answer_an_approval_and_a_native_table_stay_as_they_are(monke
 
 def test_what_a_client_says_itself_follows_the_setting_too(level):
     from nullion.session_stop import stop_session_reply
+    from nullion.error_text import UNEXPECTED_ERROR
     from nullion.web_app import _chat_error_text, _finished_resume
 
     level('expressive')
     assert stop_session_reply(2) == '✅ Stopped 2 active tasks in this session.'
     assert stop_session_reply(0).startswith('💬 ')
-    assert _chat_error_text(ValueError('kaputt')) == '❌ Error: kaputt'
+    assert _chat_error_text(ValueError('kaputt')) == f'❌ Error: {UNEXPECTED_ERROR}'
     assert _finished_resume({'type': 'message', 'text': 'Hecho.'})['text'] == '💬 Hecho.'
     card = {'type': 'approval_required', 'text': 'x'}
     assert _finished_resume(card) is card and _finished_resume(None) is None
     level('none')
     assert stop_session_reply(1) == 'Stopped 1 active task in this session.'
-    assert _chat_error_text(ValueError('kaputt')) == 'Error: kaputt'
+    assert _chat_error_text(ValueError('kaputt')) == f'Error: {UNEXPECTED_ERROR}'
 
 
 def test_a_decision_drops_its_icons_with_the_setting_but_keeps_the_reviewed_text(level, monkeypatch):

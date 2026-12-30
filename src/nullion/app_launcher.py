@@ -68,8 +68,9 @@ def window_data(home: Path) -> list[Path]:
 def icon_image(size: int, *, margin: bool = False):
     """The picture from assets/nullion-assistant-avatar.svg with round corners. Mac icons also have a margin around it."""
     from PIL import Image, ImageDraw
+    from nullion.picture_files import open_picture
 
-    picture = Image.open(Path(__file__).with_name("assets") / "nullion-app-icon.png").convert("RGBA")
+    picture = open_picture(Path(__file__).with_name("assets") / "nullion-app-icon.png").convert("RGBA")
     corners = Image.new("L", picture.size, 0)
     edge = picture.width - 1
     ImageDraw.Draw(corners).rounded_rectangle((0, 0, edge, edge), radius=round(picture.width * 0.225), fill=255)

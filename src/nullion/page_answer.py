@@ -14,7 +14,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field as dataclass_field, replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from functools import cached_property
 from itertools import chain, islice, zip_longest
@@ -382,8 +382,8 @@ PROSE_RULES = (
     'Check which date, place and thing a statement is about. An earlier or later event never answers for the one asked about. '
     'Prefer the page of the source itself and the newest report. If pages disagree, say which says what. '
     'The results page of a search engine can carry a summary that is old or wrong. If only such a page gives a number, such as '
-    'a price or how many are left, say that it’s from a search summary, and don’t count that part as complete. '
-    'If an opened page answers that part, go by it and never mention the summary: the reader didn’t see it.\n'
+    'a price or how many are left, don’t count that part as complete. The answer marks by itself what no other page shows, so never write about searches or summaries. '
+    'If an opened page answers that part, go by it.\n'
     + _CURRENT_VALUES_RULE +
     'If you suggest a place to visit or order from and no page shows that it still runs, by stated hours, a current status or its own page '
     'taking orders or bookings, say once, for all such places together, that you couldn’t confirm they’re still open. Among equally good places, name the better supported ones first.\n'
@@ -598,7 +598,7 @@ def prepare_prose(options, definition, *, outcomes, evidence, native, diagnostic
                 updates[proposed.id] = {**bound, 'status': 'verified'}
             else:
                 evidence.unproven.append(proposed.id)
-        evidence.split_values, evidence.unknown_prices, evidence.search_only = checks.open_points(answer)
+        evidence.split_values, evidence.unknown_prices, _ = checks.open_points(answer)
         answer = with_headline(draft.get('headline'), _with_sources(_without_page_files(answer, evidence), evidence, native))
         return publication(response, definition['name'], submission, {
             'answer': answer, 'outcome_updates': list(updates.values())})
@@ -625,13 +625,13 @@ class _AnswerChecks:
         return _percents(' '.join(self._raw))
 
     def open_points(self, answer):
-        """Values from different places of a table, amounts that no page gives, and whether a number has only a search as its source."""
+        """Values from different places of a table, amounts that no page gives, and lines whose number has only a search as its source."""
         from nullion.wide_tables import split_values
 
         unproven = _unproven_amounts(answer, self._amounts, self._percents, self.evidence.asked_numbers)
         return (split_values(answer, self._raw),
                 [text for text, missing in unproven if not _written_in_another_scale(missing, self.evidence)],
-                _number_from_a_search_only(answer, self.evidence))
+                _numbers_from_a_search_only(answer, self.evidence))
 
 
 def _plain_words(text):
@@ -808,8 +808,8 @@ def _written_in_another_scale(prices, evidence):
     return all(value in given for _, value in prices)
 
 
-def _number_from_a_search_only(answer, evidence):
-    """Whether a line gives a number that only the results page of a search engine has, by its sources and the opened pages."""
+def _numbers_from_a_search_only(answer, evidence):
+    """The lines with a number that only the results page of a search engine has, by their sources and the opened pages."""
     from nullion.search_coverage import is_results_page
 
     def numbers(text):
@@ -817,7 +817,7 @@ def _number_from_a_search_only(answer, evidence):
 
     results = {page.id for page in evidence.pages if is_results_page(page.url)}
     if not results:
-        return False
+        return set()
     opened = {number for page in evidence.pages if page.id not in results for _, text in page.texts for number in numbers(text.plain)}
 
     def search_only(line):
@@ -829,7 +829,7 @@ def _number_from_a_search_only(answer, evidence):
             said = said[entry.end():]
         return bool(marks) and marks <= results and not numbers(plain(said)) <= opened
 
-    return any(map(search_only, answer.splitlines()))
+    return {index for index, line in enumerate(answer.split('\n')) if search_only(line)}
 
 
 def _opening_waits(lines):
@@ -857,8 +857,8 @@ def _with_sources(answer, evidence, native, *, growing=False):
     entry links it. Above a list with links only words are linked, and the source of a sentence whose page no entry
     cites. A page that several entries share beside pages of their own stands at the first of them. No link stands alone.
     In a list with several sources for one entry, the sources stand below each entry, so its words stay together.
-    A results page never stands beside another source. An entry or a line that has no other one names it, so that the
-    reader sees where the words come from.
+    A results page is never linked. An entry or a line that has no other source says that it was only seen there,
+    and so does each line with a number that no opened page gives.
 
     With ``growing``, the answer is only its beginning. Links that depend on later text wait. The finished answer is worked
     out without looking at what was shown, so it is the same either way, and a link can still find another place in it.
@@ -952,17 +952,17 @@ def _with_sources(answer, evidence, native, *, growing=False):
         places = {place: identity for place, identity in places.items()
                   if public_source_url(address := evidence.addresses[identity]['url']) and not site_service_address(address)}
 
-    else:
-        # Outside of entries one line names it for all.
+    only_seen = set()
+    if not growing:
+        numbers = _numbers_from_a_search_only(answer, evidence)
         sourced = {(entry_of[mark[0]], mark[0] if entry_of[mark[0]] is None else None) for mark in cited}
         for index, text in enumerate(lines):
             group = entry_of[index], index if entry_of[index] is None else None
-            for match in _PAGE_CITATION.finditer(text) if group not in sourced else ():
+            for match in _PAGE_CITATION.finditer(text) if group not in sourced or index in numbers else ():
                 identity = next(filter(None, (evidence.address(mark.upper(), native)
                                               for mark in _PAGE_MARK.findall(match['marks'] or ''))), None)
-                url = evidence.addresses[identity]['url'] if identity else None
-                if url and is_results_page(url) and (entry_of[index] is not None or url not in {place[2] for place in places if entry_of[place[0]] is None}):
-                    places[index, match.start(), url] = identity
+                if identity and is_results_page(evidence.addresses[identity]['url']):
+                    only_seen.add((index, match.start()))
                     sourced.add(group)
                     break
 
@@ -986,10 +986,11 @@ def _with_sources(answer, evidence, native, *, growing=False):
                 link = (f"[{match['label']}]([[{found[0]}]])" if found
                         else '' if names_only_its_source(text, *match.span()) else match['label'])
             else:
-                link = ''.join(f' [[{identity}]]' for identity in found)
+                link = ''.join(f' [[{identity}]]' for identity in found) or (
+                    f" ({RESEARCH_LABELS['only_search']})" if (index, match.start()) in only_seen else '')
                 if entry_of[index] is not None and _end_of_list(lines, entry_of[index]) in lists_below:
                     below += found
-                    link = ''
+                    link = '' if found else link
             parts += [text[end:match.start()], unsure(match), link] if not match['target'] else [text[end:match.start()], link, unsure(match)]
             end = match.end()
         line = ''.join([*parts, text[end:]])
@@ -997,7 +998,8 @@ def _with_sources(answer, evidence, native, *, growing=False):
             line = line.rstrip() + '\n' + ' ' * len(_LIST_ENTRY.match(lines[entry_of[index]])[0]) + ' '.join(f'[[{one}]]' for one in below)
         return line
 
-    return explain_mark_once('\n'.join(shown(index, text) for index, text in enumerate(lines)))
+    text = explain_mark_once('\n'.join(shown(index, text) for index, text in enumerate(lines)))
+    return explain_mark_once(text, RESEARCH_LABELS['only_search'])
 
 
 def _end_of_list(lines, start):
@@ -1093,6 +1095,7 @@ WRITING_RULES = (
     'The reader knows nothing of this form or how the pages were collected. Say what the pages you found show or leave open, in everyday words. '
     'Write each fact as a fact about the item, never as a remark on its wording or on the search. '
     'If the person named an item and no page shows anything about it, give it with its name alone. The answer then lists it as not confirmed. '
+    'A detail holds only what its label asks for, such as the street for an address. Anything else worth saying belongs to the item’s description. '
     'Leave out a planned detail that no page gives. The answer lists it as not confirmed by itself, so never write that a price, a time '
     'or an address isn’t shown. Give details of one kind, such as the address, under the same detail and in the same order for every item.\n'
     'Each outcome’s itemized plan lists the details to give. An item needs a fact for each inclusion condition. '
@@ -1157,6 +1160,8 @@ class Page:
     led_from: str | None = None
     # When an earlier answer read this page, in the person's time zone, if this one did not.
     read_before: str | None = None
+    # The person's date when the page was read, for words such as tomorrow.
+    read_on: str | None = None
 
     def cut(self, pointer, text, room):
         """How much of the beginning to show, and which later passages the reader marked as relevant."""
@@ -1572,7 +1577,7 @@ class PageEvidence:
         self.forecast_references, self.account_references = {}, {}
         self.references = {}
         self.addresses = {}
-        self.unproven, self.unknown_prices, self.split_values, self.search_only = [], [], [], False
+        self.unproven, self.unknown_prices, self.split_values = [], [], []
         self.asked_numbers = _asked_numbers(questions[0] if questions else request)
         self.asked = plain(request)
         # Only what the person wrote or picked. The plan's own words and saved wishes are not in it.
@@ -1644,6 +1649,8 @@ class PageEvidence:
                   if (seen := _parent_source_provenance(row)) and seen.get('observed_at')}
         for page in self.pages:
             page.read_before = _local_time(before.get(page.invocation_id), zone)
+            if zone and type(at := page.document.get('captured_at')) in (int, float):
+                page.read_on = _local_time(datetime.fromtimestamp(at, timezone.utc).isoformat(), zone)[:10]
 
     def _fit_addresses(self, limit):
         """Links with their whole address cost far more than names, so they share what the texts left of the same room."""
@@ -2335,7 +2342,7 @@ def _gives_clock(proof, moment):
     later = [span for part in re.split(r'\.\.\.|…', proof.fact['quote'])[1:] for span in proof.text.finds_quote(part)]
     if not any(first <= at < last for first, last in later) or any(name in between for name in proof.names):
         return False
-    return not (_names_another_day(between, moment.date()) or _starts_another_item(proof, end, at)) and _shows_clock(
+    return not (_names_another_day(between, moment.date(), proof.page.read_on) or _starts_another_item(proof, end, at, moment.date())) and _shows_clock(
         proof.text, (at, end + clock.end()), moment)
 
 
@@ -2365,7 +2372,7 @@ def _stands_over_the_days(proof, moment):
     return False
 
 
-def _names_another_day(text, day):
+def _names_another_day(text, day, read_on=None):
     """Whether a passage writes a date, a weekday or a word such as tomorrow that is not this day."""
     from nullion.research_dates import relative_calendar_day
     from nullion.research_page_dates import _calendar_words
@@ -2374,22 +2381,31 @@ def _names_another_day(text, day):
         return True
     _, weekdays = _calendar_words()
     words = re.findall(r'[^\W\d_]{3,}', plain(text))
-    # A relative word is measured from the day the page was read, which is not known here. So it always stops.
-    return any(day.weekday() not in weekdays[word] if word in weekdays else relative_calendar_day(word, day.isoformat()) is not None
+    # A relative word is measured from the day the page was read. If that isn't known, it always stops.
+    return any(day.weekday() not in weekdays[word] if word in weekdays else
+               (meant := relative_calendar_day(word, read_on or day.isoformat())) is not None and not (read_on and meant == day)
                for word in words)
 
 
-def _starts_another_item(proof, start, end):
+def _starts_another_item(proof, start, end, day):
     """Whether the page heads another item between two places: a link that lies beside this item's own.
 
-    Without a link of its own in this text, a new paragraph can be the next item."""
+    Without a link of its own in this text, a new paragraph can be the next item. A date alone is none, such as a badge
+    with the month above the day, or a word such as tomorrow that means this day, counted from when the page was read."""
+    from nullion.research_dates import relative_calendar_day
+    from nullion.research_page_dates import _whole_day
+
     cards = proof.page.cards if proof.text is proof.page.texts[0][1] else []
     mine = [card for card in cards if names_same(proof.name, card.name)]
     if not mine:
         first, last = proof.text.span(start, end)
-        if any(not _amounts(plain(line)) and not any(True for _ in _shown_days(line, numbers=False))
-               for line in re.findall(r'\n[^\S\n]*\n\s*(\S[^\n]*)\n', proof.text.raw[first:last])):
-            return True
+        # The last piece ends at the time, so it heads something only if a whole line stands before it.
+        *whole, rest = re.split(r'\n[^\S\n]*\n', proof.text.raw[first:last])
+        for part in (*whole[1:], *([rest] if whole and '\n' in rest.lstrip() else ())):
+            line = part.strip().partition('\n')[0]
+            if line and not (_amounts(plain(line)) or any(True for _ in _shown_days(line, numbers=False)) or _whole_day(part)
+                             or relative_calendar_day(line, proof.page.read_on) == day):
+                return True
     own = [proof.page.url, *(card.url for card in mine)]
     return any(start <= card.at < end and card not in mine and any(card.beside(url, numbered=True) for url in own) for card in cards)
 
@@ -3164,8 +3180,14 @@ MENU_TIMES = 10
 
 
 def _clocks(text):
-    """(place, minutes of the day) of every written time. A bare number is none."""
+    """(place, minutes of the day) of every written time. A bare number is none, nor is the day in January 2, 8:00 pm."""
+    from nullion.research_page_dates import _calendar_words
+
     for match in _CLOCK.finditer(text):
+        if (match['later'] and not match['minute'] and text[match.end():match.end() + 9].lstrip().startswith(',')
+                and (word := re.search(r'([^\W\d_]+)\.?\s*$', text[max(0, match.start() - 24):match.start()]))
+                and word[1].casefold() in _calendar_words()[0]):
+            continue
         if half := match['half'] or match['later'] or match['part'] and ('a' if match['part'] in ('午前', '上午', '오전') else 'p'):
             yield match, int(match['hour']) % 12 * 60 + 720 * (half == 'p') + int(match['minute'] or 0)
         elif match['minute'] or match['sign']:

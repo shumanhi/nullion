@@ -93,6 +93,18 @@ def _still_there(answer, reply):
     return bool(words) and 2 * len(words & _words(reply)) >= len(words)
 
 
+def _receipt_asks(results):
+    """Whether the newest receipt of something asks the person a numbered question. It stands below the answer."""
+    from nullion.markdown_tables import markdown_numbered_groups
+
+    newest = {}
+    for result in results:
+        receipt = result.output.get('action_receipt') if isinstance(getattr(result, 'output', None), dict) else None
+        if isinstance(receipt, dict) and result.status == 'completed':
+            newest[receipt.get('object_type'), receipt.get('object_id')] = str(receipt.get('must_say') or '')
+    return any(markdown_numbered_groups(text)[0] for text in newest.values() if text)
+
+
 def offer_next_steps(reply, menu, results):
     """Put the menu below its answer: (reply, options). Only its options are numbered.
 
@@ -102,12 +114,24 @@ def offer_next_steps(reply, menu, results):
     from nullion.live_tracking_tools import pending_tracking_clarification
     from nullion.markdown_tables import reserve_choice_numbers
 
-    if not isinstance(menu, dict) or not _still_there(menu.get('answer'), reply) or pending_tracking_clarification(results):
+    if not isinstance(menu, dict) or not _still_there(menu.get('answer'), reply) or pending_tracking_clarification(results) or _receipt_asks(results):
         return reply, ()
     try:
         return render_choice_reply(reserve_choice_numbers(reply), {key: menu[key] for key in ('question', 'options')})
     except ValueError:
         return reply, ()
+
+
+def add_above_menu(answer, note):
+    """The answer with a note below it. A menu that the answer ends with stays last, with its question."""
+    from nullion.chat_text import UserMessage, render_user_message
+
+    menu = ''
+    if options := written_options(f'{note}\n\n{answer}'):  # The note is an answer too, so the reply may be only a menu.
+        above = answer.rpartition(f'1. {options[0]}')[0].rstrip()
+        start = max(above.rfind('\n\n') if '\n\n' in above else above.rfind('\n'), 0)
+        answer, menu = answer[:start].rstrip(), answer[start:].strip()
+    return render_user_message(UserMessage(paragraphs=tuple(filter(None, (answer, note, menu)))))
 
 
 def written_options(text):

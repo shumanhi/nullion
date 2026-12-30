@@ -748,7 +748,7 @@ def test_browser_settings_repeated_save_preserves_real_tools_and_toolbar(tmp_pat
                 raise RuntimeError("Browser initialization unavailable")
             monkeypatch.setattr(auto_backend, "AutoBackend", unavailable_backend)
             failed = page.evaluate("fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({browser_backend:'auto', browser_enabled:true})}).then(r => r.json())")
-            assert "Browser initialization unavailable" in failed["browser_reload_error"]
+            assert failed["browser_reload_error"].startswith("That did not work")
             assert original_tools <= {spec.name for spec in registry.list_specs()}
             count = len(opened)
             with page.expect_response("**/api/browser/open") as response:
@@ -4056,6 +4056,9 @@ def test_browser_ui_settings_users_tab_can_test_and_edit_imap_connection(tmp_pat
     monkeypatch.setattr(web_app, "_CREDENTIALS_PATH", tmp_path / "credentials.json", raising=False)
     monkeypatch.setattr(connections, "_CONNECTIONS_PATH", tmp_path / "connections.json", raising=False)
     monkeypatch.setattr(imaplib, "IMAP4_SSL", FakeImap)
+    sending = SimpleNamespace(login=lambda username, password: sent_logins.append(username), quit=lambda: None)
+    sent_logins = []
+    monkeypatch.setattr(web_app, "_smtp_open_for_test", lambda *_args: sending)
 
     app, _runtime, _registry = _web_app(tmp_path)
 
@@ -4079,7 +4082,8 @@ def test_browser_ui_settings_users_tab_can_test_and_edit_imap_connection(tmp_pat
             page.locator("#new-connection-label").fill("Example Gmail")
 
             page.locator("#connection-test-btn").click()
-            expect(page.locator("#connection-test-feedback")).to_contain_text("IMAP connected", timeout=5000)
+            expect(page.locator("#connection-test-feedback")).to_contain_text("IMAP and SMTP connected", timeout=5000)
+            assert sent_logins == ["profile@example.com"]
             page.locator("#connection-submit-btn").click()
             expect(page.locator(".connection-card").filter(has_text="Example Gmail")).to_be_visible(timeout=5000)
 
@@ -4213,7 +4217,6 @@ def test_browser_ui_settings_doctor_tab_persistence(tmp_path: Path, monkeypatch)
             expect(page.locator("#tab-doctor #cfg-verbose-enabled")).to_have_count(0)
             expect(page.locator("#tab-doctor #cfg-task-planner-feed-enabled")).to_have_count(0)
             expect(page.locator("#tab-doctor #cfg-show-thinking")).to_have_count(0)
-            _set_checked(page.locator("#cfg-proactive-reminders"), False)
 
             _close_settings_tab_after_save(page, "Doctor")
             expect(page.locator("#cfg-doctor-enabled")).not_to_be_checked()
@@ -4221,7 +4224,6 @@ def test_browser_ui_settings_doctor_tab_persistence(tmp_path: Path, monkeypatch)
             expect(page.locator("#tab-doctor #cfg-verbose-enabled")).to_have_count(0)
             expect(page.locator("#tab-doctor #cfg-task-planner-feed-enabled")).to_have_count(0)
             expect(page.locator("#tab-doctor #cfg-show-thinking")).to_have_count(0)
-            expect(page.locator("#cfg-proactive-reminders")).not_to_be_checked()
             assert not errors
         finally:
             browser.close()
@@ -4246,7 +4248,6 @@ def test_browser_ui_settings_security_tab_persistence(tmp_path: Path, monkeypatc
             page.locator("#pref-approval-strictness").select_option("relaxed")
             _set_checked(page.locator("#pref-confirm"), True)
             _set_pref_chip(page, "pref-sentinel-mode", "ask_all")
-            _set_pref_chip(page, "pref-outbound-mode", "ask_all")
             page.locator("#cfg-web-session-allow-duration").select_option("today")
 
             _close_settings_tab_after_save(page, "Security")
@@ -4254,7 +4255,6 @@ def test_browser_ui_settings_security_tab_persistence(tmp_path: Path, monkeypatc
             expect(page.locator("#pref-approval-strictness")).to_have_value("relaxed")
             expect(page.locator("#pref-confirm")).to_be_checked()
             _assert_pref_chip(page, "pref-sentinel-mode", "ask_all")
-            _assert_pref_chip(page, "pref-outbound-mode", "ask_all")
             expect(page.locator("#cfg-web-session-allow-duration")).to_have_value("today")
             assert not errors
         finally:
@@ -4612,7 +4612,6 @@ def test_browser_ui_settings_security_sentinel_modes_and_permissions_are_saved(t
 
             _open_settings_tab(page, "Security")
             _set_pref_chip(page, "pref-sentinel-mode", "ask_all")
-            _set_pref_chip(page, "pref-outbound-mode", "allow_all")
             _set_checked(page.locator("#pref-auto-mode"), False)
             _set_checked(page.locator("#pref-confirm"), False)
             page.locator("#pref-approval-strictness").select_option("relaxed")
@@ -4621,7 +4620,6 @@ def test_browser_ui_settings_security_sentinel_modes_and_permissions_are_saved(t
             _close_settings_tab_after_save(page, "Security")
 
             assert posted_prefs["sentinel_mode"] == "ask_all"
-            assert posted_prefs["outbound_request_mode"] == "allow_all"
             assert posted_prefs["auto_mode"] is False
             assert posted_prefs["approval_strictness"] == "relaxed"
             assert posted_prefs["confirm_before_action"] is False
@@ -4634,7 +4632,6 @@ def test_browser_ui_settings_security_sentinel_modes_and_permissions_are_saved(t
             expect(page.locator("#pref-confirm")).not_to_be_checked()
             expect(page.locator("#pref-approval-strictness")).to_have_value("relaxed")
             _assert_pref_chip(page, "pref-sentinel-mode", "ask_all")
-            _assert_pref_chip(page, "pref-outbound-mode", "allow_all")
             assert not errors
         finally:
             browser.close()
@@ -4731,7 +4728,7 @@ def test_browser_ui_settings_doctor_tab_cleanup_uses_retention_controls(tmp_path
 
             _open_settings_tab(page, "Doctor")
             page.locator("#cfg-data-retention-days").select_option("7")
-            for value in ("builder", "doctor", "tasks", "approvals", "logs"):
+            for value in ("builder", "doctor", "tasks", "logs"):
                 _set_checked(page.locator(f"#doctor-data-types input[value='{value}']"), False)
             expect(page.locator("#cfg-data-retention-days")).to_have_value("7")
             assert page.evaluate("dataRetentionDaysPayloadValue()") == 7
@@ -5175,7 +5172,7 @@ def test_codex_reauth_stream_reports_process_output_failure_and_disconnect(monke
 
     monkeypatch.setattr(web_app.asyncio, "create_subprocess_exec", fake_spawn_error)
     assert asyncio.run(collect(Request())) == [
-        {"type": "complete", "ok": False, "error": "missing auth command"}
+        {"type": "complete", "ok": False, "error": "That did not work because of an unexpected error. The details are in the log."}
     ]
 
 

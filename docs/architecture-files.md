@@ -33,6 +33,19 @@ When the run did nothing but make files, a reply of one sentence is about the mi
 Other deliveries without receipts attach only from Nullion's own folders. So
 does the web chat.
 
+`picture_files` is the only place that opens a picture. Pillow goes by a file's content and not by its name, so
+`open_picture` names the types that people really send: PNG, JPEG, GIF, WebP, BMP, TIFF, AVIF and ICO. Any other type
+fails there and reaches no reader. The libraries that write Word, Excel and PowerPoint files open pictures on their
+own, so they get the path from `require_picture`. HEIC, the iPhone's own type, can't be read: there is no reader for it.
+
+`static_html` is the only place that takes scripts out of a page or mail. A saved copy of a website and the page that
+becomes a PDF also start with its rule for the browser that no script may run (`NO_SCRIPTS`). That stops what is no
+script element, such as `onclick`.
+
+`error_text` decides what a person reads when something failed. `shown_error` returns a sentence that Nullion wrote
+itself, and a plain one for everything else, because other errors can name paths, addresses and code. Those go to the
+log. The chat, the model test and saved settings also show the reason a model provider gave, such as a wrong key.
+
 Separate captured records may share a display name, such as two departures from
 the same carrier. Presentation deduplication compares the verified title and
 details actually shown; a shared title or page is not a record identity. Exact

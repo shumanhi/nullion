@@ -1,9 +1,10 @@
-"""Numeric replies resolve only durable, delivered tracker continuation choices.
+"""Numeric replies resolve only durable, delivered tracker choices: whether to continue, and what may go in the cart.
 
 No intent classification or model call is needed for an explicit numbered UI
 selection. All other turns keep their existing route.
 """
 
+from nullion import tracker_order
 from nullion.cron_changes import recorded_from
 from nullion.live_tracking import ContinuationWindowEnded, interval_text, local_time, public_tracker
 from nullion.sqlite_connections import is_storage_busy
@@ -46,11 +47,84 @@ def _pending_tracker_choices(store, history, principal_id, conversation_id):
     return list(pending.values())
 
 
-def expiry_choice_reply(runtime, *, prompt, conversation_id, principal_id, reply_context=None):
+def _cart_answer_reply(runtime, *, prompt, conversation_id, principal_id, reply_context, came_at=None):
+    """The number that answers the question whether something may be put in the cart. It follows that question or quotes it.
+
+    A quote counts by the turn it names, or else by its text, as chat apps send it. If the text was cut, the model reads it.
+    """
+    from nullion import tracker_cart_step
+    from nullion.intent_router import has_unambiguous_numbered_selection
+    from nullion.live_tracking_tools import tracker_store_for_registry
+    from nullion.users import member_principal
+
+    selected, context = str(prompt or "").strip().rstrip("."), reply_context if isinstance(reply_context, dict) else {}
+    registry = getattr(runtime, "active_tool_registry", None)
+    if selected not in {"1", "2", "3"} or not conversation_id or registry is None or member_principal(principal_id) is not None:
+        return None
+    store, asking = tracker_store_for_registry(registry), {}
+    if not (questions := store.cart_questions(conversation_id)):
+        return None
+    quoted_turn, quoted_text = context.get("reply_to_turn_id"), context.get("reply_to_text")
+    if quoted_turn or quoted_text or context.get("reply_to_message_id"):
+        turns = tracker_cart_step.answers_before(runtime.store, conversation_id, limit=50) if quoted_turn else []
+        asking = next((turn for turn in turns if turn.get("turn_id") == quoted_turn), {})
+        reply = asking.get("assistant_reply") if quoted_turn else (
+            quoted_text if context.get("reply_to_own_bot") is True else None)
+    else:
+        # The report of a scheduled job can arrive between a question and its answer. It asks nothing if it has no such number.
+        asking = next((turn for turn in tracker_cart_step.answers_before(runtime.store, conversation_id)
+                       if turn.get("source") != "cron" or has_unambiguous_numbered_selection(selected, turn.get("assistant_reply"))), {})
+        reply = asking.get("assistant_reply")
+    asked = [step for step in questions if tracker_cart_step.asks(step, reply)]
+    if len(asked) == 1 and not (int(selected) <= tracker_cart_step.options(asked[0]) and has_unambiguous_numbered_selection(selected, reply)):
+        return None
+    if not asked or not (quoted_turn or quoted_text) and tracker_cart_step.something_newer_asks(
+            runtime.store, conversation_id, asking, asked, number=selected):
+        return None
+
+    def answered(job, step, text):
+        return text, ToolResult("cart-answer-" + step["id"], "update_live_tracker", "completed", {
+            **public_tracker({**job, "cart_step": tracker_cart_step.public(step)}), "message": text, "action_receipt": _action_receipt(
+                action="updated", object_type="live_tracker", object_id=job["id"], object_name=job["name"], summary=text,
+                delivery_required=True)})
+
+    step, job = asked[0], store.get(asked[0]["tracker_id"])
+    if len(asked) > 1:
+        # One number can't answer two questions. The first one is asked again on its own, the other one after it.
+        return answered(job, step, f"One question at a time. Live tracker “{job['name']}”:\n\n{tracker_cart_step.explain(step)}")
+    if step.get("buy_limits") and (quoted_turn or not quoted_text) and not tracker_order.sent_after(came_at, asking.get("created_at")):
+        # This number allows an order. One that was written before the limits could be read meant something else.
+        return answered(job, step, f"Live tracker “{job['name']}”:\n\n{tracker_cart_step.explain(step)}")
+    try:
+        after = recorded_from("chat", store.change_cart_step)(
+            job["id"], job["workspace_id"], conversation_id, request_id="number", answers=step, option=int(selected))
+    except ValueError:  # It ended or was deleted just now.
+        after = None
+    if after is None:
+        return None
+    text = (f"Live tracker “{job['name']}”:\n\n" + (tracker_cart_step.explain(after) if after["state"] == "waiting" else
+                                                     "I put nothing in the cart. When the condition is met, I only alert you."))
+    if waits := next((other for other in questions if other["id"] != step["id"]), None):
+        text += f"\n\nLive tracker “{store.get(waits['tracker_id'])['name']}”:\n\n{tracker_cart_step.explain(waits)}"
+    if callable(wake := getattr(registry, "live_tracker_wake", None)):
+        wake()
+    return answered(store.get(job["id"]), after, text)
+
+
+def expiry_choice_reply(runtime, *, prompt, conversation_id, principal_id, reply_context=None, came_at=None):
     resolution = {}
     try:
+        # First, so that a number never reaches an order through the question which tracker was meant.
+        if order := tracker_order.answer_reply(runtime, prompt=prompt, conversation_id=conversation_id, principal_id=principal_id,
+                                               reply_context=reply_context, came_at=came_at):
+            text, row = order
+            return text, ToolResult("order-answer-" + row["id"], "update_live_tracker", "completed", {
+                "message": text, "action_receipt": _action_receipt(action="updated", object_type="live_tracker", object_id=row["tracker_id"],
+                                                                   object_name=row["item"], summary=text, delivery_required=True)})
         return _expiry_choice_reply(runtime, prompt=prompt, conversation_id=conversation_id,
-            principal_id=principal_id, reply_context=reply_context, resolution=resolution)
+            principal_id=principal_id, reply_context=reply_context, resolution=resolution) or _cart_answer_reply(
+                runtime, prompt=prompt, conversation_id=conversation_id, principal_id=principal_id, reply_context=reply_context,
+                came_at=came_at)
     except Exception as exc:
         if not is_storage_busy(exc):
             raise

@@ -16,12 +16,12 @@ from tests.workflow_provider_protocol import workflow_provider_reply
 pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason="Docker E2E")
 
 
-def changing_model(change, first, second, calls, *, named=True):
+def changing_model(change, first, second, calls, *, named=True, effect="revise", seen=None):
     class Model:
         def create(self, **kwargs):
             context = json.dumps(kwargs.get("messages", []), ensure_ascii=False)
             if "allowed_target_indexes" in context:
-                return {"content": [{"type": "text", "text": json.dumps({"effect": "revise", "confidence": .94,
+                return {"content": [{"type": "text", "text": json.dumps({"effect": effect, "confidence": .94,
                     "relationship": "follow_up", "target_index": 0, "target_is_explicit": named})}]}
             protocol = workflow_provider_reply(kwargs, completion=True)
             if protocol is not None:
@@ -30,6 +30,8 @@ def changing_model(change, first, second, calls, *, named=True):
             if "列車" not in context:
                 return {"stop_reason": "end_turn", "content": [{"type": "text", "text": "こんにちは。"}]}
             calls.append(changed)
+            if seen is not None:
+                seen.append(json.dumps(kwargs.get("system", ""), ensure_ascii=False, default=str) + context)
             (second if changed else first).wait(30)
             return {"stop_reason": "end_turn", "content": [{"type": "text",
                 "text": "NEW_ANSWER 10:12" if changed else "OLD_ANSWER 9:47"}]}
@@ -40,14 +42,27 @@ def changing_model(change, first, second, calls, *, named=True):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["For tomorw", "Für morgen", "明日"])
 @pytest.mark.parametrize("named", [True, False])
-async def test_only_the_changed_request_answers(tmp_path, monkeypatch, change, named):
-    from nullion import request_progress
+@pytest.mark.parametrize("effect,working", [("revise", False), ("continue", False), ("continue", True),
+    ("continue", "answered")])
+async def test_only_the_changed_request_answers(tmp_path, monkeypatch, change, named, effect, working):
+    """A change stops the running request, and an addition joins it. Once work has begun, an addition waits instead."""
+    from nullion import request_progress, turn_dispatch_graph
+
+    if working is True:
+        class Work(turn_dispatch_graph.RunningWork):
+            def __init__(self):
+                super().__init__()
+                self.begin_work()
+
+        monkeypatch.setattr(turn_dispatch_graph, "RunningWork", Work)
 
     monkeypatch.setattr(request_progress, "STOPPED_STATUS_SECONDS", 1)
     first, second = threading.Event(), threading.Event()
-    calls = []
+    calls, seen, sending = [], [], asyncio.Event()
+    if working == "answered":
+        first.set()
 
-    model = changing_model(change, first, second, calls, named=named)
+    model = changing_model(change, first, second, calls, named=named, effect=effect, seen=seen)
     _, runtime, _db = setup(tmp_path, monkeypatch, model)
     settings = load_settings(env={"NULLION_TELEGRAM_OPERATOR_CHAT_ID": "42", "NULLION_TELEGRAM_CHAT_ENABLED": "true",
         "NULLION_TASK_PLANNER_FEED_MODE": "off"})
@@ -80,6 +95,9 @@ async def test_only_the_changed_request_answers(tmp_path, monkeypatch, change, n
             self.text, self.message_id, self.chat, self.from_user = text, identity, chat, actor
 
         async def reply_text(self, text, **kwargs):
+            if working == "answered" and "OLD_ANSWER" in text:
+                sending.set()
+                await asyncio.sleep(1)
             shown = Shown(self.message_id, text)
             screen.append(shown)
             return shown
@@ -102,8 +120,25 @@ async def test_only_the_changed_request_answers(tmp_path, monkeypatch, change, n
         if not named:
             await asyncio.wait_for(send("こんにちは", 9), 30)
         trains = send("今日の列車", 10)
+        if working == "answered":
+            # The finished answer is on its way to the chat when the message comes, and it stays.
+            await asyncio.wait_for(sending.wait(), 30)
+            second.set()
+            await asyncio.wait_for(asyncio.gather(trains, send(change, 11)), 30)
+            assert any("OLD_ANSWER" in text for text in of(10)) and any("NEW_ANSWER" in text for text in of(11))
+            return
         await until(lambda: calls and of(10))
         changed = send(change, 11)
+        if working:
+            await until(lambda: any("finish the current request first" in text for text in of(11)))
+            assert True not in calls
+            first.set()
+            await until(lambda: True in calls)
+            second.set()
+            await asyncio.wait_for(asyncio.gather(trains, changed), 30)
+            assert any("OLD_ANSWER" in text for text in of(10)) and any("NEW_ANSWER" in text for text in of(11))
+            assert "without knowing its answer" in seen[-1]
+            return
         # At once: the model call of the old request has not even returned yet.
         await until(lambda: change in of(10)[0])
         assert not first.is_set()

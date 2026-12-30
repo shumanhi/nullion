@@ -18,6 +18,9 @@ _SAME = str.maketrans({'’': "'", '‘': "'", '“': '"', '”': '"', '–': '-
 _MARKS = str.maketrans('', '', '®™℠')
 _MARKS_BETWEEN = re.compile(r'(?<=\w)[®™℠]+(?=\w)')
 
+# The number of a footnote right before a word, as in ¹Meets. After a word or a number it can be a power, as in m².
+_RAISED = frozenset('⁰¹²³⁴⁵⁶⁷⁸⁹')
+
 # A search page marks the words it found. The marks are no words of the page.
 FOUND_MARK = re.compile(r'\[Highlight (?:start|end)\]')
 
@@ -48,6 +51,12 @@ class _Text:
                 space = blank
         self.raw, self.plain, self.places = raw, ''.join(chars), places
 
+    def _after_note_number(self, at):
+        start = place = self.places[at]
+        while start and self.raw[start - 1] in _RAISED:
+            start -= 1
+        return start < place and not (start and re.match(r'\w', self.raw[start - 1]))
+
     @cached_property
     def amounts(self):
         return _amounts(self.plain)
@@ -68,6 +77,7 @@ class _Text:
         def whole(span):
             before, after = self.plain[max(0, span[0] - 1):span[0]], self.plain[span[1]:span[1] + 1]
             return not (before.isalnum() and words[0].isalnum() and before.isascii()
+                        and not self._after_note_number(span[0])
                         or after.isalnum() and words[-1].isalnum() and after.isascii())
         return [span for span in found if whole(span)]
 

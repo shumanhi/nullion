@@ -13,6 +13,7 @@ import http.server
 import argparse
 import contextlib
 import json
+import os
 import secrets
 import socket
 import sys
@@ -645,8 +646,10 @@ def _cli_impl(argv: list[str] | None = None) -> None:
         saved_creds = load_stored_credentials() or {}
         _save(merge_provider_credentials(saved_creds, creds, activate=True), before=saved_creds)
         token_path = Path(args.write_codex_access_token)
-        token_path.write_text(str(creds["api_key"]), encoding="utf-8")
-        token_path.chmod(0o600)
+        # Private before the key is in it. The installer may already have made the empty file.
+        with open(os.open(token_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as stream:
+            token_path.chmod(0o600)
+            stream.write(str(creds["api_key"]))
         return
 
     if args.reauth == "codex":

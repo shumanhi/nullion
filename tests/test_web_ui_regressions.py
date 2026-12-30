@@ -3656,9 +3656,9 @@ def test_settings_expose_memory_bucket_caps() -> None:
     assert "cfg.memory_long_term_limit ?? 100" in _HTML
     assert "cfg.memory_mid_term_limit ?? 100" in _HTML
     assert "cfg.memory_short_term_limit ?? 100" in _HTML
-    assert "memory_long_term_limit: positiveNumberInputValue('cfg-memory-long-term-limit', 100)" in _HTML
-    assert "memory_mid_term_limit: positiveNumberInputValue('cfg-memory-mid-term-limit', 100)" in _HTML
-    assert "memory_short_term_limit: positiveNumberInputValue('cfg-memory-short-term-limit', 100)" in _HTML
+    assert "memory_long_term_limit: Number(document.getElementById('cfg-memory-long-term-limit').value || 100)" in _HTML
+    assert "memory_mid_term_limit: Number(document.getElementById('cfg-memory-mid-term-limit').value || 100)" in _HTML
+    assert "memory_short_term_limit: Number(document.getElementById('cfg-memory-short-term-limit').value || 100)" in _HTML
     assert "memory_smart_cleanup: document.getElementById('cfg-memory-smart-cleanup').checked" in _HTML
     assert "Maximum saved memories per workspace in each group. Facts you wrote or edited yourself are never cleaned up." in _HTML
 
@@ -3757,7 +3757,7 @@ def test_config_rejects_zero_memory_limits(tmp_path, monkeypatch) -> None:
     )
 
     assert response.status_code == 400
-    assert "memory_long_term_limit must be at least 1" in response.json()["error"]
+    assert "Memory long term limit must be at least 1" in response.json()["error"]
 
 
 def test_web_config_refreshes_live_settings_and_agent_registry(monkeypatch, tmp_path) -> None:
@@ -4084,13 +4084,14 @@ def test_web_background_message_reuses_active_turn_bubble_for_ungrouped_replies(
     assert "return _turnIdByTaskGroup.get(groupId) || null;" in _HTML
     assert "String(bubble.dataset.rawText || '').trim() === backgroundText" in _HTML
     assert "if (data.group_id) {" in _HTML
-    assert "if (!wasRecentlyDisplayedBotReply(data.text || '', artifacts)) addMessage('bot', data.text || '', false, { artifacts });" in _HTML
+    assert "const shown = wasRecentlyDisplayedBotReply(data.text || '', artifacts)" in _HTML
+    assert "if (!shown) addMessage('bot', data.text || '', false, { artifacts });" in _HTML
     assert "const groupId = String(data.group_id || '');" in _HTML
     assert "const groupTurnId = _turnIdByTaskGroup.get(groupId) || data.turn_id || null;" in _HTML
     assert "Boolean(groupTurnId && _botTurnBubbles.has(groupTurnId))" in _HTML
-    assert ("} else {\n            const bubble = renderScheduledWebPublication(data) || renderLiveTrackerNotice(data)\n"
-            "              || renderServerDeliveredBackgroundReply(data) || existingServerDeliveredReply(data.text || '');") in _HTML
-    assert "if (!bubble) addMessage('bot', data.text || '', false, { artifacts });\n          }" in _HTML
+    assert ("} else {\n    const bubble = renderScheduledWebPublication(data) || renderLiveTrackerNotice(data)\n"
+            "      || renderServerDeliveredBackgroundReply(data) || existingServerDeliveredReply(data.text || '');") in _HTML
+    assert "if (!bubble) addMessage('bot', data.text || '', false, { artifacts });\n  }" in _HTML
 
 
 def test_web_server_delivered_background_reply_skips_frontend_history_resave() -> None:
@@ -4481,9 +4482,8 @@ def test_connections_ui_can_edit_and_test_imap_connections() -> None:
     assert "function updateConnectionFormActions()" in _HTML
     assert "async function editWorkspaceConnection(index)" in _HTML
     assert "function cancelConnectionEdit()" in _HTML
-    assert "async function testImapConnection(index = null)" in _HTML
     assert "/api/connections/imap-settings" in _HTML
-    assert "/api/connections/test-imap" in _HTML
+    assert "/api/connections/test-provider" in _HTML
     assert "Update connection" in _HTML
     assert "Test IMAP" in _HTML
 
@@ -4627,7 +4627,6 @@ def test_settings_save_and_lazy_tabs_do_not_force_full_status_on_open() -> None:
     assert "let profileSettingsLoaded = false;" in _HTML
     assert "let usersTabLoaded = false;" in _HTML
     assert "let connectionsTabLoaded = false;" in _HTML
-    assert "loadConfig({skipSettingsApplyIfDirty: !force})" in _HTML
     assert "if (name === 'preferences') loadPreferences();" in _HTML
     assert "loadConnectionsTab();" in _HTML
     assert "const prefsSave = preferencesLoaded ? savePreferences()" in _HTML
@@ -4959,7 +4958,9 @@ def test_settings_expose_mini_agent_iteration_and_continuation_limits() -> None:
     assert "cfg.mini_agent_max_continuations ?? 1" in _HTML
     assert "mini_agent_max_continuations: Number(document.getElementById('cfg-mini-agent-max-continuations').value || 1)" in _HTML
     assert '"mini_agent_max_continuations": mini_agent_continuations' in source
-    assert '("mini_agent_max_continuations", "NULLION_MINI_AGENT_MAX_CONTINUATIONS", 0)' in source
+    from nullion.web_app import _number_settings_from_payload
+
+    assert _number_settings_from_payload({"mini_agent_max_continuations": 0}) == {"NULLION_MINI_AGENT_MAX_CONTINUATIONS": "0"}
 
 
 def test_set_default_chat_model_action_lives_with_chat_model_default_strip() -> None:
@@ -5916,14 +5917,13 @@ def test_restart_endpoint_reports_chat_service_failure_after_gateway_notice_with
     from fastapi.testclient import TestClient
 
     from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.service_control import ServiceRestartResult
     from nullion.tools import ToolRegistry
 
     scheduled: list[bool] = []
 
-    def fail_chat_services():
-        raise ValueError("Telegram token missing")
-
-    monkeypatch.setattr(web_app, "_restart_non_web_services", fail_chat_services)
+    monkeypatch.setattr("nullion.service_control.restart_managed_services", lambda *args, **kwargs: [
+        ServiceRestartResult(service="telegram", ok=False, message="Telegram token missing")])
     monkeypatch.setattr(web_app, "_schedule_process_restart", lambda: scheduled.append(True))
     # These would open a real Nullion window and restart a real browser on the computer that runs the test.
     monkeypatch.setattr("nullion.desktop_entrypoint.schedule_desktop_reload", lambda *args, **kwargs: None)

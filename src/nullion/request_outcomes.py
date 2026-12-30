@@ -35,7 +35,8 @@ from nullion.execution_outcome import unfinished_parts
 from nullion.skill_library import SKILL_TOOL, is_skill_read
 from nullion.tools import native_tool_metadata
 from nullion.source_observation_contract import source_execution_blocked
-from nullion.search_coverage import BROWSER_LISTING_TOOLS as _BROWSER_LISTING_TOOLS, BROWSER_PAGE_READERS
+from nullion.search_coverage import (
+    BROWSER_LISTING_TOOLS as _BROWSER_LISTING_TOOLS, BROWSER_PAGE_READERS, PUBLIC_RESEARCH_TOOLS)
 from nullion.evidence_alignment import displayed_quote_span, title_key, title_span, unique_literal_offset
 from nullion.research_dates import research_source_timestamp
 from nullion.research_presentation import ResearchItem, ResearchItemField, render_research_source_link
@@ -1294,7 +1295,10 @@ def _evidence(refs, status, results, *, allow_retained=False, kind='fact', regis
         current_versions = {**_requested_source_versions(producer_receipts, results),
                             **artifact_candidate_versions(producer_receipts)}
         invalid_versions = invalid_candidate_identities(producer_receipts)
+    goal = kind
     for ref in refs:
+        # Mail, files or memory have no page to name, so a source asked for there is proven like any other fact.
+        kind = 'fact' if goal == 'source_link' and status == 'verified' and _read_without_a_page(ref, by_id) else goal
         # The schema admits a passage quote with a native pointer only for a
         # unique text match. Resolve it through the same receipt as value.
         if ref.get('text_match') == 'unique_substring' and 'quote' in ref:
@@ -1444,6 +1448,8 @@ def _evidence(refs, status, results, *, allow_retained=False, kind='fact', regis
             from nullion.source_json_pointer import missing_field_message
 
             raise _MissingNativeField(missing_field_message(result.output, ref['json_pointer'])) from error
+        if goal == 'source_link' and kind == 'fact' and not (isinstance(ref['value'], str) and ref['value'].strip()):
+            raise ValueError('Cite text that was read. A count or an empty result names no source')
         if status == 'verified' and kind == 'source_link':
             if (not isinstance(actual, str) or ref.get('offset') is not None or ref.get('text_match')
                     or (result.tool_name in _PAGE_IDENTITY_TOOLS
@@ -3532,14 +3538,19 @@ def _merge_reviewed_items(slots, current, outcomes, *, diagnostics=None):
     return tuple(item for key, item in prior.items() if key not in companions or not companions[key] <= covered)
 
 
-def _chronological_items(items, outcomes):
+def _items_in_order(items, outcomes):
     """Order one shortlist after retained and new evidence have been merged."""
     if len(outcomes) != 1:
         return items
     plan = next(iter(outcomes.values()))['itemized']
+    if not _open_itemized_shortlist(plan):
+        return items
+    # Items of the requested kind stand before those whose kind stayed unclear. A requested order by date goes first.
+    kinds = [index for index, field in enumerate(plan['fields']) if field.get('requested_kind')]
+    items = tuple(sorted(items, key=lambda item: any(not item.presentation.fields[index].value for index in kinds)))
     ordering = [(index, field) for index, field in enumerate(plan['fields'])
                 if field.get('order_by_date') and field['kind'] == 'fact']
-    if not ordering or not _open_itemized_shortlist(plan):
+    if not ordering:
         return items
 
     def key(item, index, newest):
@@ -3770,7 +3781,7 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
         # Later rounds keep the stored items, so this link never settles anything.
         visible_items = [with_open_details(with_older_date(with_listed_provider_link(item, plan), plan, today), plan)
                          for item in visible_items for plan in (itemized[item.outcome_id]['itemized'],)]
-        displayed_subjects = _research_presentations_by_subject(_chronological_items(visible_items, itemized))
+        displayed_subjects = _research_presentations_by_subject(_items_in_order(visible_items, itemized))
         presentations = tuple(displayed_subjects.values())
         if exact_source_urls:
             presentations = _complete_source_title_rows(presentations, exact_source_urls, native, itemized)
@@ -3837,6 +3848,15 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
         if kind not in RESEARCH_ANSWER_OUTCOME_KINDS:
             continue
         receipts = {'computation': calculation_inputs, 'fact': fact_inputs}.get(kind, native)
+        if kind == 'source_link' and (saved := _verify_saved_history_link(
+                checkpoint.outcomes, row, results, native, registry, allow_retained=allow_retained)):
+            checkpoint.outcomes = saved
+            for ref in saved[row['id']]['evidence']:
+                if itemized:
+                    saved_itemized_links.append(ref['value'])
+                else:
+                    answer = render_saved_link(answer, ref['value'])
+            continue
         try:
             checkpoint.outcomes = apply_scope(checkpoint.outcomes, {'outcome_updates': [row]}, receipts,
                 allow_retained=allow_retained, registry=registry, research_answer=True,
@@ -3873,16 +3893,6 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
                             continue
                     except (ValueError, KeyError, IndexError, TypeError):
                         pass
-                if saved := _verify_saved_history_link(checkpoint.outcomes, row, results, native,
-                                                       registry, allow_retained=allow_retained):
-                    checkpoint.outcomes = saved
-                    for ref in saved[row['id']]['evidence']:
-                        url = ref['value']
-                        if itemized:
-                            saved_itemized_links.append(url)
-                        else:
-                            answer = render_saved_link(answer, url)
-                    continue
                 retained_listing = _retain_submitted_listing_links(
                     checkpoint, row, native, registry, sourced_report=sourced_report)
             # One unverifiable field does not erase other grounded findings.
@@ -4344,6 +4354,8 @@ def names_only_its_source(text, start, end):
 def _render_citation_markers(answer, sources):
     """Format resolved citations. This reads no source and decides nothing about one."""
     from markdown_it.common.utils import unescapeAll
+    from nullion.research_presentation import RESEARCH_LABELS, explain_mark_once
+    from nullion.search_coverage import is_results_page
 
     unchecked = False
     previous = None
@@ -4377,6 +4389,9 @@ def _render_citation_markers(answer, sources):
             stray = match is whole and names_only_its_source(whole.string, whole.start(), whole.end())
             return '' if stray else label or ''
         kind, url, own_label, unopened = sources[identity]
+        if is_results_page(url):
+            # It led to sources and is none itself.
+            return label or f"({RESEARCH_LABELS['only_search']})"
         unchecked = unchecked or unopened
         if own_label and not label and not machine_readable:
             # A listing's link reads as its headline, unless this line already states it.
@@ -4409,6 +4424,8 @@ def _render_citation_markers(answer, sources):
 
     text = _replace_research_prose_markers(answer, _GROUPED_CITATION, render)
     # A machine-readable answer has to stay parseable.
+    if not machine_readable:
+        text = explain_mark_once(text, RESEARCH_LABELS['only_search'])
     return text if not unchecked or _is_json(text) else text + '\n\n' + _LISTED_ROWS_STATUS
 
 
@@ -4905,6 +4922,7 @@ def _browser_js_identity_fields(result):
 
 
 _PAGE_IDENTITY_TOOLS = {'browser_assert_page_state', 'browser_run_js'}
+_CONTROL_TOOLS = {'code_mode', 'request_tool_scope', 'inspect_retained_evidence', 'present_research_answer'}
 
 
 def _observed_browser_identity(result):
@@ -4935,6 +4953,58 @@ def _observed_receipt_urls(result):
         identity = _observed_browser_identity(result)
         return (identity[1],) if identity else ()
     return observed_source_urls(result.output, tool_name=result.tool_name)
+
+
+def is_page_read(result):
+    """Whether a result comes from the web, where a source has an address. A command may have fetched a page."""
+    return (result.tool_name in PUBLIC_RESEARCH_TOOLS or result.tool_name in {'web_fetch', 'terminal_exec'}
+            or result.tool_name.startswith('browser_')
+            or isinstance(result.output, Mapping) and bool(_observed_receipt_urls(result)))
+
+
+def _read_without_a_page(ref, by_id):
+    """Whether a cited passage was read in a record that has no web address."""
+    identity = ref.get('evidence_ref')
+    if identity is None:
+        result = by_id.get(ref.get('invocation_id'))
+        if result is not None and result.tool_name == 'code_mode':
+            try:
+                result = by_id.get(_code_mode_native_reference(ref, result, by_id.values())['invocation_id'])
+            except (ValueError, TypeError, KeyError, IndexError):
+                return False
+    else:
+        result = next((row for row in by_id.values() if identity in excerpt_references(row)), None)
+    # A saved chat has its own rule, _verify_saved_history_link: it can't stand in for a page that was asked for.
+    return (result is not None and result.tool_name not in _CONTROL_TOOLS | {'chat_history_search'}
+            and not is_page_read(result))
+
+
+def answers_with_read_links(answer, results):
+    """Whether nothing was read on the web, and the answer gives a link that stands in a record the run has read."""
+    reads = [row for row in results if row.tool_name not in _CONTROL_TOOLS]
+    if any(map(is_page_read, reads)):
+        return False
+    urls = _answer_research_urls(answer)
+    return any(_links_in_record(row, urls) for row in reads if eligible_public_source_receipt(row))
+
+
+def _links_in_record(result, wanted):
+    """The wanted addresses that stand in a mail, file or other record the run has read."""
+    found, rows = set(), [result.output]
+    while rows and wanted - found:
+        row = rows.pop()
+        if isinstance(row, Mapping):
+            rows.extend(row.values())
+        elif isinstance(row, (list, tuple)):
+            rows.extend(row)
+        elif isinstance(row, str) and '://' in row:
+            for match in _RECEIPT_URL.finditer(row):
+                url = match[0].rstrip('.,')
+                # Three dots say that the record itself holds only the start of the address.
+                if url in wanted and not match[0][len(url):].startswith('...'):
+                    found.add(url)
+            found.update(wanted.intersection((row,)))
+    return found
 
 
 def _research_read_receipts(results, source_completed, registry, *, facts=()):
@@ -6160,8 +6230,19 @@ def _research_public_text(answer, results, *, preserve_citation_markers=False):
     return _replace_research_prose_markers(answer, _RESEARCH_REFERENCE_MARKER, remove_marker)
 
 
+_LINK_WITH_ONLY_MARKS = re.compile(
+    rf'(?P<after_sentence>(?<=[.!?。！？])[ \t]*)?{_PUBLICATION_LABEL}'
+    rf'\((?:cite:)?(?P<marks>(?:{_CITATION_MARKER.pattern}|{_RESEARCH_REFERENCE_ID.pattern}|[ \t,;])+)\)')
+
+_REST_OF_LINE_EMPTY = re.compile(r'[ \t]*(?:\||\n|\Z)')
+
+
 def without_issued_references(answer, results):
-    """Take out the marks this request's own reads have issued. Any other text in brackets is the author's."""
+    """Take out the marks this request's own reads have issued. Any other text in brackets is the author's.
+
+    A link that had only such a mark as its address leaves its words. A label that ends several rows, after a sentence
+    of their own, names nothing, so it goes too.
+    """
     issued = {identity for result in results for identity in excerpt_references(result)}
     if not issued or not isinstance(answer, str) or not issued.intersection(_RESEARCH_REFERENCE_ID.findall(answer)):
         return answer
@@ -6169,6 +6250,19 @@ def without_issued_references(answer, results):
     def remove_marker(match):
         return '' if issued.issuperset(_RESEARCH_REFERENCE_ID.findall(match[0])) else match[0]
 
+    def ends_row(match):
+        before = answer[answer.rfind('\n', 0, match.start()) + 1:match.start()]
+        return bool(match['after_sentence'] is not None and _REST_OF_LINE_EMPTY.match(answer, match.end())
+                    and re.search(r'[^\W\d_]{2}', before))
+
+    def remove_link(match):
+        marks = _RESEARCH_REFERENCE_ID.findall(match['marks'])
+        if not marks or not issued.issuperset(marks):
+            return match[0]
+        return '' if row_labels[match['label']] > 1 and ends_row(match) else (match['after_sentence'] or '') + match['label']
+
+    row_labels = Counter(match['label'] for match in _LINK_WITH_ONLY_MARKS.finditer(answer) if ends_row(match))
+    answer = _LINK_WITH_ONLY_MARKS.sub(remove_link, answer)
     pattern = re.compile(rf'[ \t]*(?:{_RESEARCH_REFERENCE_MARKER.pattern})')
     return _replace_research_prose_markers(answer, pattern, remove_marker)
 
@@ -6450,6 +6544,9 @@ def _publication_source_urls(results, source_completed, ledger, referenced):
         if not eligible_public_source_receipt(result) or not source_completed(result):
             continue
         output = result.output
+        if not is_page_read(result):
+            # The person's own mail or file holds this link, so it may be given. Nobody opened it.
+            linked.update(url for url in _links_in_record(result, referenced) if public_source_url(url))
         observed = set(observed_source_urls(output, tool_name=result.tool_name))
         opened.update(observed)
         if result.tool_name in _BROWSER_LISTING_TOOLS:

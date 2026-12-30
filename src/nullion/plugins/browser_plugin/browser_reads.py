@@ -1610,7 +1610,7 @@ MAX_PUBLIC_PAGE_PARALLELISM = 5
 MAX_PAGES_PER_SITE = 2
 # A search engine sees every link of its own that opens, whatever site it leads to.
 MAX_LINKS_PER_ENGINE = 3
-# Once one listing covers the question, other sources get this long to add to it.
+# Once one listing covers the question, or the search results are read, other sources get this long to add to it.
 COVERED_BATCH_GRACE_SECONDS = 3
 
 
@@ -2321,6 +2321,8 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
 
     tasks = {index: asyncio.create_task(read_in_turn(index, page))
              for index, page in enumerate(batch.pages) if index not in reused_pages}
+    beside = flow_context.get('_pages_beside_results') or ()
+    awaited = [task for index, task in tasks.items() if batch.pages[index].url not in beside]
     cancelled = covered = False
     try:
         completed, pending = set(), set(tasks.values())
@@ -2330,8 +2332,11 @@ async def execute_page_batch(backend, policy, batch, *, parent_session, invocati
                 break
             # The covering list can turn out to be about something else, so the
             # answer always gets at least half of the pages to choose from.
+            if beside and covered_at is None and completed.issuperset(awaited) and any(
+                    task.result().get('status') == 'completed' for task in awaited):
+                covered_at = time.monotonic()
             if (covered_at is not None and time.monotonic() - covered_at >= COVERED_BATCH_GRACE_SECONDS
-                    and len(completed) * 2 >= len(tasks)):
+                    and len(completed.intersection(awaited)) * 2 >= len(awaited)):
                 covered = True
                 break
             finished, pending = await asyncio.wait(pending, timeout=min(.1, max(0, batch_deadline-time.monotonic())),
@@ -2473,7 +2478,7 @@ def read_pages(owner, invocation):
                     focus_public_text=public_read and flow_context.get('_public_research_page_read') is True,
                     flow_context={key: flow_context[key] for key in ('_listing_candidate_capture', '_own_page_read', '_native_preflight_readiness',
                                                                    '_public_research_page_read', '_browser_listing_extraction',
-                                                                   '_search_result_sites', '_listing_coverage_need')
+                                                                   '_search_result_sites', '_listing_coverage_need', '_pages_beside_results')
                                   if key in flow_context})
         if (flow_context.get("_supplied_page_content") and _snapshot_context(flow_context)
                 and not flow_context.get("browser_session_id") and batch.session_id in {None, "default"}):

@@ -162,6 +162,19 @@ def _browser_download_warning(download: subprocess.Popen | None, deadline: float
     return f"Chromium, which Nullion needs to read web pages, could not be installed. To install it, run: {command}"
 
 
+def _copy_database_in_use(checkpoint: str | Path) -> None:
+    """Nullion's own saves wait for the copy instead of failing."""
+    from portalocker.exceptions import BaseLockException
+
+    from nullion.runtime_persistence import _runtime_store_file_lock
+
+    try:
+        with _runtime_store_file_lock(Path(checkpoint), timeout_seconds=30):
+            backup_runtime_database(checkpoint)
+    except BaseLockException as exc:
+        raise OSError(f"The database could not be locked: {exc}") from exc
+
+
 def _backup_dir() -> Path:
     d = _install_dir() / "backups"
     d.mkdir(parents=True, exist_ok=True)
@@ -747,7 +760,7 @@ def run_post_update_migrations(
     if not prepared:
         browser_download = _start_browser_download()
         try:
-            backup_runtime_database(checkpoint)
+            _copy_database_in_use(checkpoint)
         except (OSError, sqlite3.Error) as exc:
             details["warnings"].append(f"runtime database backup could not be saved: {exc}")
             log.warning("Runtime database backup before migration failed: %s", exc)
@@ -1299,11 +1312,11 @@ async def _update_snapshot_node(state: _UpdateWorkflowState) -> dict[str, object
         snap = await _update_run_blocking(lambda: snapshot(rollback_ref=rollback_ref, rollback_label=rollback_label))
         checkpoint = state.get("checkpoint_path") or _default_checkpoint_path()
         try:
-            await _update_run_blocking(lambda: backup_runtime_database(checkpoint))
+            await _update_run_blocking(lambda: _copy_database_in_use(checkpoint))
         except (OSError, sqlite3.Error) as exc:
             log.warning("Pre-update runtime database backup failed: %s", exc)
             state = {**state, "steps": steps}
-            steps = _update_emit(state, "snapshot", f"Runtime database backup could not be saved: {exc}")
+            steps = _update_emit(state, "snapshot", f"Runtime database backup could not be saved: {exc}", ok=False)
         state = {**state, "steps": steps}
         steps = _update_emit(state, "snapshot", f"Backup saved to {snap.name}")
     except Exception as exc:

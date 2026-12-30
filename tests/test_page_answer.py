@@ -39,7 +39,7 @@ def read(*pages, call='call-1'):
 
 
 def answer(outcomes, items, *results, slots=(), stats=None):
-    evidence = PageEvidence(results)
+    evidence = PageEvidence(results, zone='America/New_York')
     itemized = {key: row for key, row in outcomes.items()}
     return answer_items(readable_items(items, itemized), itemized, {row.invocation_id: row for row in results}, evidence,
                         slots=slots, today=TODAY, zone='America/New_York', diagnostics=stats)
@@ -645,8 +645,8 @@ def test_a_written_answer_binds_its_quotes_and_marks():
 def test_a_number_that_only_a_search_page_gives_is_noticed(monkeypatch, answer, search_only):
     monkeypatch.setenv('NULLION_BROWSER_SEARCH_ENGINES', 'https://www.google.com/search?q={searchTerms}')
     pages = read(page('Übersicht: 36 Exemplare', url='https://www.google.com/search?q=exemplare'), page('28 Exemplare', url=SITE + 'katalog'))
-    _, evidence = written({'answer': answer, 'outcomes': []}, pages)
-    assert evidence.search_only is search_only
+    from nullion.page_answer import _AnswerChecks
+    assert _AnswerChecks(PageEvidence((pages,))).open_points(answer)[2] == ({answer.count('\n')} if search_only else set())
 
 
 def test_an_open_part_or_a_wrong_quote_settles_nothing_and_keeps_the_answer():
@@ -1854,10 +1854,13 @@ def test_words_that_only_a_results_page_gives_name_it(monkeypatch):
         from nullion.page_answer import _with_sources
         return show_page_links(_with_sources(answer, evidence, {pages.invocation_id: pages}), evidence.addresses)
 
-    seen = '[Search results](https://suche.test/finden?q=tee)'
-    assert shown('- Perle offen [P1]\n- Kugel zu [P1]') == f'- Perle offen {seen}\n- Kugel zu {seen}'
-    assert shown('Heute offen. [P1]\n\nMorgen zu. [P1]') == f'Heute offen. {seen}\n\nMorgen zu.'
-    assert 'suche.test' not in shown('- Perle offen [P1]\n  bis 20 Uhr [P2]')
+    seen = 'Only seen in search results'
+    assert shown('- Perle offen [P1]') == f'- Perle offen ({seen})'
+    assert shown('- Perle offen [P1]\n- Kugel zu [P1]') == f'- Perle offen ‡\n- Kugel zu ‡\n\n‡ {seen}'
+    assert shown('Heute offen. [P1]\n\nMorgen zu. [P1]') == f'Heute offen. ‡\n\nMorgen zu. ‡\n\n‡ {seen}'
+    # Another source of the entry speaks for it, but not for a number that only the search has.
+    assert shown('- Perle 36 Plätze [P1]\n  bis 20 Uhr [P2]').startswith(f'- Perle 36 Plätze ({seen})\n  bis 20 Uhr [')
+    assert seen not in (said := shown('- Perle offen [P1]\n  bis 20 Uhr [P2]')) and 'suche.test' not in said
 
 
 def test_an_item_that_only_a_results_page_shows_has_no_link_and_says_so(monkeypatch):
@@ -2058,20 +2061,6 @@ def test_a_point_before_an_english_scale_word_parts_the_decimals(text, value):
     assert {amount for _, amount in _amounts(text.lower())} == {Decimal(value)}
 
 
-@pytest.mark.parametrize('search_only', [True, False])
-def test_a_finished_answer_says_that_a_number_is_only_from_a_search_summary(search_only):
-    from types import SimpleNamespace
-    from nullion.agent_turn.reply import _ResearchReply
-
-    pages = SimpleNamespace(unproven=[], unknown_prices=[], split_values=[], still_open={}, search_only=search_only)
-    reply = SimpleNamespace(
-        prepared=SimpleNamespace(turn=SimpleNamespace(results=[], checkpoint=SimpleNamespace(outcomes={'o': {'required': True, 'status': 'verified'}}))),
-        attempt=SimpleNamespace(evidence=SimpleNamespace(pages=pages)), parsed=SimpleNamespace(errors=[], choices=None),
-        answer='36 Exemplare sind da.', _accept_answer=lambda: None)
-    _ResearchReply._prose_reply(reply)
-    assert reply.answer.startswith('36 Exemplare sind da.') and ('search summary' in reply.answer) is search_only
-
-
 def worked(*rows, sources=None, url=SITE + 'search'):
     """A browser worker's result. A row is (role, quote, index of its item, its page)."""
     observations = []
@@ -2204,8 +2193,8 @@ def test_an_answer_written_without_the_form_shows_links_instead_of_page_marks(mo
     catalog, search = marks[SITE + 'katalog'], marks['https://www.google.com/search?q=buch']
     text = link_page_marks(f'36 Exemplare. [{search}]\n\nDer [Katalog]({catalog}) ist leer. [{search}] [{catalog}]', evidence, native)
     assert f'[Katalog]({SITE}katalog)' in text and not re.search(r'\bP\d', text)
-    # Only the results page gives that number, so it is named there and nowhere else.
-    assert text.startswith('36 Exemplare. [Search results](https://www.google.com/search?q=buch)\n\nDer ') and text.count('google') == 1
+    # Only the results page gives that number. It says so, and the page is never linked.
+    assert text.startswith('36 Exemplare. (Only seen in search results)\n\nDer ') and 'google' not in text
     # Words in brackets and an unknown mark's words stay.
     assert link_page_marks('Siehe [Anhang] und [1].', evidence, native) == 'Siehe [Anhang] und [1].'
     assert link_page_marks('Der [Bericht](P9) fehlt.', evidence, native) == 'Der Bericht fehlt.'
@@ -2454,3 +2443,42 @@ def test_a_fact_without_a_place_on_its_page_is_still_refused():
     found, = answer(plan(NOTE, PRICE), [item(RED, ('price', '$90', 'P1', 'nur $90'), ('note', 'Rot', 'P1', RED))], read(page(f'{RED}\n$70')))
     field, = [field for field in found.presentation.fields if field.label == 'Preis']
     assert field.value is None and field.statement is None and field.refused
+
+
+@pytest.mark.parametrize('shown, quote, there', [
+    ('Text.\n¹Meets the IPX8 rating. Good.', 'Meets the IPX8 rating.', True), ('Text.¹²Erfüllt die Norm IPX8.', 'Erfüllt die Norm IPX8.', True),
+    ('説明\n³防水は60分まで。', '防水は60分まで。', True),
+    # A power or a real number still belongs to what stands beside it.
+    ('10²Meter weit', 'Meter weit', False), ('Room 1Meets here', 'Meets here', False), ('15 Tage lang', '5 Tage lang', False)])
+def test_the_number_of_a_footnote_is_no_part_of_the_word_after_it(shown, quote, there):
+    from nullion.item_values import _Text
+    assert bool(_Text(shown).finds_quote(quote)) is there
+
+
+def test_a_number_inside_many_longer_ones_is_looked_up_quickly():
+    from time import perf_counter
+
+    from nullion.item_values import _Text
+    text = _Text('15 und 115 Plätze, ' * 10_000)
+    started = perf_counter()
+    assert text.finds('5') == [] and perf_counter() - started < 2
+
+
+@pytest.mark.parametrize('text, times', [
+    ('Saturday, January 2, 8:00 a.m.–11:59 p.m.', [480, 1439]), ('Sat, Jan. 2, 10 am', [600]), ('sábado, enero 2, 8 p. m.', [1200]),
+    # Without a month these are times that share their half of the day.
+    ('Shows: 2, 8 p.m.', [840, 1200]), ('May 7-9 pm', [1140, 1260])])
+def test_the_day_after_a_month_is_no_time(text, times):
+    from nullion.page_answer import _clocks
+    assert [minutes for _, minutes in _clocks(plain(text))] == times
+
+
+@pytest.mark.parametrize('said', ['Saturday, January 2, 8:00 a.m.–11:59 p.m.', 'Saturday, January 2, 2027, 8:00 a.m.–11:59 p.m.'])
+def test_a_time_written_after_its_day_is_shown_once_and_without_a_mark(said):
+    found, = answer({'list': {'id': 'list', 'itemized': {'fields': [
+        {'kind': 'fact', 'required': True, 'id': 'when', 'label': 'Time', 'event': 'schedule', 'qualifies_item': True,
+         'date_window': {'start': '2027-01-02', 'end': '2027-01-02', 'match': 'schedule'}}], 'minimum': 1}}}, [
+        item('Ice Skating', ('when', said, 'P1', 'January 2, 2027, 8:00am–11:59pm', '2027-01-02T08:00', '2027-01-02'),
+             links=[{'link': 'P1'}])], read(page('Ice Skating\nJanuary 2, 2027, 8:00am–11:59pm\nJoin us.', title='Ice Skating')))
+    field, = found.presentation.fields
+    assert (field.value, field.schedule_note, field.note_has_time, field.note_unsure) == ('2027-01-02 08:00', said, True, False)

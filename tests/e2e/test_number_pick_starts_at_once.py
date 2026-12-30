@@ -113,6 +113,14 @@ def chat(tmp_path, monkeypatch):
     registry = ToolRegistry()
     registry.register(ToolSpec('browser_read_pages', 'Pages', ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 3,
         capability_tags=('web',), independent_batch=('pages', 'independent_pages'), input_schema=page_read_batch_schema()), read)
+    from nullion.workspace_storage import workspace_file_roots_for_principal
+
+    monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT', str(tmp_path / 'workspaces'))
+    state.note = workspace_file_roots_for_principal(CID)[0] / 'boote.txt'
+    registry.register(ToolSpec('file_read', 'Notes', ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 3,
+        input_schema={'type': 'object', 'properties': {'path': {'type': 'string'}}}),
+        lambda invocation: ToolResult(invocation.invocation_id, 'file_read', 'completed', {
+            'path': str(state.note), 'content': state.note.read_text()}))
     register_email_plugin(registry, email_searcher=lambda *row: [],
                           email_sender=lambda *row: state.effects.append('email_send') or {'message_id': 'sent', 'status': 'sent'})
     for name, tag, effect in (('create_cron', 'scheduler_mutate', ToolSideEffectClass.WRITE),
@@ -455,3 +463,38 @@ def test_after_a_pick_only_what_was_picked_can_cost_another_page(chat, messages,
     chat.script, chat.related = script, {'relationship': 'follow_up', 'target_index': 0}
     assert 'Nordbad' in chat.ask(last)['text']
     assert forms[0] and (['https://bad.test/mehr'] in chat.reads) is opened, (forms, chat.reads)
+
+
+@pytest.mark.parametrize('menu', [False, True], ids=['row of the list', 'option of the menu'])
+def test_a_picked_row_asks_for_more_than_the_row(chat, menu):
+    from nullion.chat_operator import PICKED_RESULT_GUIDANCE
+
+    chat.first('Teeläden', 'https://tee.test/', menu=menu)
+    chat.script = lambda step, options: text('Gut.')
+    chat.ask('2')
+    assert (PICKED_RESULT_GUIDANCE.strip() in seen(chat.new[0])) is not menu
+    assert chat.effects == []
+
+
+@pytest.mark.parametrize('changed', [False, True], ids=['same file', 'file changed since'])
+def test_a_row_from_an_own_file_is_explained_in_one_step(chat, changed):
+    """The text of the last answer comes with the number, so nothing is planned or read again."""
+    detail = 'Perle: Nordsteg 14:15, 双眼鏡は無料'
+    chat.note.write_text(detail)
+    os.utime(chat.note, (time.time() - 60,) * 2)
+    chat.script = lambda step, options: [
+        call('request_tool_scope', {'capabilities': ['local_files'], 'tool_names': ['file_read'], 'required_tool_names': ['file_read']}),
+        call('file_read', {'path': str(chat.note)}), text('**Boote**\n\n1. Perle\n2. Kugel')][step]
+    chat.ask('Welche Boote stehen in meiner Notiz?')
+    assert chat.last().get('response_fulfilled') is True
+    if changed:
+        os.utime(chat.note, (time.time() + 60,) * 2)
+    chat.script = lambda step, options: text('Ab Nordsteg um 14:15.')
+    reply = chat.ask('1')
+    assert 'Nordsteg' in reply['text'] and len(chat.new) == 1
+    # A changed file is only named, so the model has to read it again.
+    offered = 'The linked observation policy is undecided' in seen(chat.new[0])
+    assert offered is changed and (detail in seen(chat.new[0])) is not changed
+    if not changed:
+        assert seen(chat.new[0]).count(detail) == 1 and chat.last().get('response_fulfilled') is True
+    assert chat.effects == []

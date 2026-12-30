@@ -52,7 +52,6 @@ from nullion.memory import (
     UserMemoryKind,
     _SECRET_OR_TOKEN_RE,
     MEMORY_GROUP_NAMES,
-    effective_memory_kind,
     memory_has_expired,
     temporary_memory_expiry,
 )
@@ -249,6 +248,7 @@ Return ONLY valid JSON:
       "kind": "fact",
       "content_type": "durable_memory",
       "applies_to": "later_requests",
+      "kept_for": "week or month, only for temporary_memory",
       "source_quote": "exact words from the user message, when the user stated it",
       "search_words": "related words someone might use to ask about it",
       "confidence": 0.84
@@ -264,7 +264,8 @@ Rules:
 - When a page or place worked for the user's request and would help next time, save it with content_type
   "worked_page" and "page_url" set to the exact URL from the tool results.
 - Use kind "preference" only for how the user wants things done, including consent and safety. Use "fact" for things about
-  the user, such as where they live or work, and "environment_fact" for their setup. How long it stays does not change the kind.
+  the user, such as where they live or work, and "environment_fact" for their setup and
+  projects. How long it stays does not change the kind.
 - A saved fact with kept_until ends on that day. When the user corrects it for the same period, use temporary_memory with
   the same key. Otherwise use durable_memory.
 - search_words: 3 to 8 single words in the user's language with a similar meaning or the same topic, not already in the value.
@@ -277,10 +278,10 @@ Rules:
   "later_requests" even when mentioned in passing. When in doubt about a rule, use "this_request". It is not saved.
 - Every entry except worked_page needs source_quote, copied exactly from the user message. Never save a preference or
   fact that only the assistant, a tool or a page stated.
-- What a scheduled job, reminder or tracker does is kept with that job. Do not save it.
+- What a scheduled job, reminder, tracker or calendar entry holds is kept there. Do not save it.
 - Use temporary_memory for context stated by the user that has future value for a limited period.
-  Use kind fact when useful for up to a week, such as a selected document, an upcoming deadline, or a decision for this week.
-  Use kind environment_fact when useful over multiple weeks, such as an active project, a move, or an ongoing purchase decision.
+  Set kept_for to "week" when useful for up to a week, such as a selected document or a decision for this week, and to
+  "month" when useful over multiple weeks, such as an active project, a move, or an ongoing purchase decision.
   Include source_quote as exact text from the user message and copy the value verbatim from within that quote.
   Do not use temporary_memory for a one-off answer, unselected option, or tool or assistant output.
 - Set content_type to "task_observation" for transient task status, one-off command outputs, generated artifact/report findings, delivery/output quality, raw logs, or conversation history.
@@ -304,6 +305,7 @@ Return ONLY valid JSON:
       "kind": "fact",
       "content_type": "durable_memory",
       "applies_to": "later_requests",
+      "kept_for": "week or month, only for temporary_memory",
       "source_quote": "exact words from the user message",
       "search_words": "related words someone might use to ask about it",
       "confidence": 0.91
@@ -320,7 +322,8 @@ Rules:
 - Explicit user requests about future assistant style, such as response tone, emoji use, formatting,
   structure, length, urgency markers, or scan-friendly layout, are durable preferences.
 - Use kind "preference" only for how the user wants things done, including consent and safety. Use "fact" for things about
-  the user, such as where they live or work, and "environment_fact" for their setup. How long it stays does not change the kind.
+  the user, such as where they live or work, and "environment_fact" for their setup and
+  projects. How long it stays does not change the kind.
 - A saved fact with kept_until ends on that day. When the user corrects it for the same period, use temporary_memory with
   the same key. Otherwise use durable_memory.
 - Use durable_memory for lasting preferences, including consent and safety preferences.
@@ -330,10 +333,10 @@ Rules:
   "later_requests" even when mentioned in passing. When in doubt about a rule, use "this_request". It is not saved.
 - Every entry except worked_page needs source_quote, copied exactly from the user message. Never save a preference or
   fact that only the assistant, a tool or a page stated.
-- What a scheduled job, reminder or tracker does is kept with that job. Do not save it.
+- What a scheduled job, reminder, tracker or calendar entry holds is kept there. Do not save it.
 - Use temporary_memory for context stated by the user that has future value for a limited period.
-  Use kind fact when useful for up to a week, such as a selected document, an upcoming deadline, or a decision for this week.
-  Use kind environment_fact when useful over multiple weeks, such as an active project, a move, or an ongoing purchase decision.
+  Set kept_for to "week" when useful for up to a week, such as a selected document or a decision for this week, and to
+  "month" when useful over multiple weeks, such as an active project, a move, or an ongoing purchase decision.
   Include source_quote as exact text from the user message and copy the value verbatim from within that quote.
   Do not use temporary_memory for a one-off answer, unselected option, or tool or assistant output.
 - Set content_type to "task_observation" for transient task status, generated IDs, one-off command outputs, generated artifact/report findings, delivery/output quality, raw logs, or conversation history.
@@ -449,7 +452,7 @@ def capture_turn_memory_claims(
 
 
 def _shown_in_prompts(entry: UserMemoryEntry, now: datetime) -> bool:
-    return not entry.calendar_provider and not memory_has_expired(entry, now) and (
+    return not memory_has_expired(entry, now) and (
         entry.expires_at is not None or is_durable_memory_entry(entry))
 
 
@@ -577,12 +580,12 @@ def _memory_write_node(state: _BuilderMemoryState) -> dict[str, object]:
         current = saved.get(entry.entry_id)
         if current is not None and _same_fact(current, entry) and not obsolete:
             continue
-        if current is None and _memory_kind_is_full(saved.values(), entry.kind, policy=policy, now=now):
+        if current is None and _memory_kind_is_full(saved.values(), entry.kind, policy=policy):
             # Saving never removes another fact unless the user turned on cleanup.
             if smart_cleanup_enabled():
                 cleaned += smart_cleanup_owner_memory(store, owner, policy=policy).removed
                 saved = {row.entry_id: row for row in _entries_for_owner(store, owner)}
-            if _memory_kind_is_full(saved.values(), entry.kind, policy=policy, now=now):
+            if _memory_kind_is_full(saved.values(), entry.kind, policy=policy):
                 full = True
                 continue
         for copy in obsolete:
@@ -608,8 +611,8 @@ def _same_fact(current: UserMemoryEntry, entry: UserMemoryEntry) -> bool:
     return (current.value, current.kind, current.expires_at is None) == (entry.value, entry.kind, entry.expires_at is None)
 
 
-def _memory_kind_is_full(entries, kind: UserMemoryKind, *, policy: MemoryPolicy, now: datetime) -> bool:
-    return sum(effective_memory_kind(entry, now) is kind for entry in entries) >= policy.limit_for_kind(kind)
+def _memory_kind_is_full(entries, kind: UserMemoryKind, *, policy: MemoryPolicy) -> bool:
+    return sum(entry.kind is kind for entry in entries) >= policy.limit_for_kind(kind)
 
 
 def _opened_page_urls(tool_results: list[Any]) -> frozenset[str]:
@@ -841,11 +844,10 @@ def memory_pressure_for_owner(
 ) -> dict[str, object]:
     policy = policy or memory_policy_from_env()
     entries = _entries_for_owner(store, owner)
-    now = datetime.now(UTC)
     buckets: list[dict[str, object]] = []
     full_buckets: list[dict[str, object]] = []
     for kind in (UserMemoryKind.PREFERENCE, UserMemoryKind.ENVIRONMENT_FACT, UserMemoryKind.FACT):
-        count = sum(1 for entry in entries if effective_memory_kind(entry, now) is kind)
+        count = sum(1 for entry in entries if entry.kind is kind)
         limit = policy.limit_for_kind(kind)
         bucket = {
             "kind": kind.value,
@@ -878,9 +880,8 @@ def smart_cleanup_owner_memory(
     policy = policy or memory_policy_from_env()
     entries = _entries_for_owner(store, owner)
     removed = 0
-    now = datetime.now(UTC)
     for kind in (UserMemoryKind.PREFERENCE, UserMemoryKind.ENVIRONMENT_FACT, UserMemoryKind.FACT):
-        candidates = [entry for entry in entries if effective_memory_kind(entry, now) is kind]
+        candidates = [entry for entry in entries if entry.kind is kind]
         limit = policy.limit_for_kind(kind)
         if not candidates or len(candidates) < limit:
             continue
@@ -987,7 +988,7 @@ def select_memory_entries_for_prompt(
         candidates = [
             entry
             for entry in active
-            if effective_memory_kind(entry, now) is kind
+            if entry.kind is kind
             and (
                 (entry.expires_at is not None and (not query or relevance.get(entry.entry_id, 0.0) > 0))
                 or (entry.expires_at is None and is_durable_memory_entry(entry))
@@ -1012,7 +1013,7 @@ def _memory_query_scores(entries: list[UserMemoryEntry], query: str | None) -> d
     if not query_tokens:
         return {}
     documents = {
-        entry.entry_id: tokens(entry.value if entry.calendar_provider else f"{entry.key} {entry.value}")
+        entry.entry_id: tokens(f"{entry.key} {entry.value}")
         for entry in entries
     }
     counts = {token: sum(token in document for document in documents.values()) for token in query_tokens}
@@ -1200,6 +1201,7 @@ def _parse_turn_memory_entries(
         entry = {"key": key, "value": value, "kind": kind}
         if content_type == "temporary_memory":
             entry["temporary"] = True
+            entry["kept_for"] = str(item.get("kept_for") or "").strip().lower()
         if grounded:
             entry["source"] = grounded
         if content_type != "worked_page":
@@ -1345,7 +1347,7 @@ def _replacement_memory_entry(
     if place.protected:
         return previous, ()
     source = "builder_memory:temporary" if temporary else str(item.get("source") or "builder_memory:durable")
-    expires_at = temporary_memory_expiry(kind, now) if temporary else None
+    expires_at = temporary_memory_expiry(kind, now, str(item.get("kept_for") or "")) if temporary else None
     if previous and (previous.source in USER_OWNED_SOURCES or previous.kind is UserMemoryKind.PREFERENCE) and quote:
         if not _shares_a_word(str(item["value"]), quote):
             item = {**item, "value": quote}

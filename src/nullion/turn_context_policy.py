@@ -671,8 +671,8 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                 "type": "array", "maxItems": 3, "uniqueItems": True,
                 "items": {"type": "string", "minLength": 1},
                 "description": "With initial_public_search, 2 or 3 stable section, listing or site search URLs on "
-                               "different well-known sites for the subject, opened when search engines refuse or "
-                               "return unrelated pages. Never guess item URLs. Use [] without a search.",
+                               "different well-known sites for the subject. Put the official source first if there is one, such as the "
+                               "maker's documentation or the organizer's calendar. They open beside the search results. Never guess item URLs. Use [] without a search.",
             },
             "named_site_search_pages": {
                 "type": "array", "maxItems": 3, "uniqueItems": True,
@@ -691,7 +691,8 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                                "Find the specific source, directory or location before opening an interactive form. "
                                "Plan independent searches together. Use subject, region and relevant dates for discovery. Separate companion source searches from eligibility queries. Keep output instructions out of queries and subject descriptions. "
                                "Omit for supplied sources or clarification. Use one plain query for simple lookups. "
-                               "For open lists without separate fields send one plain query. Otherwise bind queries to outcome and mandatory field IDs. "
+                               "For open lists without separate fields send one plain query. Never join alternatives, such as several shops or venues, "
+                               "in one query; name only the few most important. A route keeps both ends. Otherwise bind queries to outcome and mandatory field IDs. "
                                "Seek several qualifying facts together, then preferences. Named comparisons: one query per subject with "
                                "exact subject name and key requested facts. Never add an answer you expect, such as a figure, or a "
                                "shop, publisher or site that the user did not name. Never guess domains. Restrict sites only if requested.",
@@ -3925,7 +3926,8 @@ class ScopedTurnToolRegistry:
         elif (evidence_policy == "fresh" and requested_policy in ("retained", "mixed")
                 and self._evidence.context_linked and self._evidence.retained_read_available
                 and isinstance(retained_context, Mapping)
-                and retained_context.get("evidence_policy") == "undecided"):
+                and retained_context.get("evidence_policy") in ("undecided", "retained")):
+            # "retained" here means that a picked row already brought the reads (`_reads_still_current`). Planning them is fine.
             retained_records = retained_context.get("records")
             offered_ids = tuple(retained_records)[-8:] if isinstance(retained_records, Mapping) else ()
             requested_ids = scope_arguments.get("retained_receipt_ids")
@@ -4072,10 +4074,15 @@ class ScopedTurnToolRegistry:
             if recovering_tool or (name in existing.required_tool_names
                     and self._delegate.get_spec(name).side_effect_class is ToolSideEffectClass.READ):
                 selected_tool_names.add(name)
+        # A call that only reports results names no tools. The ones opened before stay open and are not missing.
+        names_no_tools = not tool_names and not any(invocation.arguments.get(key) for key in (
+            "capabilities", "tool_names", "required_tool_names", "artifact_extensions"))
+        still_required = tuple(name for name in merged_required_tool_names
+                               if names_no_tools and widened.can_invoke_tool(name))
         unavailable_required_tool_names = tuple(
             tool_name
             for tool_name in merged_required_tool_names
-            if tool_name not in set(callable_required_tool_names)
+            if tool_name not in {*callable_required_tool_names, *still_required}
         )
         if unavailable_required_tool_names:
             registered_names = set(self._delegate_tool_names())
@@ -4221,7 +4228,7 @@ class ScopedTurnToolRegistry:
                     "scheduler_target_scope": widened.turn_tool_scope_decision.scheduler_target_scope,
                     "available_tools": list(callable_tool_names),
                     "selected_tool_names": sorted(selected_tool_names),
-                    "required_tool_names": list(callable_required_tool_names),
+                    "required_tool_names": list(still_required or callable_required_tool_names),
                     "requested_required_tool_names": list(merged_required_tool_names),
                     "superseded_unselected_required_tool_names": list(superseded_unselected_required),
                     "retired_unavailable_artifact_producers": list(retired_unavailable_producers),
@@ -4289,6 +4296,8 @@ class ScopedTurnToolRegistry:
                             "for calendar, or request a non-connector tool family if account access is not intended."
                         )
                         if missing_connector_app_scope
+                        else "This call named no tools, so the open tools stay as they are. Continue the same user request."
+                        if names_no_tools
                         else "No registered tools matched the requested capability scope."
                         )
                         )

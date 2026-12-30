@@ -4,8 +4,8 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, time
 import os
 
-from nullion.memory import UserMemoryKind, effective_memory_kind, _SECRET_OR_TOKEN_RE, memory_entries_for_owner, memory_owner_for_workspace, place_fact, text_replaced_by, user_time_zone, UserMemoryEntry, _slug_key
-from nullion.tools import ToolInvocation, ToolRegistryOverlay, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec, _action_receipt
+from nullion.memory import UserMemoryKind, _SECRET_OR_TOKEN_RE, memory_entries_for_owner, memory_owner_for_workspace, place_fact, text_replaced_by, user_time_zone, UserMemoryEntry, _slug_key
+from nullion.tools import ToolInvocation, ToolRegistryOverlay, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec, _action_receipt, begin_tool_action
 
 _SPECS = {
     "memory_search": ToolSpec(
@@ -71,8 +71,6 @@ class MemoryToolRegistry(ToolRegistryOverlay):
         try:
             entries = memory_entries_for_owner(
                 self._runtime.store, self._owner, checkpoint_path=getattr(self._runtime, 'checkpoint_path', None),
-                principal_id=invocation.principal_id,
-                calendar_query=str(args.get("query") or "") if invocation.tool_name == "memory_search" else None,
             )
         except Exception:
             return failure('memory_recall_unavailable')
@@ -88,9 +86,8 @@ class MemoryToolRegistry(ToolRegistryOverlay):
             if query:
                 selected = matching_facts(selected, query, limit=limit,
                                           past=past_words(self._runtime.store, self._conversation_id))
-            now = datetime.now(UTC)
             return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed',
-                {'matches': [{'memory_id': entry.entry_id, 'key': entry.key, 'value': entry.value, 'kind': effective_memory_kind(entry, now).value}
+                {'matches': [{'memory_id': entry.entry_id, 'key': entry.key, 'value': entry.value, 'kind': entry.kind.value}
                              for entry in selected[:limit] if not _SECRET_OR_TOKEN_RE.search(entry.value)], 'suppress_activity': True})
         key = args.get('key')
         value = args.get('value')
@@ -114,6 +111,8 @@ class MemoryToolRegistry(ToolRegistryOverlay):
         for existing in entries:
             if existing.entry_id not in getattr(self._runtime.store, '_dirty_memory_entry_ids', ()):
                 self._runtime.store._user_memory_collection_for_kind(existing.kind)[existing.entry_id] = existing
+        if not begin_tool_action():
+            return failure('request_cancelled')
         store = self._runtime.store
         pending_before = set(store._dirty_memory_entry_ids)
         from nullion.builder_memory import _clean_search_words

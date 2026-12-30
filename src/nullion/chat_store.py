@@ -221,9 +221,24 @@ def _history_revision(value: object) -> datetime:
         return datetime.min.replace(tzinfo=timezone.utc)
 
 
+# How far apart the two records of one reply can be.
+_SAME_REPLY = timedelta(minutes=2)
+
+
 def _collapse_adjacent_duplicate_bot_messages(messages: list[dict]) -> list[dict]:
     collapsed: list[dict] = []
+    unnamed: dict[str, list[datetime]] = {}
     for message in messages:
+        if message.get("role") == "bot":
+            # A reply can be saved by the app that sent it, and once more later from the record of the request.
+            text, moment = str(message.get("text")), _history_revision(message.get("created_at"))
+            if not message.get("runtime_turn_id"):
+                unnamed.setdefault(text, []).append(moment)
+            elif (message.get("metadata") or {}).get("_runtime_history_projection_at"):
+                twin = next((at for at in unnamed.get(text, ()) if abs(at - moment) <= _SAME_REPLY), None)
+                if twin is not None:
+                    unnamed[text].remove(twin)
+                    continue
         if (
             collapsed
             and message.get("role") == "bot"
@@ -1061,7 +1076,13 @@ class ChatStore:
                             (conversation_id, role, runtime_identity)).fetchall()]
                         tail = conn.execute('SELECT id,role,text,metadata,runtime_turn_id FROM messages '
                             'WHERE conversation_id=? ORDER BY id DESC LIMIT 8', (conversation_id,)).fetchall()
-                        rows = sorted({row['id']:row for row in [*owned,*tail]}.values(), key=lambda row:row['id'])
+                        # The app that sent the reply saved it then, without this identity. The chat may have moved on since.
+                        moment = _history_revision(created_at)
+                        near = [] if moment.year == 1 else conn.execute(
+                            'SELECT id,role,text,metadata,runtime_turn_id FROM messages WHERE conversation_id=? '
+                            'AND runtime_turn_id IS NULL AND created_at BETWEEN ? AND ? ORDER BY id LIMIT 40',
+                            (conversation_id, *(edge.isoformat() for edge in (moment - _SAME_REPLY, moment + _SAME_REPLY)))).fetchall()
+                        rows = sorted({row['id']:row for row in [*owned,*tail,*near]}.values(), key=lambda row:row['id'])
                     else:
                         rows = conn.execute(
                         """SELECT id, role, text, metadata, runtime_turn_id FROM messages

@@ -27,6 +27,7 @@ class _PendingDispatchChoice(BaseModel):
     targets: tuple[tuple[StrictStr, StrictStr], ...]
     effect: ConversationTurnDisposition = ConversationTurnDisposition.CONTINUE
     valid_until: AwareDatetime
+    beside: tuple[StrictStr, ...] = ()  # Requests that ran when it was asked. They can answer after it.
 
     def for_model(self):
         return {"original_message": self.original_message, "asked": self.question or ""}
@@ -65,12 +66,13 @@ def open_dispatch_question(store, conversation_id):
     except ValidationError:
         return None
     last = _events(store, conversation_id, "conversation.message_received", 1)
-    if pending.valid_until <= datetime.now(timezone.utc) or not last or last[-1].get("turn_id") != pending.turn_id:
+    if pending.valid_until <= datetime.now(timezone.utc) or not last or last[-1].get("turn_id") not in {pending.turn_id, *pending.beside}:
         return None
     return pending
 
 
-def settled_without_asking(store, conversation_id, decision, message, *, active_ids, files_by_id, files, question, edited):
+def settled_without_asking(store, conversation_id, decision, message, *, active_ids, files_by_id, files, question, edited,
+                            labels=()):
     """Settle an unclear message without a question, unless a wrong guess could do harm.
 
     It goes to the newest running request that fits and waits for its result. A change replaces that request if no
@@ -79,8 +81,12 @@ def settled_without_asking(store, conversation_id, decision, message, *, active_
     A new result that builds on the only finished request that fits is linked to it, because that changes nothing there.
     If it fits other finished requests, or the check names nothing that it would do to another request, it runs on its
     own at once, sees the recent chat and finds there what is meant.
-    Still asked: an unclear wish to stop something, a bare "continue" of a finished request, which could do its actions
-    twice, and a check that failed, because the message could be either of these.
+    If exactly one request runs, three more cases go to it: a wish to stop, a bare "continue", and a message whose check
+    failed. Such a message waits for the result. If a finished request that fits still waits for an answer or its card,
+    the last two are asked about, because the message can be that answer. Jobs and trackers are no running requests, so a stop never ends one.
+    Still asked if several run or none: these same three, because a finished request could do its actions twice. A wish to
+    stop that fits only a finished request is asked about too, because it can mean what that one set up. The question
+    names every running request.
     """
     from .turn_dispatch_graph import TurnDispatchDecision, TurnDispatchPolicy
 
@@ -91,6 +97,17 @@ def settled_without_asking(store, conversation_id, decision, message, *, active_
     running = [identity for identity in active_ids if identity in fitting]
     words = (decision.reason == "ambiguous_dispatch_target" and running and not files and running[-1] == active_ids[-1]
              and files_by_id.get(running[-1], {}).get("sent_without_words") and not stop)
+    unsettled = decision.reason == "ambiguous_dispatch_target" and question is None and not files
+    if unsettled and len(active_ids) == 1:
+        failed = decision.model_confidence is None
+        taken = failed or decision.unnamed_continuation and not running
+        if stop and running or not stop and taken and not _waits_for_an_answer(
+                store, conversation_id, [identity for identity in fitting if identity not in active_ids]):
+            return replace(decision, policy=TurnDispatchPolicy.WAIT_FOR_ACTIVE, dependency_turn_ids=(active_ids[0],),
+                disposition=(ConversationTurnDisposition.INTERRUPT if stop
+                             else ConversationTurnDisposition.BACKGROUND_FOLLOW_UP if failed and not words
+                             else ConversationTurnDisposition.REVISE if words else ConversationTurnDisposition.CONTINUE),
+                reason="words_for_sent_file" if words else "newest_running_request", clarification_targets=())
     # Without an effect, the check found nothing that the message would do to another request, so it doesn't wait for one.
     alone = question is None and decision.model_effect is None
     if words or unclear and running and not alone:
@@ -106,12 +123,26 @@ def settled_without_asking(store, conversation_id, decision, message, *, active_
             disposition=ConversationTurnDisposition.BACKGROUND_FOLLOW_UP, clarification_targets=())
     elif unclear and (alone or question is not None or not decision.unnamed_continuation):
         return TurnDispatchDecision(policy=TurnDispatchPolicy.PARALLEL, reason="no_active_turn")
+    if unsettled and not decision.dependency_turn_ids:
+        labels = dict(labels)
+        missing = tuple((identity, labels[identity]) for identity in active_ids if identity in labels and identity not in fitting)
+        decision = replace(decision, clarification_targets=missing + decision.clarification_targets)
     if question is None or not decision.dependency_turn_ids:
         return decision
     store.add_conversation_event({**question.model_dump(mode="json"), "event_type": CHOICE_EVENT,
         "conversation_id": conversation_id, "status": "answered", "created_at": datetime.now(timezone.utc).isoformat()})
     # The answer names the request. What to do there is in the message the question was about.
     return decision if edited else replace(decision, resolved_message=f"{question.original_message}\n{message}")
+
+
+def _waits_for_an_answer(store, conversation_id, identities):
+    """Whether one of these requests asked the person something, has an open card, or ended before it was done."""
+    if store is None or not identities:
+        return False
+    events = _turns_by_id(store, conversation_id)
+    return any((row := events.get(identity) or {}).get("needs_input") is True or row.get("pending_request")
+               or row.get("response_fulfilled") is False
+               or request_card(store, conversation_id, identity, events=events)[0] is not None for identity in identities)
 
 
 def edited_request_decision(store, conversation_id, edited_turn_id):
@@ -845,12 +876,12 @@ def selected_conversation_option(store, conversation_id, message):
         reason="numbered_conversation_choice")
 
 
-def record_dispatch_choice(store, conversation_id, question_turn_id, message, decision):
+def record_dispatch_choice(store, conversation_id, question_turn_id, message, decision, *, beside=()):
     if store is None:
         return
     store.add_conversation_event({
         "event_type": CHOICE_EVENT, "conversation_id": conversation_id,
-        "turn_id": question_turn_id, "status": "pending", "original_message": message,
+        "turn_id": question_turn_id, "status": "pending", "original_message": message, "beside": list(beside),
         "targets": [list(row) for row in decision.clarification_targets],
         "effect": decision.clarification_effect.value,
         "model_effect": decision.model_effect,
@@ -900,7 +931,8 @@ def selected_dispatch_choice(store, conversation_id, message, reply_context=None
         # task. A newer request or a competing choice still needs clarification.
         question = store.get_conversation_turn(pending.turn_id)
         completed = store.get_conversation_turn(latest[-1].get("turn_id")) if latest else None
-        if question is None or completed is None or completed.created_at >= question.created_at:
+        if question is None or completed is None or (
+                completed.turn_id not in pending.beside and completed.created_at >= question.created_at):
             return None
         if option != len(targets) + 1:
             return base

@@ -87,7 +87,7 @@ def test_connection_test_http_error_releases_response_before_delivery(tmp_path,m
             result=client.post('/api/connections/test-provider',json={
                 'provider_id':'custom_api_provider','api_base_url':'https://example.org','token_value':'fixture'})
             assert result.status_code==502 and result.json()['ok'] is False
-            assert ('Synthetic read failure' if read_fails else 'HTTP 503') in result.json()['error']
+            assert ('The details are in the log' if read_fails else 'HTTP 503') in result.json()['error']
         assert len(attempts)==1 and body.closed
     finally:failure.close()
 

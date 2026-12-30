@@ -589,6 +589,46 @@ def test_an_answered_tracking_question_is_never_asked_again(live_fixture, answer
         client.post("/api/live-trackers/" + jobs[0]["id"] + "/stop")
 
 
+@pytest.mark.parametrize("answer,state", [("1", "waiting"), ("3", "canceled")])
+def test_the_cart_question_is_asked_once_and_its_number_answers_it(live_fixture, monkeypatch, answer, state):
+    """The model adds its own question and marks its own yes. The person still gets one question, and one number settles it."""
+    from fastapi.testclient import TestClient
+    from nullion import tracker_cart_step
+    from nullion.live_tracking import LiveTrackerStore
+    from nullion.markdown_tables import markdown_numbered_groups
+    from nullion.web_app import create_app
+
+    f, chat, asked = live_fixture, "web:かご", "空いたら、かごに入れて知らせて"
+    monkeypatch.setattr(tracker_cart_step, "robots_text", lambda origin: "User-agent: *\nDisallow: /")
+    original, calls = f.model.create, []
+
+    def provider(**kw):
+        calls.append(1)
+        reply = original(**kw)
+        for block in reply.get("content", []):
+            if block.get("name") == "create_live_tracker":
+                block["input"]["cart_step"] = {"item": "券 1枚", "url": "https://shop.example/ken", "asked_words": "かごに入れて"}
+            elif f.model.created and block.get("type") == "text" and not block["text"].lstrip().startswith(("{", "[")):
+                block["text"] += "\n\n一度だけ試しますか？\n\n1. はい\n2. いいえ"
+        return reply
+
+    f.model.create, f.model.mode, f.model.duration = provider, "live", 600
+    with TestClient(create_app(f.runtime, f.orchestrator, f.registry)) as client:
+        def say(text):
+            return client.post("/api/chat", json={"text": text, "conversation_id": chat}).json()["text"]
+
+        shown = say(asked)
+        [job] = client.get("/api/live-trackers").json()["trackers"]
+        store = LiveTrackerStore(f.registry.live_tracker_store_path)
+        assert store.cart_step(job["id"])["state"] == "needs_yes"
+        assert len(markdown_numbered_groups(shown)[0]) == 1 and "1. Yes, try it" in shown and "- はい" in shown, shown
+        before = len(calls)
+        told = say(answer)
+        assert store.cart_step(job["id"])["state"] == state and "Reply with a number" not in told, told
+        assert len(calls) == before  # Read by code, before any model.
+        client.post("/api/live-trackers/" + job["id"] + "/stop")
+
+
 def test_the_same_number_again_shows_the_card_that_is_still_open(live_fixture):
     from fastapi.testclient import TestClient
     from nullion.approvals import ApprovalStatus
@@ -2129,6 +2169,7 @@ def test_panel_refresh_asked_for_during_a_running_one_is_not_lost(live_fixture):
             reads, shown = page.evaluate("""async (row) => {
                 const original = window.fetch, scheduled = scheduleDashboardRefresh;
                 scheduleDashboardRefresh = () => {};  // Only the three calls below count.
+                while (dashboardRefreshPromise) await dashboardRefreshPromise;  // One can have started since the wait above.
                 let reads = 0, open;
                 const gate = new Promise(resolve => { open = resolve; });
                 window.fetch = async (...args) => {

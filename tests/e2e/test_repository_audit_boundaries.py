@@ -239,6 +239,156 @@ def test_discarded_lazy_settings_never_reappear_or_save_from_another_tab(
             browser.close();playwright.stop()
 
 
+@pytest.mark.parametrize('tab,selector,endpoint,saved', [
+    ('Profile', '#cfg-profile-name', '/api/profile', {'name': '山田 花子', 'phone': '555 0100', 'notes': 'Prefiere el tren'}),
+    ('Preferences', '#pref-persona', '/api/preferences', {
+        'persona': 'Réponses courtes', 'confirm_before_action': True, 'auto_mode': False, 'approval_strictness': 'strict',
+        'sentinel_risk_level': 3, 'tone': 'formal'}),
+])
+def test_a_page_opened_after_an_edit_elsewhere_keeps_what_was_saved(environment, tab, selector, endpoint, saved):
+    from test_web_surface_contracts import _UvicornThread, _free_port, _open_page
+    app = _app(environment[1])
+    with TestClient(app) as client:
+        assert client.post(endpoint, json=saved).is_success
+        before = client.get(endpoint).json()
+        assert before == {**before, **saved}
+    with _UvicornThread(app, _free_port()) as server:
+        playwright, browser, page, _errors = _open_page(server.base_url)
+        try:
+            page.locator('#settings-btn').click()
+            page.locator('#cfg-memory-long-term-limit').fill('90')
+            page.locator('.settings-nav button', has_text=tab).click()
+            expect(page.locator(selector)).to_have_value(next(iter(saved.values())))
+            page.locator('#settings-overlay').get_by_role('button', name='Save changes', exact=True).click()
+            expect(page.locator('#save-feedback')).to_contain_text('Saved')
+            after = page.request.get(server.base_url + endpoint).json()
+            assert {name: value for name, value in after.items() if value} == {name: value for name, value in before.items() if value}
+            assert page.request.get(server.base_url + '/api/config').json()['memory_long_term_limit'] == 90
+        finally:
+            browser.close()
+            playwright.stop()
+
+
+def _with_settings_page(app, scenario):
+    from test_web_surface_contracts import _UvicornThread, _free_port, _open_page
+    with _UvicornThread(app, _free_port()) as server:
+        playwright, browser, page, _errors = _open_page(server.base_url)
+        try:
+            scenario(page, server.base_url)
+        finally:
+            browser.close()
+            playwright.stop()
+
+
+def _answers_late(app, path, seconds=1.0):
+    @app.middleware('http')
+    async def late(request, call_next):
+        response = await call_next(request)
+        if request.method == 'GET' and request.url.path == path:
+            await asyncio.sleep(seconds)
+        return response
+
+
+def test_settings_wait_for_the_saved_values_before_an_edit(environment):
+    app = _app(environment[1])
+    _answers_late(app, '/api/config')
+    with TestClient(app) as client:
+        assert client.post('/api/config', json={'terminal_enabled': False, 'file_access': False}).json()['ok']
+
+    def scenario(page, base_url):
+        page.locator('#settings-btn').click()
+        expect(page.locator('#settings-overlay .modal-body')).to_have_attribute('inert', '')
+        page.locator('#cfg-memory-long-term-limit').click()  # Waits until the page can be edited.
+        page.locator('#cfg-memory-long-term-limit').fill('80')
+        page.locator('#settings-overlay').get_by_role('button', name='Save changes', exact=True).click()
+        expect(page.locator('#save-feedback')).to_contain_text('✓ Saved')
+        saved = page.request.get(base_url + '/api/config').json()
+        assert (saved['terminal_enabled'], saved['file_access'], saved['memory_long_term_limit']) == (False, False, 80)
+
+    _with_settings_page(app, scenario)
+
+
+def test_settings_that_did_not_load_are_not_saved(environment):
+    app = _app(environment[1])
+    writes = []
+
+    def scenario(page, base_url):
+        page.route('**/api/config', lambda route: (
+            writes.append(1) or route.continue_() if route.request.method == 'POST' else route.fulfill(status=500, body='{}')))
+        page.reload()
+        page.locator('#settings-btn').click()
+        expect(page.locator('#save-feedback')).to_contain_text('could not be loaded')
+        page.locator('#settings-overlay').get_by_role('button', name='Save changes', exact=True).click()
+        expect(page.locator('#save-feedback')).to_contain_text('Nothing was saved')
+        assert not writes
+
+    _with_settings_page(app, scenario)
+
+
+def test_people_and_connections_that_did_not_load_are_not_emptied(environment):
+    app = _app(environment[1])
+    writes = []
+
+    def refuse(route):
+        if route.request.method == 'POST':
+            writes.append(route.request.url)
+        route.fulfill(status=500, body='{"ok": false}', content_type='application/json')
+
+    def scenario(page, _base_url):
+        for name in ('users', 'connections', 'profile', 'preferences'):
+            page.route('**/api/' + name, refuse)
+        page.locator('#settings-btn').click()
+        page.locator('#cfg-memory-long-term-limit').click()
+        for tab in ('Profile', 'Preferences', 'Users'):
+            page.locator('.settings-nav button', has_text=tab).click()
+        expect(page.locator('#users-list')).to_contain_text('Could not load users')
+        page.locator('#settings-overlay').get_by_role('button', name='Save changes', exact=True).click()
+        expect(page.locator('#save-feedback')).to_contain_text('✓ Saved')
+        assert not writes
+
+    _with_settings_page(app, scenario)
+
+
+def test_a_switch_on_security_waits_for_its_saved_value(environment):
+    app = _app(environment[1])
+    _answers_late(app, '/api/preferences')
+
+    def scenario(page, base_url):
+        page.locator('#settings-btn').click()
+        page.locator('.settings-nav button', has_text='Preferences').click()
+        page.locator('.settings-nav button', has_text='Security').click()
+        expect(page.locator('#tab-security')).to_have_attribute('inert', '')
+        page.locator('label:has(> #pref-auto-mode)').click()
+        page.wait_for_timeout(1200)  # A second load would put the old value back.
+        page.locator('#settings-overlay').get_by_role('button', name='Save changes', exact=True).click()
+        expect(page.locator('#save-feedback')).to_contain_text('✓ Saved')
+        assert page.request.get(base_url + '/api/preferences').json()['auto_mode'] is False
+
+    _with_settings_page(app, scenario)
+
+
+def test_an_emptied_field_is_emptied_but_the_telegram_owner_stays(environment, tmp_path, monkeypatch):
+    for name in ('NULLION_ALLOWED_ROOTS', 'NULLION_DISCORD_OPERATOR_USER_ID', 'NULLION_TELEGRAM_OPERATOR_CHAT_ID',
+                 'NULLION_MEMORY_LONG_TERM_LIMIT'):
+        monkeypatch.setenv(name, '')  # So that pytest puts back what the saves change.
+    app = _app(environment[1])
+    with TestClient(app) as client:
+        assert client.post('/api/config', json={
+            'allowed_roots': str(tmp_path), 'discord_operator_user_id': '123456789012345678', 'tg_chat_id': '42'}).json()['ok']
+        assert client.post('/api/config', json={'allowed_roots': '', 'discord_operator_user_id': ''}).json()['ok']
+        saved = client.get('/api/config').json()
+        assert (saved['allowed_roots'], saved['discord_operator_user_id'], saved['tg_chat_id']) == ('', '', '42')
+        refused = client.post('/api/config', json={'tg_chat_id': '', 'memory_long_term_limit': 70})
+        assert refused.status_code == 400 and 'owner' in refused.json()['error']
+        saved = client.get('/api/config').json()
+        assert saved['tg_chat_id'] == '42' and saved['memory_long_term_limit'] != 70
+        for wrong in ({'memory_long_term_limit': 0}, {'data_retention_days': 0}, {'data_retention_types': ['nada']}):
+            before = client.get('/api/config').json()
+            refused = client.post('/api/config', json={'terminal_enabled': not before['terminal_enabled'], **wrong})
+            assert refused.status_code == 400 and refused.json()['error']
+            assert client.get('/api/config').json()['terminal_enabled'] == before['terminal_enabled']
+
+
 @pytest.mark.parametrize('prompt',[
     'What is the Doctor monitoring threshold for the Cedar fixture scheduled task?',
     '¿Cuántas comprobaciones consecutivas usa Doctor para la tarea Cedar fixture?',

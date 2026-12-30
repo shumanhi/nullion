@@ -300,3 +300,64 @@ def test_a_page_saved_only_in_part_can_be_read_again(whole):
     assert result.status == 'completed'
     assert scope.turn_tool_scope_decision.evidence_policy == ('retained' if whole else 'mixed')
     assert scope.can_invoke_tool('browser_read_pages') is not whole
+
+
+@pytest.mark.parametrize('case', ['file', 'file and search', 'mail', 'mails', 'calendar', 'no pick', 'old', 'file changed', 'file changed meanwhile',
+    'file gone', 'file shortened', 'mail shortened', 'one mail failed', 'calendar goes on', 'only a search', 'only mail rows', 'web page', 'file and web page'])
+@pytest.mark.parametrize('note', ['Hafenrundfahrt ab Nordsteg, 14:15', '北桟橋から14時15分発'])
+def test_a_picked_row_gets_the_recent_whole_reads_without_a_plan(tmp_path, case, note):
+    import os
+    from datetime import timedelta
+    from nullion.chat_operator import _registry_with_inflight_revision_evidence
+
+    runtime, cid, base = bootstrap_persistent_runtime(tmp_path/'runtime.db'), 'web:retained', ToolRegistry()
+    for name in ('file_read', 'file_search', 'email_read', 'email_search', 'calendar_list', 'page_read'):
+        base.register(ToolSpec(name, 'Fixture', ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 3), lambda inv: None)
+    began, path = datetime.now(timezone.utc) - timedelta(minutes=11 if case == 'old' else 2), tmp_path/'boot.txt'
+    answered = began + timedelta(minutes=1)
+    path.write_text(note)
+    changed = began.timestamp() + {'file changed': 90, 'file changed meanwhile': 30}.get(case, -60)
+    os.utime(path, (changed, changed))
+    if case == 'file gone':
+        path.unlink()
+
+    def mail(identity, **more):
+        return {'evidence_scope': {'kind': 'email_message'}, 'message': {'id': identity, 'subject': 'Boot', 'body': note, **more}}
+
+    file = ('file_read', {'path': str(path), 'content': note, **({'truncated': True} if case == 'file shortened' else {})})
+    search = ('file_search', {'matches': [str(path)], 'text': note})
+    batch = [{'id': 'a', 'status': 'completed', 'output': mail('a')},
+             {'id': 'b', 'status': 'failed' if case == 'one mail failed' else 'completed', 'output': mail('b')}]
+    page = ('page_read', {'text': note})
+    reads = {'file and search': [search, file], 'mail': [('email_read', mail('a'))], 'mail shortened': [('email_read', mail('a', body_truncated=True))],
+             'mails': (batches := [('email_read', {'result_kind': 'email_message_batch', 'messages': batch})]), 'one mail failed': batches,
+             **{name: [('calendar_list', {'results': [{'title': note}], 'window_complete': name == 'calendar'})] for name in ('calendar', 'calendar goes on')},
+             'only a search': [search], 'only mail rows': [('email_search', {'results': [{'snippet': note}]})],
+             'web page': [page], 'file and web page': [file, page]}.get(case, [file])
+    runtime.store.add_conversation_turn(ConversationTurn('parent', cid, 'branch', None, Disposition.INDEPENDENT, 'α', 'completed', began))
+    runtime.store.add_conversation_event({'event_type': 'conversation.chat_turn', 'conversation_id': cid, 'turn_id': 'parent',
+        'workspace_id': workspace_id_for_principal(cid), 'created_at': answered.isoformat(), 'tool_results': [
+            {'invocation_id': name, 'tool_name': name, 'status': 'completed', 'output': output} for name, output in reads]})
+    linked = SimpleNamespace(turn=SimpleNamespace(conversation_id=cid, parent_turn_id='parent', disposition=Disposition.CONTINUE))
+    evidence = _registry_with_inflight_revision_evidence(SimpleNamespace(turn_tool_scope_decision=TurnToolScopeDecision(valid=False)),
+        runtime=runtime, conversation_id=cid, principal_id=cid, decision=None, base_registry=base, conversation_result=linked,
+        retained_reference_available=True, picked_result=case != 'no pick').turn_continuation_evidence
+    at_once = case in {'file', 'file and search', 'mail', 'mails', 'calendar'}
+    assert evidence.retained_read_context['evidence_policy'] == ('retained' if at_once else 'undecided')
+    assert note in str(evidence.tool_results) and not evidence.completed_action_results
+
+
+@pytest.mark.parametrize('state', ['undecided', 'retained'])
+def test_reads_that_came_with_the_number_can_still_be_planned(state):
+    from nullion.tools import ToolInvocation
+
+    base = ToolRegistry()
+    base.register(ToolSpec('file_read', 'Read', ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 3), lambda _: None)
+    registry = ScopedTurnToolRegistry(base, evidence=TurnToolEvidence(context_linked=True, retained_read_available=True))
+    result, scope = registry.apply_scope_request(ToolInvocation(
+        invocation_id='scope', tool_name='request_tool_scope', principal_id='web:fixture',
+        flow_context={'retained_read_context': {'evidence_policy': state, 'records': {'note': {}}}},
+        arguments={'capabilities': ['local_files'], 'tool_names': ['file_read'],
+                   'evidence_policy': 'retained', 'retained_receipt_ids': ['note']}))
+    assert result.status == 'completed' and result.output['selected_retained_receipt_ids'] == ['note']
+    assert scope.turn_tool_scope_decision.evidence_policy == 'retained'

@@ -514,6 +514,31 @@ def test_the_found_pages_open_beside_the_refused_search_and_answered_ones_are_no
     assert settle([receipt], (FIRST + "a", FIRST + "b"), {"initial_public_search": ["a", "b"]}) == expected
 
 
+@pytest.mark.parametrize("found, named, expected", [
+    (1, [], BACKUP), (9, [], BACKUP[:1]), (10, [], []),   # Only the places that the results leave free in this one call.
+    (1, ["https://shop.test/suche"], []),                 # The user said where to look.
+])
+def test_the_plans_own_pages_open_beside_the_results_and_are_not_followed(clock, monkeypatch, found, named, expected):
+    from nullion.agent_turn import discovery
+    from nullion.agent_turn.discovery import _settle_planned_reads
+    from nullion.research_budget import research_context
+    from nullion.tools import ToolResult
+
+    hits = [f"https://museum.test/{n}" for n in range(found)]
+    monkeypatch.setattr(discovery, "_remaining_page_reads", lambda budget, name: 30)
+    monkeypatch.setattr(discovery, "_planned_details", lambda *args, **options: [
+        {"type": "tool_use", "id": "d", "name": "browser_read_pages", "input": {"pages": [{"url": url} for url in hits]}}])
+    receipt = ToolResult("r1", "browser_read_pages", "completed", batch(results(FIRST, "本", "museum.test")))
+    scope = {"initial_public_search": ["本"], "backup_public_pages": BACKUP, "named_site_search_pages": named}
+    turn, updates = plan_turn([receipt], scope, searches=(FIRST + quote_plus("本"),)), {}
+    with research_context() as budget:
+        budget.activate()
+        _settle_planned_reads(turn, [receipt], plain_workflow(), updates, False)
+    [call] = updates["pending_tool_batch"]
+    assert [page["url"] for page in call["input"]["pages"]] == [*hits, *expected]
+    assert set(expected) <= set(updates.get("public_item_pages", ()))
+
+
 def test_an_empty_search_moves_on_with_a_refused_one(clock):
     from nullion.tools import ToolResult
 

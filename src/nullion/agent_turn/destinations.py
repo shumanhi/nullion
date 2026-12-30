@@ -1949,7 +1949,7 @@ def _is_address_pattern(url):
 
 
 def _backup_pages(scope, results):
-    """The plan's own starting pages for when search engines fail, once each."""
+    """The plan's own starting pages, once each. They open beside the results, or for them when search engines fail."""
     tried = {_destination_key(url) for url in _requested_pages(results) if url}
     return tuple(url for url in scope.get("backup_public_pages") or ()
                  if public_source_url(url) and not _is_address_pattern(url) and not public_search_term(url)

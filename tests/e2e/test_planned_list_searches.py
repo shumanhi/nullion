@@ -12,6 +12,7 @@ from tests.workflow_provider_protocol import is_tool_scope_request, workflow_pro
 PLACES = {"musée": ("Musée du Port", "Quai Nord 4"), "patinoire": ("Patinoire Centrale", "Place Verte 1"),
           "concert": ("Concert au Temple", "Rue Haute 9")}
 QUERIES = {key: f"ville sorties {key}" for key in PLACES}
+OWN_PAGE = "https://ville.test/agenda"  # Named by the plan. It has none of the places.
 PAGES = {f"https://guide{n}.test/{key}": key for n, key in enumerate(PLACES)}
 # One search whose engine hides every address. The places are the first, fourth and sixth result.
 ENGINE_SITE = "{0.scheme}://{0.netloc}".format(urlsplit(ENGINE))
@@ -21,14 +22,14 @@ HIDDEN = {f"{ENGINE_SITE}/go/v1#{n}abc": key for n, key in enumerate(["musée", 
 @pytest.mark.parametrize("open_list", [False, True])
 def test_a_list_question_runs_every_planned_search(tmp_path, monkeypatch, open_list):
     reads = ask(tmp_path, monkeypatch, list(QUERIES.values()), PAGES, open_list)
-    # Every search runs together. Then each result page is opened once, with no backup page and no lookup per detail.
+    # Every search runs together. Then each result page is opened once, beside the plan's own page, with no lookup per detail.
     assert [url.startswith(ENGINE) for url in reads[0]] == [True] * 3, reads
-    assert len(reads) == 2 and set(reads[1]) == set(PAGES), reads
+    assert len(reads) == 2 and sorted(reads[1]) == sorted([*PAGES, OWN_PAGE]), reads
 
 
 def test_an_open_list_reads_every_site_that_the_results_show(tmp_path, monkeypatch):
     reads = ask(tmp_path, monkeypatch, ["ville sorties"], HIDDEN, True)
-    assert len(reads) == 2 and reads[1] == list(HIDDEN), reads
+    assert len(reads) == 2 and reads[1] == [*HIDDEN, OWN_PAGE], reads
 
 
 @pytest.mark.parametrize("wrong", [
@@ -44,7 +45,7 @@ def test_one_unreadable_detail_costs_no_search_and_no_goal(tmp_path, monkeypatch
     reads = ask(tmp_path, monkeypatch, list(QUERIES.values()), PAGES, True, wrong,
                 unread="en soirée" if wrong == {"timing": "en soirée"} else None)
     assert [url.startswith(ENGINE) for url in reads[0]] == [True] * 3, reads
-    assert len(reads) == 2 and set(reads[1]) == set(PAGES), reads
+    assert len(reads) == 2 and sorted(reads[1]) == sorted([*PAGES, OWN_PAGE]), reads
 
 
 @pytest.mark.parametrize("window", [
@@ -110,6 +111,8 @@ def ask(tmp_path, monkeypatch, queries, pages, open_list, more=(), unread=None, 
                     "text": f"{name}\nAdresse : {address}\n" + (f"{said}\n" if said else "")}
         if url in clips:
             return {"url": url, "document_title": clips[url], "atomic_text_capture": True, "links": [], "text": clips[url]}
+        if url == OWN_PAGE:
+            return {"url": url, "document_title": "Agenda", "atomic_text_capture": True, "links": [], "text": "Fermé"}
         query = parse_qs(urlsplit(url).query)["q"][0]
         if clips and query not in queries:
             shown = {page: title for page, title in clips.items() if title.split(" | ")[0] in query}
@@ -158,7 +161,7 @@ def ask(tmp_path, monkeypatch, queries, pages, open_list, more=(), unread=None, 
             if len(requests) == 1:
                 return call("request_tool_scope", {"capabilities": ["web"], "tool_names": ["browser_read_pages"],
                     "required_tool_names": ["browser_read_pages"], "initial_public_search": queries,
-                    "backup_public_pages": ["https://backup.test/agenda"],
+                    "backup_public_pages": [OWN_PAGE],
                     "required_outcomes": [{"id": "sorties", "kind": "fact", "description": "Sorties en ville",
                                            "itemized": itemized}]})
             items = []

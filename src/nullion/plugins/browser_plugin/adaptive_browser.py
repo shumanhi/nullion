@@ -30,6 +30,7 @@ from .browser_choice import settle_choice
 from .browser_tabs import TaskTabs
 from .embedded_pages import embedded_text
 from .browser_trail import Trail
+from .cart_press import CartPress
 from .press_guard import acting_address, arm_script, judge_script, verdict_script
 from .sent_requests import NO_ANSWER, SentRequests
 from .crawl4ai_navigation import ACTION_CONTEXT, ACTION_VIEW, MAX_FOLLOW_UPS, NavigationPlanner, NavigationStep, TargetUnavailable, follow_up_blocker, navigation_windows
@@ -829,8 +830,11 @@ class _ControlChanged(ValueError):
 
 class _PressHeld(ValueError):
     """The page got no press. The person decides about it in the chat."""
-    def __init__(self, held):
-        super().__init__("Not pressed: this can buy, book, pay, cancel or send something, and only the person decides that. "
+    def __init__(self, held, *, may_repeat=False):
+        self.may_repeat = may_repeat
+        super().__init__("Not pressed yet: this button buys. If the page has another one that only puts the item in the cart, "
+                         "press that. If not, choose this one once more." if may_repeat else
+                         "Not pressed: this can buy, book, pay, cancel or send something, and only the person decides that. "
                          "Do not press it in another way. "
                          # Escape agrees to nothing, so it needs no exception in the guard.
                          + ("To only close this window, press Escape and go on. Or report what you found."
@@ -852,8 +856,12 @@ def _why_not_sent(effects):
 
 
 def _left_to_person(press):
-    """The press as one that the person has to do, or None. A cart nobody asked for and a check that failed are not that."""
-    if {"commits", "cannot_tell"} & set(press.stopped):
+    """The press as one that the person has to do, or None.
+
+    A cart nobody asked for and a check that failed are not that. Neither is what else the one press of cart_press.py
+    sent, if it filled the cart.
+    """
+    if {"commits", "cannot_tell"} & set(press.stopped) and not (press.to_cart and press.filled_cart):
         return {"control": press.control.get("name"), "page_url": press.url, "why": "sends_a_change"}
     return None
 
@@ -953,10 +961,12 @@ async def _under_a_keyboard_link(node):
         return None
 
 
-async def _leave_to_the_person(page, node):
-    """Hold a press of this element if it may buy, book, pay, cancel or send."""
+async def _leave_to_the_person(page, node, cart_press=None):
+    """Hold a press of this element if it may buy, book, pay, cancel or send. Returns a held press that may still be made."""
     if (held := await node.evaluate(judge_script())) and held.get("why") != "link":
-        raise _PressHeld({**held, "url": page.url})
+        if cart_press and await cart_press.may_press(page, held):
+            return held
+        raise _PressHeld({**held, "url": page.url}, may_repeat=bool(cart_press) and cart_press.reason == "other_button_first")
 
 
 async def _covering(node):
@@ -1152,7 +1162,11 @@ async def _dispatch_control(page, node, action, policy, dispatch, spot=None, sen
         await _open_the_way_for_keys(node, action.target)
     if method in {"click", "press"}:
         # Nobody can confirm a press here. One that may buy, book, pay, cancel or send is left to the person.
-        armed = await page.evaluate(arm_script())
+        to_cart = None
+        if method == "click" and sent is not None and sent.cart_press:
+            to_cart = await _leave_to_the_person(page, node, sent.cart_press)
+            sent.to_cart = to_cart is not None
+        armed = await page.evaluate(arm_script(to_cart=to_cart))
         if not isinstance(armed, dict) or not armed.get("armed"):
             raise ValueError("The page could not be checked before this step, so nothing was pressed.")
         lost = None
@@ -1546,7 +1560,8 @@ class _Visit:
         self.evidence = PageEvidence(principal_id, policy)
         self.model = BrowserDecisionModel(client, BrowserReport, BrowserPageRead, BrowserControlSelection, self.progress)
         self.tabs = TaskTabs(policy, self.evidence, lambda: self.steps,
-                             SentRequests(self.model.judge_requests, may_fill_cart=task.fills_cart))
+                             SentRequests(self.model.judge_requests, may_fill_cart=task.fills_cart,
+                                          cart_press=CartPress(task.one_cart_press) if task.one_cart_press else None))
         self.objective = _browser_task_objective(_without_current_document_text(task))
         self.planner = self.navigator = self.checks = None
         # The page as it was last read, and what the model is told about the step before.
@@ -2333,6 +2348,8 @@ class _Visit:
             step.pressed and action.target == step.action.target and step.pressed[0] in {*CHOICE_ROLES, "input"}))
         sends = await self.tabs.page.evaluate(_ASKS_FOR_PERSONAL_DETAILS if action.method == "fill"
                                               else _SENDS_A_FORM_ELSEWHERE, action.target)
+        if sends and action.method == "fill" and self.task.one_cart_press:
+            raise ValueError("Not typed: this task fills in no personal details. Report what you found so far.")
         sent = None
         if action.method in {"click", "press"}:
             control = next((row for row in self.current["actions"] if row["target"] == action.target), None)
@@ -2569,6 +2586,10 @@ def _visit_result(visit, end, *, shared):
     if visit.interaction_pending:
         performance["unconfirmed_dispatches"] = 1
     sent = visit.tabs.sent.presses
+    if (cart_press := visit.tabs.sent.cart_press) and (made := cart_press.result(next((press for press in sent if press.to_cart), None))):
+        result["cart_press"] = made
+        if made["used"]:  # It was held first and pressed later.
+            visit.held_presses = [held for held in visit.held_presses if held["control"] != made["control"]]
     # What did not leave can also show after its step, or belong to a choice.
     visit.held_presses.extend(held for press in sent if not press.told and (held := _left_to_person(press))
                               and held not in visit.held_presses)

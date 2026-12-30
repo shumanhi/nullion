@@ -34,7 +34,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache, partial
-import html as html_lib
 import inspect
 import hashlib
 import json
@@ -274,6 +273,7 @@ from nullion.task_frames import (
     TaskFrameStatus,
 )
 from nullion.task_decomposer import TaskDecomposer
+from nullion.error_text import UNEXPECTED_ERROR, is_model_provider_error, shown_error
 from nullion.secure_storage import KeyStorageError
 from nullion.tools import ToolInvocation, ToolRegistry, ToolResult, normalize_tool_status
 from nullion.turn_relationship_evidence import has_structured_turn_relationship_evidence
@@ -3698,15 +3698,15 @@ _HTML = r"""<!DOCTYPE html>
           <div class="pref-three-col" style="margin-top:14px">
             <div class="form-group" style="margin-bottom:0">
               <label>Preferences</label>
-              <input type="number" id="cfg-memory-long-term-limit" min="0" max="200" step="1" placeholder="100">
+              <input type="number" id="cfg-memory-long-term-limit" min="1" max="200" step="1" placeholder="100">
             </div>
             <div class="form-group" style="margin-bottom:0">
               <label>Setup and projects</label>
-              <input type="number" id="cfg-memory-mid-term-limit" min="0" max="200" step="1" placeholder="100">
+              <input type="number" id="cfg-memory-mid-term-limit" min="1" max="200" step="1" placeholder="100">
             </div>
             <div class="form-group" style="margin-bottom:0">
               <label>About you</label>
-              <input type="number" id="cfg-memory-short-term-limit" min="0" max="200" step="1" placeholder="100">
+              <input type="number" id="cfg-memory-short-term-limit" min="1" max="200" step="1" placeholder="100">
             </div>
           </div>
           <div class="form-hint">Maximum saved memories per workspace in each group. Facts you wrote or edited yourself are never cleaned up.</div>
@@ -4252,14 +4252,13 @@ _HTML = r"""<!DOCTYPE html>
                 <div class="data-retention-card">
                   <div>
                     <div class="pref-row-title">Stored data retention</div>
-                    <div class="pref-row-desc">Select the stored data families Doctor may clean by age. Old chats are deleted for good, after you confirm the age. Invalid Doctor rows are always safe cleanup candidates.</div>
+                    <div class="pref-row-desc">Select the stored data families Doctor may clean by age. Old chats are deleted for good, after you confirm the age. With Never, finished Doctor and task records still go after one day; your chats stay. Invalid Doctor rows are always removed.</div>
                   </div>
                   <div class="data-type-grid" id="doctor-data-types">
                     <label class="data-type-pill selected"><input type="checkbox" value="chat" checked onchange="updateDataRetentionTypeCards()">Chat history</label>
                     <label class="data-type-pill selected"><input type="checkbox" value="builder" checked onchange="updateDataRetentionTypeCards()">Answered suggestions</label>
                     <label class="data-type-pill selected"><input type="checkbox" value="doctor" checked onchange="updateDataRetentionTypeCards()">Doctor logs</label>
                     <label class="data-type-pill selected"><input type="checkbox" value="tasks" checked onchange="updateDataRetentionTypeCards()">Task runs</label>
-                    <label class="data-type-pill selected"><input type="checkbox" value="approvals" checked onchange="updateDataRetentionTypeCards()">Approvals</label>
                     <label class="data-type-pill selected"><input type="checkbox" value="logs" checked onchange="updateDataRetentionTypeCards()">Runtime logs</label>
                   </div>
                   <div class="retention-controls">
@@ -4274,13 +4273,6 @@ _HTML = r"""<!DOCTYPE html>
                     </select>
                     <input type="number" id="cfg-data-retention-custom-days" min="1" step="1" placeholder="Days" hidden>
                   </div>
-                </div>
-                <div class="pref-row">
-                  <div>
-                    <div class="pref-row-title">Proactive reminders</div>
-                    <div class="pref-row-desc">Allow scheduled nudges and follow-ups when something needs attention.</div>
-                  </div>
-                  <label class="toggle-switch"><input type="checkbox" id="cfg-proactive-reminders" checked><span class="toggle-slider"></span></label>
                 </div>
               </div>
             </div>
@@ -4404,13 +4396,8 @@ _HTML = r"""<!DOCTYPE html>
                 <div class="sentinel-policy-head">
                   <div>
                     <div class="sentinel-policy-title">Internet</div>
-                    <div class="sentinel-policy-note">Opening pages, downloads and other services.</div>
+                    <div class="sentinel-policy-note">How long a yes to all websites lasts. The choices above decide when Nullion asks.</div>
                   </div>
-                </div>
-                <div class="pref-chips sentinel-mode-grid" id="pref-outbound-mode">
-                  <button class="pref-chip" data-val="allow_all">Allow all</button>
-                  <button class="pref-chip active" data-val="risk_based">Risk based</button>
-                  <button class="pref-chip" data-val="ask_all">Ask all</button>
                 </div>
                 <div class="network-session-row">
                   <div>
@@ -5078,6 +5065,11 @@ window.fetch = async (input, init = {}) => {
   return response;
 };
 const API = (path) => fetch(path).then(r => r.json());
+// For what gets saved again later: an error answer is not an empty form.
+const savedSettings = (path) => fetch(path).then(r => {
+  if (!r.ok) throw new Error(`The saved settings could not be read (${r.status}).`);
+  return r.json();
+});
 let _configFetchPromise = null;
 let _lastConfigPayload = null;
 let _headerConfigFetchPromise = null;
@@ -5085,7 +5077,7 @@ let _lastHeaderConfigPayload = null;
 async function fetchConfig({force = false} = {}) {
   if (!force && _lastConfigPayload) return _lastConfigPayload;
   if (!force && _configFetchPromise) return _configFetchPromise;
-  _configFetchPromise = API('/api/config')
+  _configFetchPromise = savedSettings('/api/config')
     .then(cfg => {
       _lastConfigPayload = cfg || {};
       return _lastConfigPayload;
@@ -5431,6 +5423,53 @@ function discardSupersededTurn(turnId, stoppedStatus = '') {
   finishTurnUi(turnId);
 }
 
+function showBackgroundMessage(data, { afterRestoring = false } = {}) {
+  if (data.conversation_id && data.conversation_id !== conversationId) return;
+  const artifacts = data.artifacts || [];
+  if (data.group_id) {
+    const groupId = String(data.group_id || '');
+    const groupTurnId = _turnIdByTaskGroup.get(groupId) || data.turn_id || null;
+    const knownGroup = (
+      _taskStatusBubbles.has(groupId)
+      || _activityElByTaskGroup.has(groupId)
+      || Boolean(groupTurnId && _botTurnBubbles.has(groupTurnId))
+    );
+    // A terminal result belongs to its explicit conversation even if
+    // planner/activity settings prevented creation of a group card.
+    if (!knownGroup && data.conversation_id !== conversationId) return;
+    const shown = wasRecentlyDisplayedBotReply(data.text || '', artifacts)
+      || (afterRestoring && existingServerDeliveredReply(data.text || ''));
+    if (!shown) addMessage('bot', data.text || '', false, { artifacts });
+    if (groupTurnId) finishTurnUi(groupTurnId);
+  } else {
+    const bubble = renderScheduledWebPublication(data) || renderLiveTrackerNotice(data)
+      || renderServerDeliveredBackgroundReply(data) || existingServerDeliveredReply(data.text || '');
+    if (!bubble) addMessage('bot', data.text || '', false, { artifacts });
+  }
+  refreshDashboard();
+}
+
+// Messages that were saved while this page had no connection, such as a reminder. Answers have their own way back.
+let _newestSavedMessageId = null;
+function showMissedMessages(messages) {
+  const known = _newestSavedMessageId;
+  const shown = new Map(), saved = new Map();
+  const count = (counts, text) => { counts.set(text, (counts.get(text) || 0) + 1); return counts.get(text); };
+  document.querySelectorAll('.msg.bot .bubble').forEach(bubble => count(shown, String(bubble.dataset.rawText || '').trim()));
+  for (const message of messages) {
+    const metadata = message.metadata || {};
+    if (message.role !== 'bot' || metadata.runtime_turn_id || metadata.live_notice_id || metadata.web_publication_id) continue;
+    const text = cleanRestoredBotText(message.text);
+    if (!text || count(saved, text) <= (shown.get(text) || 0) || known === null || message.id <= known) continue;
+    _origAddMessage('bot', text, !!message.is_error, { artifacts: message.artifacts || [], created_at: message.created_at || '' });
+  }
+  rememberNewestSavedMessage(messages);
+}
+
+function rememberNewestSavedMessage(messages) {
+  _newestSavedMessageId = Math.max(_newestSavedMessageId || 0, ...messages.map(message => Number(message.id) || 0));
+}
+
 function correlatedTurnIdForBackgroundReply(data) {
   if (!data) return null;
   const explicitTurnId = String(data.turn_id || '').trim();
@@ -5489,6 +5528,7 @@ function renderScheduledWebPublication(data) {
 }
 
 async function syncLiveTrackerNotices() {
+  await _chatRestoration;
   const currentConversation = conversationId;
   try {
     const history = await _fetchConversationHistory(currentConversation);
@@ -5502,6 +5542,7 @@ async function syncLiveTrackerNotices() {
         renderScheduledWebPublication({ ...message, web_publication_id: metadata.web_publication_id });
       }
     }
+    showMissedMessages(history.messages || []);
     refreshDashboard();
   } catch (_) { /* The next connection attempt can recover durable notices. */ }
 }
@@ -6772,28 +6813,9 @@ async function connect() {
         finishTurnUi(data.turn_id || null);
         refreshDashboard();
       } else if (data.type === 'background_message') {
-        if (!data.conversation_id || data.conversation_id === conversationId) {
-          const artifacts = data.artifacts || [];
-          if (data.group_id) {
-            const groupId = String(data.group_id || '');
-            const groupTurnId = _turnIdByTaskGroup.get(groupId) || data.turn_id || null;
-            const knownGroup = (
-              _taskStatusBubbles.has(groupId)
-              || _activityElByTaskGroup.has(groupId)
-              || Boolean(groupTurnId && _botTurnBubbles.has(groupTurnId))
-            );
-            // A terminal result belongs to its explicit conversation even if
-            // planner/activity settings prevented creation of a group card.
-            if (!knownGroup && data.conversation_id !== conversationId) return;
-            if (!wasRecentlyDisplayedBotReply(data.text || '', artifacts)) addMessage('bot', data.text || '', false, { artifacts });
-            if (groupTurnId) finishTurnUi(groupTurnId);
-          } else {
-            const bubble = renderScheduledWebPublication(data) || renderLiveTrackerNotice(data)
-              || renderServerDeliveredBackgroundReply(data) || existingServerDeliveredReply(data.text || '');
-            if (!bubble) addMessage('bot', data.text || '', false, { artifacts });
-          }
-          refreshDashboard();
-        }
+        // The saved chat is still loading and will replace what is on the page.
+        if (_chatRestoration) _messagesWhileRestoring.push(data);
+        else showBackgroundMessage(data);
       } else if (data.type === 'gateway_notice') {
         showGatewayNotice(data);
       }
@@ -8802,6 +8824,7 @@ function approvalCardHtml(a) {
           <div>
             <div class="approval-title" data-approval-title-original="${escAttr(title)}">${escHtml(title)}</div>
             ${cameInHtml(a)}
+            ${a.requester_line ? `<div class="approval-copy">${escHtml(a.requester_line)}</div>` : ''}
             <div class="approval-copy">${escHtml(copy)}</div>
           </div>
         </div>
@@ -8856,14 +8879,24 @@ function approvalFullTarget(a) {
 
 function decisionTitle(a) {
   const kind = approvalKind(a);
+  if (a.display_facts?.length) return permissionName(a.display_label);
   const target = approvalTarget(a);
   return kind === 'domain' ? `Website ${target}` : permissionName(target);
+}
+
+const CHAT_NAMES = { telegram: 'Telegram', slack: 'Slack', discord: 'Discord', web: 'the web app' };
+
+// Who asked and where, without the number of the chat.
+function requesterText(a) {
+  if (a.requester_line) return a.requester_line;
+  const chat = CHAT_NAMES[String(a.requested_by || '').split(':')[0]];
+  return `Asked by ${a.requester_name || 'you'}${chat ? ` in ${chat}` : ''}`;
 }
 
 function decisionDetailParts(a) {
   const ctx = (a && typeof a.context === 'object' && a.context) ? a.context : {};
   const parts = [];
-  if (a.requested_by) parts.push(a.requester_line || `Requested from ${a.requested_by}`);
+  if (a.requested_by) parts.push(requesterText(a));
   if (a.action) parts.push(`Action ${a.action}`);
   let target = '';
   let targetLabel = approvalKind(a) === 'domain' ? 'URL' : 'Resource';
@@ -8931,9 +8964,10 @@ function decisionItemHtml(a) {
     title: decisionTitle(a),
     lines: [
       `<span class="decision-status ${escAttr(status)}">${escHtml(statusLabel)}</span>${decisionTime(a) ? ' · ' + escHtml(decisionTime(a)) : ''}`,
-      a.requested_by ? escHtml(a.requester_line || `Requested from ${a.requested_by}`) : '',
+      ...(a.display_facts || []).map(escHtml),
+      a.requested_by ? escHtml(requesterText(a)) : '',
     ],
-    more: targetCodeBlockHtml(detail.target, detail.targetLabel),
+    more: a.display_facts?.length ? '' : targetCodeBlockHtml(detail.target, detail.targetLabel),
     actions: `${canAllow ? `<button class="mini-btn" onclick="allowDecision('${escHtml(a.approval_id)}','once')">Allow once</button>` : ''}
       ${canAllow && (a.display_choices || ['Always allow']).includes('Always allow') ? `<button class="mini-btn" onclick="allowDecision('${escHtml(a.approval_id)}','always')">Always allow</button>` : ''}
       ${canRevoke ? `<button class="mini-btn danger" onclick="revokeDecision('${escHtml(a.approval_id)}')">Take back</button>` : ''}`.trim(),
@@ -10239,7 +10273,7 @@ function memoryListHtml(items) {
         m.replaced_value ? `Replaced: ${escHtml(m.replaced_value)}
           <button class="mini-btn" onclick="bringBackMemoryItem(decodeURIComponent('${id}'))">Bring back</button>` : '',
       ],
-      actions: `${m.editable === false || m.value_truncated ? ''
+      actions: `${m.value_truncated ? ''
         : `<button class="icon-btn" type="button" title="Edit" aria-label="Edit" onclick="editMemoryItem(decodeURIComponent('${id}'))">${NI.write()}</button>`}
         <button class="icon-btn quiet-danger" type="button" title="Delete" aria-label="Delete" onclick="deleteMemoryItem(decodeURIComponent('${id}'))">${NI.trash()}</button>`,
     });
@@ -10636,7 +10670,9 @@ let settingsBaselineSnapshot = '';
 let settingsDirtyExplicit = false;
 let settingsSnapshotReady = false;
 let settingsSaveInProgress = false;
+let configLoaded = false;  // The form shows what is saved. Without that it holds made-up defaults.
 let preferencesLoaded = false;
+let preferencesLoadPromise = null;
 let profileSettingsLoaded = false;
 let usersTabLoaded = false;
 let usersTabLoadPromise = null;
@@ -10694,13 +10730,25 @@ function settingsHaveUnsavedChanges() {
   return settingsDirtyExplicit;
 }
 
+// Nothing can be edited before the saved values are shown. After a failure the parts stay closed.
+async function fillSettings(parts, load) {
+  parts.forEach(part => { part.inert = true; });
+  try {
+    await load();
+    parts.forEach(part => { part.inert = false; });
+  } catch (e) { settingsNotLoaded(e); }
+}
+
+function settingsNotLoaded(e) {
+  console.error('Settings could not be loaded', e);
+  const fb = document.getElementById('save-feedback');
+  if (fb) { fb.textContent = '✗ These settings could not be loaded. Close Settings and open it again.'; fb.className = 'err'; }
+}
+
 async function refreshSettingsBaseline({force = false} = {}) {
   const fb = document.getElementById('save-feedback');
   if (!settingsDirtyExplicit && !settingsSaveInProgress && fb) { fb.textContent = 'Loading settings...'; fb.className = ''; }
-  const loads = [
-    loadConfig({skipSettingsApplyIfDirty: !force}),
-  ];
-  await Promise.allSettled(loads);
+  await loadConfig();
   if (force || !settingsDirtyExplicit) markSettingsClean();
   else settingsSnapshotReady = true;
   if (!settingsDirtyExplicit && !settingsSaveInProgress && fb && fb.textContent === 'Loading settings...') fb.textContent = '';
@@ -10714,6 +10762,7 @@ function openSettings() {
   settingsDirtyExplicit = false;
   // Lazy forms belong to this opening of Settings. Discarded values from a
   // previous opening must not be displayed or saved with another tab's edits.
+  configLoaded = false;
   preferencesLoaded = false;
   profileSettingsLoaded = false;
   window.__nullionProfileLoaded = false;
@@ -11708,12 +11757,9 @@ function updateBrowserSettingsVisibility() {
 }
 
 async function loadConfig(options = {}) {
-  try {
+  await fillSettings([document.querySelector('#settings-overlay .modal-body')], async () => {
     const cfg = await fetchConfig({force: options.force === true});
     renderHeaderConfig(cfg);
-    if (options.skipSettingsApplyIfDirty && settingsDirtyExplicit) {
-      return cfg;
-    }
     document.getElementById('cfg-data-dir').value = cfg.data_dir || '';
     // Messaging
     document.getElementById('cfg-tg-token').value = cfg.tg_token_set ? '••••••••' : '';
@@ -11808,7 +11854,6 @@ async function loadConfig(options = {}) {
     document.getElementById('cfg-mini-agent-max-continuations').value = cfg.mini_agent_max_continuations ?? 1;
     document.getElementById('cfg-repeated-tool-failure-limit').value = cfg.repeated_tool_failure_limit || 2;
     document.getElementById('cfg-mini-agent-stale-after').value = cfg.mini_agent_stale_after_seconds || 600;
-    document.getElementById('cfg-proactive-reminders').checked = cfg.proactive_reminders !== false;
     document.getElementById('cfg-show-thinking').checked = cfg.show_thinking === true;
     document.getElementById('cfg-web-session-allow-duration').value = cfg.web_session_allow_duration || 'session';
     activityTraceEnabled = cfg.activity_trace === true;
@@ -11932,23 +11977,18 @@ async function loadConfig(options = {}) {
     // media refresh after defaults and setup availability are hydrated, or
     // model-backed helper suggestions may not appear until the next click.
     refreshMediaHelperOptionsFromInventory();
-  } catch (e) { /* silent */ }
+    configLoaded = true;
+  });
 }
 
-async function loadProfileSettings(options = {}) {
+async function loadProfileSettings() {
   if (profileSettingsLoaded) return;
-  if (options.skipSettingsApplyIfDirty && settingsDirtyExplicit) return;
   // Prevent hydration from racing an operator editing a still-loading field.
   profileSettingsLoaded = true;
   const fields = Array.from(document.querySelectorAll('#tab-profile input, #tab-profile textarea'));
   fields.forEach(field => { field.disabled = true; });
   try {
-    const p = await API('/api/profile');
-    if (settingsDirtyExplicit) {
-      window.__nullionProfileLoaded = true;
-      profileSettingsLoaded = true;
-      return;
-    }
+    const p = await savedSettings('/api/profile');
     document.getElementById('cfg-profile-name').value    = p.name    || '';
     document.getElementById('cfg-profile-email').value   = p.email   || '';
     document.getElementById('cfg-profile-phone').value   = p.phone   || '';
@@ -11957,8 +11997,8 @@ async function loadProfileSettings(options = {}) {
     window.__nullionProfileLoaded = true;
     profileSettingsLoaded = true;
     markSettingsCleanAfterLazyLoad();
-  } catch(e) { profileSettingsLoaded = false; }
-  finally { fields.forEach(field => { field.disabled = false; }); }
+    fields.forEach(field => { field.disabled = false; });
+  } catch(e) { profileSettingsLoaded = false; settingsNotLoaded(e); }
 }
 
 async function loadHeaderConfig(options = {}) {
@@ -12537,12 +12577,9 @@ document.querySelectorAll('.domain-search-input').forEach(input => {
 
 async function loadPreferences() {
   if (preferencesLoaded) return;
-  try {
-    const p = await API('/api/preferences');
-    if (settingsDirtyExplicit) {
-      preferencesLoaded = true;
-      return;
-    }
+  // Security shows some of these preferences too. Both share one load.
+  preferencesLoadPromise ||= fillSettings(['tab-preferences', 'tab-security'].map(id => document.getElementById(id)), async () => {
+    const p = await savedSettings('/api/preferences');
     preferencesLoaded = true;
     const browserTimezone = (() => {
       try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ''; }
@@ -12560,7 +12597,6 @@ async function loadPreferences() {
     _setChip('pref-complexity', p.language_complexity || 'standard');
     _setChip('pref-code',       p.code_examples    || 'relevant');
     _setChip('pref-sentinel-mode', p.sentinel_mode || 'risk_based');
-    _setChip('pref-outbound-mode', p.outbound_request_mode || 'risk_based');
     document.getElementById('pref-auto-mode').checked = p.auto_mode !== false;
     document.getElementById('pref-approval-strictness').value = p.approval_strictness || strictnessFromRiskLevel(p.sentinel_risk_level);
     document.getElementById('pref-proactive').checked = p.proactive_suggestions !== false;
@@ -12570,7 +12606,8 @@ async function loadPreferences() {
     document.getElementById('pref-dateformat').value  = p.date_format || 'YYYY-MM-DD';
     document.getElementById('pref-timeformat').value  = p.time_format || '12h';
     markSettingsCleanAfterLazyLoad();
-  } catch(e) { /* silent */ }
+  }).finally(() => { preferencesLoadPromise = null; });
+  return preferencesLoadPromise;
 }
 
 async function savePreferences() {
@@ -12584,7 +12621,6 @@ async function savePreferences() {
     language_complexity:   _chipVal('pref-complexity') || 'standard',
     code_examples:         _chipVal('pref-code')       || 'relevant',
     sentinel_mode:         _chipVal('pref-sentinel-mode') || 'risk_based',
-    outbound_request_mode: _chipVal('pref-outbound-mode') || 'risk_based',
     auto_mode:             document.getElementById('pref-auto-mode').checked,
     approval_strictness:   document.getElementById('pref-approval-strictness').value || 'balanced',
     sentinel_risk_level:   riskLevelFromStrictness(document.getElementById('pref-approval-strictness').value),
@@ -13146,7 +13182,7 @@ async function loadUsersTab() {
   if (usersTabLoadPromise) return usersTabLoadPromise;
   usersTabLoadPromise = (async () => {
     try {
-      const data = await API('/api/users');
+      const data = await savedSettings('/api/users');
       usersTabLoaded = true;
       usersRegistry = {
         multi_user_enabled: !!data.multi_user_enabled,
@@ -13170,16 +13206,17 @@ async function loadUsersTab() {
 async function loadConnectionsTab() {
   if (connectionsTabLoaded) return;
   try {
-    const data = await API('/api/connections');
+    const data = await savedSettings('/api/connections');
     connectionsTabLoaded = true;
     connectionRegistry = {
       connections: Array.isArray(data.connections) ? data.connections : [],
     };
     renderConnectionsTab();
     markSettingsCleanAfterLazyLoad();
-  } catch (_) {
+  } catch (e) {
     connectionRegistry = { connections: [] };
     renderConnectionsTab();
+    settingsNotLoaded(e);
   }
 }
 
@@ -13563,9 +13600,6 @@ async function testProviderConnection(index = null) {
     setConnectionFeedback('Choose a testable provider before testing.', 'err');
     return;
   }
-  if (providerId === 'imap_smtp_provider') {
-    return testImapConnection(index);
-  }
   const payload = Number.isInteger(index) && existing
     ? {
       provider_id: providerId,
@@ -13601,35 +13635,6 @@ async function testProviderConnection(index = null) {
     setConnectionFeedback(data.summary || 'Connection test passed.', 'ok');
   } catch (e) {
     setConnectionFeedback(friendlyFetchFailure('Connection test failed', '/api/connections/test-provider', e), 'err');
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-
-async function testImapConnection(index = null) {
-  const existing = Number.isInteger(index) ? (connectionRegistry.connections || [])[index] : null;
-  const payload = Number.isInteger(index) && existing
-    ? {
-      provider_id: 'imap_smtp_provider',
-      connection_id: existing.connection_id,
-      credential_ref: existing.credential_ref || null,
-      provider_profile: existing.provider_profile || null,
-    }
-    : connectionFormImapPayload();
-  setConnectionFeedback('Testing IMAP login without sending email...');
-  const btn = Number.isInteger(index) ? null : document.getElementById('connection-test-btn');
-  if (btn) btn.disabled = true;
-  try {
-    const res = await fetch('/api/connections/test-imap', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.ok === false) throw new Error(data.error || 'IMAP test failed');
-    setConnectionFeedback(data.summary || 'IMAP connected.', 'ok');
-  } catch (e) {
-    setConnectionFeedback(friendlyFetchFailure('IMAP test failed', '/api/connections/test-imap', e), 'err');
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -13854,19 +13859,6 @@ async function saveConnections() {
   renderConnectionsTab();
 }
 
-async function ensureSettingsStoresLoadedForSave() {
-  // Lazy tabs must not load during save after the user has started editing,
-  // because late network responses can overwrite values typed into the modal.
-  await Promise.resolve();
-}
-
-function positiveNumberInputValue(id, fallback) {
-  const raw = String(document.getElementById(id)?.value ?? '').trim();
-  if (!raw) return fallback;
-  const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? value : fallback;
-}
-
 async function checkForUpdates() {
   try {
     const v = await API('/api/version');
@@ -13889,6 +13881,10 @@ async function saveConfig() {
   const saveBtn = document.getElementById('settings-save-btn');
   const cancelBtn = document.getElementById('settings-cancel-btn');
   if (settingsSaveInProgress) return;
+  if (!configLoaded) {
+    fb.textContent = '✗ Nothing was saved, because the settings are not loaded. Close Settings and open it again.'; fb.className = 'err';
+    return;
+  }
   settingsSaveInProgress = true;
   const oldChatsMayGo = await confirmOldChatDeletion();
   const previousSaveText = saveBtn ? saveBtn.textContent : '';
@@ -13898,8 +13894,6 @@ async function saveConfig() {
   }
   if (cancelBtn) cancelBtn.disabled = true;
   fb.textContent = 'Saving settings...'; fb.className = '';
-
-  await ensureSettingsStoresLoadedForSave();
 
   const tgToken = document.getElementById('cfg-tg-token').value;
   const slackBotToken = document.getElementById('cfg-slack-bot-token').value;
@@ -13947,9 +13941,9 @@ async function saveConfig() {
     chat_enabled:    document.getElementById('cfg-chat-enabled').checked,
     memory_enabled:  document.getElementById('cfg-memory-enabled').checked,
     memory_smart_cleanup: document.getElementById('cfg-memory-smart-cleanup').checked,
-    memory_long_term_limit: positiveNumberInputValue('cfg-memory-long-term-limit', 100),
-    memory_mid_term_limit: positiveNumberInputValue('cfg-memory-mid-term-limit', 100),
-    memory_short_term_limit: positiveNumberInputValue('cfg-memory-short-term-limit', 100),
+    memory_long_term_limit: Number(document.getElementById('cfg-memory-long-term-limit').value || 100),
+    memory_mid_term_limit: Number(document.getElementById('cfg-memory-mid-term-limit').value || 100),
+    memory_short_term_limit: Number(document.getElementById('cfg-memory-short-term-limit').value || 100),
     web_access:      document.getElementById('cfg-web-search').checked,
     browser_enabled: document.getElementById('cfg-browser-enabled').checked,
     file_access:     document.getElementById('cfg-file-access').checked,
@@ -13962,7 +13956,6 @@ async function saveConfig() {
     mini_agent_max_continuations: Number(document.getElementById('cfg-mini-agent-max-continuations').value || 1),
     repeated_tool_failure_limit: Number(document.getElementById('cfg-repeated-tool-failure-limit').value || 2),
     mini_agent_stale_after_seconds: Number(document.getElementById('cfg-mini-agent-stale-after').value || 600),
-    proactive_reminders: document.getElementById('cfg-proactive-reminders').checked,
     activity_trace:   document.getElementById('cfg-verbose-enabled').checked,
     task_planner_feed: document.getElementById('cfg-planner-enabled').checked,
     setup_tips: document.getElementById('cfg-setup-tips').checked,
@@ -14045,9 +14038,12 @@ async function saveConfig() {
       _clearMediaSelections = new Set();
       // Refresh first: Settings cannot be closed before this is done, so the check mark comes last.
       fb.textContent = 'Saved. Loading the settings again...';
+      configLoaded = false;
       await refreshSettingsBaseline({force: true});
       if (data.live_swap_error) {
         fb.textContent = '✗ Saved, but the new model could not start: ' + data.live_swap_error; fb.className = 'err';
+      } else if (!configLoaded) {
+        fb.textContent = '✓ Saved, but the settings could not be shown again. Close Settings and open it again.'; fb.className = 'ok';
       } else {
         fb.textContent = '✓ Saved'; fb.className = 'ok';
       }
@@ -14717,7 +14713,19 @@ function _recoverUnseenReplies(turnIds) {
   refreshConversationAfterMissingTerminalReply();
 }
 
-async function _restoreConversation() {
+let _chatRestoration = null;
+const _messagesWhileRestoring = [];
+function _restoreConversation() {
+  const restoration = _restoreSavedConversation().finally(() => {
+    if (_chatRestoration !== restoration) return;
+    _chatRestoration = null;
+    _messagesWhileRestoring.splice(0).forEach(data => showBackgroundMessage(data, { afterRestoring: true }));
+  });
+  _chatRestoration = restoration;
+  return restoration;
+}
+
+async function _restoreSavedConversation() {
   let unanswered = [];
   try {
     const latestConv = await _fetchLatestActiveWebConversation();
@@ -14760,6 +14768,7 @@ async function _restoreConversation() {
       }
     }
     renderRestoredMessages(data.messages || [], { preserveLiveTaskCards: true });
+    rememberNewestSavedMessage(data.messages || []);
     offerChoices(document.querySelector('#messages > .msg:last-child.bot .bubble'), data.choices);
     unanswered = data.unanswered_turn_ids || [];
   } catch (_) { /* network not ready yet — fine */ }
@@ -17675,73 +17684,6 @@ def _smtp_open_for_test(host: str, port: int, security: str, timeout: int):
     return client
 
 
-def _imap_connection_test_details(body: dict[str, Any]) -> dict[str, object]:
-    import imaplib
-    import socket
-    from nullion.connections import normalize_connection_text
-
-    connection = _find_imap_connection_from_payload(body)
-    ref = (
-        body.get("credential_ref")
-        or body.get("provider_profile")
-        or getattr(connection, "credential_ref", None)
-        or getattr(connection, "provider_profile", None)
-        or "ACCOUNT"
-    )
-    prefix = _imap_prefix_for_connection_ref(ref)
-    host = normalize_connection_text(body.get("imap_host") or os.environ.get(f"{prefix}_HOST", ""))
-    username = normalize_connection_text(body.get("username") or os.environ.get(f"{prefix}_USERNAME", ""))
-    password = normalize_connection_text(body.get("password") or os.environ.get(f"{prefix}_PASSWORD", ""))
-    mailbox = normalize_connection_text(body.get("mailbox") or os.environ.get(f"{prefix}_MAILBOX", "INBOX")) or "INBOX"
-    imap_security = _clean_email_security_mode(
-        body.get("imap_security") or os.environ.get(f"{prefix}_SECURITY", ""),
-        default="ssl",
-    )
-    port = _clean_connection_port(
-        body.get("imap_port") or os.environ.get(f"{prefix}_PORT", ""),
-        default=993 if imap_security == "ssl" else 143,
-        label="IMAP",
-    )
-    timeout = _clean_connection_timeout(body.get("timeout_seconds") or os.environ.get(f"{prefix}_TIMEOUT_SECONDS", ""))
-    missing = []
-    if not host:
-        missing.append("IMAP server")
-    if not username:
-        missing.append("username")
-    if not password:
-        missing.append("password")
-    if missing:
-        raise ValueError(f"Missing {', '.join(missing)} for IMAP test.")
-    imap_client = None
-    try:
-        imap_client = _imap_open_for_test(host, port, imap_security, timeout)
-        imap_client.login(username, password)
-        status, _ = imap_client.select(mailbox, readonly=True)
-        if str(status or "").upper() != "OK":
-            raise RuntimeError(f"Login worked, but mailbox '{mailbox}' could not be opened.")
-        return {
-            "ok": True,
-            "host": host,
-            "port": port,
-            "imap_security": imap_security,
-            "username": username,
-            "mailbox": mailbox,
-            "summary": f"IMAP connected. {host}:{port} opened {mailbox} for {username}.",
-        }
-    except imaplib.IMAP4.error as exc:
-        raise RuntimeError(f"IMAP login failed: {exc}") from exc
-    except (TimeoutError, socket.timeout) as exc:
-        raise RuntimeError("Timed out connecting to IMAP server.") from exc
-    except OSError as exc:
-        raise RuntimeError(f"Could not connect to IMAP server: {exc}") from exc
-    finally:
-        if imap_client is not None:
-            try:
-                imap_client.logout()
-            except Exception:
-                pass
-
-
 def _imap_smtp_connection_test_details(body: dict[str, Any]) -> dict[str, object]:
     import imaplib
     import smtplib
@@ -17790,8 +17732,6 @@ def _imap_smtp_connection_test_details(body: dict[str, Any]) -> dict[str, object
     missing = []
     if not host:
         missing.append("IMAP server")
-    if not smtp_host:
-        missing.append("SMTP server")
     if not username:
         missing.append("username")
     if not password:
@@ -17810,8 +17750,9 @@ def _imap_smtp_connection_test_details(body: dict[str, Any]) -> dict[str, object
         status, _ = imap_client.select(mailbox, readonly=True)
         if str(status or "").upper() != "OK":
             raise RuntimeError(f"Login worked, but mailbox '{mailbox}' could not be opened.")
-        smtp_client = _smtp_open_for_test(smtp_host, smtp_port, smtp_security, timeout)
-        smtp_client.login(smtp_username, smtp_password)
+        if smtp_host:
+            smtp_client = _smtp_open_for_test(smtp_host, smtp_port, smtp_security, timeout)
+            smtp_client.login(smtp_username, smtp_password)
         return {
             "ok": True,
             "host": host,
@@ -17825,6 +17766,9 @@ def _imap_smtp_connection_test_details(body: dict[str, Any]) -> dict[str, object
             "summary": (
                 f"IMAP and SMTP connected. IMAP {host}:{port} opened {mailbox}; "
                 f"SMTP {smtp_host}:{smtp_port} authenticated as {smtp_username}. No email was sent."
+                if smtp_host else
+                f"IMAP connected. {host}:{port} opened {mailbox} for {username}. "
+                "No SMTP server is set, so sending was not checked."
             ),
         }
     except imaplib.IMAP4.error as exc:
@@ -18759,31 +18703,6 @@ def _web_completed_run_cron_receipt_reply(
     return None
 
 
-_SCRIPT_TAG_RE = re.compile(r"<script\b[^>]*>.*?</script\s*>", re.IGNORECASE | re.DOTALL)
-
-
-def _viewable_static_html(source_html: str, *, source_url: str | None = None) -> str:
-    body = _SCRIPT_TAG_RE.sub("", source_html)
-    base_tag = ""
-    if source_url:
-        base_tag = f'<base href="{html_lib.escape(source_url, quote=True)}">'
-    notice = (
-        "<meta name=\"nullion-source\" content=\"Fetched source response; scripts removed for safe local viewing\">"
-        "<style>body:before{content:'Saved source response - scripts disabled for local viewing';"
-        "display:block;padding:10px 12px;margin:0 0 12px 0;background:#111827;color:#e5e7eb;"
-        "font:13px -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;}</style>"
-    )
-    head_insert = base_tag + notice
-    if re.search(r"<head\b[^>]*>", body, flags=re.IGNORECASE):
-        return re.sub(r"(<head\b[^>]*>)", r"\1" + head_insert, body, count=1, flags=re.IGNORECASE)
-    if re.search(r"<html\b[^>]*>", body, flags=re.IGNORECASE):
-        return re.sub(r"(<html\b[^>]*>)", r"\1<head>" + head_insert + "</head>", body, count=1, flags=re.IGNORECASE)
-    return (
-        "<!doctype html><html><head>"
-        f"{head_insert}</head><body><pre>{html_lib.escape(source_html)}</pre></body></html>"
-    )
-
-
 def _materialize_fetch_artifact_for_web(
     runtime,
     *,
@@ -19310,7 +19229,7 @@ def create_app(runtime, orchestrator, registry):
 
     @app.exception_handler(KeyStorageError)
     async def _key_unavailable(_request, exc):
-        return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
+        return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=503)
 
     from nullion.turn_dispatch_graph import AsyncTurnDispatchTracker
     web_turn_tracker = AsyncTurnDispatchTracker()
@@ -19397,20 +19316,20 @@ def create_app(runtime, orchestrator, registry):
         try:
             _refresh_live_app_settings()
         except Exception as exc:
-            errors["access_reload_error"] = _short_error_text(exc)
+            errors["access_reload_error"] = _shown_error_text(exc)
             logger.warning("Could not refresh live access settings after %s", reason, exc_info=True)
         if reload_media:
             try:
                 from nullion.runtime_config import refresh_media_tool_registry
                 refresh_media_tool_registry(registry, app_settings)
             except Exception as exc:
-                errors["media_reload_error"] = _short_error_text(exc)
+                errors["media_reload_error"] = _shown_error_text(exc)
                 logger.warning("Live media tool refresh failed after %s: %s", reason, exc)
         if reload_browser:
             try:
                 _refresh_live_browser_tools()
             except Exception as exc:
-                errors["browser_reload_error"] = _short_error_text(exc)
+                errors["browser_reload_error"] = _shown_error_text(exc)
                 logger.warning("Live browser tool refresh failed after %s: %s", reason, exc)
         if swap_model:
             try:
@@ -19420,7 +19339,7 @@ def create_app(runtime, orchestrator, registry):
                     reason=reason,
                 )
             except Exception as exc:
-                errors["live_swap_error"] = _short_error_text(exc)
+                errors["live_swap_error"] = _shown_error_text(exc)
                 logger.warning("Live model client swap failed after %s: %s", reason, exc)
         return errors
 
@@ -20971,7 +20890,7 @@ def create_app(runtime, orchestrator, registry):
             body = await request.json()
             if not isinstance(body, dict): raise ValueError("Expected a JSON object")
         except (ValueError, TypeError) as exc:
-            return JSONResponse({"error":str(exc)},status_code=400)
+            return JSONResponse({"error":shown_error(exc)},status_code=400)
         conversation = body.pop("conversation_id", "web:operator")
         if not isinstance(conversation, str) or not conversation.startswith("web:"):
             return JSONResponse({"error":"Use the current Web conversation as the alert destination"}, status_code=400)
@@ -20992,7 +20911,7 @@ def create_app(runtime, orchestrator, registry):
             _live_engine.wake()
             return JSONResponse({"ok":True,"max_parallel_jobs":maximum})
         except (ValueError,TypeError) as exc:
-            return JSONResponse({"error":str(exc)},status_code=400)
+            return JSONResponse({"error":shown_error(exc)},status_code=400)
 
     @app.patch('/api/live-trackers/{tracker_id}')
     async def amend_live_tracker_endpoint(tracker_id: str, request: Request):
@@ -21014,7 +20933,7 @@ def create_app(runtime, orchestrator, registry):
                 return JSONResponse({'error':result.error,'message':(result.output or {}).get('clarification')},status_code=400)
             return JSONResponse(result.output)
         except (ValueError,TypeError) as exc:
-            return JSONResponse({'error':str(exc)},status_code=400)
+            return JSONResponse({'error':shown_error(exc)},status_code=400)
 
     @app.post("/api/live-trackers/{tracker_id}/{action}")
     async def live_tracker_action_endpoint(tracker_id: str, action: str):
@@ -21029,7 +20948,7 @@ def create_app(runtime, orchestrator, registry):
             _live_engine.wake()
             return JSONResponse({"ok":True,"tracker":public_tracker(job)})
         except ValueError as exc:
-            return JSONResponse({"error":str(exc)},status_code=400)
+            return JSONResponse({"error":shown_error(exc)},status_code=400)
 
     @app.delete("/api/live-trackers/{tracker_id}")
     def delete_live_tracker_endpoint(tracker_id: str):
@@ -21037,7 +20956,7 @@ def create_app(runtime, orchestrator, registry):
         try:
             deleted = recorded_from("app", _live_store.delete)(tracker_id, job["workspace_id"]) if job else None
         except LiveTrackerDeletionBusy as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=409)
         if deleted is None:
             return JSONResponse({"ok": False, "error": "Live tracker not found"}, status_code=404)
         _live_engine.wake()
@@ -21072,7 +20991,7 @@ def create_app(runtime, orchestrator, registry):
 
             return JSONResponse(await run_cron_mutation(set_parallelism))
         except (ValueError,TypeError) as exc:
-            return JSONResponse({"ok":False,"error":str(exc)},status_code=400)
+            return JSONResponse({"ok":False,"error":shown_error(exc)},status_code=400)
 
     @app.get("/api/crons")
     def list_crons_endpoint():
@@ -21138,9 +21057,9 @@ def create_app(runtime, orchestrator, registry):
             )
             return JSONResponse({"ok": True, "job": job.to_dict()})
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.patch("/api/crons/{cron_id}")
     async def update_cron_endpoint(cron_id: str, request: Request):
@@ -21167,9 +21086,9 @@ def create_app(runtime, orchestrator, registry):
                 return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
             return JSONResponse({"ok": True, "job": job.to_dict()})
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.delete("/api/crons/{cron_id}")
     async def delete_cron_endpoint(cron_id: str):
@@ -21274,9 +21193,9 @@ def create_app(runtime, orchestrator, registry):
                 "choices": _open_choices(runtime, conv_id, last_shown) if last_shown and not date else [],
             })
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/chat/history/{conv_id}/message")
     async def save_chat_message(conv_id: str, request: Request):
@@ -21299,9 +21218,9 @@ def create_app(runtime, orchestrator, registry):
             )
             return JSONResponse({"ok": True, "id": msg_id})
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/chat/history/{conv_id}/archive")
     async def archive_chat(conv_id: str):
@@ -21315,9 +21234,9 @@ def create_app(runtime, orchestrator, registry):
             await asyncio.to_thread(archive)
             return JSONResponse({"ok": True})
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.delete("/api/chat/history/{conv_id}")
     async def clear_chat(conv_id: str):
@@ -21326,9 +21245,9 @@ def create_app(runtime, orchestrator, registry):
             await asyncio.to_thread(_delete_chat, runtime, _get_chat_store().clear_conversation, conv_id)
             return JSONResponse({"ok": True})
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.delete("/api/chat/history/{conv_id}/hard")
     async def hard_delete_chat(conv_id: str):
@@ -21337,9 +21256,9 @@ def create_app(runtime, orchestrator, registry):
             await asyncio.to_thread(_delete_chat, runtime, _get_chat_store().delete_conversation_permanently, conv_id)
             return JSONResponse({"ok": True})
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.get("/api/chat/conversations")
     async def list_chat_conversations():
@@ -21349,9 +21268,9 @@ def create_app(runtime, orchestrator, registry):
             convs = store.list_conversations(status="archived", limit=100)
             return JSONResponse({"ok": True, "conversations": convs})
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.get("/api/chat/conversations/latest")
     async def latest_chat_conversation(channel: str = "web"):
@@ -21364,9 +21283,9 @@ def create_app(runtime, orchestrator, registry):
                 latest = None
             return JSONResponse({"ok": True, "conversation": latest})
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     # ── Unified history endpoints ──────────────────────────────────────────────
 
@@ -21380,9 +21299,9 @@ def create_app(runtime, orchestrator, registry):
             channels = store.list_channels()
             return JSONResponse({"ok": True, "channels": channels})
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.get("/api/history/calendar/{channel:path}")
     async def history_calendar(channel: str, month: str = "", sync_runtime: bool = False):
@@ -21406,9 +21325,9 @@ def create_app(runtime, orchestrator, registry):
             days = store.calendar_days(channel, month)
             return JSONResponse({"ok": True, "channel": channel, "month": month, "days": days})
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.get("/api/history/conversations/{channel:path}/{date}")
     async def history_conversations_for_date(channel: str, date: str, sync_runtime: bool = False):
@@ -21420,9 +21339,9 @@ def create_app(runtime, orchestrator, registry):
             convs = store.list_conversations_for_channel_date(channel, date)
             return JSONResponse({"ok": True, "channel": channel, "date": date, "conversations": convs})
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.delete("/api/history/conversations/{channel:path}/{date}")
     async def delete_history_conversations_for_date(channel: str, date: str):
@@ -21433,7 +21352,7 @@ def create_app(runtime, orchestrator, registry):
             deleted = await asyncio.to_thread(_delete_chat_day, runtime, _get_chat_store(), channel, date)
             return JSONResponse({"ok": True, "channel": channel, "date": date, "deleted": deleted})
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/builder/proposals/{proposal_id}/reject")
     async def reject_builder_proposal(proposal_id: str):
@@ -21441,11 +21360,11 @@ def create_app(runtime, orchestrator, registry):
             proposal = await asyncio.to_thread(runtime.reject_stored_builder_proposal, proposal_id, actor="operator")
             return JSONResponse({"ok": True, "proposal_id": proposal_id, "status": proposal.status})
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=409)
         except KeyError:
             return JSONResponse({"ok": False, "error": "proposal not found"}, status_code=404)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.get("/", response_class=HTMLResponse)
     async def index():
@@ -21585,7 +21504,7 @@ def create_app(runtime, orchestrator, registry):
         try:
             receipts, status_filter = _delivery_receipts_for_web(status=status, limit=limit)
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
         return JSONResponse({
             "ok": True,
             "status": status_filter or "all",
@@ -22039,11 +21958,13 @@ def create_app(runtime, orchestrator, registry):
         from nullion.connections import workspace_id_for_principal
         from nullion.policy import BoundaryKind, normalize_outbound_network_selector, permission_owner_candidates
         from nullion.member_approvals import is_member_limit_card, member_display_name, requester_line
-        from nullion.users import member_principal
+        from nullion.users import load_user_registry, member_principal
 
         def requester_name(principal_id):
             member = member_principal(principal_id)
             return member_display_name(member) if member else ""
+
+        admin_name = next((user.display_name for user in load_user_registry().users if user.role == "admin"), "")
 
         # Approvals
         active_grants_by_approval: dict[str, list[str]] = {}
@@ -22201,7 +22122,7 @@ def create_app(runtime, orchestrator, registry):
                 "status": status_value,
                 "request_kind": getattr(a, "request_kind", "capability_grant"),
                 "requested_by": getattr(a, "requested_by", ""),
-                "requester_name": requester_name(getattr(a, "requested_by", "")),
+                "requester_name": requester_name(getattr(a, "requested_by", "")) or admin_name,
                 "requester_line": requester_line(a),
                 "created_at": a.created_at.isoformat() if getattr(a, "created_at", None) else None,
                 "decided_at": decided_at,
@@ -22213,6 +22134,7 @@ def create_app(runtime, orchestrator, registry):
                 "display_detail": approval_display.detail,
                 "display_title": approval_display.title,
                 "display_copy": approval_display.copy,
+                "display_facts": approval_display.facts,
                 **({"display_choices": approval_display.choices} if approval_display.choices else {}),
                 "is_web_request": approval_display.is_web_request,
                 "trigger_flow_label": approval_trigger_flow_label(a),
@@ -22320,10 +22242,8 @@ def create_app(runtime, orchestrator, registry):
 
         # Memory
         memory = []
-        from nullion.memory import effective_memory_kind
 
         dashboard_memory_owner = memory_owner_for_web_admin()
-        memory_now = datetime.now(UTC)
         memory_limit = _status_limit("memory", 250)
         memory_value_limit = _status_text_limit("memory_value", 4000)
         try:
@@ -22353,12 +22273,11 @@ def create_app(runtime, orchestrator, registry):
                 "key": entry.key,
                 "value": value,
                 "value_truncated": value_truncated,
-                "kind": effective_memory_kind(entry, memory_now).value,
+                "kind": entry.kind.value,
                 "source": entry.source,
                 "always_included": entry.entry_id in always_included,
                 "search_words": entry.search_words,
                 "replaced_value": entry.replaced_value,
-                "editable": not entry.calendar_provider,
                 "expires_at": entry.expires_at.isoformat() if entry.expires_at else None,
                 "created_at": entry.created_at.isoformat() if entry.created_at else None,
                 "updated_at": entry.updated_at.isoformat() if entry.updated_at else None,
@@ -22658,8 +22577,6 @@ def create_app(runtime, orchestrator, registry):
                       if entry.entry_id == entry_id and entry.owner == owner), None)
         if entry is None:
             return JSONResponse({"ok": False, "error": "This memory was already deleted."}, status_code=404)
-        if entry.calendar_provider:
-            return JSONResponse({"ok": False, "error": "This comes from your calendar. Change it there."}, status_code=400)
         shown_value = body.get("previous_value")
         if shown_value is not None and shown_value != entry.value:
             return JSONResponse({"ok": False, "error": "This memory changed. Review the new text first."}, status_code=409)
@@ -22771,7 +22688,7 @@ def create_app(runtime, orchestrator, registry):
         except KeyError:
             return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/domain-policy-rules")
     async def add_domain_policy_rule(request: Request):
@@ -22866,7 +22783,7 @@ def create_app(runtime, orchestrator, registry):
             _invalidate_status_cache()
             return JSONResponse({"ok": True, "revoked": revoked})
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/decisions/{approval_id}/allow")
     async def allow_decision(approval_id: str, request: Request):
@@ -22902,11 +22819,11 @@ def create_app(runtime, orchestrator, registry):
             )
         except ApprovalDecisionBusy as exc:
             return JSONResponse({"ok": False, "retryable": True, "code": "approval_decision_not_committed",
-                                 "error": str(exc)}, status_code=503)
+                                 "error": shown_error(exc)}, status_code=503)
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=409)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/doctor/diagnose")
     async def run_doctor_diagnose():
@@ -22924,7 +22841,7 @@ def create_app(runtime, orchestrator, registry):
             return JSONResponse({"ok": True, "report": report.as_dict()})
         except Exception as exc:
             logger.exception("Doctor diagnose failed")
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/doctor/cleanup")
     async def run_doctor_cleanup(request: Request):
@@ -22961,7 +22878,7 @@ def create_app(runtime, orchestrator, registry):
             })
         except Exception as exc:
             logger.exception("Doctor cleanup failed")
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/tasks/frame/{frame_id}/kill")
     async def kill_task_frame(frame_id: str):
@@ -22978,7 +22895,7 @@ def create_app(runtime, orchestrator, registry):
         except ValueError:
             return JSONResponse({"ok": True, "frame_id": frame_id, "status": "closed", "message": "Task frame is already finished."})
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/tasks/mini-agent/{task_id}/kill")
     async def kill_mini_agent_task(task_id: str):
@@ -23002,7 +22919,7 @@ def create_app(runtime, orchestrator, registry):
                 logger.debug("Unable to checkpoint after cancelling mini-agent task", exc_info=True)
             return JSONResponse({"ok": True, "task_id": task_id, "message": f"Killed Mini-Agent task {task_id}."})
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/tasks/cron-delivery/{task_id:path}/kill")
     async def kill_cron_delivery_task(task_id: str):
@@ -23051,7 +22968,7 @@ def create_app(runtime, orchestrator, registry):
                 "message": message,
             })
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/doctor/{action_id}/{action}")
     async def update_doctor_action(action_id: str, action: str):
@@ -23082,9 +22999,9 @@ def create_app(runtime, orchestrator, registry):
         except KeyError:
             return JSONResponse({"ok": True, "action_id": action_id, "status": "gone", "message": "Doctor item is already cleared."})
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=409)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/sentinel/{escalation_id}/{action}")
     async def update_sentinel_escalation(escalation_id: str, action: str):
@@ -23122,9 +23039,9 @@ def create_app(runtime, orchestrator, registry):
         except KeyError:
             return JSONResponse({"ok": True, "escalation_id": escalation_id, "status": "gone", "message": "Sentinel item is already cleared."})
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=409)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/approve/{approval_id}")
     async def approve(approval_id: str, request: Request):
@@ -23199,7 +23116,7 @@ def create_app(runtime, orchestrator, registry):
                             "type": "message",
                             "text": (
                                 "I saved that approval, but I hit an error while resuming the paused response.\n\n"
-                                f"{_short_error_text(exc)}\n\n"
+                                f"{_shown_error_text(exc)}\n\n"
                                 "Send the request again and I’ll continue with the saved approval."
                             ),
                         }
@@ -23428,20 +23345,20 @@ def create_app(runtime, orchestrator, registry):
                 })
             except DefaultModelUnavailable as exc:
                 return JSONResponse({"ok": False, "retryable": True, "code": "default_model_unavailable",
-                                     "error": f"{exc} Nothing was run. Your request is still waiting, "
+                                     "error": f"{shown_error(exc)} Nothing was run. Your request is still waiting, "
                                               "so you can approve it again once the default model works."},
                                     status_code=503)
             except ApprovalDecisionBusy as exc:
                 return JSONResponse({"ok": False, "retryable": True, "code": "approval_decision_not_committed",
-                                 "error": str(exc)}, status_code=503)
+                                 "error": shown_error(exc)}, status_code=503)
             except ApprovalBeingChanged as exc:
                 # Nothing was decided, so the card keeps its buttons.
                 return JSONResponse({"ok": False, "retryable": True, "code": "request_being_changed",
-                                     "error": str(exc)}, status_code=409)
+                                     "error": shown_error(exc)}, status_code=409)
             except ValueError as exc:
-                return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+                return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=409)
             except Exception as exc:
-                return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+                return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     def _active_connector_connection_exists() -> bool:
         try:
@@ -23696,7 +23613,6 @@ def create_app(runtime, orchestrator, registry):
         mini_agent_continuations = int(mini_agent_max_continuations())
         mini_agent_stale_after = int(mini_agent_stale_after_seconds())
         repeated_tool_failure_limit = int(_repeated_tool_failure_limit())
-        proactive_reminders = os.environ.get("NULLION_PROACTIVE_REMINDERS_ENABLED", "true").lower() not in ("0", "false", "no", "off")
         activity_trace = os.environ.get("NULLION_ACTIVITY_TRACE_ENABLED", "false").lower() not in ("0", "false", "no", "off")
         show_thinking = os.environ.get("NULLION_SHOW_THINKING_ENABLED", "false").lower() not in ("0", "false", "no", "off")
         data_retention_days = _data_retention_days_config_value()
@@ -23931,7 +23847,6 @@ def create_app(runtime, orchestrator, registry):
             "mini_agent_max_continuations": mini_agent_continuations,
             "repeated_tool_failure_limit": repeated_tool_failure_limit,
             "mini_agent_stale_after_seconds": mini_agent_stale_after,
-            "proactive_reminders": proactive_reminders,
             "activity_trace":   activity_trace,
             "task_planner_feed": task_planner_feed_enabled(),
             "setup_tips": setup_tips_enabled(),
@@ -24056,11 +23971,11 @@ def create_app(runtime, orchestrator, registry):
         try:
             return JSONResponse({"ok": True, **await run_in_threadpool(work, body if isinstance(body, dict) else {})})
         except FileExistsError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=409)
         except FileNotFoundError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=404)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
 
     @app.get("/api/skill-packs")
     async def skill_library_api(request: Request):
@@ -24182,9 +24097,9 @@ def create_app(runtime, orchestrator, registry):
                 }
             )
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.get("/api/capabilities/dependencies")
     async def list_capability_dependencies_api():
@@ -24217,7 +24132,7 @@ def create_app(runtime, orchestrator, registry):
         except KeyError:
             return JSONResponse({"ok": False, "error": "Unknown capability dependency"}, status_code=404)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
 
     @app.post("/api/capabilities/dependencies/restore")
     async def restore_capability_dependency_api(request: Request):
@@ -24245,7 +24160,7 @@ def create_app(runtime, orchestrator, registry):
         except KeyError:
             return JSONResponse({"ok": False, "error": "Unknown capability dependency"}, status_code=404)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
 
     @app.get("/api/capabilities/dependency-metadata")
     async def capability_dependency_metadata_api(source: str = "pypi", package: str = "", github_url: str = ""):
@@ -24270,7 +24185,7 @@ def create_app(runtime, orchestrator, registry):
                 return JSONResponse({"ok": False, "error": "Metadata unavailable"}, status_code=404)
             return JSONResponse(metadata)
         except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=404)
         except Exception:
             logger.debug("Capability dependency metadata lookup failed", exc_info=True)
             return JSONResponse({"ok": False, "error": "Metadata unavailable"}, status_code=404)
@@ -24297,7 +24212,7 @@ def create_app(runtime, orchestrator, registry):
         except KeyError:
             return JSONResponse({"ok": False, "error": "Unknown capability dependency"}, status_code=404)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
 
     @app.post("/api/capabilities/custom-dependency/propose")
     async def propose_custom_capability_dependency_api(request: Request):
@@ -24338,9 +24253,9 @@ def create_app(runtime, orchestrator, registry):
                 }
             )
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
 
     @app.post("/api/builder/proposals/{proposal_id}/accept")
     async def accept_builder_proposal_api(proposal_id: str):
@@ -24380,7 +24295,7 @@ def create_app(runtime, orchestrator, registry):
         except KeyError:
             return JSONResponse({"ok": False, "error": "Builder proposal not found"}, status_code=404)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
 
     @app.get("/api/logs")
     async def get_logs(source: str = "memory"):
@@ -24479,7 +24394,7 @@ def create_app(runtime, orchestrator, registry):
                 status_code=500,
             )
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": f"Could not open workspace folder: {exc}"}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc, "The folder could not be opened.")}, status_code=500)
         return JSONResponse({"ok": True, "path": str(workspace_root)})
 
     @app.post("/api/config")
@@ -24489,7 +24404,7 @@ def create_app(runtime, orchestrator, registry):
         try:
             body = await request.json()
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": f"Invalid JSON: {exc}"}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc, "The request could not be read.")}, status_code=400)
 
         if isinstance(body, dict) and "discord_operator_user_id" in body:
             raw_identity = body.get("discord_operator_user_id")
@@ -24497,12 +24412,17 @@ def create_app(runtime, orchestrator, registry):
             from nullion.discord_app import discord_user_id_valid
             if identity and not discord_user_id_valid(identity):
                 return JSONResponse({"ok": False, "error": "Discord user ID must be a numeric user ID copied from Discord."}, status_code=400)
+        if (isinstance(body, dict) and "tg_chat_id" in body and not str(body["tg_chat_id"] or "").strip()
+                and os.environ.get("NULLION_TELEGRAM_OPERATOR_CHAT_ID", "").strip()):
+            return JSONResponse({"ok": False, "error": (
+                "These settings were not saved. Enter the new Telegram chat ID instead of an empty one: without an ID, "
+                "the next person who writes to your bot would become its owner.")}, status_code=400)
         try:
             return await _do_post_config(body)
         except Exception as exc:
             import traceback
             logger.error("post_config unhandled error: %s\n%s", exc, traceback.format_exc())
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/config/model-test")
     async def post_config_model_test(request: Request):
@@ -24510,7 +24430,7 @@ def create_app(runtime, orchestrator, registry):
         try:
             body = await request.json()
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": f"Invalid JSON: {exc}"}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc, "The request could not be read.")}, status_code=400)
         return await _run_web_config_model_test(body)
 
     class _WebConfigModelTestState(TypedDict, total=False):
@@ -24596,7 +24516,8 @@ def create_app(runtime, orchestrator, registry):
                 }
             )
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": _short_error_text(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": _shown_error_text(exc, "The model could not be tested. The details are in the log.")},
+                                status_code=400)
 
     def _use_new_codex_sign_in() -> bool:
         """Chat uses a renewed sign-in at once. False if another provider is the chosen one."""
@@ -24666,7 +24587,7 @@ def create_app(runtime, orchestrator, registry):
         try:
             body = await request.json()
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": f"Invalid JSON: {exc}"}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc, "The request could not be read.")}, status_code=400)
         model_name = str(body.get("model_name") or "").strip()
         model_provider = str(body.get("model_provider") or "").strip()
         if not model_name:
@@ -24701,7 +24622,7 @@ def create_app(runtime, orchestrator, registry):
                 }
             )
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.delete("/api/config/model-force")
     async def delete_model_force():
@@ -24720,7 +24641,7 @@ def create_app(runtime, orchestrator, registry):
             live_reload_errors = _hot_reload_live_config(reason="default model clear", swap_model=True)
             return JSONResponse({"ok": True, **live_reload_errors})
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/config/oauth/disconnect")
     async def post_oauth_disconnect(request: Request):
@@ -24770,7 +24691,7 @@ def create_app(runtime, orchestrator, registry):
             live_reload_errors = _hot_reload_live_config(reason=f"{provider} oauth disconnect")
             return JSONResponse({"ok": True, "removed": removed_keys, **live_reload_errors})
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/config/oauth/reauth")
     async def post_oauth_reauth(request: Request):
@@ -24850,8 +24771,12 @@ def create_app(runtime, orchestrator, registry):
             instance_switches = dict(settings_switch_env(setting, body[config_key]) for config_key, setting in (
                 ("task_planner_feed", "planner_feed"), ("activity_trace", "activity_display"),
                 ("tg_streaming_enabled", "chat_streaming"), ("setup_tips", "setup_tips")) if config_key in body)
+            numbers = _number_settings_from_payload(body)
         except ValueError as error:
-            return JSONResponse({"ok": False, "error": str(error)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(error)}, status_code=400)
+        retention, retention_error = _cleanup_retention_env_from_payload(body)
+        if retention_error:
+            return JSONResponse({"ok": False, "error": retention_error}, status_code=400)
         provider_sent = "model_provider" in body
         provider = body.get("model_provider") if provider_sent else os.environ.get("NULLION_MODEL_PROVIDER", "openai")
         api_key  = body.get("api_key", "")
@@ -25101,7 +25026,7 @@ def create_app(runtime, orchestrator, registry):
                     updates["NULLION_BROWSER_CDP_URL"] = browser_cdp_url
                 _write_credentials_json(creds, before=saved_creds)
             except Exception as exc:
-                return JSONResponse({"ok": False, "error": f"Could not write credentials: {exc}"}, status_code=500)
+                return JSONResponse({"ok": False, "error": shown_error(exc, "The keys could not be saved.")}, status_code=500)
 
         # Mirror the endpoint only after the provider, key, model and endpoint
         # have been saved together. A model-only edit retains its current URL.
@@ -25147,6 +25072,10 @@ def create_app(runtime, orchestrator, registry):
             updates["OPENAI_BASE_URL"] = ""
             os.environ.pop("OPENAI_BASE_URL", None)
         clearable_env_keys = {
+            "data_dir",
+            "workspace_root",
+            "allowed_roots",
+            "discord_operator_user_id",
             "audio_transcribe_command",
             "image_ocr_command",
             "image_generate_command",
@@ -25316,7 +25245,6 @@ def create_app(runtime, orchestrator, registry):
             ("background_tasks", "NULLION_BACKGROUND_TASKS_ENABLED"),
             ("task_decomposition", "NULLION_TASK_DECOMPOSITION_ENABLED"),
             ("multi_agent", "NULLION_MULTI_AGENT_ENABLED"),
-            ("proactive_reminders", "NULLION_PROACTIVE_REMINDERS_ENABLED"),
             ("show_thinking", "NULLION_SHOW_THINKING_ENABLED"),
         ]:
             if toggle_key in body:
@@ -25324,39 +25252,12 @@ def create_app(runtime, orchestrator, registry):
                 updates[env_name] = val
                 os.environ[env_name] = val
 
-        if "data_retention_days" in body:
-            raw_retention = body.get("data_retention_days")
-            if raw_retention is None or str(raw_retention).strip().lower() in {"", "never", "none"}:
-                updates["NULLION_DATA_RETENTION_DAYS"] = ""
-                os.environ.pop("NULLION_DATA_RETENTION_DAYS", None)
+        for env_name, value in {**retention, **numbers}.items():
+            updates[env_name] = value or ""
+            if value:
+                os.environ[env_name] = value
             else:
-                try:
-                    retention_days = int(float(raw_retention))
-                except (TypeError, ValueError):
-                    return JSONResponse({"ok": False, "error": "data_retention_days must be never or a positive number."}, status_code=400)
-                if retention_days < 1:
-                    return JSONResponse({"ok": False, "error": "data_retention_days must be at least 1 day."}, status_code=400)
-                updates["NULLION_DATA_RETENTION_DAYS"] = str(retention_days)
-                os.environ["NULLION_DATA_RETENTION_DAYS"] = str(retention_days)
-
-        if "data_retention_types" in body:
-            raw_types = body.get("data_retention_types")
-            if raw_types is None:
-                selected_types = sorted(_data_retention_type_ids())
-            elif isinstance(raw_types, list):
-                selected_types = [str(item).strip().lower() for item in raw_types if str(item).strip()]
-            else:
-                selected_types = [part.strip().lower() for part in str(raw_types).split(",") if part.strip()]
-            allowed_types = _data_retention_type_ids()
-            invalid_types = sorted(set(selected_types) - allowed_types)
-            if invalid_types:
-                return JSONResponse({"ok": False, "error": f"Unknown data_retention_types: {', '.join(invalid_types)}"}, status_code=400)
-            ordered_types = [str(item["id"]) for item in _RETENTION_DATA_TYPES if str(item["id"]) in set(selected_types)]
-            updates["NULLION_DATA_RETENTION_TYPES"] = ",".join(ordered_types) if ordered_types else "none"
-            if ordered_types:
-                os.environ["NULLION_DATA_RETENTION_TYPES"] = ",".join(ordered_types)
-            else:
-                os.environ["NULLION_DATA_RETENTION_TYPES"] = "none"
+                os.environ.pop(env_name, None)
 
         if "data_retention_days" in body or "data_retention_types" in body:
             agreed = body.get("chat_retention_confirmed") is True or _old_chats_may_go()
@@ -25365,34 +25266,13 @@ def create_app(runtime, orchestrator, registry):
             updates["NULLION_CHAT_RETENTION_CONFIRMED_DAYS"] = confirmed
             os.environ["NULLION_CHAT_RETENTION_CONFIRMED_DAYS"] = confirmed
 
-        for numeric_key, env_name, minimum in [
-            ("mini_agent_timeout_seconds", "NULLION_MINI_AGENT_TIMEOUT_SECONDS", 1),
-            ("mini_agent_max_iterations", "NULLION_MINI_AGENT_MAX_ITERATIONS", 1),
-            ("mini_agent_max_continuations", "NULLION_MINI_AGENT_MAX_CONTINUATIONS", 0),
-            ("repeated_tool_failure_limit", "NULLION_REPEATED_TOOL_FAILURE_LIMIT", 1),
-            ("mini_agent_stale_after_seconds", "NULLION_MINI_AGENT_STALE_AFTER_SECONDS", 1),
-            ("memory_long_term_limit", "NULLION_MEMORY_LONG_TERM_LIMIT", 1),
-            ("memory_mid_term_limit", "NULLION_MEMORY_MID_TERM_LIMIT", 1),
-            ("memory_short_term_limit", "NULLION_MEMORY_SHORT_TERM_LIMIT", 1),
-        ]:
-            if numeric_key not in body:
-                continue
-            try:
-                numeric_value = int(float(body.get(numeric_key)))
-            except (TypeError, ValueError):
-                return JSONResponse({"ok": False, "error": f"{numeric_key} must be a number."}, status_code=400)
-            if numeric_value < minimum:
-                return JSONResponse({"ok": False, "error": f"{numeric_key} must be at least {minimum}."}, status_code=400)
-            updates[env_name] = str(numeric_value)
-            os.environ[env_name] = str(numeric_value)
-
         # Persist to .env file
         if updates:
             env_path = _find_env_path()
             try:
                 _write_env_updates(env_path, updates)
             except Exception as exc:
-                return JSONResponse({"ok": False, "error": f"Could not write .env: {exc}"}, status_code=500)
+                return JSONResponse({"ok": False, "error": shown_error(exc, "The settings could not be saved.")}, status_code=500)
 
         # Hot-swap the in-memory model client when provider/key/model changed.
         # Without this the running orchestrator keeps using the old client even
@@ -25473,7 +25353,7 @@ def create_app(runtime, orchestrator, registry):
                     raise
                 except Exception as exc:
                     logger.exception("Update operation failed")
-                    event = {"step": "complete", "success": False, "rolled_back": False, "error": str(exc)}
+                    event = {"step": "complete", "success": False, "rolled_back": False, "error": shown_error(exc)}
                 update_operations.append(operation_id, event, complete=True)
                 if event.get("restarts_itself"):
                     _schedule_process_restart(delay_seconds=3.0)
@@ -25547,7 +25427,7 @@ def create_app(runtime, orchestrator, registry):
             _clear_web_stable_context_cache(reason="user registry save")
             registry = load_user_registry(settings=app_settings)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
         return JSONResponse({"ok": True, "registry": registry.to_dict()})
 
     @app.get("/api/connections")
@@ -25565,21 +25445,7 @@ def create_app(runtime, orchestrator, registry):
         try:
             return JSONResponse(_imap_settings_from_payload(body))
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
-
-    @app.post("/api/connections/test-imap")
-    async def post_connection_test_imap(request: Request):
-        body = await request.json()
-        if not isinstance(body, dict):
-            return JSONResponse({"ok": False, "error": "invalid IMAP test payload"}, status_code=400)
-        if str(body.get("provider_id") or "imap_smtp_provider") != "imap_smtp_provider":
-            return JSONResponse({"ok": False, "error": "Only IMAP / SMTP connections can be tested here."}, status_code=400)
-        try:
-            return JSONResponse(_imap_connection_test_details(body))
-        except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-        except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/connections/test-provider")
     async def post_connection_test_provider(request: Request):
@@ -25589,9 +25455,9 @@ def create_app(runtime, orchestrator, registry):
         try:
             return JSONResponse(_provider_connection_test_details(body))
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=502)
 
     @app.post("/api/connections")
     async def post_connections(request: Request):
@@ -25678,7 +25544,7 @@ def create_app(runtime, orchestrator, registry):
                         raw_connection["auth_header"] = clean_auth_header(raw_connection.get("auth_header"))
                         raw_connection["request_headers"] = clean_request_headers(raw_connection.get("request_headers"))
                     except ValueError as exc:
-                        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+                        return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
                     credential_value = normalize_connection_text(raw_connection.pop("_credential_value", "") or "")
                     if not credential_value:
                         continue
@@ -25760,7 +25626,7 @@ def create_app(runtime, orchestrator, registry):
                 except Exception:
                     logger.debug("Could not hot-register email plugin after connection save", exc_info=True)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
         return JSONResponse({"ok": True, "registry": connection_registry.to_dict()})
 
     @app.post("/api/preferences")
@@ -25782,7 +25648,7 @@ def create_app(runtime, orchestrator, registry):
         try:
             save_preferences(current)
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
         return JSONResponse({"ok": True})
 
     @app.post("/api/profile")
@@ -25816,7 +25682,7 @@ def create_app(runtime, orchestrator, registry):
             _PROFILE_PATH.parent.mkdir(parents=True, exist_ok=True)
             _PROFILE_PATH.write_text(json.dumps(profile, indent=2) + "\n")
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
         return JSONResponse({"ok": True})
 
     @app.post("/api/upload")
@@ -25877,8 +25743,8 @@ def create_app(runtime, orchestrator, registry):
             try:
                 m = importlib.import_module(name)
                 pkgs[name] = getattr(m, "__version__", "ok")
-            except Exception as e:
-                pkgs[name] = f"MISSING: {e}"
+            except Exception:
+                pkgs[name] = "MISSING"
         return JSONResponse(
             {
                 "status": "ok",
@@ -26263,11 +26129,9 @@ def create_app(runtime, orchestrator, registry):
         chat_services_error = None
         try:
             chat_services_message = _restart_non_web_services()
-        except ValueError as exc:
-            chat_services_error = str(exc)
         except Exception as exc:
             logger.exception("Failed to restart chat services during web restart")
-            chat_services_error = str(exc)
+            chat_services_error = shown_error(exc)
         try:
             from nullion.desktop_entrypoint import schedule_desktop_reload
 
@@ -26300,10 +26164,10 @@ def create_app(runtime, orchestrator, registry):
                 await _broadcast_gateway_notice(event)
             message = _restart_chat_services(notify_gateway=False)
         except ValueError as exc:
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=409)
         except Exception as exc:
             logger.exception("Failed to restart chat services")
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
         return JSONResponse({"ok": True, "message": message, "services": _chat_services_status_payload()})
 
     @app.get("/api/version")
@@ -26328,11 +26192,11 @@ def create_app(runtime, orchestrator, registry):
                 return JSONResponse({"ok": True, "confirmation_text": confirmation_text})
             except ApprovalDecisionBusy as exc:
                 return JSONResponse({"ok": False, "retryable": True, "code": "approval_decision_not_committed",
-                                 "error": str(exc)}, status_code=503)
+                                 "error": shown_error(exc)}, status_code=503)
             except ValueError as exc:
-                return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+                return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=409)
             except Exception as exc:
-                return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+                return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.get('/api/chat/progress')
     async def chat_http_progress(turn_id: str, conversation_id: str):
@@ -27271,7 +27135,7 @@ def _chat_error_text(exc: BaseException) -> str:
     from nullion.chat_text import finish_chat_reply
     from nullion.model_clients import model_failure_notice
 
-    return finish_chat_reply(model_failure_notice(exc) or f"Error: {_short_error_text(exc)}", message_kind="error")
+    return finish_chat_reply(model_failure_notice(exc) or f"Error: {_shown_error_text(exc)}", message_kind="error")
 
 
 def _finished_resume(payload):
@@ -27283,7 +27147,15 @@ def _finished_resume(payload):
     return payload
 
 
+def _shown_error_text(exc: BaseException, plain: str = UNEXPECTED_ERROR) -> str:
+    """What a person reads: the provider's reason or our own sentence, and a plain one for anything else."""
+    if not is_model_provider_error(exc) and shown_error(exc, plain) == plain:
+        return plain
+    return _short_error_text(exc)
+
+
 def _short_error_text(exc: BaseException) -> str:
+    """The error itself in short, for the log and for reports about Nullion's own health."""
     raw_text = " ".join(str(exc).strip().split())
     text = raw_text
     if not text:
@@ -28091,16 +27963,12 @@ def _active_cron_delivery_tasks(store, *, now: datetime | None = None) -> list[d
 _TERMINAL_DOCTOR_ACTION_STATUSES = {"completed", "cancelled", "failed", "dismissed", "resolved"}
 _TERMINAL_TASK_FRAME_STATUSES = {"completed", "failed", "cancelled", "superseded"}
 _TERMINAL_MINI_AGENT_STATUSES = {"completed", "failed"}
-_DOCTOR_TERMINAL_RETENTION_SECONDS_DEFAULT = 24 * 60 * 60
 _DOCTOR_OPEN_RETENTION_SECONDS_DEFAULT = 72 * 60 * 60
-_TASK_HISTORY_RETENTION_SECONDS_DEFAULT = 24 * 60 * 60
-_MINI_AGENT_HISTORY_RETENTION_SECONDS_DEFAULT = 24 * 60 * 60
 _RETENTION_DATA_TYPES = (
     {"id": "chat", "label": "Chat history"},
     {"id": "builder", "label": "Answered Builder suggestions"},
     {"id": "doctor", "label": "Doctor logs"},
     {"id": "tasks", "label": "Task runs"},
-    {"id": "approvals", "label": "Approvals"},
     {"id": "logs", "label": "Runtime logs"},
 )
 
@@ -28145,6 +28013,35 @@ def _data_retention_types() -> set[str]:
 def _data_retention_types_config_value() -> list[str]:
     selected = _data_retention_types()
     return [str(item["id"]) for item in _RETENTION_DATA_TYPES if str(item["id"]) in selected]
+
+
+_NUMBER_SETTINGS = (
+    ("mini_agent_timeout_seconds", "NULLION_MINI_AGENT_TIMEOUT_SECONDS", 1),
+    ("mini_agent_max_iterations", "NULLION_MINI_AGENT_MAX_ITERATIONS", 1),
+    ("mini_agent_max_continuations", "NULLION_MINI_AGENT_MAX_CONTINUATIONS", 0),
+    ("repeated_tool_failure_limit", "NULLION_REPEATED_TOOL_FAILURE_LIMIT", 1),
+    ("mini_agent_stale_after_seconds", "NULLION_MINI_AGENT_STALE_AFTER_SECONDS", 1),
+    ("memory_long_term_limit", "NULLION_MEMORY_LONG_TERM_LIMIT", 1),
+    ("memory_mid_term_limit", "NULLION_MEMORY_MID_TERM_LIMIT", 1),
+    ("memory_short_term_limit", "NULLION_MEMORY_SHORT_TERM_LIMIT", 1),
+)
+
+
+def _number_settings_from_payload(body: dict[str, object]) -> dict[str, str]:
+    """Checked before anything is changed: a refused form must not be half saved."""
+    values = {}
+    for key, env_name, minimum in _NUMBER_SETTINGS:
+        if key not in body:
+            continue
+        label = key.replace("_", " ").capitalize()
+        try:
+            value = int(float(body[key]))
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"These settings were not saved. {label} must be a number.") from None
+        if value < minimum:
+            raise ValueError(f"These settings were not saved. {label} must be at least {minimum}.")
+        values[env_name] = str(value)
+    return values
 
 
 def _cleanup_retention_env_from_payload(body: dict[str, object]) -> tuple[dict[str, str | None], str | None]:
@@ -28295,6 +28192,12 @@ def _is_malformed_doctor_action(action: dict[str, object]) -> bool:
     return any(not str(action.get(field) or "").strip() for field in required_fields)
 
 
+def _finished_records_kept_seconds() -> int:
+    """Finished Doctor and task records: the chosen number of days, else one day. Chats are kept separately."""
+    days = _data_retention_days()
+    return 24 * 60 * 60 if days is None else days * 24 * 60 * 60
+
+
 def _cleanup_old_dashboard_records(runtime, *, now: datetime | None = None) -> dict[str, int]:
     store = getattr(runtime, "store", None)
     if store is None:
@@ -28307,7 +28210,7 @@ def _cleanup_old_dashboard_records(runtime, *, now: datetime | None = None) -> d
     retention_types = _data_retention_types()
     doctor_terminal_after = _cleanup_retention_seconds(
         "NULLION_DOCTOR_ACTION_HISTORY_RETENTION_SECONDS",
-        _DOCTOR_TERMINAL_RETENTION_SECONDS_DEFAULT,
+        _finished_records_kept_seconds(),
     )
     doctor_open_after = _cleanup_retention_seconds(
         "NULLION_DOCTOR_OPEN_RETENTION_SECONDS",
@@ -28315,11 +28218,11 @@ def _cleanup_old_dashboard_records(runtime, *, now: datetime | None = None) -> d
     )
     task_history_after = _cleanup_retention_seconds(
         "NULLION_TASK_HISTORY_RETENTION_SECONDS",
-        _TASK_HISTORY_RETENTION_SECONDS_DEFAULT,
+        _finished_records_kept_seconds(),
     )
     mini_agent_history_after = _cleanup_retention_seconds(
         "NULLION_MINI_AGENT_HISTORY_RETENTION_SECONDS",
-        _MINI_AGENT_HISTORY_RETENTION_SECONDS_DEFAULT,
+        _finished_records_kept_seconds(),
     )
 
     actions = list(getattr(store, "list_doctor_actions", lambda: [])())
@@ -30601,7 +30504,7 @@ async def _stream_codex_reauth_events(*, request, runtime=None) -> AsyncIterator
             env=env,
         )
     except Exception as exc:
-        yield {"type": "complete", "ok": False, "error": _short_error_text(exc)}
+        yield {"type": "complete", "ok": False, "error": _shown_error_text(exc)}
         return
 
     assert process.stdout is not None

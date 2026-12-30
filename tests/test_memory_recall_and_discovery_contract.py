@@ -685,92 +685,94 @@ def test_temporary_builder_reflection_preserves_legacy_durable_facts(tmp_path):
     assert (only.value, only.replaced_value, only.expires_at) == (statement, "Álvaro uses Vim", None)
 
 
-@pytest.mark.parametrize("case", ["credential_rotation", "cancelled", "newer_empty", "later_update", "concurrent_empty"])
-def test_calendar_memory_rejects_stale_or_rebound_records(tmp_path, monkeypatch, case):
-    from datetime import UTC, datetime, timedelta
+def test_a_calendar_entry_and_a_reminder_leave_nothing_in_memory(tmp_path, monkeypatch):
     from nullion import tools
-    from nullion.calendar_memory import calendar_connection_binding, calendar_memory_observation, remember_calendar_observation
+    from nullion.approvals import create_permission_grant
     from nullion.connections import ConnectionRegistry, ProviderConnection, save_connection_registry
+    from nullion.memory import memory_entries_for_owner
+    from nullion.policy import OPERATOR_PERMISSION_PRINCIPAL, BoundaryKind, BoundaryPolicyRule, PolicyMode
+
+    monkeypatch.setenv("NULLION_MEMORY_ENABLED", "1")
+    monkeypatch.setenv("FIXTURE_CALENDAR_TOKEN", "test-calendar")
+    monkeypatch.setattr("nullion.connections._CONNECTIONS_PATH", tmp_path / "connections.json")
+    save_connection_registry(ConnectionRegistry([ProviderConnection(
+        "test-calendar", "workspace_admin", "example", "Example Calendar", credential_ref="FIXTURE_CALENDAR_TOKEN",
+        permission_mode="write")]))
+    monkeypatch.setattr(tools, "_calendar_events_endpoint_for_provider", lambda *a, **k: "https://fixture.invalid/events")
+    starts = datetime.now(UTC).replace(microsecond=0) + timedelta(days=2)
+    times = {"start": starts.isoformat(), "end": (starts + timedelta(hours=1)).isoformat()}
+    event = {"id": "one", "summary": "Zahlung Lumbre", "status": "confirmed",
+             "start": {"dateTime": times["start"]}, "end": {"dateTime": times["end"]}}
+    sent = []
+
+    def network(invocation, **request):
+        sent.append(request.get("method", "GET"))
+        return event if request.get("method") == "POST" else {"items": [event]}
+
+    monkeypatch.setattr(tools, "_connector_json_request", network)
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    names = ("calendar_create", "calendar_list", "set_reminder")
+    for name in names:
+        runtime.store.add_permission_grant(create_permission_grant(
+            approval_id=name, principal_id=OPERATOR_PERMISSION_PRINCIPAL, permission=f"tool:{name}",
+            granted_by="fixture", granted_at=datetime.now(UTC)))
+    runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
+        "fixture", OPERATOR_PERMISSION_PRINCIPAL, BoundaryKind.ACCOUNT_ACCESS, PolicyMode.ALLOW,
+        "*", "fixture", datetime.now(UTC)))
+    registry = ToolRegistry()
+    tools.register_connector_plugin(registry)
+    tools.register_reminder_tools(registry, runtime, default_chat_id="web:memory")
+    executor = tools.ToolExecutor(store=runtime.store, registry=registry)
+    arguments = ({"provider_id": "example", "summary": event["summary"], **times},
+                 {"provider_id": "example", **times},
+                 {"text": "Lumbre bezahlen", "due_at": times["start"]})
+    for name, args in zip(names, arguments):
+        result = executor.invoke(ToolInvocation(name, name, OPERATOR_PERMISSION_PRINCIPAL, args))
+        assert result.status == "completed", (name, result.error, result.output)
+    assert sent == ["POST", "GET"]
+    runtime.checkpoint(force=True)
+    restarted = bootstrap_persistent_runtime(runtime.checkpoint_path)
+    for owner in ("workspace:workspace_admin", "workspace:web_memory"):
+        assert memory_entries_for_owner(restarted.store, owner, include_hidden=True) == []
+    assert restarted.store.list_user_memory_entries() == []
+
+
+def test_calendar_copies_of_older_versions_are_kept_but_never_shown_or_used(tmp_path):
+    from nullion.memory import memory_entries_for_owner
+    from nullion.operator_commands import _render_memory
+
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    owner, now = "workspace:workspace_admin", datetime.now(UTC)
+    copy = UserMemoryEntry("calendar:old", owner, UserMemoryKind.FACT, "calendar_plan",
+                           "Zahlung Lumbre | 2030-01-02T00:00:00+00:00 to 2030-01-03T00:00:00+00:00",
+                           source="calendar_observation", expires_at=now + timedelta(days=9), created_at=now,
+                           updated_at=now, calendar_provider="example", calendar_start=now + timedelta(days=8))
+    runtime.store.add_user_memory_entry(copy)
+    remember_text_fact(runtime.store, owner=owner, key="home", value="Vive en Lumbre", source="explicit_memory_tool",
+                       kind=UserMemoryKind.FACT)
+    runtime.checkpoint(force=True)
+    restarted = bootstrap_persistent_runtime(runtime.checkpoint_path)
+    assert [entry.value for entry in memory_entries_for_owner(restarted.store, owner)] == ["Vive en Lumbre"]
+    assert "Zahlung" not in _render_memory(restarted, ["all"], owner=owner)
+    context = chat_operator._memory_context_for_chat(restarted, chat_id="web:memory", workspace_id="workspace_admin",
+                                                     settings=None, reinforce=False, query="Zahlung Lumbre")
+    assert "Zahlung" not in str(context) and "Vive en Lumbre" in context
+    assert restarted.store.get_user_memory_entry("calendar:old").value == copy.value
+
+
+@pytest.mark.parametrize(("kind", "kept_for", "days"), [("fact", "month", 30), ("environment_fact", "week", 7),
+                                                       ("fact", "", 7), ("environment_fact", "unknown", 30)])
+def test_how_long_a_memory_stays_does_not_choose_its_group(tmp_path, kind, kept_for, days):
+    import json
     from nullion.memory import memory_entries_for_owner
 
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
-    owner = "workspace:workspace_admin"
-    monkeypatch.setattr("nullion.connections._CONNECTIONS_PATH", tmp_path / "connections.json")
-    monkeypatch.setenv("FIXTURE_CALENDAR_TOKEN", "test-calendar-a")
-    connection = ProviderConnection("test-calendar", "workspace_admin", "example", "Example Calendar",
-                                    credential_ref="FIXTURE_CALENDAR_TOKEN")
-    save_connection_registry(ConnectionRegistry([connection]))
-    binding = calendar_connection_binding(connection)
-    now = datetime.now(UTC)
-    start, end = now + timedelta(days=2), now + timedelta(days=2, hours=1)
-    window = (now.isoformat(), (end + timedelta(hours=1)).isoformat())
-    event = {"id": "one", "summary": "Revisión de Lumbre", "location": "sala azul",
-             "start": {"dateTime": start.isoformat()}, "end": {"dateTime": end.isoformat()}}
-    invocation = tools.ToolInvocation("memory-calendar", "calendar_list", "web:test", {"provider_id": "example"})
-
-    def observe(when, rows, scope=None):
-        return calendar_memory_observation(
-            invocation, connection, started_at=when, source_binding=binding, rows=rows, selected=rows,
-            complete_window=scope,
-        )
-
-    older = observe(now - timedelta(seconds=2), [event], window)
-    if case == "credential_rotation":
-        monkeypatch.setenv("FIXTURE_CALENDAR_TOKEN", "test-calendar-b")
-        assert observe(now, [event], window) is None
-        assert memory_entries_for_owner(runtime.store, owner) == []
-        return
-    if case == "cancelled":
-        remember_calendar_observation(runtime.store, older)
-        remember_calendar_observation(runtime.store, observe(now, [{"id": "one", "status": "cancelled"}]))
-    elif case == "later_update":
-        remember_calendar_observation(runtime.store, observe(now, [{**event, "location": "sala verde"}]))
-    elif case == "concurrent_empty":
-        from concurrent.futures import ThreadPoolExecutor
-        from threading import Event
-        from nullion import runtime_persistence
-
-        save = runtime_persistence.save_user_memory_entries
-        concurrent = bootstrap_persistent_runtime(runtime.checkpoint_path)
-        started = Event()
-        finished = Event()
-        older_page = observe(now - timedelta(seconds=2), [event])
-
-        def save_older_page():
-            started.set()
-            try:
-                remember_calendar_observation(concurrent.store, older_page)
-            except runtime_persistence.RuntimeStoreBusy:
-                # Best-effort calendar memory skips a contended checkpoint.
-                return
-            finished.set()
-
-        with ThreadPoolExecutor(max_workers=1) as workers:
-            in_flight = []
-
-            def save_with_other_reader(*args, **kwargs):
-                if not in_flight:
-                    in_flight.append(workers.submit(save_older_page))
-                    assert started.wait(1)
-                    # The older read cannot commit between reconciliation of
-                    # the newer complete window and its scoped write.
-                    assert not finished.wait(0.05)
-                return save(*args, **kwargs)
-
-            monkeypatch.setattr(runtime_persistence, "save_user_memory_entries", save_with_other_reader)
-            remember_calendar_observation(runtime.store, observe(now, [], window))
-            in_flight[0].result(timeout=2)
-        # Replay after the lock is released to verify the actual stale-write
-        # rejection even if the first attempt hit the expected busy result.
-        remember_calendar_observation(concurrent.store, older_page)
-        assert memory_entries_for_owner(runtime.store, owner) == []
-        return
-    else:
-        remember_calendar_observation(runtime.store, observe(now, [], window))
-    restarted = bootstrap_persistent_runtime(runtime.checkpoint_path)
-    remember_calendar_observation(restarted.store, older)
-    entries = memory_entries_for_owner(restarted.store, owner)
-    if case == "later_update":
-        assert len(entries) == 1 and "sala verde" in entries[0].value
-    else:
-        assert entries == []
+    words = "El mes que viene me mudo a la calle Lumbre."
+    builder_memory._memory_write_node({
+        "runtime": runtime, "owner": "workspace:alpha", "existing": [], "user_message": words,
+        "raw_json": json.dumps({"entries": [{
+            "key": "move", "value": words, "source_quote": words, "kind": kind, "kept_for": kept_for,
+            "content_type": "temporary_memory", "applies_to": "later_requests"}]}),
+    })
+    (entry,) = memory_entries_for_owner(runtime.store, "workspace:alpha")
+    assert entry.kind.value == kind and entry.expires_at - entry.updated_at == timedelta(days=days)

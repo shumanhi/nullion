@@ -27,6 +27,9 @@ from .turn_relationship_evidence import has_structured_turn_relationship_evidenc
 
 logger = logging.getLogger(__name__)
 REQUEST_ALREADY_ACTS = "running_request_already_acts"
+JOINS_RUNNING_REQUEST = "joins_running_request"
+# The check says that a message goes on with a running request. A picked number or a quoted reply says something else.
+_GOES_ON_WITH_RUNNING = frozenset({"model_structured_follow_up", "newest_running_request"})
 
 
 def _dispatch_slow_log_threshold_ms() -> float:
@@ -60,10 +63,20 @@ class TurnDispatchDecision:
     model_confidence: float | None = None
     # What this decision itself cost. The request it admits counts it as its own.
     performance: object | None = field(default=None, compare=False, repr=False)
+    # When the person sent the message. It can wait behind another one, so its turn may begin much later.
+    came_at: datetime | None = field(default=None, compare=False)
+    # A forwarded message holds the words of someone else, so its number answers no question.
+    forwarded: bool = field(default=False, compare=False)
 
     @property
     def should_wait(self) -> bool:
         return self.policy is TurnDispatchPolicy.WAIT_FOR_ACTIVE and bool(self.dependency_turn_ids)
+
+    @property
+    def written_before_the_answer(self) -> bool:
+        """Whether this message goes on with a request whose answer the person had not seen when they wrote it."""
+        return (self.should_wait and self.disposition is ConversationTurnDisposition.CONTINUE
+                and self.reason in _GOES_ON_WITH_RUNNING | {REQUEST_ALREADY_ACTS})
 
 
 @dataclass(frozen=True, slots=True)
@@ -659,7 +672,7 @@ class TurnPublicationGate:
 
 
 class RunningWork:
-    """Whether a running request was stopped, and whether it has begun to send, book or change something.
+    """Whether a running request was stopped, has used a tool or begun its answer, and has begun to send, book or change something.
 
     Stopping and beginning exclude each other, so a correction never cuts an action off halfway.
     Tools ask it like a function whether the request was stopped.
@@ -667,19 +680,25 @@ class RunningWork:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._stopped = self._acting = False
+        self._stopped = self._working = self._acting = False
 
     def __call__(self) -> bool:
         return self._stopped
+
+    def begin_work(self) -> bool:
+        with self._lock:
+            self._working = self._working or not self._stopped
+            return not self._stopped
 
     def begin_action(self) -> bool:
         with self._lock:
             self._acting = self._acting or not self._stopped
             return not self._stopped
 
-    def stop(self, *, unless_acting: bool = False) -> bool:
+    def stop(self, *, unless_acting: bool = False, unless_working: bool = False) -> bool:
         with self._lock:
-            self._stopped = self._stopped or not (unless_acting and self._acting)
+            kept = unless_acting and self._acting or unless_working and (self._working or self._acting)
+            self._stopped = self._stopped or not kept
             return self._stopped
 
 
@@ -749,6 +768,8 @@ class AsyncTurnDispatchTracker:
         self._text_by_conversation: dict[str, dict[str, str]] = {}
         self._files_by_conversation: dict[str, dict[str, dict[str, object]]] = {}
         self._superseded_by_conversation: dict[str, set[str]] = {}
+        # Which running request took over from a stopped one.
+        self._successor_by_conversation: dict[str, dict[str, str]] = {}
         self._work_by_conversation: dict[str, dict[str, RunningWork]] = {}
         _TRACKERS.add(self)
 
@@ -778,7 +799,10 @@ class AsyncTurnDispatchTracker:
         attachments: object = (),
         sent_without_words: bool = False,
         edited_turn_id: str | None = None,
+        sent_at: datetime | None = None,
+        forwarded: bool = False,
     ) -> ActiveTurnRegistration:
+        came_at = sent_at if isinstance(sent_at, datetime) and sent_at.tzinfo else datetime.now(timezone.utc)
         if decision := _operator_control_decision(text):
             return await self._register(conversation_id, text, turn_id=turn_id, task=task,
                 finish_after_processing=finish_after_processing, runtime_store=runtime_store,
@@ -803,8 +827,8 @@ class AsyncTurnDispatchTracker:
                         finish_after_processing=finish_after_processing, runtime_store=runtime_store,
                         attachments=attachments, sent_without_words=sent_without_words,
                         edited_turn_id=edited_turn_id)
-                if measurement.calls:
-                    registration.decision = replace(registration.decision, performance=measurement)
+                registration.decision = replace(registration.decision, came_at=came_at, forwarded=forwarded,
+                                                **({"performance": measurement} if measurement.calls else {}))
                 return registration
             finally:
                 for gate in held:
@@ -838,10 +862,13 @@ class AsyncTurnDispatchTracker:
                             if (gate := gates.get(turn)) is not None and not gate.operator_control]
             active_texts_by_id = dict(self._text_by_conversation.get(conversation_key, {}))
             files_by_id = dict(self._files_by_conversation.get(conversation_key, {}))
+            # A stopped request takes a moment to end. The one that took over counts in its place, so both are one request.
+            replaced = dict(self._successor_by_conversation.get(conversation_key, {})) if edited_turn_id is None else {}
+            stopped_turns = set(self._superseded_by_conversation.get(conversation_key, ()))
         active_turn_ids = tuple(active_order)
         active_turn_texts = tuple(active_texts_by_id.get(active_turn_id, "") for active_turn_id in active_order)
         dispatch_started_at = time.perf_counter()
-        from .request_progress import replaced_request_status
+        from .request_progress import joined_request_status, replaced_request_status
         from .turn_dispatch_choices import (dispatch_candidates, dispatch_candidate_contexts, edited_request_decision,
             open_dispatch_question, record_dispatch_choice, selected_conversation_option, selected_dispatch_choice,
             settled_without_asking, sent_files)
@@ -882,9 +909,14 @@ class AsyncTurnDispatchTracker:
                 # An edit replaces the message the question was about, so it answers nothing.
                 open_question=question.for_model() if question and question.turn_id != edited_turn_id else None,
             )
+            if decision.clarification_targets and replaced:
+                labels = dict(decision.clarification_targets)
+                decision = replace(decision, clarification_targets=tuple(
+                    (identity, labels.get(identity) or next((labels[old] for old in labels if replaced.get(old) == identity), ""))
+                    for identity in dict.fromkeys(replaced.get(old, old) for old in labels)))
             decision = settled_without_asking(runtime_store, conversation_key, decision, str(text or ""),
-                active_ids=active_turn_ids, files_by_id=files_by_id, files=files, question=question,
-                edited=bool(edited_turn_id))
+                active_ids=tuple(turn for turn in active_turn_ids if turn not in stopped_turns), files_by_id=files_by_id, files=files, question=question,
+                edited=bool(edited_turn_id), labels=zip(candidate_ids, candidate_texts))
         else:
             # Keep the no-active-turn path synchronous. It is cheap and avoids
             # yielding before the first turn is registered, which would make a
@@ -897,7 +929,11 @@ class AsyncTurnDispatchTracker:
             )
         if decision.reason in {"ambiguous_dispatch_target", "dispatch_target_unavailable"}:
             record_dispatch_choice(runtime_store, conversation_key, turn_key,
-                decision.resolved_message or str(text or ""), decision)
+                decision.resolved_message or str(text or ""), decision, beside=active_turn_ids)
+        if edited_turn_id is None and (successors := self._successor_by_conversation.get(conversation_key)):
+            # A message for a stopped request belongs to the one that took over.
+            decision = replace(decision, dependency_turn_ids=tuple(dict.fromkeys(
+                successors.get(identity, identity) for identity in decision.dependency_turn_ids)))
         if decision.dependency_turn_ids and not set(decision.dependency_turn_ids).intersection(active_turn_ids):
             decision = replace(decision, policy=TurnDispatchPolicy.PARALLEL)
         dispatch_ms = (time.perf_counter() - dispatch_started_at) * 1000
@@ -924,6 +960,9 @@ class AsyncTurnDispatchTracker:
                 for dependency_turn_id in decision.dependency_turn_ids
                 if dependency_turn_id in active_tasks and active_tasks[dependency_turn_id] is not current_task
             )
+            joins = self._joins(conversation_key, decision, active_tasks, current_task, runtime_store)
+            if joins:
+                decision = replace(decision, disposition=ConversationTurnDisposition.REVISE, reason=JOINS_RUNNING_REQUEST)
             replaces = decision.disposition in {
                 ConversationTurnDisposition.REVISE,
                 ConversationTurnDisposition.INTERRUPT,
@@ -950,8 +989,13 @@ class AsyncTurnDispatchTracker:
                     if dependency_turn_id not in active_tasks or active_tasks[dependency_turn_id] is current_task:
                         continue
                     gate = self._publication_by_conversation.get(conversation_key, {}).get(dependency_turn_id)
+                    successors = self._successor_by_conversation.setdefault(conversation_key, {})
+                    for earlier in [key for key, value in successors.items() if value == dependency_turn_id]:
+                        successors[earlier] = turn_key
+                    successors[dependency_turn_id] = turn_key
                     if gate is not None:
-                        gate.revoke(replaced_request_status(decision.resolved_message or str(text or "")))
+                        status = joined_request_status if joins else replaced_request_status
+                        gate.revoke(status(decision.resolved_message or str(text or "")))
             work = RunningWork()
             def record_revocation():
                 if runtime_store is not None:
@@ -989,11 +1033,28 @@ class AsyncTurnDispatchTracker:
             finish_after_processing=finish_after_processing,
         )
 
+    def _joins(self, conversation_key, decision, active_tasks, current_task, runtime_store) -> bool:
+        """Stop a request that has only just begun, so that one request answers its message and this one together.
+
+        Nothing is lost by that: it has used no tool and begun no answer, and its words are saved. A request that
+        still waits for another one is not saved yet, so this message waits for it like any other.
+        """
+        if (decision.disposition is not ConversationTurnDisposition.CONTINUE or not decision.should_wait
+                or decision.reason not in _GOES_ON_WITH_RUNNING or len(decision.dependency_turn_ids) != 1):
+            return False
+        target, = decision.dependency_turn_ids
+        work = self._work_by_conversation.get(conversation_key, {}).get(target)
+        saved = getattr(runtime_store, "get_conversation_turn", None)
+        return (work is not None and not work()
+                and active_tasks.get(target) not in (None, current_task)
+                and callable(saved) and saved(target) is not None and work.stop(unless_working=True))
+
     async def finish(self, conversation_id: object, turn_id: object) -> None:
         conversation_key = _normalize_key(conversation_id, fallback="conversation:default")
         turn_key = _normalize_key(turn_id, fallback="")
         async with self._lock:
             self._forget_files(conversation_key, turn_key)
+            self._forget_successor(conversation_key, turn_key)
             completions = self._completion_by_conversation.get(conversation_key)
             if completions is not None:
                 completed = completions.pop(turn_key, None)
@@ -1038,6 +1099,13 @@ class AsyncTurnDispatchTracker:
                 superseded_turns.discard(turn_key)
                 if not superseded_turns:
                     self._superseded_by_conversation.pop(conversation_key, None)
+
+    def _forget_successor(self, conversation_key: str, turn_key: str) -> None:
+        successors = self._successor_by_conversation.get(conversation_key, {})
+        for earlier in [key for key, value in successors.items() if value == turn_key]:
+            del successors[earlier]
+        if not successors:
+            self._successor_by_conversation.pop(conversation_key, None)
 
     def _forget_files(self, conversation_key: str, turn_key: str) -> None:
         files = self._files_by_conversation.get(conversation_key)
@@ -1084,6 +1152,7 @@ class AsyncTurnDispatchTracker:
             publications = self._publication_by_conversation.get(conversation_key, {})
             for turn_key, _task in tasks_to_cancel:
                 self._forget_files(conversation_key, turn_key)
+                self._forget_successor(conversation_key, turn_key)
                 completed = self._completion_by_conversation.get(conversation_key, {}).get(turn_key)
                 if completed is not None and not completed.done():
                     completed.set_result(None)

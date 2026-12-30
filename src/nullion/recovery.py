@@ -340,7 +340,9 @@ def handle_recovery_command(text: str, *, checkpoint: Path = DEFAULT_CHECKPOINT)
                 return restore_config_backup(parts[2] if len(parts) >= 3 else "latest")
         return "Unknown recovery command. Try /status, /services, /restart all, /backups, /restore runtime 0, or /restore config latest."
     except Exception as exc:
-        return f"Recovery command failed: {exc}"
+        from nullion.error_text import shown_error
+
+        return f"Recovery command failed: {shown_error(exc)}"
 
 
 async def run_telegram_recovery_bot(*, checkpoint: Path = DEFAULT_CHECKPOINT, wait_for_takeover: bool = True) -> None:

@@ -1227,6 +1227,8 @@ def _answer_restates_receipt(text: str, result: ToolResult, results: list[ToolRe
 
 
 def _required_action_receipt_reply(text: str, results: list[ToolResult]) -> str | None:
+    from nullion.markdown_tables import markdown_numbered_groups, reserve_choice_numbers
+
     receipts: list[str] = []
     restated: set[str] = set()
     whole: set[str] = set()
@@ -1267,6 +1269,9 @@ def _required_action_receipt_reply(text: str, results: list[ToolResult]) -> str 
     # other requested findings and invalidates the outcome review. Raw payloads
     # still collapse to the safe receipt-only rendering.
     if text.strip() and not is_raw_tool_payload_reply(reply=text, tool_results=results):
+        if any(receipt in whole and markdown_numbered_groups(receipt)[0] for receipt in missing):
+            # A number can answer only one list, so the others keep their contents with bullets.
+            text = reserve_choice_numbers(text)
         return "\n\n".join([text.strip(), *missing])
     return "\n\n".join(receipts)
 
@@ -5771,8 +5776,10 @@ def _completed_artifact_paths_for_extensions(results: list[ToolResult], extensio
     return filter_delivery_paths(paths, results)
 
 
+_EMAIL_TRANSPORT_DETAIL = r"(?:status\s+\d{3}|message\s+id\s+[A-Za-z0-9_.:-]+)"
+# Each space can be read in one way only: with several ways, a long list takes exponential time.
 _EMAIL_TRANSPORT_PAREN_RE = re.compile(
-    r"\s*\((?:\s*(?:status\s+\d{3}|message\s+id\s+[A-Za-z0-9_.:-]+)\s*,?)+\)",
+    rf"(?<!\s)\s*\(\s*{_EMAIL_TRANSPORT_DETAIL}(?:(?:\s*,\s*|\s+){_EMAIL_TRANSPORT_DETAIL})*\s*,?\)",
     flags=re.IGNORECASE,
 )
 _EMAIL_TRANSPORT_LINE_RE = re.compile(

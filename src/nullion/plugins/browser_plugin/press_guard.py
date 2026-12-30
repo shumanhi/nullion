@@ -68,6 +68,14 @@ _SIGN_UP = "|".join((
     r"inscrever", r"registrati", r"iscriviti", r"zarejestruj", r"зарегистрир\w*",
 ))
 _SIGN_UP_ATTACHED = "会員登録|注册|註冊|가입"
+# Of the words above, those that on most shops only lead to the cart. See leadsToCart. Ordering and booking stay out.
+_TO_BUY = "|".join((
+    r"buy", r"purchase", r"get tickets?", r"kaufen", r"kopen", r"koop", r"achet\w*", r"compr(?:ar|a|e|o|ue|ez)", r"acquist\w*", r"cumpăr\w*",
+    r"kup\w*", r"koup\w*", r"kúp\w*", r"vásárl\w*", r"köp\w*", r"kjøp\w*", r"køb\w*", r"osta", r"satın al\w*", r"beli", r"mua",
+    r"αγορ\w*", r"куп\w*",
+))
+_TO_BUY_ATTACHED = "購入|買う|购买|購買|구매|شراء|اشتر|קנ|רכוש|खरीद|ซื้อ"
+_AT_ONCE = r"(?:^|[^a-z])(?:pay|payment|(?:apple|google|shop|amazon)-?pay|paypal|one-?click|1-?click|place-?order|buy-?(?:it-?)?now|express|instant)(?:[^a-z]|$)"
 # On a cookie notice these words buy nothing. See cookieNotice.
 _ACCEPT = r"accept|annehmen|accepter|aceptar|aceitar|accetta|принять"
 # Scripts without spaces, and those that attach words to each other. 確認 confirms in Chinese. After を it is Japanese
@@ -137,12 +145,12 @@ _JUDGE = CONTROL_DOM + PRESSABLE_TEXT + """
       el.getAttribute('title'), el.getAttribute('alt'), ...controlNodes(el, '[aria-label],[alt],[title],title').slice(0, 12)
         .map(part => part.getAttribute('aria-label') || part.getAttribute('alt') || part.getAttribute('title') || part.textContent)]
     .map(text => (text || '').normalize('NFKC').replace(/\\s+/g, ' ').trim()).filter(Boolean);
+  const namesOf = el => ['id', 'name', 'value', 'formaction', 'data-testid', 'data-test', 'data-action', 'data-qa', 'jsname', 'class']
+      .map(name => el.getAttribute(name) || '').join(' ').replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase().replace(/_/g, '-');
   const says = (el, list=words) => {
     // A whole result card can be one button. The middle of its long text describes the offer, not the press.
     const shown = wordsOn(el).flatMap(text => text.length <= 80 ? [text] : [text.slice(0, 40), text.slice(-40)]);
-    const names = ['id', 'name', 'value', 'formaction', 'data-testid', 'data-test', 'data-action', 'data-qa', 'jsname', 'class']
-        .map(name => el.getAttribute(name) || '').join(' ').replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase().replace(/_/g, '-');
-    return shown.some(text => list.test(text)) || named.test(names);
+    return shown.some(text => list.test(text)) || named.test(namesOf(el));
   };
   // The words of a link that finishes something are short. A longer text is the title of a page.
   const finishes = el => wordsOn(el).some(text => {
@@ -270,6 +278,21 @@ _JUDGE = CONTROL_DOM + PRESSABLE_TEXT + """
         .filter(section => section && !asking.some(part => within(section, part))));
     return others.size < 2 || !asking.every(part => own(sectionOf(part)));
   };
+  // Whether a held button says only that something can be bought, like "Buy tickets". Any other word that can commit, such
+  // as "Pay" or "Place order", a form that names buying, a dialog and a checkout page speak against it.
+  const toBuy = new RegExp(""" + json.dumps(r"(?<![\p{L}\p{N}])(?:" + _TO_BUY.replace(r"\w", r"[\p{L}\p{N}]") + r")(?![\p{L}\p{N}])|" + _TO_BUY_ATTACHED) + """, 'giu');
+  const atOnce = new RegExp(""" + json.dumps(_AT_ONCE) + """);
+  const leadsToCart = control => {
+    const texts = wordsOn(control), without = text => text.replace(toBuy, ' ');
+    const action = control.form && ['submit', 'image'].includes(control.type) ? control.form.getAttribute('action') || '' : '';
+    // A form that opens another tab sends before that tab has any rules.
+    const opens = control.form && (control.getAttribute('formtarget') || control.form.getAttribute('target') || '_self');
+    return !(opens && opens !== '_self') && (control.matches(buttonParts) || control.getAttribute('href')?.trim() === '#')
+        && texts.some(text => without(text) !== text)
+        && texts.every(text => text.length <= 40 && !lastWords.test(text) && !words.test(without(text)))
+        && !atOnce.test(namesOf(control)) && !named.test(spaced(action)) && !acts.test(spaced(action))
+        && !asksToCommit(control) && !checkout() && !unknownLanguage(control);
+  };
   // Text that the page makes pressable without calling it a button. The press can hit any part of it, such as its price.
   const textAround = el => { while (el && !(el.nodeType === 1 && pressableText(el))) el = composedParent(el); return el || null; };
   // Why this press needs a yes, or null. A page that cannot be judged counts as doubt.
@@ -313,7 +336,8 @@ _JUDGE = CONTROL_DOM + PRESSABLE_TEXT + """
     }
     if (button && !sends && closesSignIn(button) && !asksToCommit(button) && !checkout()) return null;
     if (sends && sendsOneSearch(button) && !asksToCommit(button) && !checkout()) return null;
-    if (says(control) || sends && named.test((button.form.getAttribute('action') || '').toLowerCase())) return result('says_so');
+    if (says(control) || sends && named.test((button.form.getAttribute('action') || '').toLowerCase()))
+      return result('says_so', leadsToCart(control) ? {leads_to_cart: true} : {});
     if (asksToCommit(control)) return result('dialog_says_so');
     if (searches(control)) return null;
     // A form that sends without any field to fill in is an action, not a question to the site.
@@ -382,6 +406,16 @@ def acting_words(text: str) -> bool:
     return bool(_ACTING_WORD.search(text))
 
 
+def spaced_name(text: str) -> str:
+    """An address or a name in small letters, with "-" between its words."""
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", readable_address(text)).lower().replace("_", "-")
+
+
+def starts_purchase(url: str) -> bool:
+    """Whether the address itself says that it buys, orders, pays or confirms. A cart can also delete an item."""
+    return any(found.group().strip("/?&=") != "delete" for found in re.finditer(_ACTING_ADDRESS, spaced_name(url)))
+
+
 def acting_address(url: str, *, own_page: bool = False) -> bool:
     """Whether opening this address can do something by itself. The only place that decides this.
 
@@ -389,7 +423,7 @@ def acting_address(url: str, *, own_page: bool = False) -> bool:
     one of the person's own signed-in pages (`own_page`), any word for a last step in the address counts too, but a
     page about payments or bills is what they may want to read.
     """
-    parts = urlsplit(re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", readable_address(url)).lower().replace("_", "-"))
+    parts = urlsplit(spaced_name(url))
     address = parts.path + (f"?{parts.query}" if parts.query else "") + (f"/{parts.fragment}" if parts.fragment else "")
     if re.search(_ACTING_ADDRESS, address) or re.search(_CHANGING_ADDRESS, address):
         return True
@@ -400,9 +434,161 @@ def acting_address(url: str, *, own_page: bool = False) -> bool:
         acting_words(word) for word in re.split(r"[/\-._?&=+\s]+", address) if word)
 
 
+# Where a text or a field stands on the page, and what it says there. The person's card names such places.
+PLACES = """
+  const plain = text => (text || '').normalize('NFKC').replace(/\\s+/g, ' ').trim();
+  const placeOf = el => {
+    const steps = [];
+    for (let node = el; node && node !== document.documentElement; ) {
+      const inside = node.parentNode, same = [...inside.children].filter(other => other.localName === node.localName);
+      steps.unshift(node.localName + ':' + same.indexOf(node));
+      if (inside instanceof ShadowRoot) { steps.unshift('^'); node = inside.host; } else node = inside;
+    }
+    return steps.join('/');
+  };
+  const elementAt = place => {
+    let at = document.documentElement;
+    for (const step of place.split('/')) {
+      if (step === '^') { at = at.shadowRoot; if (!at) return null; continue; }
+      const [name, index] = step.split(/:(?=\\d+$)/);
+      at = [...at.children].filter(other => other.localName === name)[Number(index)];
+      if (!at) return null;
+    }
+    return at.nodeType === 1 ? at : null;
+  };
+  const seenNow = el => el.getClientRects().length > 0 && (!el.checkVisibility || el.checkVisibility({opacityProperty: true, visibilityProperty: true}));
+  const nameOf = el => plain(el.getAttribute('aria-label') || (el.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)
+      .map(id => el.getRootNode().getElementById?.(id)?.innerText || '').join(' ') || [...el.labels || []].map(part => part.innerText).join(' ')
+      || el.closest('label')?.innerText || el.innerText || '');
+  // Of several choices, such as addresses, only one counts. Null if this belongs to no choice.
+  const choiceParts = 'input[type="radio" i],[role="radio"],[role="menuitemradio"],[role="option"][aria-selected]';
+  const chosen = el => el.matches('input') ? el.checked : (el.getAttribute('aria-checked') ?? el.getAttribute('aria-selected')) === 'true';
+  const choiceOf = el => {
+    const own = composedClosest(el, choiceParts) || composedClosest(el, 'label')?.control;
+    return own?.matches(choiceParts) ? chosen(own) : null;
+  };
+  const crossedOut = el => {
+    for (let node = el; node; node = composedParent(node)) {
+      const style = getComputedStyle(node);
+      if (style.textDecorationLine.includes('line-through')) return true;
+      // The line of an outer element isn't drawn through these.
+      if (style.display.startsWith('inline-') || style.float !== 'none' || ['absolute', 'fixed'].includes(style.position)) return false;
+    }
+    return false;
+  };
+  // An old price that is crossed out beside the real one says nothing about this order, but the rest of that line does.
+  const withoutStruck = el => {
+    const texts = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), blockOf = node => {
+      while (node !== el && ['inline', 'contents'].includes(getComputedStyle(node).display)) node = node.parentElement; return node; };
+    let said = '', last = null, struck = false;
+    while (texts.nextNode()) {
+      const parent = texts.currentNode.parentElement, words = texts.currentNode.data;
+      if (parent.closest('script,style,noscript,template,select,option,textarea') || !seenNow(parent)) continue;
+      if (words.trim() && crossedOut(parent)) { struck = true; said += ' '; continue; }
+      said += (last && last !== blockOf(parent) ? ' ' : '') + words;
+      last = blockOf(parent);
+    }
+    return struck ? plain(said) : null;
+  };
+  const textAt = el => {
+    if (!el || !seenNow(el)) return null;
+    if (el.matches('select')) return plain([...el.selectedOptions].map(option => option.text).join(', '));
+    if (el.matches('input[type="radio" i]')) return el.checked ? nameOf(el) : null;
+    if (el.matches('input,textarea')) return plain(el.value);
+    return withoutStruck(el) || plain(el.innerText);  // Struck as a whole, it keeps its words and is marked.
+  };
+"""
+
+
+def order_page_script(control: str | None, *, element: bool = False) -> str:
+    """What the last page of an order shows, and its buttons with this name as the guard judges them.
+    Without a name, every button whose own words or dialog say that it orders.
+
+    With `element`, the button itself, if there is exactly one.
+    """
+    return "(() => {" + _JUDGE + PLACES + """
+      const control = """ + json.dumps(control) + """, most = 800;
+      const buttons = controlNodes(document, buttonParts).filter(el => visiblePopup(el)
+              && (control === null ? ['says_so', 'dialog_says_so'].includes(mayCommit(el)?.why) : label(el).slice(0, 80) === control))
+          .filter((el, _, all) => !all.some(other => other !== el && other.contains(el)));
+      if (""" + json.dumps(element) + """) return buttons.length === 1 ? buttons[0] : null;
+      const inside = [document.body, ...controlNodes(document.body, '*').map(el => el.shadowRoot).filter(Boolean)];
+      const blocks = new Set();
+      for (const root of inside) {
+        const texts = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        while (texts.nextNode()) {
+          let block = texts.currentNode.parentElement;
+          if (!block || !texts.currentNode.data.trim() || block.closest('script,style,noscript,template,select,option,textarea')) continue;
+          while (['inline', 'contents'].includes(getComputedStyle(block).display) && block.parentElement) block = block.parentElement;
+          if (seenNow(block)) blocks.add(block);
+        }
+      }
+      const struck = el => withoutStruck(el) === '';
+      const rows = [...blocks].map(el => ({place: placeOf(el), text: textAt(el), ...(struck(el) ? {struck: true} : {}),
+          ...(choiceOf(el) === null ? {} : {chosen: choiceOf(el)})}));
+      for (const el of controlNodes(document, 'input,select,textarea')) {
+        if (composedClosest(el, privateOrHidden) || el.matches('[type="checkbox" i],[type="submit" i],[type="button" i],[type="image" i],[type="reset" i]')) continue;
+        if (/card-?_?number|cvv|cvc/i.test([el.name, el.id].join(' '))) continue;  // Never on a card or in a record.
+        rows.push({place: placeOf(el), text: textAt(el), label: nameOf(el).slice(0, 200)});
+      }
+      const said = rows.filter(row => row.text);
+      // Everything that is said about a box or choice, for the eye and for screen readers. One of them alone can leave something out.
+      const boxText = el => {
+        const byId = name => (el.getAttribute(name) || '').split(/\\s+/).filter(Boolean).map(id => el.getRootNode().getElementById?.(id)?.innerText);
+        const all = [el.getAttribute('aria-label'), ...byId('aria-labelledby'), ...[...el.labels || []].map(part => part.innerText),
+            el.closest('label')?.innerText, el.innerText, ...byId('aria-describedby')].map(plain).filter(Boolean);
+        return all.filter((text, at) => !all.some((other, place) => other.includes(text) && (other !== text || place < at))).join(' / ');
+      };
+      const boxes = controlNodes(document, 'input[type="checkbox" i],[role="checkbox"],[role="switch"]')
+          .filter(el => seenNow(el) || [...el.labels || []].some(seenNow))
+          .map(el => ({place: placeOf(el), text: boxText(el).slice(0, 2000), cut: boxText(el).length > 2000,
+            links: [...new Set([el, ...el.labels || [], el.closest('label')].filter(Boolean).flatMap(part => [...part.querySelectorAll('a[href]')]))]
+                .map(link => ({text: plain(link.innerText), url: link.href})),
+            required: !!el.required || el.getAttribute('aria-required') === 'true',
+            checked: el.matches('input') ? el.checked : el.getAttribute('aria-checked') === 'true'}));
+      // Every choice of the page with its state, also those that no text on the card names. What can't be read is null.
+      const byState = (el, ...names) => ({true: true, false: false})[names.map(name => el.getAttribute(name)).find(value => value !== null)] ?? null;
+      const groupOf = el => {
+        const group = composedClosest(el.parentElement, 'fieldset,[role="radiogroup"],[role="listbox"],[role="group"]');
+        if (!group) return '';
+        const named = plain(group.getAttribute('aria-label')) || plain((group.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)
+            .map(id => group.getRootNode().getElementById?.(id)?.innerText || '').join(' '));
+        return (named || plain(group.querySelector(':scope > legend')?.innerText)).slice(0, 200);
+      };
+      const shows = el => seenNow(el) || [...el.labels || []].some(seenNow);
+      // What nobody can see but the form sends has only its technical name.
+      const wordsOf = el => (boxText(el) || (shows(el) || !el.matches('input') ? '' : plain([el.name, el.value].join(' ')))).slice(0, 300);
+      const choices = [
+          ...controlNodes(document, choiceParts + ',[role="menuitemcheckbox"],[aria-pressed]').filter(el => !el.matches('[role="checkbox"],[role="switch"],[type="checkbox" i]'))
+              .map(el => ({place: placeOf(el), text: wordsOf(el), group: groupOf(el), seen: shows(el),
+                selected: el.matches('input[type="radio" i]') ? el.checked : byState(el, 'aria-checked', 'aria-selected', 'aria-pressed')})),
+          // A box of the shop's own making can leave out whether it is ticked.
+          ...controlNodes(document, '[role="checkbox"],[role="switch"]').filter(el => !el.matches('input') && byState(el, 'aria-checked') === null)
+              .map(el => ({place: placeOf(el), text: boxText(el).slice(0, 300), group: groupOf(el), seen: shows(el), selected: null})),
+          ...controlNodes(document, 'input[type="checkbox" i]').filter(el => el.checked && !shows(el))
+              .map(el => ({place: placeOf(el), text: wordsOf(el), group: groupOf(el), seen: false, selected: true})),
+          // Also a hidden list counts, because the form sends its value. Shops often draw their own above it.
+          ...controlNodes(document, 'select').flatMap(el => [...el.selectedOptions].map(option => (
+              {place: placeOf(el), text: plain(option.text).slice(0, 300), group: (nameOf(el) || groupOf(el)).slice(0, 200), seen: shows(el), selected: true})))];
+      return {choices, places: said.filter(row => row.text.length <= 1000).slice(0, most), boxes,
+              truncated: said.length > most || said.some(row => row.text.length > 1000),
+              buttons: buttons.map(el => { const found = mayCommit(el) || {}; return {
+                why: found.why || null, control: label(el).slice(0, 80), amounts: found.amounts || []}; })};
+    })()"""
+
+
 def judge_script() -> str:
     """A function that says why a press of this element needs a yes, or null."""
     return "el => {" + _JUDGE + " return mayCommit(el); }"
+
+
+def pays_here_script() -> str:
+    """Whether this page or frame shows payment fields, filled personal details, a stored card or an order with one click."""
+    return "() => {" + _JUDGE + """
+      const oneClick = /(?:^|[^\\p{L}\\p{N}])(?:one|1)[ -]?click(?:[^\\p{L}\\p{N}]|$)/iu;
+      return paysHere() || controlNodes(document, buttonParts).some(el => el.getClientRects().length
+          && [...wordsOn(el), namesOf(el)].some(text => oneClick.test(text)));
+    }"""
 
 
 def link_script(address: str) -> str:
@@ -414,7 +600,8 @@ def link_script(address: str) -> str:
 
 
 def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mapping | None = None, details: bool = False,
-               held_url: str | None = None, new_page: bool = False, view: bool = False) -> str:
+               held_url: str | None = None, new_page: bool = False, view: bool = False,
+               to_cart: Mapping | None = None, single: bool = False) -> str:
     """Watch the next press on this page. With `script`, only events and requests that the given script makes.
 
     A yes (`allowed`) covers only the press that was held before (`confirmed`): the same site and words, and no
@@ -422,10 +609,19 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
     `held_url` is the page of a held press, which a script cannot act on. With `new_page`, this runs in a page that
     replaces the watched one, where no yes counts. With `view`, a saved recipe shows another part of the page. Until
     this page is left, its forms, other links, new windows and requests that send are stopped. A GET request and an
-    open WebSocket are not.
+    open WebSocket are not. With `to_cart`, one click may go to that held control, as cart_press.py decided. It needs
+    the same words and no new price, and it covers the form this button sends, but no key and no other control.
+    If `confirmed` has `shown`, a list of places on the page with their text, each must still read the same. With
+    `single`, the yes covers one click and the form that this click sends. The terms are compared again at the click
+    itself, and until the watch ends every later press is held, also one that the page makes. What was held once stays
+    held. `touched` in the verdict says that a part of the press reached the page, which may be enough for some shops.
     """
-    return "(() => {" + _JUDGE + """
+    shown = bool(allowed and confirmed and confirmed.get("shown"))
+    return "(() => {" + _JUDGE + (PLACES if shown else "") + """
+      const single = """ + json.dumps(single) + """;
       const only = """ + json.dumps(script) + """, newPage = """ + json.dumps(new_page) + """, view = """ + json.dumps(view) + """;
+      const toCart = """ + json.dumps(dict(to_cart) if to_cart else None) + """;
+      let leading = null;
       if (newPage && window.top !== window) return;
       const known = """ + json.dumps(dict(confirmed) if allowed and confirmed else None) + """, heldUrl = """ + json.dumps(held_url) + """;
       const details = """ + json.dumps(details) + """, here = location.href.split('#')[0];
@@ -435,7 +631,7 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
       }
       const key = Symbol.for('nullion.press');
       window[key]?.off();
-      const state = window[key] = {held: null, used: false, unsent: false, changed: false, reached: null, newPage, settled: false, off: null, settle: null};
+      const state = window[key] = {held: null, used: false, touched: false, unsent: false, changed: false, reached: null, newPage, settled: false, off: null, settle: null};
       const restore = [];
       // Whether a script changed what the page shows, or what is filled in.
       const filled = () => JSON.stringify([...document.querySelectorAll('input,select,textarea')].map(el => [el.value, el.checked]));
@@ -450,10 +646,16 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
       let openURL = '';
       try { openURL = new URL(known?.url || '').origin; } catch {}
       const sameTerms = found => !!known && openURL === location.origin && (found.control || '') === (known.control || '')
-          && (found.amounts || []).every(text => (known.amounts || []).includes(text));
-      const hold = (found, stop) => {
-        if (!found || state.used) return false;
-        if (sameTerms(found)) { state.used = true; return false; }
+          && (found.amounts || []).every(text => (known.amounts || []).includes(text))
+          && """ + ("known.shown.every(row => textAt(elementAt(row.place)) === row.text)" if shown else "true") + """;
+      const hold = (found, stop, event) => {
+        if (single && state.held && !pressed) { stop?.(); return true; }
+        if (!found || state.used && !found.again) return false;
+        // A press has several events. For a single one, only its click uses up the yes, and only a real one.
+        if (!found.again && sameTerms(found) && (!single || event?.isTrusted)) {
+          state.used = !single || event.type === 'click';
+          return false;
+        }
         state.held ||= {...found, url: location.href};
         stop?.();
         return true;
@@ -486,6 +688,11 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
       // An address can act too, and it can lead back to this page. Showing another view needs neither a link nor a form.
       const leaves = (event, at) => event.type === 'submit'
           || event.type === 'click' && (link => link && link.protocol !== 'javascript:' && link.href.split('#')[0] !== here)(composedClosest(at, 'a[href]'));
+      // After the one click of `single`: what the page does while that click runs, and the form of its button, belong to it.
+      // Another real press never does, however busy the page is.
+      let pressed = null, running = false;
+      const again = (event, at) => single && pressed && (event.isTrusted && event.type !== 'submit' || !running
+          && !(event.type === 'submit' && pressed.form && event.target === pressed.form));
       const watch = event => {
         // requestSubmit() makes a trusted event. After the script, such an event can be the person's own.
         if (only && event.isTrusted && (event.type !== 'submit' || state.settled)) return;
@@ -511,7 +718,8 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
         if (!state.held && event.isTrusted && event.type === 'click' && began.indexOf(target) > 0 && ended?.indexOf(target) > 0
             && !composedClosest(target, buttonParts + ',a[href]') && !textAround(target)) return;
         // One press sends several events. Once one is held, the rest of the press is held too.
-        let found = state.held;
+        let found = again(event, at) ? {why: 'already_pressed', control: label(at).slice(0, 80), again: true}
+            : pressed ? null : state.held;
         try {
           found ||= event.type === 'keydown' ? mayCommitByEnter(at) : mayCommit(at)
             || (view && leaves(event, at) ? {why: 'leaves_the_view', control: label(at).slice(0, 80)} : null)
@@ -520,13 +728,23 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
           // A page that cannot be judged does not get the press.
           found = {why: 'not_judged', control: ''};
         }
+        if (toCart && found?.leads_to_cart && !state.held && event.isTrusted && event.type !== 'keydown'
+            && (found.control || '') === (toCart.control || '')
+            && (found.amounts || []).every(text => (toCart.amounts || []).includes(text))
+            && (leading ||= composedClosest(at, buttonParts + ',a[href]')) === composedClosest(at, buttonParts + ',a[href]')) found = null;
         if (!found) harmless = event;
         if (event.isTrusted && ['pointerdown', 'mousedown'].includes(event.type)) {
           if (event.type === 'pointerdown' || !began.includes(target)) began = found ? [] : event.composedPath();
           ended = null;
         }
         if (event.isTrusted && ['pointerup', 'mouseup'].includes(event.type)) ended = found ? null : event.composedPath();
-        hold(found, () => { event.preventDefault(); event.stopImmediatePropagation(); });
+        const held = hold(found, () => { event.preventDefault(); event.stopImmediatePropagation(); }, event);
+        if (single && !held && event.isTrusted) state.touched = true;
+        if (single && !held && state.used && !pressed && event.isTrusted && event.type === 'click') {
+          pressed = composedClosest(at, buttonParts) || at;
+          running = true;
+          setTimeout(() => { running = false; }, 0);
+        }
       };
       const events = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'touchstart', 'touchend', 'click', 'submit', 'keydown'];
       for (const name of events) window.addEventListener(name, watch, {capture: true, passive: false});
@@ -610,7 +828,7 @@ def verdict_script(*, keep: bool = False) -> str:
       """ + ("state.settle();" if keep else "state.off();") + """
       // A press inside a frame shows only as focus.
       return {held: state.held, unsent: state.unsent, reached: state.reached, gone: state.newPage,
-              changed: state.changed, url: location.href, used: state.used || document.activeElement?.tagName === 'IFRAME'};
+              changed: state.changed, url: location.href, passed: state.used, touched: state.touched, used: state.used || document.activeElement?.tagName === 'IFRAME'};
     })()"""
 
 

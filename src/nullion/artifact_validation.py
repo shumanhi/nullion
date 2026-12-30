@@ -388,9 +388,10 @@ def _validate_prefix(path: Path, prefix: bytes, code: str, message: str) -> list
 
 def _validate_image_artifact(path: Path, suffix: str) -> list[ArtifactValidationIssue]:
     from PIL import Image
+    from nullion.picture_files import open_picture
 
     try:
-        with Image.open(path, formats=[_IMAGE_FORMATS[suffix]]) as image:
+        with open_picture(path, formats=[_IMAGE_FORMATS[suffix]]) as image:
             image.verify()
     except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
         return [_issue(str(path), "image_signature_invalid", f"{suffix} artifact is not a valid {_IMAGE_FORMATS[suffix]} image.")]

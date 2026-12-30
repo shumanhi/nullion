@@ -669,7 +669,6 @@ def _tool_blocked_for_principal(principal_id: str | None, tool_name: str | None)
 
 
 if TYPE_CHECKING:
-    from nullion.calendar_memory import CalendarMemoryObservation
     from nullion.read_delivery import ReadPresentation
 
 logger = logging.getLogger(__name__)
@@ -1403,10 +1402,12 @@ def _refresh_pending_approval_request(approval: ApprovalRequest, *, context: dic
 
 
 def _plain_text_from_html_body(html_body: str) -> str:
+    from nullion.static_html import without_scripts
+
     text = re.sub(r"(?is)<\s*br\s*/?\s*>", "\n", str(html_body or ""))
     text = re.sub(r"(?is)</\s*(?:p|div|section|article|tr|h[1-6])\s*>", "\n", text)
     text = re.sub(r"(?is)<\s*style\b[\s\S]*?</\s*style\s*>", " ", text)
-    text = re.sub(r"(?is)<\s*script\b[\s\S]*?</\s*script\s*>", " ", text)
+    text = without_scripts(text)
     text = re.sub(r"(?s)<[^>]+>", " ", text)
     text = unescape(text)
     lines = [" ".join(line.split()) for line in text.splitlines()]
@@ -1887,8 +1888,6 @@ class ToolResult:
     recovered_by: tuple[str, ...] = ()
     # Runtime-owned request/output contract. Provider output cannot establish it.
     response_requirements: dict[str, object] | None = None
-    # Trusted native projection, never exposed as model or provider output.
-    calendar_memory: CalendarMemoryObservation | None = field(default=None, repr=False, compare=False)
 
 
 ToolHandler = Callable[[ToolInvocation], ToolResult]
@@ -1945,6 +1944,12 @@ def tool_execution_cancellation_scope(checker: Callable[[], bool] | None):
 def tool_execution_cancelled() -> bool:
     checker = _TOOL_EXECUTION_CANCEL_CHECK.get()
     return bool(checker is not None and checker())
+
+
+def begin_request_work(checker=None) -> bool:
+    """Say that the request now uses a tool or has an answer. False if it was stopped just before."""
+    begin = getattr(checker or _TOOL_EXECUTION_CANCEL_CHECK.get(), "begin_work", None)
+    return begin is None or begin()
 
 
 def begin_tool_action() -> bool:
@@ -5234,7 +5239,9 @@ class ToolRegistry:
         research_result = before_tool(spec, invocation)
         if research_result is not None:
             return research_result
-        if _changes_something(spec) and not begin_tool_action():
+        # Choosing the tools is planning. A request that only did that can still start again without losing anything.
+        begun = "scope_request" in (spec.capability_tags or ()) or begin_request_work()
+        if not begun or _changes_something(spec) and not begin_tool_action():
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
                 {"reason": "request_cancelled", "executed": False})
         early = getattr(current_budget(), "early_read", None)
@@ -6128,6 +6135,7 @@ def _write_archive_entry_manifests(
         from openpyxl import Workbook
         from openpyxl.drawing.image import Image as WorksheetImage
         from openpyxl.styles import Font
+        from nullion.picture_files import require_picture
     except ModuleNotFoundError:
         return manifest
     workbook = Workbook()
@@ -6156,7 +6164,7 @@ def _write_archive_entry_manifests(
                 continue
             try:
                 embed_path = optimized_embedded_image_path(image_path)
-                worksheet_image = WorksheetImage(str(embed_path))
+                worksheet_image = WorksheetImage(require_picture(embed_path))
                 if worksheet_image.width > 140:
                     scale = 140 / float(worksheet_image.width)
                     worksheet_image.width = int(worksheet_image.width * scale)
@@ -7947,7 +7955,10 @@ class ToolExecutor:
         started_at = perf_counter()
         authority_token = _TOOL_EXECUTION_AUTHORITY.set((self, invocation))
         try:
-            result = self._registry.invoke(invocation)
+            # Saved chats, facts and tasks are answered by their own registries, so every tool of a request is counted here.
+            begun = "scope_request" in (spec.capability_tags or ()) or begin_request_work()
+            result = self._registry.invoke(invocation) if begun else ToolResult(
+                invocation.invocation_id, invocation.tool_name, "failed", {"reason": "request_cancelled", "executed": False})
         except Exception as exc:
             result = ToolResult(
                 invocation_id=invocation.invocation_id,
@@ -7959,23 +7970,12 @@ class ToolExecutor:
         finally:
             _TOOL_EXECUTION_AUTHORITY.reset(authority_token)
         duration_ms = (perf_counter() - started_at) * 1000
-        calendar_observation = getattr(result, "calendar_memory", None)
         result = normalize_tool_result(result)
         result = _with_default_action_receipt(spec=spec, invocation=invocation, result=result)
         if exact_grants and invocation.tool_name == "email_send":
             from nullion.approval_resume import settle_scheduled_action
 
             settle_scheduled_action(self._store, approved, result)
-        if calendar_observation is not None:
-            scheduled_read = invocation.tool_name == "calendar_list" and (invocation.flow_context or {}).get("scheduled_task_run")
-            if (result.status == "completed" and not scheduled_read
-                    and os.environ.get("NULLION_MEMORY_ENABLED", "1").strip().lower() not in {"0", "false", "off", "no"}):
-                try:
-                    from nullion.calendar_memory import remember_calendar_observation
-
-                    remember_calendar_observation(self._store, calendar_observation)
-                except Exception:
-                    logger.debug("Calendar context could not be saved", exc_info=True)
         if invocation.tool_name == "terminal_exec" and result.status != "denied":
             self._revoke_terminal_destructive_grants(invocation)
             if invocation.arguments.get("saved_tool"):
@@ -8397,10 +8397,10 @@ def _build_file_read_handler(
 
         if media_type.startswith("image/") and path.suffix.lower() != ".svg":
             try:
-                from PIL import Image
-                with Image.open(path) as image:
+                from nullion.picture_files import open_picture
+                with open_picture(path) as image:
                     image.verify()
-                with Image.open(path) as image:
+                with open_picture(path) as image:
                     metadata = {"width": image.width, "height": image.height, "format": image.format}
             except Exception as exc:
                 return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
@@ -9881,6 +9881,7 @@ def _build_document_create_handler(
             from docx import Document
             from docx.enum.text import WD_PARAGRAPH_ALIGNMENT
             from docx.shared import Inches, Pt, RGBColor
+            from nullion.picture_files import require_picture
         except ModuleNotFoundError as exc:
             return ToolResult(
                 invocation.invocation_id,
@@ -9980,7 +9981,7 @@ def _build_document_create_handler(
             for image_path in resolved:
                 try:
                     embed_path = optimized_embedded_image_path(image_path)
-                    document.add_picture(str(embed_path), width=Inches(5.8))
+                    document.add_picture(require_picture(embed_path), width=Inches(5.8))
                     embedded_target.append(str(image_path))
                     if embed_path != image_path:
                         optimized_image_paths.append(str(embed_path))
@@ -10754,10 +10755,11 @@ def optimized_embedded_image_path(
         return source_path
     try:
         from PIL import Image, ImageOps
+        from nullion.picture_files import open_picture
     except Exception:
         return source_path
     try:
-        with Image.open(source_path) as opened:
+        with open_picture(source_path) as opened:
             image = ImageOps.exif_transpose(opened)
             width, height = image.size
             has_alpha = image.mode in {"RGBA", "LA"} or (
@@ -11106,6 +11108,7 @@ def _build_spreadsheet_create_handler(
             from openpyxl import Workbook
             from openpyxl.drawing.image import Image as WorksheetImage
             from openpyxl.styles import Font
+            from nullion.picture_files import require_picture
         except ModuleNotFoundError as exc:
             openpyxl_import_error = exc
 
@@ -11499,7 +11502,7 @@ def _build_spreadsheet_create_handler(
                 return
             try:
                 embed_path = optimized_embedded_image_path(image_path)
-                image = WorksheetImage(str(embed_path))
+                image = WorksheetImage(require_picture(embed_path))
                 if image.width > 140:
                     scale = 140 / float(image.width)
                     image.width = int(image.width * scale)
@@ -12055,7 +12058,7 @@ def _add_presentation_text(slide, *, title: str, body: str, bullets: list[str], 
 
 def _add_presentation_images(slide, image_paths: list[Path]) -> tuple[list[str], list[str], list[str]]:
     from pptx.util import Inches
-    from PIL import Image
+    from nullion.picture_files import open_picture
 
     embedded: list[str] = []
     optimized: list[str] = []
@@ -12070,7 +12073,7 @@ def _add_presentation_images(slide, image_paths: list[Path]) -> tuple[list[str],
         image_top = top + Inches(2.45 * index)
         try:
             embed_path = optimized_embedded_image_path(image_path)
-            with Image.open(embed_path) as image:
+            with open_picture(embed_path) as image:
                 width_px, height_px = image.size
             if width_px <= 0 or height_px <= 0:
                 raise ValueError("image has invalid dimensions")
@@ -12342,8 +12345,9 @@ def _coerce_string_list(value: object, *, field: str) -> tuple[list[str], str | 
 
 def _image_to_pdf_page(path: Path, *, page_size: tuple[int, int]):
     from PIL import Image, ImageOps
+    from nullion.picture_files import open_picture
 
-    with Image.open(path) as image:
+    with open_picture(path) as image:
         image = ImageOps.exif_transpose(image)
         if image.mode not in {"RGB", "L"}:
             background = Image.new("RGB", image.size, "white")
@@ -12676,7 +12680,6 @@ def _save_text_pdf_with_chromium(
     return True
 
 
-_PDF_HTML_SCRIPT_RE = re.compile(r"(?is)<\s*script\b[^>]*>.*?<\s*/\s*script\s*>")
 _PDF_HTML_BODY_RE = re.compile(r"(?is)<\s*body\b[^>]*>(.*?)<\s*/\s*body\s*>")
 _PDF_HTML_STYLE_RE = re.compile(r"(?is)<\s*style\b[^>]*>(.*?)<\s*/\s*style\s*>")
 _PDF_HTML_IMG_RE = re.compile(r"(?is)<\s*img\b")
@@ -12890,7 +12893,9 @@ def _apply_pdf_html_print_safety(page: object) -> int:
 
 
 def _pdf_html_fragment(raw_html: str) -> tuple[str, list[str]]:
-    cleaned = _PDF_HTML_SCRIPT_RE.sub("", _strip_pdf_text_emoji(str(raw_html or "")))
+    from nullion.static_html import without_scripts
+
+    cleaned = without_scripts(_strip_pdf_text_emoji(str(raw_html or "")))
     styles = [match.group(1) for match in _PDF_HTML_STYLE_RE.finditer(cleaned)]
     body_match = _PDF_HTML_BODY_RE.search(cleaned)
     if body_match:
@@ -13024,8 +13029,10 @@ def _save_html_pdf_with_chromium(
             + "".join(media_blocks)
             + "</div></div></section>"
         )
+    from nullion.static_html import NO_SCRIPTS
+
     html_doc = (
-        "<!doctype html><html><head><meta charset=\"utf-8\">"
+        "<!doctype html><html><head><meta charset=\"utf-8\">" + NO_SCRIPTS +
         f"<title>{html.escape(title or 'PDF')}</title>"
         "<style>"
         f"@page{{margin:{page_margin_inches:.2f}in;}}"
@@ -14567,11 +14574,11 @@ def _build_terminal_exec_handler(
             "shell": completed.shell,
             "timeout_seconds": timeout_seconds,
         }
-        if completed.exit_code != 0 and not policy.without_limits:
-            from nullion.command_sandbox import limits_note
+        if completed.exit_code != 0:
+            from nullion.command_sandbox import refusal
 
-            if note := limits_note(raw_command, f"{completed.stderr}\n{completed.stdout}"):
-                output["nullion_limits"] = note
+            output.update(refusal(raw_command, f"{completed.stdout}\n{completed.stderr}", cwd=command_cwd,
+                                  own_limits=not policy.without_limits, remote=has_network_egress))
         from nullion.absent_files import absent_after_command
         from nullion.response_fulfillment_contract import terminal_changed_files, terminal_local_files
 
@@ -15049,11 +15056,11 @@ def _materialize_browser_image_artifact(
     if content_type and content_type not in _BROWSER_IMAGE_DIRECTIVE_MEDIA_TYPES and not content_type.startswith("application/octet-stream"):
         raise ValueError(f"unsupported image content type: {content_type}")
     try:
-        from PIL import Image
+        from nullion.picture_files import open_picture
     except ModuleNotFoundError as exc:
         raise RuntimeError(f"browser_image_collect requires Pillow to validate image assets: {exc}") from exc
 
-    with Image.open(BytesIO(data)) as image:
+    with open_picture(BytesIO(data)) as image:
         width, height = image.size
         image_format = str(image.format or "").upper()
         if quality_profile == "content":
@@ -16430,6 +16437,9 @@ def _register_access_tools(
                     "For inspection, prefer indexed metadata and narrowly scoped, bounded reads; avoid whole-tree scans "
                     "and temporary files requiring cleanup. Run required observations separately from optional probes "
                     "that can fail. Pass plain commands for independent reads, using separate native calls in Code Mode. "
+                    "Loops, functions, eval and an if that runs more than file tests, cat, ls or echo are refused: join plain "
+                    "commands with && or || instead. If a command changes something on this computer, let the same command "
+                    "print the new state at the end, because an empty result does not show that it worked. "
                     "Keys and tokens from Nullion's settings are not available to commands. Use connector tools for a "
                     "connected account. "
                     "Start with the default short timeout. Reuse captured output "
@@ -18617,13 +18627,9 @@ def _build_connector_calendar_list_handler() -> ToolHandler:
         if page_token is not None and (not isinstance(page_token, str) or not page_token):
             return ToolResult(invocation.invocation_id, invocation.tool_name, 'failed', {}, 'Invalid calendar page_token')
         try:
-            started_at = datetime.now(UTC)
             if not provider_id:
                 provider_id = _default_calendar_connector_provider_id(invocation.principal_id)
             connection = _connector_connection_for_invocation(invocation, provider_id)
-            from nullion.calendar_memory import calendar_connection_binding, calendar_memory_observation
-
-            source_binding = calendar_connection_binding(connection)
             endpoint = _calendar_events_endpoint_for_provider(connection, provider_id)
             listing, read_binding = _observed_connector_read(
                 invocation,
@@ -18654,17 +18660,10 @@ def _build_connector_calendar_list_handler() -> ToolHandler:
             selected = _calendar_selected_results_payload(results, query=query)
             page_complete = len(items) <= limit and "items" in listing
             complete = not page_token and not next_token and page_complete
-            start, end = raw_start.strip(), raw_end.strip()
-            observed = calendar_memory_observation(
-                invocation, connection, started_at=started_at, source_binding=source_binding, rows=results,
-                selected=selected.get("selected_results", []) if query else None,
-                timezone=listing.get("timeZone"), complete_window=(start, end) if complete else None,
-            )
             return ToolResult(
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
                 status="completed",
-                calendar_memory=observed,
                 output={
                     "provider_id": provider_id,
                     "start": raw_start.strip(),
@@ -18681,7 +18680,7 @@ def _build_connector_calendar_list_handler() -> ToolHandler:
                         'page_token': next_token} if next_token else None),
                     'source_pagination': cursor_page_evidence(scope={'tool': 'calendar_list',
                         'principal_id': invocation.principal_id,
-                        'connection': read_binding or source_binding or _connector_connection_identity(connection),
+                        'connection': read_binding or _connector_connection_identity(connection),
                         'provider_id': provider_id, 'start': raw_start.strip(), 'end': raw_end.strip(), 'query': query},
                         cursor=page_token, next_cursor=next_token, result_count=len(results), page_complete=page_complete),
                     **selected,
@@ -18807,9 +18806,6 @@ def _calendar_write_result(
     action: str,
     event: dict[str, object] | None = None,
     event_id: str | None = None,
-    connection: object | None = None,
-    started_at: datetime | None = None,
-    source_binding: str | None = None,
 ) -> ToolResult:
     compact_event = _compact_google_calendar_event(event or {}) if isinstance(event, dict) else {}
     resolved_id = str(event_id or compact_event.get("id") or "").strip()
@@ -18824,23 +18820,12 @@ def _calendar_write_result(
     }
     if compact_event:
         output["event"] = compact_event
-    observation = None
-    if connection and source_binding and started_at and resolved_id and _calendar_id_from_invocation(invocation) == "primary":
-        from nullion.calendar_memory import calendar_memory_observation
-
-        rows = [compact_event] if compact_event.get("id") == resolved_id else []
-        if action == "calendar_delete":
-            rows = [{"id": resolved_id, "status": "cancelled"}]
-        observation = calendar_memory_observation(
-            invocation, connection, started_at=started_at, source_binding=source_binding, rows=rows, selected=rows,
-        )
     return ToolResult(
         invocation_id=invocation.invocation_id,
         tool_name=invocation.tool_name,
         status="completed",
         output={key: value for key, value in output.items() if value not in (None, "", [], {})},
         error=None,
-        calendar_memory=observation,
     )
 
 
@@ -18848,11 +18833,7 @@ def _build_connector_calendar_create_handler() -> ToolHandler:
     def handler(invocation: ToolInvocation) -> ToolResult:
         provider_id = str(invocation.arguments.get("provider_id") or "").strip()
         try:
-            from nullion.calendar_memory import calendar_connection_binding
-
-            started_at = datetime.now(UTC)
             provider_id, connection = _calendar_write_provider_and_connection(invocation)
-            source_binding = calendar_connection_binding(connection)
             endpoint = _calendar_events_endpoint_for_provider(
                 connection,
                 provider_id,
@@ -18872,7 +18853,6 @@ def _build_connector_calendar_create_handler() -> ToolHandler:
             )
             return _calendar_write_result(
                 invocation, provider_id=provider_id, action="calendar_create", event=event,
-                connection=connection, started_at=started_at, source_binding=source_binding,
             )
         except PermissionError as exc:
             return _calendar_write_read_only_result(invocation, str(exc))
@@ -18895,11 +18875,7 @@ def _build_connector_calendar_update_handler() -> ToolHandler:
             return _invalid_calendar_event_id_result(invocation, raw_event_id)
         provider_id = str(invocation.arguments.get("provider_id") or "").strip()
         try:
-            from nullion.calendar_memory import calendar_connection_binding
-
-            started_at = datetime.now(UTC)
             provider_id, connection = _calendar_write_provider_and_connection(invocation)
-            source_binding = calendar_connection_binding(connection)
             payload = _calendar_event_payload_from_invocation(invocation)
             if not payload:
                 raise ValueError("Provide at least one event field to update.")
@@ -18921,7 +18897,6 @@ def _build_connector_calendar_update_handler() -> ToolHandler:
                 invocation,
                 provider_id=provider_id,
                 action="calendar_update",
-                connection=connection, started_at=started_at, source_binding=source_binding,
                 event=event,
                 event_id=raw_event_id.strip(),
             )
@@ -19060,11 +19035,7 @@ def _build_connector_calendar_delete_handler() -> ToolHandler:
             return _invalid_calendar_event_id_result(invocation, raw_event_id)
         provider_id = str(invocation.arguments.get("provider_id") or "").strip()
         try:
-            from nullion.calendar_memory import calendar_connection_binding
-
-            started_at = datetime.now(UTC)
             provider_id, connection = _calendar_write_provider_and_connection(invocation)
-            source_binding = calendar_connection_binding(connection)
             endpoint = _calendar_event_endpoint_for_provider(
                 connection,
                 provider_id,
@@ -19082,7 +19053,6 @@ def _build_connector_calendar_delete_handler() -> ToolHandler:
                 invocation,
                 provider_id=provider_id,
                 action="calendar_delete",
-                connection=connection, started_at=started_at, source_binding=source_binding,
                 event_id=raw_event_id.strip(),
             )
         except PermissionError as exc:

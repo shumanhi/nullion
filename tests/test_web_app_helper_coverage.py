@@ -444,7 +444,7 @@ def test_connection_imap_test_endpoint_reports_login_and_mailbox(monkeypatch, tm
         registry=ToolRegistry(),
     )
     response = TestClient(app).post(
-        "/api/connections/test-imap",
+        "/api/connections/test-provider",
         json={"provider_id": "imap_smtp_provider", "credential_ref": "FIXTURE_ACCOUNT"},
     )
 
@@ -453,6 +453,20 @@ def test_connection_imap_test_endpoint_reports_login_and_mailbox(monkeypatch, tm
     assert payload["ok"] is True
     assert "imap.gmail.com:993" in payload["summary"]
     assert "example-user@example.com" in payload["summary"]
+    assert "sending was not checked" in payload["summary"]
+
+    # With a server for sending, the same button checks that one too.
+    monkeypatch.setenv("NULLION_IMAP_FIXTURE_ACCOUNT_SMTP_HOST", "smtp.example.com")
+
+    def refused(*_args):
+        raise ConnectionRefusedError("no server")
+
+    monkeypatch.setattr(web_app, "_smtp_open_for_test", refused)
+    failed = TestClient(app).post(
+        "/api/connections/test-provider",
+        json={"provider_id": "imap_smtp_provider", "credential_ref": "FIXTURE_ACCOUNT"},
+    )
+    assert failed.status_code == 502 and failed.json()["ok"] is False
 
 
 def test_web_chat_slash_prefixed_paths_route_as_normal_messages(monkeypatch, tmp_path) -> None:
@@ -1435,10 +1449,6 @@ def test_web_fetch_attachment_helpers(monkeypatch, tmp_path) -> None:
         ),
         extension=".txt",
     ) == "warning\n"
-    safe_html = web_app._viewable_static_html("<html><body><script>x()</script>Hi</body></html>", source_url="https://example.com")
-    assert "<script" not in safe_html
-    assert '<base href="https://example.com">' in safe_html
-    assert "<pre>" in web_app._viewable_static_html("plain < text")
 
     paths = web_app._materialize_fetch_artifact_for_web(
         object(),
@@ -5201,6 +5211,20 @@ def test_dashboard_cleanup_prunes_old_and_duplicate_records(monkeypatch) -> None
     assert store.get_active_task_frame_id("web:operator") is None
     assert store.list_mini_agent_runs() == []
     assert runtime.checkpoints == 1
+
+
+@pytest.mark.parametrize(("chosen", "kept_hours", "gone_hours"), [("", 20, 30), ("30", 29 * 24, 31 * 24), ("1", 20, 30)])
+def test_finished_records_stay_as_long_as_the_person_chose(monkeypatch, chosen, kept_hours, gone_hours) -> None:
+    monkeypatch.setenv("NULLION_DATA_RETENTION_DAYS", chosen)
+    now = datetime(2026, 5, 7, 12, 0, tzinfo=UTC)
+    store = FakeStore()
+    for name, hours in (("kept", kept_hours), ("gone", gone_hours)):
+        at = (now - timedelta(hours=hours)).isoformat()
+        store.add_doctor_action({
+            "action_id": name, "owner": "doctor", "status": "completed", "action_type": "inspect",
+            "recommendation_code": "check", "summary": "確認", "severity": "low", "created_at": at, "updated_at": at})
+    web_app._cleanup_old_dashboard_records(FakeRuntime(store), now=now)
+    assert store.get_doctor_action("kept") is not None and store.get_doctor_action("gone") is None
 
 
 def test_suspended_turn_config_feature_and_credentials_helpers(monkeypatch, tmp_path) -> None:

@@ -18,9 +18,10 @@ def _open_photo(path):
     """The photo as it is seen, without its metadata: (size, data URI)."""
     from base64 import b64encode
     from PIL import Image, ImageOps
+    from nullion.picture_files import open_picture
 
     try:
-        with Image.open(path) as source:
+        with open_picture(path) as source:
             photo = ImageOps.exif_transpose(source)
             photo = photo.convert("RGBA" if photo.has_transparency_data else "RGB")
     except (OSError, ValueError, Image.DecompressionBombError) as error:
@@ -111,8 +112,8 @@ def _render(html, path, width, ratio):
             if not box or box['height'] > 6000:
                 raise ValueError("The image exceeds the 6000 CSS-pixel canvas. Use shorter cards or split the content into separate images; preserve required facts.")
             data = report.screenshot(type="png", animations="disabled", scale="device")
-            from PIL import Image
-            with Image.open(BytesIO(data)) as image:
+            from nullion.picture_files import open_picture
+            with open_picture(BytesIO(data)) as image:
                 dimensions = image.size
             path.parent.mkdir(parents=True, exist_ok=True)
             import os

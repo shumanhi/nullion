@@ -239,6 +239,8 @@ class BrowserTask(BaseModel):
         description='Required for adaptive_interaction: identify the remaining requested interaction and the observed page control, visual state or native access failure requiring it. More research or more sources alone is not an interaction requirement.')
 
     fills_cart: bool = False
+    # The item's page, if the person allowed one press that leads to its cart. Only the runtime sets it.
+    one_cart_press: str | None = None
     user_input: BrowserInputQuestion | None = Field(default=None,
         description="For clarify only: ask for one missing input supported by an exact quote on the current native read. "
         "Use the URL of that read. Keep all parameters the user already supplied.")
@@ -1622,6 +1624,9 @@ def browser_task_handler(client_getter: Callable[[], object], policy: BrowserPol
                 'timezone','accepted_at_utc','accepted_local_datetime','accepted_local_date'}
                 and isinstance(value,str) and len(value)<=100} if isinstance(clock,dict) else None
             task = task.model_copy(update={'request_time_context':clock})
+            cart_press = (invocation.flow_context or {}).get("_one_cart_press")
+            task = task.model_copy(update={"one_cart_press": cart_press["url"] if isinstance(cart_press, dict) and task.fills_cart
+                and isinstance(cart_press.get("url"), str) and _principal_allows_private_host_navigation(invocation.principal_id) else None})
             invocation_policy.check_url(task.url)
             if task.execution_kind == "clarify":
                 from nullion.plugins.browser_plugin.browser_reads import native_browser_input_choice
