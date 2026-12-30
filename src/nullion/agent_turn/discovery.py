@@ -911,11 +911,12 @@ def _why_one_site_is_left(turn):
         return "opened", site
     if named or not sites <= tried:
         return None, None
-    if len(sites & opened) == 1:
-        return "others_failed", site
     # A hit can stay on an address of the search engine, which says nothing about where it led.
     found = {publisher_key(page["page_url"]) for page in pages
              if page.get("page_url") and page.get("requested_url") not in planned} - engines
+    # A hit on another site can hold the rest just as well.
+    if len(sites & opened) == 1 and found <= sites:
+        return "others_failed", site
     if engines and len(found) == 1 and found <= sites & opened:
         return "search_led", next(urljoin(url, "/") for url in places if publisher_key(url) in found)
     return None, None
@@ -2100,6 +2101,7 @@ def _settle_planned_reads(turn, receipts, workflow, updates, denied):
     """One owner from dispatch to publication, including failed or partial reads."""
     from nullion.research_budget import current_budget
     from nullion.plugins.browser_plugin.browser_config import configured_search_term
+    from nullion.plugins.browser_plugin.browser_reads import MAX_PAGE_READ_BATCH
     from nullion.search_coverage import lists_home_pages, observed_source_urls
 
     phase, ids = turn["public_read_batch"]
@@ -2193,6 +2195,16 @@ def _settle_planned_reads(turn, receipts, workflow, updates, denied):
                 updates["public_candidates"] = found
                 replace_unread(search, *reads)
                 return
+            # The plan's own pages take the places that the results leave free in this one call, unless the user named the sites.
+            # What they list isn't followed again, so they never add a step, and the call doesn't wait for them (`pages_beside_results`).
+            if phase == "sources" and reads and not named and scope.get("initial_public_search") and (
+                    places := MAX_PAGE_READ_BATCH - len(_read_addresses(*listed, *linked, *reads, *others))) > 0:
+                spare = _remaining_page_reads(budget, "browser_read_pages") - MAX_PAGE_READ_BATCH + places - needed
+                beside = _public_destination_batch(_backup_pages(scope, turn.get("tool_results", ())), turn["tool_registry"], budget,
+                                                   max_pages=min(places, spare))
+                if beside:
+                    others = [*others, beside]
+                    updates["public_item_pages"] = tuple(sorted({*items, *(updates.get("public_item_pages") or ()), *_read_addresses(beside)}))
             if reads := _joined_reads(completed, *listed, *linked, *reads, *others) if listed or linked or others else reads:
                 updates["public_candidates"] = found
                 updates.update(pending_tool_batch=reads, public_search_pages=searches,
@@ -2538,6 +2550,17 @@ def _listing_coverage_need(workflow, slots):
     windows = [field["date_window"] for field in fields if field.get("date_window")]
     filtered = any(field.get("qualifies_item") and not field.get("date_window") for field in fields)
     return {"windows": windows, "records": slots.total() * (2 if filtered else 1)} if windows else None
+
+
+def pages_beside_results(state, call_id, pages):
+    """The plan's own pages that only fill free places in a call for search results. It gives them a moment, not its whole time."""
+    phase, ids = state.get("public_read_batch") or (None, ())
+    if phase != "details" or call_id not in ids:
+        return []
+    planned = {*_backup_pages(_publication_scope(state.get("tool_results") or ()) or {}, ())}.intersection(state.get("public_item_pages") or ())
+    urls = [page.get("url") for page in pages if isinstance(page, dict)]
+    beside = [url for url in urls if url in planned]
+    return beside if len(beside) < len(urls) else []
 
 
 def _search_batch_coverage_need(state, results, call_id, pages):

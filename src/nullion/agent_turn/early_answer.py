@@ -257,9 +257,10 @@ def _preview(text):
 
 def _display(turn, provider, budget):
     from nullion.agent_turn.state import _agent_turn_was_cancelled
+    from nullion.tools import begin_request_work
 
     def show(text):
-        if _agent_turn_was_cancelled(turn.state):
+        if not begin_request_work(turn.state.get("cancellation_checker")) or _agent_turn_was_cancelled(turn.state):
             return False
         # Set before anything is on the screen: a second writing step of this request shows nothing.
         budget.answer_shown = True

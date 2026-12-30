@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import time
 
-from nullion.memory import USER_OWNED_SOURCES, UserMemoryEntry, UserMemoryKind, effective_memory_kind
+from nullion.memory import USER_OWNED_SOURCES, UserMemoryEntry, UserMemoryKind
 from nullion.recall_text import search_tokens
 
 MAX_MATCHING_FACTS = 5
@@ -111,13 +111,11 @@ def _newest(entry: UserMemoryEntry) -> datetime:
 
 def split_always_included(entries: list[UserMemoryEntry]) -> tuple[list[UserMemoryEntry], list[UserMemoryEntry]]:
     """Return (always included, included only when they match). The app shows this same split."""
-    now = datetime.now(UTC)
     asked, learned, stated, rest, used, stated_used = [], [], [], [], 0, 0
     for entry in sorted(entries, key=_newest, reverse=True):
         size = len(entry.key) + len(entry.value) + 3
         lasting = entry.expires_at is None or entry.source in USER_OWNED_SOURCES
-        if lasting and not entry.calendar_provider and (
-                effective_memory_kind(entry, now) is UserMemoryKind.PREFERENCE):
+        if lasting and entry.kind is UserMemoryKind.PREFERENCE:
             # The person said these themselves. Consent rules must never be left out.
             if entry.source in USER_OWNED_SOURCES:
                 asked.append(entry)
@@ -126,7 +124,7 @@ def split_always_included(entries: list[UserMemoryEntry]) -> tuple[list[UserMemo
                 learned.append(entry)
                 used += size
                 continue
-        elif lasting and not entry.calendar_provider and entry.source in USER_OWNED_SOURCES and (
+        elif lasting and entry.source in USER_OWNED_SOURCES and (
                 stated_used + size <= STATED_FACT_CHARS):
             stated.append(entry)
             stated_used += size
@@ -136,11 +134,9 @@ def split_always_included(entries: list[UserMemoryEntry]) -> tuple[list[UserMemo
 
 
 def memory_for_question(entries: list[UserMemoryEntry], query: str, *, past: WordCounts = NO_COUNTS) -> list[UserMemoryEntry]:
-    from nullion.builder_memory import _shown_in_prompts, select_memory_entries_for_prompt
+    from nullion.builder_memory import _shown_in_prompts
 
     now = datetime.now(UTC)
     usable = [entry for entry in entries if _shown_in_prompts(entry, now)]
     always, rest = split_always_included(usable)
-    calendar = [entry for entry in entries if entry.calendar_provider]
-    return [*always, *matching_facts(rest, query, past=past),
-            *(select_memory_entries_for_prompt(calendar, query=query) if calendar else ())]
+    return [*always, *matching_facts(rest, query, past=past)]

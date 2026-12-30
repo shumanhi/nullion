@@ -8,7 +8,7 @@ import pytest
 
 from nullion.page_answer import PageEvidence, prepare_items
 from nullion.plugins.browser_plugin.page_metadata import CREATION_DATE_LABEL, PUBLICATION_DATE_LABEL
-from nullion.request_outcomes import _chronological_items, apply_research_answer, apply_scope, research_answer_definition
+from nullion.request_outcomes import _items_in_order, apply_research_answer, apply_scope, research_answer_definition
 from nullion.research_presentation import ResearchItem, render_research_items
 from nullion.tools import ToolResult
 from nullion.workflow_recovery import WorkflowCheckpoint
@@ -60,7 +60,7 @@ def test_a_season_orders_the_list_but_is_never_an_exact_day(newest):
                  page('Neuer Film\nFrühling 2026', url=SITE + 'b', title='Neuer Film'))
     found = answer(outcomes, [item('Alter Film', ('day', '16. Dezember 2025', 'P1', '16 December 2025', '2025-12-16')),
                               item('Neuer Film', ('day', 'Frühling 2026', 'P2', 'Frühling 2026', '2026'))], pages)
-    ordered = _chronological_items(found, outcomes)
+    ordered = _items_in_order(found, outcomes)
     assert [row.presentation.title for row in ordered] == (['Neuer Film', 'Alter Film'] if newest else ['Alter Film', 'Neuer Film'])
     season = field(ordered[0 if newest else 1], 'Datum')
     assert season.source_day is None and not season.confirmed and 'Frühling 2026' in reply(ordered)
@@ -175,6 +175,8 @@ def test_another_kind_is_left_out_and_an_unstated_kind_is_not_claimed():
     found = {row.presentation.title: row for row in answer(plan(NOTE, kind), rows, read(*pages))}
     assert [name for name, row in found.items() if row.disqualified] == ['Süd']
     assert field(found['Nord'], 'Dokumentarfilm').confirmed and not field(found['West'], 'Dokumentarfilm').confirmed
+    # What is surely of that kind stands first, wherever the writer put it.
+    assert [row.presentation.title for row in _items_in_order((found['West'], found['Nord']), plan(NOTE, kind))] == ['Nord', 'West']
 
 
 def test_two_showings_of_one_event_stay_two():

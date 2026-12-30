@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import html
 from functools import lru_cache
 from pathlib import Path
 import re
@@ -19,11 +18,11 @@ from nullion.artifacts import (
 )
 from nullion.attachment_format_graph import plan_attachment_format
 from nullion.runtime import invoke_tool_with_boundary_policy
+from nullion.static_html import viewable_static_html
 from nullion.tools import ToolInvocation, ToolRegistry, ToolResult, normalize_tool_status
 
 
 _SUPPORTED_FETCH_ARTIFACT_EXTENSIONS = frozenset({".html", ".txt", ".md", ".pdf"})
-_SCRIPT_TAG_RE = re.compile(r"<script\b[^>]*>.*?</script\s*>", re.IGNORECASE | re.DOTALL)
 
 
 @dataclass(slots=True)
@@ -149,7 +148,7 @@ def _write_artifact_node(state: FetchArtifactState) -> dict[str, object]:
         except KeyError:
             return {"write_attempts": attempts, "error": f"Required artifact tool is unavailable: {tool_name}"}
     if extension == ".html":
-        content = _viewable_static_html(content, source_url=state.get("source_url"))
+        content = viewable_static_html(content, source_url=state.get("source_url"))
     if extension == ".pdf":
         return _write_pdf_artifact(state, content=content, attempts=attempts)
     return _write_text_artifact(state, content=content, extension=extension, attempts=attempts)
@@ -298,23 +297,6 @@ def _terminal_output_for_artifact(result: ToolResult) -> str | None:
         if isinstance(value, str) and value.strip():
             return value
     return None
-
-
-def _viewable_static_html(source_html: str, *, source_url: str | None = None) -> str:
-    body = _SCRIPT_TAG_RE.sub("", source_html)
-    base_tag = f'<base href="{html.escape(source_url, quote=True)}">' if source_url else ""
-    notice = (
-        "<meta name=\"nullion-source\" content=\"Fetched source response; scripts removed for safe local viewing\">"
-        "<style>body:before{content:'Saved source response - scripts disabled for local viewing';"
-        "display:block;padding:10px 12px;margin:0 0 12px 0;background:#111827;color:#e5e7eb;"
-        "font:13px -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;}</style>"
-    )
-    head_insert = base_tag + notice
-    if re.search(r"<head\b[^>]*>", body, flags=re.IGNORECASE):
-        return re.sub(r"(<head\b[^>]*>)", r"\1" + head_insert, body, count=1, flags=re.IGNORECASE)
-    if re.search(r"<html\b[^>]*>", body, flags=re.IGNORECASE):
-        return re.sub(r"(<html\b[^>]*>)", r"\1<head>" + head_insert + "</head>", body, count=1, flags=re.IGNORECASE)
-    return "<!doctype html><html><head>" + head_insert + "</head><body><pre>" + html.escape(source_html) + "</pre></body></html>"
 
 
 def _safe_stem_for_prompt(prompt: str) -> str:

@@ -130,7 +130,7 @@ and reads the reply.
   the quoted row shows that hour.
   When the quote says more than the first start, such as the place, a closing time, further shows or
   "every 30 minutes", `_schedule_note` keeps the writer's words beside the confirmed day, for a period
-  as for a single day. A start that the quote confirms is shown in both. On a list page the item's own link can also give the day in its
+  as for a single day. A start that the quote confirms is shown in both. A date that stands alone between the day and its time, such as a badge with the month above the day, starts no other item. A word such as tomorrow there has to mean the requested day, counted from when the page was read (`read_on`). On a list page the item's own link can also give the day in its
   address, such as /2026/12/26/, if the quote confirms the start time. Another item's date may stand between the quote and its heading.
   When the writer gives a first and a last day around the requested one, `runs` decides. The quote
   has to show the last day, alone or with a dash after the first. "Open daily" proves no day. A page that
@@ -193,7 +193,7 @@ and reads the reply.
 - The planner's `requested_kind` names the kind of item the user asked for, such as films
   and not series. `_requested_kind_fields` keeps it only when its words are in the request.
   The writer answers `is_requested_kind` for each item with yes, no or unclear, and `_project_item` drops a no.
-  An unclear one stays in the list, and so does one without an answer: `items_schema` is what the writer is asked,
+  An unclear one stays in the list, below those of the requested kind (`_items_in_order`), and so does one without an answer: `items_schema` is what the writer is asked,
   and `read_items_schema` is what `apply_research_answer` checks after `readable_items`. The list is never filled up with other things. This is Nullion's own check, so it is never reported as an open detail.
 - The planner's `named_sources` lists two or more services or sites the user named.
   `sources_without_items` in `research_item_review.py` compares them with the shown items,
@@ -794,7 +794,9 @@ commands away from Nullion's own pages, the browser's connection and Nullion's o
 `_path_within_any_root` and `_is_approved_filesystem_path`, so a tool that opens a path has to ask one of these. Every process that runs
 commands goes through `sandboxed`, and the web app notes its port there at start.
 `without_limits` lifts this for one command, after a yes that no standing permission
-replaces. A failed command says when it may have met a limit (`nullion_limits`).
+replaces. After a failed command, `refusal` there tells who refused: Nullion (`nullion_limits`), only if the refused file or
+address is one of its own, or the system (`system_block`), with the place where the person can allow it. Nullion doesn't look
+for a way around the system. `met_limit_reply` puts either into the answer, above its menu.
 
 The audit list keeps the program names of a command, never its text, because deleting a
 chat doesn't reach that list.
@@ -1003,6 +1005,8 @@ damaged file and the newest readable backup.
 
 ### A missing detail about the user
 
+Calendar entries, reminders, jobs and trackers are never copied into memory. A question about them reads them where they are.
+
 `personal_sources.py` holds one line per source on what it keeps: memory, calendar and
 email. Old chats are left out on purpose. The list is used in two places. The first tool choice (`request_tool_scope`) names
 the sources in one line, and the rules for the answer come only once a source is picked (`source_rules`), so that
@@ -1024,6 +1028,16 @@ here too, by the same guard as for every browser tool. **Limit:** the question a
 clear them earlier.
 The next reply is shown. This applies only in the owner's private chat, never in a scheduled job, and it only reads.
 The code knows no topics, so a trip and an order take the same way.
+
+### The Settings page
+
+The page saves whole forms, so it may only save what it has shown. `fillSettings` keeps a part closed until its saved
+values are in it, and `savedSettings` treats an error answer as a failure, never as an empty form. A part that did not
+load is not saved. An emptied field is saved as empty, except the Telegram owner: without one, the next person who writes
+to the bot would become the owner.
+
+Finished Doctor and task records stay for the chosen number of days, and one day with Never. They are only bookkeeping;
+chats have their own rule.
 
 ### Secrets of the settings file
 
@@ -1334,19 +1348,32 @@ part (`saved_in_part`), so a missing row can be read again.
 
 A command that a plan names as a way to make a file is not required any more once other tools made every file
 (`_unused_commands`). A plan with a goal of another kind, such as an action or a calculation, keeps it required,
-and so does a scheduled task.
+and so does a scheduled task. An answer without files lets go of it too if a later plan chose other tools instead
+and what these read in this run proves every part (`_proven_by_later_plan`).
+
+A bare number that picks a row of a finished result list, not one of the saved options, asks for more than the row:
+the model is told to give what the item's own source says beyond it (`_number_picks_a_result`). It gets the reads of
+that answer at once, without planning first, if they are files, mails or
+calendar windows, all read whole and at most 10 minutes ago, and no file changed since (`_reads_still_current`).
+Otherwise it plans as for any other follow-up.
 
 A message sent while a request runs belongs to the newest running request that fits, unless it is a request of its own.
 An unclear target is no reason to ask (`settled_without_asking`): if only that one request fits, the effect the model
 named applies. With several, also finished ones, or a low confidence, the message waits and gets its own result, so nothing is stopped by a
 guess. A new result that builds on the only finished request that fits is linked to it. If other finished requests fit, or the check names nothing that the message would do to another request, it runs on its
 own at once. A message that says by itself what it wants never waits, also when it resembles the running one, unless it takes back, corrects or limits something there. Asked with numbered choices are only an unclear wish to stop, a
-bare "continue" of a finished request, and a message whose check failed. The check and the question see a running request
+bare "continue" of a finished request, and a message whose check failed, and these only if several requests run or none.
+With exactly one running they belong to it: a stop ends it at once, a "continue" goes on with it, and a message whose
+check failed waits for it and changes nothing, also if it was meant as a stop (`/stop` always works). Still asked with one running: a
+stop that fits only a finished request, which can have set up a job or a tracker, and the other two if a finished request
+that fits waits for an answer or a card (`_waits_for_an_answer`). The question names every running request. A request
+that ran beside the question can answer after it, and the number still counts as the answer to the question (`beside`).
+A stopped request that is still ending counts as one with the request that took over. The check and the question see a running request
 with what it goes on from (`_taken_up_by`), because its own message can be just the number of an option.
 The check sees the newest request of each earlier subject in the chat (`other_recent_requests`), not only the last one,
 because people move between subjects. When nothing is running and the target is still unclear, nobody is asked at this
 point: the request itself gets the recent chat with its files, finds what is meant, and asks only if several things fit.
-With nothing running, an unclear wish to stop something still asks. A bare "continue" is left to the request in the same way, unless a request that may
+With nothing running, an unclear wish to stop something still asks. There, a bare "continue" is left to the request in the same way, unless a request that may
 be meant, or an earlier step of it, may have changed something or waits for its card. Only the request that asked something can be linked without being named. An older one
 has to be named by the message, before anything about it changes. An open question never pulls an unrelated message to a
 finished request. A short message is checked in this one place. The check in `_chat_ambiguity_classifier` is left for a
@@ -1449,10 +1476,29 @@ permission ends the step: it never leaves an approval card, which would start th
 its record. A step needs an exact quote of a message the person wrote in this chat, and that
 whole message is shown to them. `live_tracker_cart_messages` keeps which messages led to a try,
 so the same words never start a second one, also for another tracker or after a deletion. A yes
-counts only from a later chat turn, told apart by the turn and not by the run. The worker gets
+counts only from a later chat turn, told apart by the turn and not by the run, and only if the
+answer before it showed this very question. `live_tracking_choices.py` reads its number before any
+model runs, unless a newer card or notice can take that number. A yes in words comes through
+`cart_step_confirmed` and follows the same rule: below any newer numbered list or open approval it
+doesn't count, and the question is shown again. It never allows the press of a button like "Buy tickets".
+The question is the only numbered list of its answer: other lists get bullets, and no menu stands beside it. The worker gets
 the item, never the message, the page or the match. "In the cart" is said only if a quote from the
 worker's last page proves it. `_action_receipt(must_say=...)` keeps its limits and
 questions in every answer.
+
+`tracker_order.py` alone owns the order after that cart. Its record is a table of its own. A
+website visit finds the last page, `order_page.py` in the browser plugin reads it in a tab that
+the tracker process keeps, and the person gets a card. The model names the places of the total, the
+item and the rest, and code proves each against the page. The number is read before any model runs
+and saved, because the chat can run in another process than the tab. The tracker process saves
+"started" before the press, and an offer of an earlier process is void. `press_guard.py` holds the
+press unless everything on the card still reads the same. Limits set ahead (`limits` in the same
+table) skip only the card. They need the owner's number below the question that lists them, sent after it could be read
+(`TurnDispatchDecision.came_at`). Code compares count, currency, total, time and higher amounts. A model
+judges each unwanted thing, any extra that is selected and the text of a box on its own, and only a clear answer passes.
+Every amount on the page has to be the total or a named part of it, and before the press no amount of the page may have changed.
+The start of the order uses the permission up in the same transaction. This is the one place where a run without
+a chat turn makes the last press. Scheduled jobs never do.
 
 ## Ownership and durability
 
@@ -1711,7 +1757,11 @@ for it. After a 429 they are not sent. A refused search then goes to the engine 
 
 A web chat plan that may search has to fill in `backup_public_pages` and `named_site_search_pages`, or
 state that they are empty. A plan without them is still accepted. Backup pages take only the reads that
-the engine's searches and the wanted items leave over (`_next_search_read`).
+the engine's searches and the wanted items leave over (`_next_search_read`). An official source comes first among them. When the
+results are opened, they fill the free places of that same call, unless the user named the websites. What they list is not followed again,
+so they never add a step. Once the results are read, that call waits only a few seconds more for them (`pages_beside_results`).
+Among the links of a list, one whose card or address gives only days after the requested ones is opened last (`rank_listing_links`). An earlier start
+can be a run, and a day in an address that has passed can be the date of an article, so they change nothing. A planned query never joins alternatives.
 
 `lists_home_pages` in `search_coverage.py` is the only judge of useless results: more than half of the
 links on every result page lead to a site's home page. It uses no words, so it works in any language. It
@@ -1956,8 +2006,8 @@ In Telegram and Discord a small table is shown whole with file formats below it,
 (`project_table_reply`). The rows of all tables count together, and long text in a cell never makes a table large. For a large one the
 chat gets the text above it, a preview and the question how to show it. If a table of the answer already stood in the preview, the whole
 answer comes instead of the question (`answer_for_screen`).
-What only a search engine's results page says is followed by a link named "Search results" in a written answer. An entry of a list that no other page
-shows ends with the words "Only seen in search results", without a link. Rows of a table are not entries
+A search engine's results page is never linked as a source. What no other page shows ends with the words "Only seen in search results", in a written
+answer as in a list, and so does a line whose number no opened page gives. Rows of a table are not entries
 yet: a page that several rows share is linked in the first one.
 Paragraphs that are shown while the answer is still being written get their links from the same place (`growing`). Links of the
 opening come with the next paragraph, if that is no list. A link to a page that nobody opened shows at once, and the sentence about it comes with the finished

@@ -27,6 +27,8 @@ class ApprovalDisplay:
     copy: str
     is_web_request: bool = False
     choices: tuple[str, ...] = ()
+    # What it was about in a line or two, for a list of past answers.
+    facts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,16 +280,18 @@ def _metadata_detail(context: dict[str, object]) -> str:
     return description
 
 
+def _email_facts(arguments: dict[str, object]) -> tuple[str, ...]:
+    recipients = arguments.get("to") or arguments.get("recipients")
+    if isinstance(recipients, (list, tuple)):
+        recipients = ", ".join(_string(value) for value in recipients if _string(value))
+    facts = (("To", _string(recipients)), ("Subject", _string(arguments.get("subject"))))
+    return tuple(f"{name}: {value}" for name, value in facts if value)
+
+
 def _email_send_review_detail(context: dict[str, object]) -> str | None:
     arguments = context.get("tool_arguments")
     if not isinstance(arguments, dict):
         return None
-    recipients = arguments.get("to") or arguments.get("recipients")
-    if isinstance(recipients, (list, tuple)):
-        to_text = ", ".join(_string(value) for value in recipients if _string(value))
-    else:
-        to_text = _string(recipients)
-    subject = _string(arguments.get("subject"))
     body = _string(arguments.get("body"))
     html_body = _string(arguments.get("html_body") or arguments.get("html_path"))
     preview_path = _string(context.get("html_preview_path"))
@@ -298,10 +302,7 @@ def _email_send_review_detail(context: dict[str, object]) -> str | None:
         attachment_text = _string(attachments)
         attachment_lines = [attachment_text] if attachment_text else []
     lines = ["Email draft:"]
-    if to_text:
-        lines.append(f"> To: {to_text}")
-    if subject:
-        lines.append(f"> Subject: {subject}")
+    lines.extend(f"> {fact}" for fact in _email_facts(arguments))
     if html_body:
         preview_name = Path(preview_path).name if preview_path else "HTML preview"
         lines.extend(["", f"> HTML preview: {preview_name}"])
@@ -803,6 +804,7 @@ def approval_display_from_request(approval: Any) -> ApprovalDisplay:
             title="✉️ Review email before sending",
             copy="Review the email below. Approve once to send it, or deny to stop.",
             is_web_request=False,
+            facts=_email_facts(arguments) if isinstance(arguments := context.get("tool_arguments"), dict) else (),
         )
     if request_kind == TERMINAL_DESTRUCTIVE_ACTION_REQUEST_KIND:
         return ApprovalDisplay(

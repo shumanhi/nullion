@@ -2,11 +2,14 @@
 from __future__ import annotations
 import asyncio
 import ast
+import contextlib
 from datetime import UTC, datetime, timedelta
 import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from urllib.request import Request
@@ -153,6 +156,69 @@ def test_backup_during_writer_rollback_contains_only_committed_rows(tmp_path):
     with sqlite3.connect(backup_path_for(database,0)) as conn:
         assert conn.execute('SELECT DISTINCT substr(value,1,3) FROM fixture').fetchall()==[('old',)]
         assert conn.execute('PRAGMA quick_check').fetchone()==('ok',)
+
+
+def test_a_database_in_constant_use_still_gets_its_copy(tmp_path):
+    from nullion.runtime_database_backup import backup_path_for
+    from nullion.runtime_persistence import _runtime_store_file_lock
+    from nullion.updater import _copy_database_in_use
+
+    database = tmp_path / 'runtime.db'
+    with sqlite3.connect(database) as conn:
+        conn.execute('CREATE TABLE fixture(value TEXT)')
+        conn.executemany('INSERT INTO fixture VALUES (?)', [('x' * 4000,)] * 20_000)
+    stop, saves, refused = threading.Event(), [], []
+
+    def save(locked):
+        while not stop.is_set():
+            try:
+                with _runtime_store_file_lock(database) if locked else contextlib.nullcontext():
+                    with contextlib.closing(sqlite3.connect(database, timeout=5)) as conn, conn:
+                        conn.execute("INSERT INTO fixture VALUES ('new')")
+                saves.append(locked)
+            except sqlite3.Error as exc:
+                refused.append(exc)
+            time.sleep(.002)
+
+    threads = [threading.Thread(target=save, args=(locked,)) for locked in (True, False)]
+    for thread in threads:
+        thread.start()
+    try:
+        _copy_database_in_use(database)
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join(20)
+    assert not refused and {True, False} <= set(saves)
+    with contextlib.closing(sqlite3.connect(backup_path_for(database, 0))) as conn:
+        assert conn.execute('PRAGMA quick_check').fetchone() == ('ok',)
+        assert conn.execute('SELECT count(*) FROM fixture').fetchone()[0] >= 20_000
+
+
+def test_the_installers_copy_works_without_nullion_installed(tmp_path):
+    """install.sh and install.ps1 run this file alone, before anything is installed."""
+    from nullion import runtime_database_backup
+
+    database = tmp_path / 'runtime.db'
+    with contextlib.closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute('CREATE TABLE fixture(value TEXT)')
+    done = subprocess.run([sys.executable, '-I', '-S', '-', str(database)], capture_output=True, text=True,
+                          input=Path(runtime_database_backup.__file__).read_text(encoding='utf-8'))
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / 'runtime.db.bak').is_file()
+
+
+def test_a_lock_that_fails_does_not_stop_an_update(tmp_path, monkeypatch):
+    from portalocker.exceptions import LockException
+
+    from nullion import runtime_persistence, updater
+
+    def no_locks(*_args, **_kwargs):
+        raise LockException('not supported here')
+
+    monkeypatch.setattr(runtime_persistence, '_runtime_store_file_lock', no_locks)
+    with pytest.raises(OSError, match='could not be locked'):
+        updater._copy_database_in_use(tmp_path / 'runtime.db')
 
 
 def test_backup_closes_handles_before_atomic_publish(tmp_path,monkeypatch):

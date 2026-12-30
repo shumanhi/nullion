@@ -84,6 +84,37 @@ def test_hours_above_a_list_of_days_belong_to_each_of_them(days, between, kept):
         assert right or said.endswith('[None]') and '5' not in said.partition('[')[2]
 
 
+@pytest.mark.parametrize('dated, between, kept', [
+    # The quote is checked where its longest part stands, so each day here is at least as long as the time.
+    # A calendar badge writes the month above the day, and some repeat the whole date.
+    ('Sunday, December 27, 2026', 'DEC\n27\n\nSunday, December 27, 2026', True), ('Sonntag, 27. Dezember 2026', '27\nDEZ', True),
+    ('December 27, 2026', 'SUN\nDEC\n27', True), ('December 27, 2026', 'DEC 27', True),
+    # The badge of another day, and any words of their own, still end the item.
+    ('December 27, 2026', 'DEC\n28', False), ('27. Dezember', '28\nDEZ', False), ('December 27, 2026', 'Winter Choir\nDec 27', False),
+    ('December 27, 2026', 'DEC\n27\n\nWinter Choir', False), ('27. Dezember', '27\nDEZ\n\nWinterchor', False), ('December 27, 2026', 'Winter Choir', False),
+])
+def test_a_date_badge_between_a_day_and_its_time_is_no_other_item(dated, between, kept):
+    said = told(f'{dated}\n\n{between}\n\n8 PM - 10 PM\n\nMain hall', f'{dated} ... 8 PM - 10 PM', '8–10 pm', {'match': 'schedule'}, f'{DAY}T20:00')
+    assert (said.startswith(f'{DAY} 20:00') and '[' not in said) is kept
+    assert kept or '20:00' not in said
+
+
+@pytest.mark.parametrize('dated, word', [('Sunday, December 27, 2026', 'Tomorrow'), ('Sonntag, 27. Dezember 2026', 'Morgen'),
+    ('December 27, 2026', '明日'), ('December 27, 2026', '내일')])
+@pytest.mark.parametrize('read_at, kept', [
+    # Read late on December 26 in New York, when it was already the 27th in UTC.
+    ('2026-12-27T04:30+00:00', True), ('2026-12-27T15:00+00:00', False), (None, False)])
+def test_tomorrow_beside_a_day_is_counted_from_when_the_page_was_read(dated, word, read_at, kept):
+    from datetime import datetime
+
+    extra = {'captured_at': datetime.fromisoformat(read_at).timestamp()} if read_at else {}
+    row = item(NAME, ('day', '8–10 pm', 'P1', f'{dated} ... 8 PM - 10 PM', f'{DAY}T20:00'))
+    found = answer(plan({**when(DAY, DAY, match='schedule'), 'event': 'schedule'}), [row],
+                   read(page(f'{NAME}\n{dated}\n\n{word}\n\n8 PM - 10 PM\n\nMain hall', **extra)))
+    said = [field.value for one in found for field in one.presentation.fields if field.label == 'Datum' and field.confirmed]
+    assert (said == [f'{DAY} 20:00']) is kept, said
+
+
 def test_an_unproven_time_beside_its_day_gets_a_mark_and_any_other_is_named_as_open():
     from datetime import date
     from nullion.page_answer import _times_beside_the_day

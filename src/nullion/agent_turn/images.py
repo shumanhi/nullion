@@ -150,12 +150,12 @@ def _materialize_rendered_image_crop(
     if not screenshot_path:
         return None
     try:
-        from PIL import Image
+        from nullion.picture_files import open_picture
     except ModuleNotFoundError:
         return None
     try:
         source_path = Path(screenshot_path).expanduser()
-        with Image.open(source_path) as image:
+        with open_picture(source_path) as image:
             image_width, image_height = image.size
             viewport_width = int(output.get("viewport_width") or output.get("image_width") or image_width)
             viewport_height = int(output.get("viewport_height") or output.get("image_height") or image_height)

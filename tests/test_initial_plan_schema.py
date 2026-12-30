@@ -562,7 +562,7 @@ def test_nested_schedule_uses_the_same_scope_and_preserves_all_constraints(label
 @given(st.booleans(), st.booleans(), st.permutations([0, 1, 2, 3]))
 def test_date_precedence_survives_two_orderings(primary, secondary, permutation):
     from types import SimpleNamespace
-    from nullion.request_outcomes import _chronological_items, apply_scope
+    from nullion.request_outcomes import _items_in_order, apply_scope
     from nullion.research_presentation import ResearchItem, ResearchItemField
 
     dates = [(2024, 2022), (2024, 2021), (2023, 2020), (None, 2025)]
@@ -572,7 +572,7 @@ def test_date_precedence_survives_two_orderings(primary, secondary, permutation)
         {'id': str(i), 'mode': 'rank', 'event': 'other', 'label': '時', 'order_by_date': 'newest_first' if direction else 'earliest_first'}
         for i, direction in enumerate((primary, secondary))]}
     result = apply_scope({}, {'required_outcomes': [{'id': 'a', 'description': '光', 'itemized': plan}]}, [])
-    ordered = _chronological_items(rows, result)
+    ordered = _items_in_order(rows, result)
     pair = ['0', '1'] if secondary else ['1', '0']
     assert [row.presentation.title for row in ordered] == (pair + ['2'] if primary else ['2'] + pair) + ['3']
 

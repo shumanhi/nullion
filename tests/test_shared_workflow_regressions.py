@@ -1395,7 +1395,7 @@ def test_a_results_page_is_never_named_like_a_publisher(engine, label, first):
     for text in (reply, prose):
         # The page itself is named after its site, a results page never.
         assert text.count(f"({page})") == 1 and "[museum.test]" in text and f"[{host}]" not in text, text
-    assert search not in reply and prose.count(f"[Search results]({search})") == 1
+    assert search not in reply + prose and prose.count("(Only seen in search results)") == 1
 
 
 @given(st.sampled_from(["fresh", "retained", "mixed"]), st.booleans(), st.booleans(), st.booleans())

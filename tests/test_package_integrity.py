@@ -42,6 +42,18 @@ def test_capability_dependency_catalog_is_installed_with_runtime() -> None:
         assert package in dependencies or package.replace("_", "-") in dependencies
 
 
+def test_an_extra_install_keeps_the_versions_that_nullion_ships() -> None:
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    from nullion.capability_dependencies import list_capability_dependencies
+
+    shipped = _locked_for({})
+    for dependency in list_capability_dependencies():
+        wanted = Requirement(dependency.requirement)
+        assert wanted.specifier.contains(shipped[canonicalize_name(wanted.name)]), wanted
+
+
 def _locked_for(system: dict[str, str]) -> dict[str, str]:
     from packaging.requirements import Requirement
     from packaging.utils import canonicalize_name

@@ -194,7 +194,7 @@ def replay_answer(entries):
         proposal, checkpoint, results, None, lambda row: row.invocation_id in done, read_attempts=results,
         citation_catalog=pages.addresses, displayed_excerpts=entry.get('displayed') or {}, request_text=request,
         request_day=clock.get('accepted_local_date'), request_zone=clock.get('timezone'), pages=pages, **lists)
-    checks = {key: value for key in ('unknown_prices', 'split_values', 'search_only', 'still_open') if (value := getattr(pages, key, None))}
+    checks = {key: value for key in ('unknown_prices', 'split_values', 'still_open') if (value := getattr(pages, key, None))}
     return name_unopened_pages_once(answer) + (f'\n\nChecks: {checks}' if checks else '') + '\n'
 
 

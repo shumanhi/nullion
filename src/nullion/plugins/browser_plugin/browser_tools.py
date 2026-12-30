@@ -131,10 +131,11 @@ def _resize_browser_screenshot_to_layout_pixels(
 
     try:
         from PIL import Image
+        from nullion.picture_files import open_picture
     except Exception:
         return png_bytes, {}
     try:
-        with Image.open(io.BytesIO(png_bytes)) as image:
+        with open_picture(io.BytesIO(png_bytes)) as image:
             actual_width, actual_height = image.size
             if mode == "full_page":
                 target_width = int(document_width or 0)
@@ -4843,6 +4844,58 @@ class BrowserTools:
             return not_opened(reason)
         return _ok(invocation, {"opened_for_person": True, "page_url": url})
 
+    def _order_page(self, invocation, *, tab=None):
+        """The browser that has the cart and the policy for it, or the reason why an order is not possible here."""
+        from copy import copy
+
+        mark = (invocation.flow_context or {}).get("_order_press")
+        if not _principal_allows_private_host_navigation(invocation.principal_id) or tab is not None and (
+                not isinstance(mark, dict) or mark.get("tab") != tab):
+            return None, None, "not_allowed"
+        try:
+            connection = None if self.session_browser_mode(invocation) == "headless" else self.session_browser_connection(invocation)
+        except Exception:
+            logger.warning("No browser connection for the page of an order", exc_info=True)
+            connection = None
+        policy = copy(self._policy)
+        policy.block_private = False  # As for every page that an admin opens.
+        return connection and connection[0], policy, None if connection and connection[0] else "no_shared_browser"
+
+    def prepare_order(self, invocation, url, control=None):
+        """Runtime-only: open the last page of an order in its own tab and read it for the person's card. Presses nothing.
+
+        Without `control`, the page must have exactly one button that says it orders. Its name is in the result.
+        """
+        from . import order_page
+
+        shown = None
+        endpoint, policy, reason = self._order_page(invocation)
+        if reason is None:
+            try:
+                policy.check_url(url)
+                shown, reason = order_page.prepare(url, control, endpoint, invocation.principal_id, policy)
+            except BrowserPolicyViolation:
+                reason = "address_refused"
+        return _fail(invocation, order_page.REASONS[reason], {"reason": reason}) if reason else _ok(invocation, shown)
+
+    def place_order(self, invocation, order_tab, shown, box=None, *, whole=False):
+        """Runtime-only, after the person's yes: compare everything the card showed, then press the button once.
+
+        With `whole`, nobody saw a card, so no amount on the page may have changed. One call for each tab. Without the mark that the runtime sets for this very tab, nothing is touched.
+        """
+        from . import order_page
+
+        endpoint, policy, reason = self._order_page(invocation, tab=order_tab)
+        done = {"pressed": False, "reason": reason, "changed": []} if reason else order_page.place(
+            order_tab, shown, box, endpoint, invocation.principal_id, policy, whole)
+        return _ok(invocation, done) if done["pressed"] else _fail(invocation, order_page.REASONS[done["reason"]], done)
+
+    def close_order(self, order_tab):
+        """Runtime-only: close the tab of an order."""
+        from . import order_page
+
+        order_page.close(order_tab)
+
     @_serialized_browser_operation
     def saved_form_post(self, invocation, source_url, submission, option_value):
         """Runtime-only operation for an operator-saved scheduled action."""
@@ -6967,9 +7020,9 @@ class BrowserTools:
             captured_url = screenshot_metadata.get("page_url")
             if capture_pixels_required(captured_url, getattr(screenshot, "has_document_content", None)):
                 from io import BytesIO
-                from PIL import Image
+                from nullion.picture_files import open_picture
 
-                with Image.open(BytesIO(png_bytes)) as image:
+                with open_picture(BytesIO(png_bytes)) as image:
                     has_pixels = screenshot_has_source_pixels(image, screenshot_metadata)
                     captured_size = image.size
                 pdf_document = urlparse(str(captured_url)).path.lower().endswith(".pdf")

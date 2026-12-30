@@ -89,7 +89,7 @@ def test_finished_task_cannot_leave_orphan_active_registration():
     asyncio.run(replay())
 
 
-def test_ambiguity_only_lists_model_validated_plausible_targets_and_exposes_result_context():
+def test_ambiguity_lists_running_and_model_validated_targets_and_exposes_result_context():
     store = RuntimeStore()
     add_target(store, 'weather', 'Météo')
     add_target(store, 'breakfast', '朝食')
@@ -100,21 +100,23 @@ def test_ambiguity_only_lists_model_validated_plausible_targets_and_exposes_resu
     class Model:
         def create(self, **kw):
             packet = json.loads(kw['messages'][0]['content'][0]['text'])
-            assert len(packet['active_requests']) == 2, packet
-            current = packet['active_requests'][1]
+            assert len(packet['active_requests']) == 3, packet
+            current = packet['active_requests'][2]
             assert current['last_reply'] == 'Seat map at 6:00 PM'
             assert current['completed_tools'] == ['browser_navigate']
             assert current['is_running'] is False
             return {'content':[{'type':'text','text':json.dumps({'relationship':'ambiguous','confidence':1,
-                'effect':'continue','plausible_target_indexes':[1]})}]}
+                'effect':'continue','plausible_target_indexes':[2]})}]}
     async def replay():
         tracker = AsyncTurnDispatchTracker()
         greeting = await tracker.register('chat:1', 'Hi', turn_id='greeting')
+        news = await tracker.register('chat:1', 'Noticias', turn_id='news')
         reg = await tracker.register('chat:1', 'Capture ceci', turn_id='new', runtime_store=store, model_client=Model())
-        assert reg.decision.clarification_targets == (('tickets', 'Entradas'),)
+        assert reg.decision.clarification_targets == (
+            ('greeting', 'Hi'), ('news', 'Noticias'), ('tickets', 'Entradas'))
         menu = dispatch_choice_question(reg.decision)
-        assert 'Hi' not in menu and 'Météo' not in menu and '朝食' not in menu
-        await reg.finish(); await greeting.finish()
+        assert 'Météo' not in menu and '朝食' not in menu
+        await reg.finish(); await news.finish(); await greeting.finish()
     asyncio.run(replay())
 
 
@@ -247,7 +249,7 @@ def test_choices_cannot_cross_conversations_replies_resets_or_cancellations(inva
 
 
 @pytest.mark.asyncio
-async def test_unclear_wish_to_stop_preserves_running_publication_and_includes_recent_request():
+async def test_unclear_wish_to_stop_with_two_running_preserves_both_and_includes_recent_request():
     store = RuntimeStore()
     add_target(store, "a", "Inspect aviation source")
     add_target(store, "b", "Generate invitation")
@@ -257,8 +259,10 @@ async def test_unclear_wish_to_stop_preserves_running_publication_and_includes_r
                 '{"relationship":"ambiguous","effect":"interrupt","confidence":1}'}]}
     tracker = AsyncTurnDispatchTracker()
     parent = await tracker.register("chat:1", "Inspect aviation source", turn_id="a", runtime_store=store)
+    other = await tracker.register("chat:1", "Summarize the news", turn_id="c")
     question = await tracker.register("chat:1", "Fix it", turn_id="question", runtime_store=store, model_client=Model())
-    assert {identity for identity, _ in question.decision.clarification_targets} == {"a", "b"}
+    assert {identity for identity, _ in question.decision.clarification_targets} == {"a", "b", "c"}
+    assert not other.is_cancelled()
     assert not parent.is_cancelled()
     assert not await parent.is_superseded()
     await question.finish()
@@ -559,11 +563,12 @@ def test_a_request_of_its_own_leaves_the_photo_alone():
     asyncio.run(replay())
 
 
-@pytest.mark.parametrize("unclear", [
-    {"effect": "continue", "plausible_target_indexes": [1]},  # Only the older request fits.
-    {"effect": "interrupt"},  # A stop must never turn into a change of the photo request.
+@pytest.mark.parametrize("unclear,disposition", [
+    ({"effect": "continue", "plausible_target_indexes": [1]}, ConversationTurnDisposition.CONTINUE),
+    # A stop must never turn into a change of the photo request.
+    ({"effect": "interrupt"}, ConversationTurnDisposition.INTERRUPT),
 ])
-def test_the_photo_is_not_touched_by_an_unclear_message_about_something_else(unclear):
+def test_an_unclear_message_beside_a_photo_belongs_to_it_and_a_stop_stays_a_stop(unclear, disposition):
     store = RuntimeStore()
     add_target(store, "older", "Rucksack")
 
@@ -574,7 +579,9 @@ def test_the_photo_is_not_touched_by_an_unclear_message_about_something_else(unc
             attachments=PHOTO, sent_without_words=True, task=reading)
         asked = await tracker.register("chat:1", "eso no", turn_id="asked", runtime_store=store,
             model_client=relationship(relationship="ambiguous", **unclear))
-        assert dispatch_choice_question(asked.decision) and not photo.publication_gate.revoked
+        assert dispatch_choice_question(asked.decision) is None and asked.decision.dependency_turn_ids == ("photo",)
+        assert asked.decision.disposition is disposition
+        assert photo.publication_gate.revoked is (disposition is ConversationTurnDisposition.INTERRUPT)
         reading.cancel()
     asyncio.run(replay())
 

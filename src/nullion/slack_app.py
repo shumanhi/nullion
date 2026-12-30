@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from datetime import UTC, datetime
 from functools import partial
 import inspect
 from types import SimpleNamespace
@@ -194,6 +195,11 @@ def _slack_response_ok(response: object) -> bool:
     return str(value).strip().lower() not in {"0", "false", "no"}
 
 
+def _slack_refused(response: object) -> bool:
+    """Whether Slack surely did not do it. With these two errors a part may have been done, says its documentation."""
+    return not _slack_response_ok(response) and _slack_response_field(response, "error") not in {"internal_error", "fatal_error"}
+
+
 async def _update_slack_message(client, *, channel: str, ts: str, text: str | None, blocks=None) -> bool:
     if client is None:
         return False
@@ -270,13 +276,13 @@ async def _deliver_slack_task_status(
             try:
                 response = await client.chat_postMessage(channel=target_id, text=part)
             except Exception as exc:
-                if _slack_response_field(getattr(exc, 'response', None), 'ok') is False:
+                if _slack_refused(getattr(exc, 'response', None)):
                     return None  # An explicit SDK rejection did not create a message.
                 raise
-            if not _slack_response_ok(response):
+            if _slack_refused(response):
                 return None
             identity = _slack_response_field(response, 'ts')
-            if identity is None:
+            if identity is None or not _slack_response_ok(response):
                 raise UnconfirmedDelivery()
             return identity
         async def edit_part(handle, part):
@@ -576,6 +582,7 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
         ),
         attachments=ingress.attachments,
         sent_without_words=not text and bool(ingress.attachments),
+        sent_at=_slack_sent_at(event.get("ts")),
     )
     gate = turn_registration.publication_gate
     async def withdraw_sent(response):
@@ -784,6 +791,14 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
         await progress_delivery.finish()
         await turn_registration.finish()
         await reports.finish(result.publication_receipt if result is not None else None)
+
+
+def _slack_sent_at(ts: object) -> datetime | None:
+    """When the person sent it. Slack names a message by that time."""
+    try:
+        return datetime.fromtimestamp(float(ts), UTC)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
 def _slack_chat_is_private(channel_id: object, channel_type: object = None) -> bool:

@@ -169,10 +169,12 @@ def test_busy_secondary_history_does_not_replace_real_http_clarification(tmp_pat
     from tests.e2e.test_quoted_reply_review_and_cleanup import text
     from tests.workflow_provider_protocol import workflow_provider_reply
     fixture = _runtime_fixture(tmp_path,monkeypatch,'unused')
+    checks = []
     class Model:
         def create(self, **kwargs):
             if 'allowed_target_indexes' in json.dumps(kwargs.get('messages', [])):
-                return {'content': []}  # Only a failed check still asks.
+                checks.append(1)
+                return {'content': []}  # A failed check still asks if several requests run.
             protocol = workflow_provider_reply(kwargs,completion=True)
             return protocol if protocol is not None else fixture.model.create(**kwargs)
     app = create_app(fixture.runtime,AgentOrchestrator(model_client=Model()),fixture.registry)
@@ -186,6 +188,10 @@ def test_busy_secondary_history_does_not_replace_real_http_clarification(tmp_pat
         holder = None
         try:
             assert fixture.entered.wait(5)
+            second = pool.submit(client.post,'/api/chat',json={'text':'Gates too','conversation_id':cid,'turn_id':'second'})
+            until = time.monotonic()+5
+            while not checks and time.monotonic()<until: time.sleep(.02)
+            time.sleep(.5)  # It is registered right after its check and waits for the first one.
             holder = threading.Thread(target=hold); holder.start(); assert ready.wait(2)
             started = time.monotonic()
             response = client.post('/api/chat',json={'text':'修正して','conversation_id':cid,'turn_id':'question'})
@@ -195,7 +201,7 @@ def test_busy_secondary_history_does_not_replace_real_http_clarification(tmp_pat
         finally:
             release.set(); fixture.release.set()
             if holder: holder.join(2)
-            running.result(timeout=10)
+            running.result(timeout=10); second.result(timeout=10)
     deadline = time.monotonic()+5
     while True:
         restored = load_runtime_store(fixture.runtime.checkpoint_path)

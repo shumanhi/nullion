@@ -99,8 +99,39 @@ press can bring up to `MOST_QUESTIONS` questions. Requests that GraphQL itself
 calls a query, and the ones that only report to the site while a page closes, are not judged. What a new page sends while it
 loads is no press. A step whose page stayed the same is told as not done. If the page changed, the step counts and the worker
 is told that a request did not leave. `press_guard.py` still judges every control before the press, and nothing here lets a
-press through that it holds. Not covered: the native browser tools, a site's background worker, a socket, a plain address
+press through that it holds. An address that itself says buy or order is never a cart. `cart_press.py` alone decides
+about the one exception: a "Buy tickets" button that on most shops only leads to the cart. It exists for one press of a
+visit, if the person said yes to it beforehand, and only the runtime can ask for it (`_one_cart_press`), for an admin.
+The button must stand on the item's own page and say nothing else that can commit, such as "Pay" or "Place order". A
+checkout page, payment fields, a stored card, an order with one click, a live connection to the site or its background worker rule it out. The
+first try is held, so that a plain cart button is used if there is one. The press counts as used before it is made. After
+it, a request that changes something leaves only if code sees a cart in it: its address or operation names a cart, only
+known harmless words follow that name, it goes to the same site, and no field or short value names an order, a payment or
+personal details. Values are looked at here and never sent to the model. The model must also say from the request itself
+that it is a cart. Page loads and reads by a script are asked about too. For the rest of the visit, in every tab, nothing
+but a plain read leaves if it names an order.
+`cart_press` in the result says what became of it. Limit: a shop that
+orders with a stored card through a request that looks like a cart cannot be told from a cart, and what a new tab or a new
+connection sends right after the press is not held. A redirect by the site after a request that left is not seen. An
+ordering word that the code does not know passes in a value, and the model never sees values. Later in the
+visit, a field that names an order but holds data, such as `{"placeOrder": {"id": 7}}`, is not seen by its name. Not covered: the native browser tools, a site's background worker, a socket, a plain address
 that changes something when it is opened, and a form that sends its data to a new tab.
+`order_page.py` alone presses the last button of an order that a tracker prepared, after the person's number on the card.
+Only the runtime calls it, for an admin: `prepare_order` opens the page in its own tab, presses nothing and says what
+stands where. Without a button's name it takes the only one that says it orders, and none or several give no card.
+`place_order` needs the runtime's mark for that very tab (`_order_press`), and `close_order` ends it. The
+tab waits ten minutes and works for one call. That call loads the page again, compares every place that the card showed,
+all boxes and the button, ticks at most the one box the card named, compares again, and clicks once. `press_guard.py`
+compares the places once more at the click itself and holds every later press for ten seconds, also one the page makes.
+What was held once stays held. Nothing is tried again, also after a timeout. "Not pressed" is said only if no part of the
+press reached the page and no form was sent, everything else is "pressed, not certain". Certain means that the click
+arrived, never that the shop took the order. The box is ticked under the same guard without a yes. A question the shop
+asks in a browser dialog is dismissed and handed over, and so is the fact that the page went on to another site. All
+choices of the page, such as the address, must be the same as before, also if the card does not name them. Nullion types
+nothing there. Limits: a choice that shows only by its looks is not seen, and neither is what a listener of the page
+does that runs before the guard's. A place is a position, so a shop that inserts a line stops the order, and so does a clock in the
+same text as the total. A page that sends without a press, such as by its own script, is not held. What a payment frame
+shows is not compared.
 A menu entry and a button inside a choice are judged by their words. The native tools and the
 browser worker use the same check. A chat then asks with the card. A saved job
 and the worker cannot ask, so the press is not made. `presses_left_note` puts

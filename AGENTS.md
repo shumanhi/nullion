@@ -187,7 +187,7 @@ Review the complete diff before Hypothesis. Then run focused API checks. Before 
 
 - Nullion is an open-source product intended for millions of users running it in their own ways, on their own machines, with their own operating systems, accounts, files, connectors, providers, dependency caches, permissions, and workflows. Do not treat this developer machine, a stage/prod venv, a local global package, a personal account, or a one-off live run as the product contract.
 - The source of truth for shipped Python dependencies is the repository's declared install metadata, including `pyproject.toml`, lockfiles, installer scripts, updater dependency logic, capability dependency catalogs, and packaged skill/connector metadata. Before assuming a library, CLI, browser, connector, or binary exists for users, verify it is declared in the shipped install path.
-- If a fix needs a new runtime dependency, add it deliberately to the product dependency contract and every relevant install/update/capability surface. Do not silently rely on packages that happen to be installed in `~/.nullion`, `~/.nullion-stage`, the current shell, Homebrew, npm globals, or any local virtual environment.
+- If a fix needs a new runtime dependency, add it deliberately to the product dependency contract and every relevant install/update/capability surface. Do not silently rely on packages that happen to be installed in an existing Nullion installation, the current shell, Homebrew, npm globals, or any local virtual environment.
 - If a declared required dependency is missing at runtime, treat that as an install/update/runtime health issue with an actionable error or repair path. Do not hide a broken installation by adding a degraded local workaround unless the fallback is a deliberate, tested product feature that works in a clean install.
 - Product fixes must be validated against a clean-install mental model: fresh checkout, declared dependencies only, no user-specific absolute paths, no private files, no local caches, no manually installed helper tools, no stage-only credentials, and no assumptions about the reporter's machine.
 - Live stage/prod evidence is valuable for proving behavior, but it is not permission to encode that environment into core behavior. Use live evidence to discover the invariant, then implement the invariant through shipped metadata, typed runtime state, tool schemas/results, artifact descriptors, approval state, or adapter-owned configuration.
@@ -228,12 +228,12 @@ Review the complete diff before Hypothesis. Then run focused API checks. Before 
 ## Repo Boundaries
 
 - This repo, `nullion`, is the app/runtime repo.
-- App code changes happen in `/Users/himanc/Projects/nullion` on the user-named branch.
+- App code changes happen in this repository on the user-named branch. Machine-specific paths and operations notes stay in the maintainer's private notes, outside this repository. Read them, when available, before touching a running installation.
 - Tests live in this repository under `tests/`; E2E workflows live in `tests/e2e/`.
 - All future implementation changes, their affected app documentation, and their unit, integration, regression, and E2E tests must stay in this repository on the same active/pinned branch and ship in the same pull request.
 - Do not create a separate test repository, checkout, branch, or pull request for app work. Older instructions requiring a separate test repository or test pin are superseded by this rule.
 - While implementing, run only targeted tests: `scripts/test-affected.sh --quick` with the `src/` files you edited and the tests you added or changed. Never run the full suite while building. Before a prod patch, run the cases the quick check left out that cover the change. No second checkout or private access key is required.
-- Website, marketing, and docs-site work belongs in `/Users/himanc/Projects/nullion-website`, or the sibling checkout at `../nullion-website`, not in this app repo.
+- Website, marketing, and docs-site work belongs in the separate website repository, not in this app repo.
 - If a change needs app, test, and website updates, keep app and tests together here, edit website work in its own repository, and preserve unrelated dirty files.
 
 ## Documentation Maintenance
@@ -247,13 +247,11 @@ Review the complete diff before Hypothesis. Then run focused API checks. Before 
 
 ## Pinned Branch Workflow
 
-- Before any code changes, check the local ops pinned branch file at `~/.nullion-ops/pinned-branches.json`.
-- If the `app` pin exists, all `nullion` app work must happen on that pinned branch/ref unless the user explicitly asks to use a different branch.
+- If the maintainer's private notes name a pinned branch for app work, do all app work there unless the user explicitly asks to use a different branch.
 - The app pin selects code, tests, and developer tools together. There is no separate test repository or test branch pin.
 - If the current checkout is not on the pinned branch/ref, switch to the pinned branch or create/use a worktree for it before editing.
 - Do not create a new work branch while a pin exists unless the user asks to create or change the pin.
-- If no pin exists for a repo, follow the normal user-named branch and git workflow rules below.
-- The local ops dashboard at `scripts/local_ops_dashboard.py` is the source of truth for creating, changing, and clearing pinned branches.
+- If no pin exists, follow the normal user-named branch and git workflow rules below.
 
 ## Standing workflow preference
 
@@ -263,28 +261,19 @@ Review the complete diff before Hypothesis. Then run focused API checks. Before 
 
 ## Prod, Stage, And Dev Safety
 
-- Prod is the release lane. It uses port `8742`, `~/.nullion`, `~/.nullion/runtime.db`, `~/.nullion/.env`, and launchd labels such as `com.nullion.web`, `com.nullion.tray`, and `ai.nullion.telegram`.
-- Prod must run the latest released install from the installer-managed source checkout at `~/.nullion/src`, not unreleased branch code, not latest `origin/main`, and not any `/Users/himanc/Projects/...` worktree. Do not repoint prod unless the user explicitly asks for that exact prod repair.
-- Stage is the pre-release validation lane. It uses port `8753`, `~/.nullion-stage`, `~/.nullion-stage/runtime.db`, `~/.nullion-stage/.env`, and launchd labels such as `com.nullion.stage.web`, `com.nullion.stage.tray`, and `ai.nullion.stage.telegram`.
+- Prod is the release lane, stage the pre-release validation lane, and dev the lane for local branches. Each has its own home, database, settings, port and services, listed in the maintainer's private notes.
+- Prod must run the latest released install from the installer-managed source checkout, not unreleased branch code, not latest `origin/main`, and not any development worktree. Do not repoint prod unless the user explicitly asks for that exact prod repair.
 - Stage may run pushed code or a locally verified candidate. For an authorized fix and stage validation, apply the tested changes directly to the existing stage checkout and restart the relevant stage services as needed. Do not require or perform a push just to make a candidate available on stage, and do not ask again for these necessary stage steps.
 - Complete the affected live stage acceptance before asking for a paid push. If stage exposes another bug, fix and verify it locally, apply the revised candidate directly to stage, and replay the failed workflow before pushing.
 - Preserve unrelated stage changes and runtime state. Verify the loaded source, fresh service PIDs, health, and the requested user-visible result after applying a candidate. Production must still use a released installer-managed build.
 - Before restarting stage, announce the restart and check foreground chat activity on the affected clients. Empty planner/task-frame lists are not proof that chat is idle. Wait for an active user request to reach a confirmed terminal result unless the user explicitly authorizes interrupting it.
 - For both stage and production, inspect the lane's SQLite `workflow_checkpoints` immediately before copying files and again before restarting each service. Check every conversation for executing or recovering workflows, including Telegram. Compare workflow IDs, revisions and update times against terminal events and live client activity. Completed chat history can lag active browser and model calls. If activity is unresolved, wait and recheck. Never assume an unchanged revision means an idle worker.
-- Dev is the local-branch lane. It uses port `8752`, `~/.nullion-test`, `~/.nullion-test/runtime.db`, `~/.nullion-test/.env`, and launchd labels such as `com.nullion.test.web`, `com.nullion.test.tray`, and `ai.nullion.test.telegram`.
-- Dev is the primary lane for local branch development and focused testing from `/Users/himanc/Projects/nullion`. Stage may also validate the locally verified candidate against its real running services before a push.
-- The local ops dashboard lives in `scripts/local_ops_dashboard.py` on port `2020`. It may expose user-clicked controls for dev and stage operations, including copying prod DB to stage. It must not silently mutate prod.
+- Dev is the primary lane for local branch development and focused testing. Stage may also validate the locally verified candidate against its real running services before a push.
 - Treat all prod and stage homes, launchd plists/services, tray/web/Telegram processes, editable-package pointers, config, credentials, runtime DBs, JSON mirrors, and browser profiles as protected running-instance state.
 - Read-only inspection is allowed when debugging: logs, process lists, launchd status, package metadata, curl GETs, DB reads, and config reads. Prod mutations still require explicit user approval for the exact action. Authorized stage validation includes the candidate code patch, required service restarts, and affected product workflow replays described above; it does not authorize unrelated changes to stage credentials, configuration, package pointers, browser profiles, or bulk runtime-data replacement.
 - If the user explicitly asks to patch or restart prod for testing, restart all relevant prod launchd services and verify the new processes before telling the user to test:
   - Before changing files or restarting, inspect foreground requests and attachment-input receipts as well as unexpired execution leases and latest non-terminal cron delivery events in the production SQLite store. An attachment receipt can precede dispatch admission and model execution; no completed turn does not prove there is no request running. A job's `last_result` string, empty chat task list, or healthy endpoint does not prove that workers are idle. Let active runs finish and recheck before restarting; do not silently cancel them or disable the user's schedules.
-  - `launchctl kickstart -k gui/$(id -u)/com.nullion.web`
-  - `launchctl kickstart -k gui/$(id -u)/com.nullion.tray 2>/dev/null || true`
-  - `launchctl kickstart -k gui/$(id -u)/ai.nullion.telegram`
-  - Verify fresh PIDs with `launchctl print gui/$(id -u)/com.nullion.web` and `launchctl print gui/$(id -u)/ai.nullion.telegram`.
-  - Verify the loaded code path with the prod venv, for example `/Users/himanc/.nullion/venv/bin/python -c "import nullion.telegram_app as t; print(t.__file__)"`.
-  - Verify the web service responds on prod port `8742`, for example `curl -fsS http://127.0.0.1:8742/api/status`.
-- Do not use `/Users/himanc/Test/nullion` for code changes. That folder is not the working app repo.
+  - Restart the web, tray and chat services, then verify fresh process IDs, the loaded code path with the installation's own Python, and that the web service responds.
 
 ## Pull Requests
 
@@ -343,7 +332,7 @@ Review the complete diff before Hypothesis. Then run focused API checks. Before 
 ## Git And CI Workflow
 
 - Never commit directly on `main` without the user's explicit approval for that specific commit.
-- Never commit in a prod/main worktree such as `/Users/himanc/Projects/nullion-worktrees/main` without the user's explicit approval for that specific commit.
+- Never commit in a prod/main worktree without the user's explicit approval for that specific commit.
 - If you find uncommitted changes on `main`, stop and report them. Do not stage, amend, squash, reset, or commit them unless the user explicitly asks.
 - Agent work should happen on the pinned branch when one exists, otherwise on a user-named feature/bugfix branch, not on `main`.
 - Do not push directly to `main`. Work on a `nullion/...` branch and open a pull request.

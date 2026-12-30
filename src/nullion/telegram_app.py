@@ -3837,7 +3837,7 @@ def _natural_overlap_ack(prompt: str, *, dispatch_decision: TurnDispatchDecision
             return ""  # The progress notice of the stopped request says it.
         if dispatch_decision.reason == REQUEST_ALREADY_ACTS:
             return "The current request is in the middle of a step I shouldn’t cut off, so I’ll finish it first and then take care of this."
-        return "Got it — I’ll continue from the current request."
+        return "Got it. I’ll finish the current request first and then take care of this."
     return ""
 
 
@@ -5052,6 +5052,8 @@ class ChatOperatorService:
             attachments=telegram_attachments,
             sent_without_words=sent_without_words,
             edited_turn_id=edited_turn.turn_id if edited_turn is not None else None,
+            sent_at=getattr(message, "date", None),
+            forwarded=getattr(message, "forward_origin", None) is not None,
         )
         turn_registration_local = turn_registration
         _mark_timing("turn_registered")

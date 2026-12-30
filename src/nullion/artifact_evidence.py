@@ -553,10 +553,10 @@ def artifact_structure_evidence(path: Path) -> dict[str, object]:
                     inspected_bytes += member.file_size
                     try:
                         import io
-                        from PIL import Image
+                        from nullion.picture_files import open_picture
                         with package.open(member) as handle:
                             data = handle.read(5 * 1024 * 1024 + 1)
-                        with Image.open(io.BytesIO(data)) as image:
+                        with open_picture(io.BytesIO(data)) as image:
                             image.verify()
                         decoded += 1
                     except Exception:
@@ -618,7 +618,7 @@ def artifact_structure_evidence(path: Path) -> dict[str, object]:
     import base64
     import io
     from urllib.parse import unquote_to_bytes
-    from PIL import Image
+    from nullion.picture_files import open_picture
     from parsel import Selector
 
     from nullion.artifact_validation import MAX_TEXT_ARTIFACT_BYTES
@@ -641,7 +641,7 @@ def artifact_structure_evidence(path: Path) -> dict[str, object]:
                 header, payload = source.split(",", 1)
                 data = (base64.b64decode("".join(payload.split()), validate=True)
                         if ";base64" in header.lower() else unquote_to_bytes(payload))
-                with Image.open(io.BytesIO(data)) as image:
+                with open_picture(io.BytesIO(data)) as image:
                     image.verify()
                 decoded += 1
             except Exception:

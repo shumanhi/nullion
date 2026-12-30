@@ -88,6 +88,20 @@ async def test_async_turn_dispatch_tracker_runs_independent_turns_without_waitin
 
 
 @pytest.mark.asyncio
+async def test_a_message_keeps_the_time_it_was_sent():
+    from datetime import datetime, timedelta, timezone
+
+    tracker, sent = AsyncTurnDispatchTracker(), datetime.now(timezone.utc) - timedelta(minutes=5)
+    first = await tracker.register("telegram:42", "1", turn_id="first", sent_at=sent)
+    await first.finish()
+    second = await tracker.register("telegram:42", "1", turn_id="second")
+    await second.finish()
+    forwarded = await tracker.register("telegram:42", "1", turn_id="third", forwarded=True)
+    assert forwarded.decision.forwarded and not second.decision.forwarded
+    assert first.decision.came_at == sent and second.decision.came_at > sent + timedelta(minutes=4)
+
+
+@pytest.mark.asyncio
 async def test_local_control_is_hidden_from_model_relationship_admission():
     import json
 

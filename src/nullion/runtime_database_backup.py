@@ -11,6 +11,7 @@ from time import perf_counter
 
 logger = logging.getLogger(__name__)
 _BACKUP_DEPTH = 3
+_WAIT_SECONDS = 30
 _SQLITE_SUFFIXES = {".db", ".sqlite", ".sqlite3"}
 
 
@@ -52,7 +53,11 @@ def rotate_runtime_backups(target: Path) -> None:
 
 
 def copy_runtime_database(source: Path, output: Path) -> None:
-    """Copy the committed state, also while Nullion is running. The copy appears complete or not at all."""
+    """Copy the committed state, also while Nullion is running. The copy appears complete or not at all.
+
+    A save by another process makes SQLite start a copy in parts from the beginning, so a large database in use never
+    got one. So it is made in one piece. The installers run this file alone, without the rest of Nullion.
+    """
     descriptor, temporary_name = tempfile.mkstemp(  # Readable for the owner only.
         prefix=f".{source.name}.backup-",
         suffix=".tmp",
@@ -60,16 +65,16 @@ def copy_runtime_database(source: Path, output: Path) -> None:
     )
     os.close(descriptor)
     temporary = Path(temporary_name)
-    deadline = perf_counter() + 15
+    deadline = perf_counter() + _WAIT_SECONDS
 
-    def progress(_status, _remaining, _total):
-        if perf_counter() > deadline:
-            raise TimeoutError("Runtime database backup could not obtain a consistent snapshot in time.")
+    def progress(status, _remaining, _total):
+        if status in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} and perf_counter() > deadline:
+            raise TimeoutError("The database stayed busy.")
 
     try:
-        with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as original:
-            with closing(sqlite3.connect(str(temporary))) as destination:
-                original.backup(destination, pages=256, progress=progress, sleep=0.05)
+        with (closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as original,
+              closing(sqlite3.connect(str(temporary))) as destination):
+            original.backup(destination, pages=-1, progress=progress, sleep=0.05)
         temporary.replace(output)
     finally:
         temporary.unlink(missing_ok=True)

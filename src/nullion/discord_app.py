@@ -549,6 +549,7 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
         ),
         attachments=ingress.attachments,
         sent_without_words=not text and bool(ingress.attachments),
+        sent_at=getattr(message, "created_at", None),
     )
     _mark_timing("turn_registered")
     async def withdraw_sent(sent):

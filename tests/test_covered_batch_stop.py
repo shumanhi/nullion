@@ -73,6 +73,30 @@ def test_other_batches_wait_for_every_page(monkeypatch, rows, context, batch):
     assert [row["status"] for row in found] == ["completed"] * 3 and elapsed >= SLOW
 
 
+@pytest.mark.parametrize("delays, dropped", [
+    ([0, .15, 60], True), ([0, SLOW, .1], False),   # The results decide how long it takes, not a page beside them.
+])
+def test_a_page_beside_the_search_results_never_holds_them_up(monkeypatch, delays, dropped):
+    found, elapsed = read(monkeypatch, delays, (), {"_pages_beside_results": ["https://site2.example.com/list"]})
+    assert [row["status"] for row in found] == ["completed", "completed", "failed" if dropped else "completed"]
+    assert elapsed < 9 and (dropped or elapsed >= SLOW)
+
+
+@pytest.mark.parametrize("phase, asked, beside", [
+    ("details", ["https://a.test/", "https://plan.test/"], ["https://plan.test/"]),
+    ("details", ["https://plan.test/"], []),   # Alone it is the answer's only source.
+    ("sources", ["https://a.test/", "https://plan.test/"], []),
+    ("details", ["https://a.test/", "https://other.test/"], [])])   # Opened in place of lost results, so it is waited for.
+def test_only_pages_added_to_results_are_not_waited_for(phase, asked, beside):
+    from nullion.agent_turn.discovery import pages_beside_results
+    from nullion.tools import ToolResult
+
+    plan = ToolResult("s", "request_tool_scope", "completed", {
+        "capabilities": ["web"], "backup_public_pages": ["https://plan.test/", "https://other.test/"]})
+    state = {"public_read_batch": (phase, ("b",)), "tool_results": [plan], "public_item_pages": ("https://plan.test/",)}
+    assert pages_beside_results(state, "b", [{"url": url} for url in asked]) == beside
+
+
 def test_a_one_page_batch_waits_for_its_page_and_reports_it(monkeypatch):
     found, elapsed = read(monkeypatch, [SLOW], IN_WINDOW, {"_listing_coverage_need": NEED})
     assert found[0]["status"] == "completed" and elapsed >= SLOW

@@ -32,6 +32,8 @@ def _turn(planned, pages, request='本はありますか', call='call'):
     # The others were tried and failed, or led elsewhere.
     ([LIBRARY, OTHER], [(HIT, HIT), (OTHER, None)], 'others_failed'),
     ([LIBRARY, OTHER], [(LIBRARY, LIBRARY), (OTHER, THIRD)], 'others_failed'),
+    # A hit on a site that nobody planned can hold the rest just as well.
+    ([LIBRARY, OTHER], [(SEARCH, SEARCH), (THIRD, THIRD), (LIBRARY, LIBRARY), (OTHER, None)], None),
     # One of them was not tried yet.
     ([LIBRARY, OTHER, THIRD], [(HIT, HIT), (OTHER, None)], None),
     # Every hit that was opened is on one planned site, whatever the other guesses showed.

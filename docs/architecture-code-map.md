@@ -8,10 +8,10 @@ Part of [Runtime architecture](architecture.md), which holds the core rules.
 | Going on after an approval | `src/nullion/approval_continuation.py`, claims and jobs in `approval_resume.py` |
 | Dispatch and amendments | `turn_dispatch_graph.py`, `messaging_turn_graph.py` |
 | Tool execution | `agent_orchestrator.py`, `tools.py`, `runtime.py` |
-| Presentation and files | `response_sanitizer.py`, `artifact_lifecycle.py` |
+| Presentation and files | `response_sanitizer.py`, `artifact_lifecycle.py`, `picture_files.py` (opening pictures), `static_html.py` (pages without scripts) |
 | Messaging delivery | `messaging_adapters.py` and each platform's `*_app.py` |
 | Recurring work | `crons.py`, `cron_delivery.py`, `doctor_crons.py` |
-| Live observations | `live_tracking.py`, `live_tracking_tools.py`, `tracker_cart_step.py` |
+| Live observations | `live_tracking.py`, `live_tracking_tools.py`, `tracker_cart_step.py`, `tracker_order.py` |
 | Own trackers, jobs and reminders named in a message | `known_items.py` |
 | Browser | `plugins/browser_plugin/` |
 | Limits for terminal commands | `command_sandbox.py` |

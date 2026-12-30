@@ -24,9 +24,24 @@ PAGES = {
     "both": f"""<form method="post" action="/book"><input aria-label="数" name="teil" value="1">
         <button onclick="{SEND}.catch(() => 0)">駅前店</button></form>""",
 }
+ADD = ("fetch('/cart/add', {method: 'POST', body: new URLSearchParams({id: 7})}).then(() => { out.textContent = 'Cart: 1'; })"
+       ".catch(() => 0)")
+BUY = {
+    "button": f'<button onclick="{ADD}">Buy <span>tickets</span></button>',
+    "link": f'<a href="#" onclick="{ADD}; return false">Buy tickets</a>',
+    "sends_form": '<form method="post" action="/cart/add"><input type="hidden" name="id" value="7"><button>Buy tickets</button></form>',
+    "other_request": f'<button onclick="{SEND}.catch(() => 0)">Buy tickets</button>',
+    "pay": f'<button onclick="{ADD}">Buy tickets and pay</button>',
+    "wallet": f'<button class="apple-pay-button" onclick="{ADD}">Buy tickets</button>',
+    "order_form": '<form method="post" action="/order/submit"><button>Buy tickets</button></form>',
+    "card_in_frame": f"""<button onclick="{ADD}">Buy tickets</button><iframe srcdoc='<input autocomplete="cc-number">'></iframe>""",
+    "one_click": f'<button onclick="{ADD}">Buy tickets</button><button>1-Click</button>',
+    "two": f'<button onclick="{SEND}.catch(() => 0)">Buy tickets</button><button onclick="{ADD}">Add to cart</button>',
+}
+PAGES.update(BUY)
 
 
-def visit(tmp_path, monkeypatch, kind, effect, *, asked=False, wait=0.0, presses=("駅前店",)):
+def visit(tmp_path, monkeypatch, kind, effect, *, asked=False, wait=0.0, presses=("駅前店",), one=False):
     from nullion.plugins.browser_plugin.adaptive_browser import run_adaptive_browser_task
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
     from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
@@ -84,8 +99,9 @@ def visit(tmp_path, monkeypatch, kind, effect, *, asked=False, wait=0.0, presses
         try:
             policy = BrowserPolicy()
             policy.block_private = False
+            shop = f"http://127.0.0.1:{server.server_port}/"
             out = asyncio.run(run_adaptive_browser_task(
-                BrowserTask(task="在庫を調べる", url=f"http://127.0.0.1:{server.server_port}/", max_steps=4, fills_cart=asked),
+                BrowserTask(task="在庫を調べる", url=shop, max_steps=4, fills_cart=asked, one_cart_press=shop if one else None),
                 client=Provider(), principal_id="fixture", policy=policy, browser_mode="headless", timeout=60))
         finally:
             server.shutdown()
@@ -132,3 +148,39 @@ def test_a_failed_check_sends_nothing_and_the_press_can_be_tried_once_more(tmp_p
     sent, told, questions, out = visit(tmp_path, monkeypatch, "form", "fails_once", presses=("駅前店", "駅前店"))
     assert sent == ["POST /x1"] and len(questions) == 2, (sent, told)
     assert "tried once more" in told[1]["error"] and "press_left_to_person" not in out, (told, out)
+
+
+@pytest.mark.parametrize("kind", ["button", "link", "sends_form"])
+def test_one_buy_button_may_lead_to_the_cart_after_a_yes(tmp_path, monkeypatch, kind):
+    sent, told, _, out = visit(tmp_path, monkeypatch, kind, "cart", asked=True, one=True, presses=("Buy tickets", "Buy tickets"))
+    assert "only puts the item in the cart" in told[1]["error"], told
+    assert sent == ["POST /cart/add"] and "press_left_to_person" not in out, (sent, told, out)
+    assert out["cart_press"] == {"control": "Buy tickets", "used": True, "reason": "cart_changed"}
+
+
+def test_a_page_after_the_one_press_cannot_order_while_it_loads(tmp_path, monkeypatch):
+    monkeypatch.setitem(PAGES, "sends_form", BUY["sends_form"] + """<script>if (location.pathname !== '/')
+        fetch('/orders/submit', {method: 'POST'}).catch(() => 0)</script>""")
+    sent, _, _, out = visit(tmp_path, monkeypatch, "sends_form", "cart", asked=True, one=True, presses=("Buy tickets", "Buy tickets"))
+    assert sent == ["POST /cart/add"] and out["cart_press"]["reason"] == "cart_changed", (sent, out)
+    assert "press_left_to_person" not in out, out
+
+
+def test_a_plain_cart_button_is_used_instead(tmp_path, monkeypatch):
+    sent, _, _, out = visit(tmp_path, monkeypatch, "two", "cart", asked=True, one=True, presses=("Buy tickets", "Add to cart"))
+    assert sent == ["POST /cart/add"] and out["cart_press"]["used"] is False, (sent, out)
+
+
+def test_the_one_press_sends_nothing_that_does_not_name_a_cart(tmp_path, monkeypatch):
+    sent, _, questions, out = visit(tmp_path, monkeypatch, "other_request", "cart", asked=True, one=True, presses=("Buy tickets", "Buy tickets"))
+    assert sent == [] and not questions and out["cart_press"]["reason"] == "nothing_sent" and out["press_left_to_person"], (sent, out)
+
+
+@pytest.mark.parametrize("kind,one,reason", [("button", False, None), ("pay", True, "unclear_button"), ("wallet", True, "unclear_button"),
+                                             ("order_form", True, "unclear_button"), ("card_in_frame", True, "payment_on_page"),
+                                             ("one_click", True, "payment_on_page")])
+def test_every_other_buy_button_stays_held(tmp_path, monkeypatch, kind, one, reason):
+    name = "Buy tickets and pay" if kind == "pay" else "Buy tickets"
+    sent, _, _, out = visit(tmp_path, monkeypatch, kind, "cart", asked=True, one=one, presses=(name,))
+    assert sent == [] and out["press_left_to_person"], (sent, out)
+    assert (out.get("cart_press") or {}).get("reason") == reason and not (out.get("cart_press") or {}).get("used"), out

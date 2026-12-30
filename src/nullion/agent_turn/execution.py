@@ -1088,9 +1088,12 @@ def _browser_invocation(batch, call, scope, invocation_context, invocation_argum
             invocation_context["_listing_candidate_capture"] = True
         if (invocation_context["_public_research_page_read"] and call.name == "browser_read_pages"
                 and isinstance(pages, list)):
-            from nullion.agent_turn.discovery import _search_batch_coverage_need
+            from nullion.agent_turn.discovery import _search_batch_coverage_need, pages_beside_results
 
-            if need := _search_batch_coverage_need(batch.state, batch.results, call.call_id, pages):
+            if beside := pages_beside_results(batch.state, call.call_id, pages):
+                invocation_context["_pages_beside_results"] = beside
+            if need := _search_batch_coverage_need(batch.state, batch.results, call.call_id, [
+                    page for page in pages if not beside or page.get("url") not in beside]):
                 invocation_context["_listing_coverage_need"] = need
         if (call.name == "browser_read_pages" and isinstance(pages, list) and len(pages) == 1
                 and isinstance(pages[0], dict) and pages[0].keys() == {"url"}

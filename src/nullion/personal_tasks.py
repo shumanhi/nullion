@@ -10,7 +10,7 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
-from nullion.tools import ToolInvocation, ToolRegistryOverlay, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+from nullion.tools import ToolInvocation, ToolRegistryOverlay, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec, begin_tool_action
 
 _EVENT_TYPE = "workspace.personal_task"
 _NAMES = frozenset({"personal_tasks_list", "personal_task_save"})
@@ -136,6 +136,8 @@ class PersonalTaskToolRegistry(ToolRegistryOverlay):
                 items = [record for record in records.values() if status == 'all' or record['status'] == status]
                 return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed',
                                   {'workspace_id': self._workspace_id, 'items': items, 'item_count': len(items), 'persisted': True})
+            if not begin_tool_action():
+                return self._failure(invocation, 'request_cancelled', 'The request was stopped before the task was saved.')
             return self._save(invocation, path, args)
         except (ValueError, TypeError, sqlite3.Error, OSError) as exc:
             return self._failure(invocation, 'task_storage_or_argument_error', str(exc))

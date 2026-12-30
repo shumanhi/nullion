@@ -326,14 +326,27 @@ class RequestProgress:
                 'status': 'running', 'text': text, 'completion_scope': 'operation', 'phase_id':self.phase_id})
 
 
+def _quoted(message):
+    words = ' '.join(message.split())
+    words = words if len(words) <= 80 else words[:79].rstrip() + '…'
+    return f': “{words}”' if words else ''
+
+
 def replaced_request_status(message):
     """The last progress text of a request that the person changed while it was running."""
     from nullion.chat_text import UserMessage, render_user_message
 
-    words = ' '.join(message.split())
-    words = words if len(words) <= 80 else words[:79].rstrip() + '…'
+    quote = _quoted(message)
     return render_user_message(UserMessage(kind='update', summary='Stopped.' + (
-        f' Your new message: “{words}”' if words else '')))
+        f' Your new message{quote}' if quote else '')))
+
+
+def joined_request_status(message):
+    """The last progress text of a request whose answer comes together with the next message."""
+    from nullion.chat_text import UserMessage, render_user_message
+
+    return render_user_message(UserMessage(
+        kind='update', summary='I’ll answer this together with your next message' + (_quoted(message) or '.')))
 
 
 def approval_resume_progress(activity_callback, registry):

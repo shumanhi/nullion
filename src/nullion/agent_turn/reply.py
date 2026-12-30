@@ -1000,8 +1000,6 @@ class _ResearchReply:
         # An open part that the writer named only in the form gets a line of its own.
         notes += dict.fromkeys(line for key, line in pages.still_open.items() if key in open_ids)
         if not open_ids:
-            if pages.search_only:
-                notes.append("A number above comes only from a search summary. I couldn’t confirm it on a page.")
             self.answer = "\n\n".join([self.answer, *notes])
             self._accept_answer()
             return None
@@ -1268,6 +1266,7 @@ class _ResearchReply:
 
     def _preserve_partial(self, remaining):
         from nullion.request_outcomes import (
+            answers_with_read_links,
             append_verified_source_links,
             incomplete_research_reply,
             partial_research_findings,
@@ -1356,6 +1355,11 @@ class _ResearchReply:
             self.partial_reply = append_verified_source_links(
                 incomplete_research_reply(turn.checkpoint, ()), turn.checkpoint, turn.results
             )
+        if (self.missing_links and self.targets_checked and self.standalone and not self.itemized_publication
+                and not (self.partial_reply or self.read) and answers_with_read_links(self.answer, turn.results)):
+            # Mail, files and memory have no page to name. An answer with their links stays, with what is open below it.
+            self.partial_reply = self.answer + "\n\n" + incomplete_research_reply(
+                turn.checkpoint, (), unresolved_heading="Not confirmed")
 
     def _resolve_publication(self, submissions: bool, publication_only: bool) -> dict | None:
         publish_citation_partial = bool(self.parsed.errors and not self.read and self.standalone)

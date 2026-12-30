@@ -199,11 +199,113 @@ def test_the_limits_know_the_real_port(home, monkeypatch):
     assert command_sandbox.sandboxed(("sh", "-c", "true"), without_limits=True) == ("sh", "-c", "true")
 
 
-def test_a_limit_is_said_plainly(home, monkeypatch):
-    monkeypatch.setattr(command_sandbox.sys, "platform", "darwin")
-    assert "without_limits" in command_sandbox.limits_note("cat x", "cat: x: Operation not permitted")
-    assert command_sandbox.limits_note("curl http://localhost:8742/", "") is not None
-    assert command_sandbox.limits_note("false", "") is None
+@pytest.fixture
+def on(monkeypatch):
+    def system(name):
+        monkeypatch.setattr(command_sandbox.sys, "platform", name)
+    return system
+
+
+@pytest.mark.parametrize("command,output", [
+    ("cat ../.env", "cat: ../.env: Operation not permitted"),
+    ("cat '{home}/.env'", "cat: {home}/.env: Operation not permitted"),
+    ("python3 lies.py", "PermissionError: [Errno 1] Operation not permitted: '{home}/config-backups/a'"),
+    ("echo x > ../users.json", "/bin/sh: ../users.json: Operation not permitted"),
+    ("sqlite3 '{home}/runtime.db' 'delete from x'", "Error: attempt to write a readonly database"),
+    ("curl http://localhost:8742/", ""), ("nc -z 127.0.0.1 8742", ""), ("curl http://[::1]:8742/", ""),
+    ("other-browser", "sandbox-exec: sandbox_apply: Operation not permitted"),
+    ("node seite.js", "Error: connect EPERM 127.0.0.1:8742 - Local (0.0.0.0:0)"),
+])
+def test_only_nullions_own_files_and_pages_are_its_limits(home, on, command, output):
+    on("darwin")
+    command, output = (text.replace("{home}", str(home)) for text in (command, output))
+    said = command_sandbox.refusal(command, output, cwd=home / "workspaces")
+    assert list(said) == ["nullion_limits"] and "without_limits" in said["nullion_limits"]
+    assert "nullion_limits" not in command_sandbox.refusal(command, output, cwd=home / "workspaces", own_limits=False)
+    on("linux")  # It has no such limits.
+    assert "nullion_limits" not in command_sandbox.refusal(command, output, cwd=home / "workspaces")
+
+
+@pytest.mark.parametrize("system,output,words", [
+    ("darwin", 'Error: unable to open database "/Users/a/Library/Fotos/bild er.db": authorization denied', ("macOS", "“bild er.db”", "Full Disk Access")),
+    ("darwin", "mv: rename /Users/a/eins.txt to /Users/a/Fotos/zwei.txt: Operation not permitted", ("“zwei.txt”",)),
+    ("darwin", "cat: /Users/a/sandbox/a.txt: Operation not permitted", ("macOS", "“a.txt”")),
+    ("darwin", "cat: /Users/a/Meine Fotos/x (1).txt: Operation not permitted", ("“x (1).txt”",)),
+    ("darwin", "cat: /Users/a/L’été.txt: Operation not permitted", ("“L’été.txt”",)),
+    ("darwin", "find: ‘/Users/a/été’: Operation not permitted", ("“été”",)),
+    ("darwin", "ls: /Users/a/Meine Fotos: Operation not permitted", ("macOS", "“Meine Fotos”", "Privacy & Security")),
+    ("darwin", "PermissionError: [Errno 1] Operation not permitted: '/Users/a/書類/表.db'", ("macOS", "“表.db”")),
+    ("darwin", "execution error: アプリに Apple イベントを送信する権限がありません。 (-1743)", ("macOS", "Automation")),
+    ("darwin", "cat: /Users/b/x.txt: Permission denied", ("“x.txt”", "Finder")),
+    ("linux", "cat: /srv/geheim/x.txt: Permission denied", ("“x.txt”", "administrator", "Permissions")),
+    ("win32", "Get-Content : Access to the path '/daten/x.txt' is denied.", ("Windows", "“x.txt”", "Security")),
+    ("win32", "PermissionError: [WinError 5] Zugriff verweigert: '/daten/x.txt'", ("Windows", "“x.txt”")),
+    ("win32", "Access is denied.", ("Windows", "administrator")),
+])
+def test_a_refusal_of_the_system_is_named_with_the_place_to_allow_it(home, on, system, output, words):
+    on(system)
+    said = command_sandbox.refusal("lies", "erste Zeile\n" + output, cwd=home / "workspaces")
+    assert list(said) == ["system_block"], said
+    for word in words:
+        assert word in said["system_block"]["told"], word
+    assert "Nullion's" not in said["system_block"]["told"] and "way around" in said["system_block"]["note"]
+
+
+@pytest.mark.parametrize("command,output,more", [
+    ("false", "", {}), ("head -n 8742 log", "head: log: No such file or directory", {}),
+    ("ssh a.example", "a@a.example: Permission denied (publickey).", {"remote": True}),
+    ("ssh a.example cat /srv/x", "cat: /srv/x: Permission denied", {"remote": True}),
+    ("./lauf.sh", "/bin/sh: ./lauf.sh: Permission denied", {}),  # The person may use this file, it only isn't a program.
+    ("sqlite3 a.db", "Error: attempt to write a readonly database", {}),
+])
+def test_an_ordinary_failure_names_nobody(home, on, command, output, more):
+    (home / "workspaces/lauf.sh").write_text("echo")
+    for system in ("darwin", "linux"):
+        on(system)
+        assert command_sandbox.refusal(command, output, cwd=home / "workspaces", **more) == {}
+
+
+def test_a_refusal_on_another_computer_does_not_blame_this_one(home, on):
+    on("darwin")
+    for output in ("rm: /etc/x: Operation not permitted", "scp: /etc/hosts: Operation not permitted"):
+        told = command_sandbox.refusal("ssh a.example lies", output, cwd=home, remote=True)["system_block"]["told"]
+        assert "this computer or the other one" in told and "macOS" not in told
+    here = f"curl: {command_sandbox.Path.home()}/Fotos/x: Operation not permitted"
+    assert "macOS" in command_sandbox.refusal("curl a.example", here, cwd=home, remote=True)["system_block"]["told"]
+
+
+@pytest.mark.parametrize("output", ["Operation not permitted", "my sandbox test: operation not permitted in sandbox"])
+def test_a_refusal_without_a_name_blames_nobody(home, on, output):
+    on("darwin")
+    said = command_sandbox.refusal("python3 lies.py", output, cwd=home)["system_block"]
+    assert "can't tell" in said["told"] and "did not refuse" not in said["note"]
+
+
+def test_a_system_block_stands_above_the_choices(terminal, on, tmp_path):
+    from nullion.next_steps import written_options
+    from nullion.response_fulfillment_contract import evaluate_response_fulfillment
+    from nullion.runtime_store import RuntimeStore
+
+    on("darwin")
+    runtime, backend, run = terminal
+    backend.exit_code, backend.stderr = 1, 'Error: unable to open database "/Users/a/Library/Fotos/x.db": authorization denied'
+    asked = run(1, "sqlite3 /Users/a/Library/Fotos/x.db .tables")
+    approve_request_with_mode(runtime, asked.output["approval_id"], mode="once", source="web")
+    failed = run(1, "sqlite3 /Users/a/Library/Fotos/x.db .tables")
+    assert failed.status == "failed" and "nullion_limits" not in failed.output, failed
+
+    def answer(reply):
+        return evaluate_response_fulfillment(
+            store=RuntimeStore(), conversation_id="web:block", user_message="Lies das", reply=reply, preserve_authored_reply=True,
+            artifact_roots=[tmp_path], tool_results=[failed], required_tool_names=["terminal_exec"])
+
+    menu = "Was nun?\n\n1. Zeig mir den Weg.\n2. Ich schicke es dir."
+    met = answer("Ich konnte es nicht lesen.\n\n" + menu)
+    assert not met.satisfied and met.partial_report_ready
+    assert met.reply.startswith("Ich konnte es nicht lesen.\n\nmacOS didn't let") and met.reply.endswith(menu)
+    assert written_options(met.reply) == ("Zeig mir den Weg.", "Ich schicke es dir.")
+    assert answer(menu).reply.startswith("macOS didn't let") and answer(menu).reply.endswith(menu)
+    assert answer("読めませんでした。").reply.startswith("読めませんでした。\n\nmacOS didn't let")
 
 
 def test_the_answer_names_the_limit_also_after_a_refused_first_try():

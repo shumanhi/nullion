@@ -1641,6 +1641,30 @@ def test_date_priority_preserves_matching_snippet_across_queries(reverse):
     assert ranked[0] is match and len(ranked) == 2
 
 
+@pytest.mark.parametrize("path, stamp, last", [
+    ("abend/2036/12/31/tanz", None, True), ("abend-20361231", None, True), ("tanz", "2036-12-31T22:00", True),
+    # The card knows its day better than the address. An earlier day can be a run or an article, and a number is no day.
+    ("abend/2036/12/31/tanz", "2036-12-30T22:00", False), ("news/2036/12/20/tanz", None, False), ("tanz", "2036-12-20", False),
+    ("artikel-203612319", None, False)])
+@pytest.mark.parametrize("end", ["2036-12-30", None])
+def test_a_link_of_a_later_day_is_opened_last(path, stamp, last, end):
+    from nullion.research_ranking import rank_listing_links
+
+    best = {"url": f"https://example.org/{path}", "title": "Tanzabend 踊り", "record_title": "Tanzabend 踊り",
+            **({"timestamps": [{"property": "startDate", "value": stamp}]} if stamp else {})}
+    other = {"url": "https://example.org/verein", "title": "Verein"}
+    ranked = rank_listing_links([best, other], "Tanzabend 踊り", [{"start": "2036-12-30", "end": end}])
+    assert (ranked[-1] is best) is bool(last and end)
+
+
+def test_a_report_about_a_past_day_is_not_put_last():
+    from nullion.research_ranking import rank_listing_links
+
+    report = {"url": "https://example.org/2025/12/21/tanz", "title": "Tanzabend 踊り"}
+    other = {"url": "https://example.org/verein", "title": "Verein"}
+    assert rank_listing_links([other, report], "Tanzabend 踊り", [{"start": "2025-12-20", "end": "2025-12-20"}])[0] is report
+
+
 def test_field_bound_discovery_prioritizes_qualifying_queries_and_keeps_required_support():
     from hypothesis import given, strategies as st
     from nullion.agent_turn.destinations import _initial_public_discovery_queries

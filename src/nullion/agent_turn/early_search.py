@@ -27,7 +27,7 @@ MAX_FOLLOWED_CHARS = 8000
 # What a page read takes from its call beside the pages. A call that differs in one of these reads for itself.
 _CONTEXT_KEYS = ("browser_session_id", "browser_session_scope", "scheduled_task_run", "prepare_live_observation", "flow_kind",
                  "_public_research_page_read", "_listing_candidate_capture", "_native_preflight_readiness",
-                 "_browser_listing_extraction", "_search_result_sites", "_listing_coverage_need", "_supplied_page_content",
+                 "_browser_listing_extraction", "_search_result_sites", "_listing_coverage_need", "_pages_beside_results", "_supplied_page_content",
                  "_linked_read_urls")
 
 

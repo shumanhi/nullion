@@ -510,6 +510,7 @@ def _tool_result_visual_reference_blocks(result):
         return []
     try:
         from PIL import Image
+        from nullion.picture_files import open_picture
 
         source = Path(path)
         if source.stat().st_size > 8 * 1024 * 1024:
@@ -517,7 +518,7 @@ def _tool_result_visual_reference_blocks(result):
         data = source.read_bytes()
         if hashlib.sha256(data).hexdigest() != digest:
             return []
-        with Image.open(BytesIO(data)) as opened:
+        with open_picture(BytesIO(data)) as opened:
             opened.thumbnail((1280, 1280))
             preview = opened.convert("RGB")
             buffer = BytesIO()

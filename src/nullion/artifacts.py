@@ -569,7 +569,7 @@ def _deliverable_html_document(path: Path, size: int) -> bool:
         if size >= _MIN_HTML_ARTIFACT_BYTES:
             return True
         # Admit compact documents without exposing short renderer fragments.
-        if re.match(r"(?:\s|<!--.*?-->)*<!doctype[ \t\n\f\r]+html[ \t\n\f\r]*>",
+        if re.match(r"\s*(?:<!--(?:(?!-->).)*-->\s*)*<!doctype[ \t\n\f\r]+html[ \t\n\f\r]*>",
                     sample.lstrip("\ufeff"), flags=re.DOTALL) is None:
             return False
         from nullion.artifact_validation import validate_artifact_paths

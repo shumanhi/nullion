@@ -15565,7 +15565,7 @@ def test_telegram_refresh_busy_ack_and_registration_helpers(tmp_path, monkeypatc
         ),
     )
     assert waiting_ack is not None
-    assert waiting_ack in {"Got it — I’ll continue from the current request."}
+    assert waiting_ack in {"Got it. I’ll finish the current request first and then take care of this."}
     assert "parallel" not in waiting_ack.lower()
     class Bot:
         def __init__(self) -> None:

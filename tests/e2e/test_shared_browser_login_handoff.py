@@ -279,10 +279,37 @@ def test_interrupted_controller_uses_the_same_signed_in_browser(tmp_path, monkey
         if stalled_server is not None:stalled_server.shutdown()
 
 
+LAST_PAGE = """<!doctype html><html lang="en"><title>Checkout</title><h1>Your order</h1>
+    <ul><li>Night concert, standing</li><li>Quantity <input name="number" value="2" aria-label="Quantity"></li></ul>
+    <p>Total <b>$104</b>.<b>50</b></p><p><s>$120.00</s></p><p>Card ending in 4242</p><p>Held for <span id="left">9:59</span></p>
+    <form method="post" action="/orders"><input type="hidden" name="token">
+    <label><input type="checkbox" name="terms" required> I accept the <a href="/terms">terms</a></label>
+    <label><input type="checkbox" name="news"> Send me news</label>
+    <button>Place order</button></form>
+    <script>let left = 599; setInterval(() => { document.getElementById('left').textContent = '9:' + --left % 60; }, 300)</script>"""
+
+
 class Shop(BaseHTTPRequestHandler):
-    cookies = []
+    cookies, orders, last_page = [], [], LAST_PAGE
+
+    def do_POST(self):
+        if self.path == "/early":
+            self.orders.append("early")
+            self.send_response(204)
+            return self.end_headers()
+        self.orders.append(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode())
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"<title>Thank you</title><h1>Order 7731 confirmed</h1>")
 
     def do_GET(self):
+        if self.path.startswith("/checkout"):
+            moved = self.last_page.startswith("/")
+            self.send_response(302 if moved else 200)
+            self.send_header(*(("Location", self.last_page) if moved else ("Content-Type", "text/html; charset=utf-8")))
+            self.end_headers()
+            return moved or self.wfile.write(self.last_page.encode())
         if self.path == "/api/session":
             return self.send_error(404)
         if self.path == "/basket":
@@ -318,6 +345,8 @@ def shop(tmp_path, monkeypatch):
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("NULLION_BROWSER_HEADLESS", raising=False)
     monkeypatch.setattr(Shop, "cookies", [])
+    monkeypatch.setattr(Shop, "orders", [])
+    monkeypatch.setattr(Shop, "last_page", LAST_PAGE)
     policy = BrowserPolicy()
     policy.block_private = False
     registry = ToolRegistry()
@@ -401,3 +430,311 @@ def test_the_usual_address_rules_hold(shop, monkeypatch):
     assert tools.open_for_person(call, site + "/pay").output["reason"] == "needs_the_persons_press"
     assert tools._held_links == held and not tools._held_presses
     assert _tabs(endpoint) == before
+
+
+@pytest.fixture
+def order(shop, monkeypatch):
+    """The last page of an order, read for the card. `press` is what follows the person's yes."""
+    from nullion.plugins.browser_plugin import browser_tools, order_page
+    from nullion.tools import ToolInvocation
+
+    tools, _, _, endpoint, site = shop
+    monkeypatch.setattr(browser_tools, "_principal_allows_private_host_navigation", lambda who: who == "fixture")
+
+    def prepare():
+        got = tools.prepare_order(ToolInvocation("a", "browser_run_task", "fixture", {}), site + "/checkout/last", "Place order")
+        assert got.status == "completed", got
+        return got.output
+
+    def press(card, *, mark=True, who="fixture", ticks=True, whole=False):
+        shown = [{"place": row["place"], "text": row["text"]} for row in card["places"]
+                 if any(part in row["text"] for part in ("Night concert", "Total", "4242")) or row.get("label") == "Quantity"]
+        assert len(shown) == 4, card["places"]
+        box = next((row["place"] for row in card["boxes"] if row["required"]), None) if ticks else None
+        return tools.place_order(ToolInvocation("b", "browser_run_task", who, {}, flow_context={
+            "_order_press": {"tab": card["order_tab"]}} if mark else {}), card["order_tab"], shown, box, whole=whole)
+
+    yield prepare, press, tools, endpoint
+    for tab in [*order_page._kept, *order_page._used]:
+        order_page.close(tab)
+
+
+def test_the_last_page_is_read_without_a_press_and_then_ordered_once(order):
+    prepare, press, tools, endpoint = order
+    card = prepare()
+    assert not Shop.orders and not card["truncated"] and card["payment_field_empty"] is False
+    assert card["button"]["why"] == "says_so" and card["button"]["control"] == "Place order"
+    texts = {row["text"]: row for row in card["places"]}
+    assert "Total $104.50" in texts and texts["$120.00"]["struck"] and texts["2"]["label"] == "Quantity"
+    assert [(row["text"], row["required"], row["checked"], len(row["links"])) for row in card["boxes"]] == [
+        ("I accept the terms", True, False, 1), ("Send me news", False, False, 0)]
+    done = press(card)
+    assert done.status == "completed" and done.output["certain"] and not done.output["other_tab"], done
+    assert "Order 7731 confirmed" in done.output["page"]["text"]
+    assert Shop.orders == ["token=&terms=on"]
+    assert press(card).output["reason"] == "already_used" and len(Shop.orders) == 1
+    assert any(url.endswith("/orders") for url in _tabs(endpoint))  # The person may still have to do something there.
+    tools.close_order(card["order_tab"])
+    assert not any(url.endswith("/orders") for url in _tabs(endpoint))
+
+
+@pytest.mark.parametrize("was,now,reason", [
+    ("<b>50</b>", "<b>75</b>", "shown_changed"),
+    ("<b>$104</b>.<b>50</b>", "<b>$120.00</b>", "shown_changed"),  # A price that stood on the page before.
+    ("Night concert, standing", "Night concert, balcony", "shown_changed"),
+    ('value="2"', 'value="3"', "shown_changed"),
+    ("4242", "1881", "shown_changed"),
+    ("Send me news", "Add insurance", "boxes_changed"),
+    ('name="news"', 'name="news" checked', "boxes_changed"),
+    ("<button>", '<label><input type="checkbox" required> Withdrawal ends</label><button>', "boxes_changed"),
+    # The shop changes something in the moment the box is ticked.
+    ("<button>", """<script>document.forms[0].terms.onchange = () => { document.querySelector('b').textContent = '$109'; }</script><button>""",
+     "shown_changed"),
+    ("<button>", "<script>document.forms[0].terms.onchange = () => { document.forms[0].news.checked = true; }</script><button>", "boxes_changed"),
+    ("Place order", "Pay later", "button_not_clear"),
+    ("<button>", "<button disabled>", "button_covered"),
+    (LAST_PAGE, "/basket", "another_page"),
+])
+def test_a_change_after_the_card_orders_nothing(order, monkeypatch, was, now, reason):
+    prepare, press, _, _ = order
+    card = prepare()
+    monkeypatch.setattr(Shop, "last_page", Shop.last_page.replace(was, now))
+    done = press(card)
+    assert done.status == "failed" and done.output["pressed"] is False and done.output["reason"] == reason, done
+    assert press(card).output["reason"] == "already_used"
+    assert Shop.orders == []
+
+
+@pytest.mark.parametrize("was,now", [
+    ("<button>", "<p>Booking fee $10.00, to pay $114.50</p><button>"), ("<button>", "<p>To pay 114.50</p><button>"),
+    # The fee comes in the moment the box is ticked.
+    ("<button>", """<p></p><script>document.forms[0].terms.onchange = () => { document.querySelector('form p').textContent = 'Fee $10.00'; }</script><button>"""),
+])
+def test_without_a_card_a_new_amount_on_the_page_orders_nothing(order, monkeypatch, was, now):
+    prepare, press, _, _ = order
+    card = prepare()
+    monkeypatch.setattr(Shop, "last_page", LAST_PAGE.replace(was, now))
+    done = press(card, whole=True)
+    assert done.output["pressed"] is False and done.output["reason"] == "amounts_changed" and Shop.orders == [], done
+
+
+def test_without_a_card_an_unchanged_page_is_ordered_once(order):
+    prepare, press, _, _ = order
+    assert press(prepare(), whole=True).output["pressed"] and Shop.orders == ["token=&terms=on"]
+
+
+@pytest.mark.parametrize("layout", ["inline", "block"])
+def test_a_box_says_everything_that_stands_beside_it_and_a_chosen_extra_is_seen(order, monkeypatch, layout):
+    prepare, _, _, _ = order
+    monkeypatch.setattr(Shop, "last_page", LAST_PAGE.replace("<button>", """
+        <label><input type="checkbox" required aria-label="I accept the terms"> I accept the terms and the newsletter</label>
+        <label><input type="checkbox" checked aria-label="Same address"> Protect my order</label>
+        <label><input type="checkbox"> """ + "long " * 500 + """</label>
+        <label style="display: LAYOUT"><input type="radio" name="cover" checked> With ticket insurance</label>
+        <label style="display: LAYOUT"><input type="radio" name="cover"> Without</label><button>""".replace("LAYOUT", layout)))
+    card = prepare()
+    boxes = {row["text"]: row["cut"] for row in card["boxes"]}
+    assert boxes.get("I accept the terms and the newsletter") is False and boxes.get("Same address / Protect my order") is False, boxes
+    assert [text[:4] for text, cut in boxes.items() if cut] == ["long"]
+    # Only the chosen one of the two counts as text of the order. A page with a text too long to show in full gets no order.
+    counts = {row["text"] for row in card["places"] if row.get("chosen") is not False}
+    assert "With ticket insurance" in counts and "Without" not in counts and card["truncated"], card["places"]
+
+
+def test_a_line_loses_only_what_is_crossed_out_in_it(order, monkeypatch):
+    prepare, press, _, _ = order
+    monkeypatch.setattr(Shop, "last_page", LAST_PAGE.replace("<button>", """<p>Ticket insurance <s>$25</s>$20</p>
+        <div>To pay<div><del>$120</del></div><div><b>$104</b>.<b>50</b></div></div><p><span style="display: none">$7</span><s>$9</s> free</p>
+        <p>Service <s><span style="display: inline-block">$3</span></s></p><button>"""))
+    card = prepare()
+    texts = {row["text"]: row.get("struck", False) for row in card["places"]}
+    assert texts["Ticket insurance $20"] is texts["free"] is False and texts["$120.00"] is True, texts
+    assert not any("$7" in text or "$9" in text or "$25" in text for text in texts), texts
+    assert "$104.50" in texts and texts["$120"] is True and texts["Service $3"] is False, texts  # That line isn't drawn through $3.
+    # The last look before the click reads these lines in the same way.
+    assert press(card, whole=True).output["pressed"] and Shop.orders == ["token=&terms=on"]
+
+
+def test_every_choice_of_the_page_is_named_with_its_state(order, monkeypatch):
+    prepare, press, _, _ = order
+    page = LAST_PAGE.replace("<button>", """
+        <fieldset><legend>Ticket insurance</legend><label><input type="radio" name="cover" value="1" checked> Yes</label>
+        <label><input type="radio" name="cover" value="0"> No</label></fieldset>
+        <label for="care">Care plan</label><select id="care" style="display: none"><option>None<option selected>Two years, $9</select>
+        <div role="radiogroup" aria-label="Wrapping"><span role="radio">Gift box</span><span role="radio" aria-checked="false">Plain</span></div>
+        <input type="radio" id="own" name="more" value="a" checked hidden><label for="own">Phone cover</label>
+        <input type="checkbox" name="gift" value="card" checked hidden><span role="checkbox">Priority service</span><span role="button" aria-pressed="true">Donate $1</span><button>""")
+    monkeypatch.setattr(Shop, "last_page", page)
+    card = prepare()
+    states = {(row["group"], row["text"]): row["selected"] for row in card["choices"]}
+    assert states == {("Ticket insurance", "Yes"): True, ("Ticket insurance", "No"): False, ("Care plan", "Two years, $9"): True,
+                      ("Wrapping", "Gift box"): None, ("Wrapping", "Plain"): False, ("", "Priority service"): None, ("", "Donate $1"): True,
+                      ("", "Phone cover"): True, ("", "gift card"): True}, card["choices"]
+    # Another state after the check orders nothing.
+    monkeypatch.setattr(Shop, "last_page", page.replace('aria-pressed="true"', 'aria-pressed="false"'))
+    assert press(card).output["reason"] == "choice_changed" and Shop.orders == []
+
+
+def test_the_only_order_button_is_found_without_its_name(order, shop, monkeypatch):
+    from nullion.tools import ToolInvocation
+
+    _, press, tools, endpoint = order
+    call = ToolInvocation("a", "browser_run_task", "fixture", {})
+    extra = '<button type="button">Show details</button>'
+    monkeypatch.setattr(Shop, "last_page", LAST_PAGE + extra)
+    found = tools.prepare_order(call, shop[4] + "/checkout/last")
+    assert found.status == "completed" and found.output["button"]["control"] == "Place order", found
+    before = sorted(_tabs(endpoint))
+    for page in (LAST_PAGE + "<button>Pay now</button>", LAST_PAGE.replace("Place order", "Show details")):
+        monkeypatch.setattr(Shop, "last_page", page)
+        unclear = tools.prepare_order(call, shop[4] + "/checkout/last")
+        assert unclear.output == {"reason": "button_not_clear"} and sorted(_tabs(endpoint)) == before, unclear
+    assert Shop.orders == []
+    monkeypatch.setattr(Shop, "last_page", LAST_PAGE + extra)
+    assert press(found.output).output["pressed"] and Shop.orders == ["token=&terms=on"]
+
+
+def test_an_order_needs_the_runtimes_mark_and_the_required_box(order):
+    prepare, press, _, _ = order
+    card = prepare()
+    assert press(card, mark=False).output["reason"] == press(card, who="member").output["reason"] == "not_allowed"
+    assert press(card, ticks=False).output["reason"] == "boxes_changed"
+    assert Shop.orders == []
+
+
+def test_only_one_press_and_a_form_that_sends_itself_later(order, monkeypatch):
+    """Shops often fetch something first and then send the form themselves. A second button is another press."""
+    prepare, press, _, _ = order
+    monkeypatch.setattr(Shop, "last_page", LAST_PAGE + """<button id="more" onclick="fetch('/orders', {method: 'POST', body: 'more'})">Buy insurance</button>
+        <script>document.forms[0].onsubmit = event => { if (event.submitter) { event.preventDefault();
+            setTimeout(() => { more.click(); setTimeout(() => document.forms[0].requestSubmit(), 100); }, 200); } }</script>""")
+    done = press(prepare())
+    assert done.output["pressed"] and Shop.orders == ["token=&terms=on"], (done, Shop.orders)
+
+
+FORM = "document.forms[0]"
+ADDRESSES = """<div role="radiogroup"><div role="radio" aria-checked="true">12 Elm Street</div>
+    <div role="radio" aria-checked="false">9 Oak Road</div></div>"""
+
+
+@pytest.mark.parametrize("script,orders,pressed,certain", [
+    # The shop orders when the button goes down and renames it. That is never "not pressed".
+    (FORM + """.elements[3].onpointerdown = event => { fetch('/early', {method: 'POST', keepalive: true});
+        event.target.textContent = 'Processing'; }""", ["early"], True, False),
+    # The total changes and changes back during the press.
+    ("""const total = document.querySelector('b'); addEventListener('mousedown', () => { total.textContent = '$109'; });
+        addEventListener('mouseup', () => setTimeout(() => { total.textContent = '$104'; }));
+        addEventListener('pointerup', () => { total.textContent = '$104'; })""", [], True, False),
+    ("addEventListener('pointerdown', () => { document.querySelector('b').textContent = '$109'; })", [], True, False),
+    # The focus jumps to the order button before the key for the box.
+    (FORM + """.terms.addEventListener('focus', () => setTimeout(() => """ + FORM + """.elements[3].focus()))""", [], False, False),
+    # The form sends itself when the box is ticked, once as an event that can be held and once without one.
+    (FORM + ".terms.onchange = () => " + FORM + ".requestSubmit()", [], False, False),
+    (FORM + ".terms.onchange = () => " + FORM + ".submit()", ["token=&terms=on"], True, False),
+    # The shop asks once more.
+    (FORM + ".onsubmit = () => confirm('Really order?')", [], True, True),
+])
+def test_what_a_shop_does_during_the_press_is_told_as_it_is(order, monkeypatch, script, orders, pressed, certain):
+    prepare, press, _, _ = order
+    monkeypatch.setattr(Shop, "last_page", LAST_PAGE + f"<script>{script}</script>")
+    done = press(prepare()).output
+    assert (Shop.orders, done["pressed"], done.get("certain", False)) == (orders, pressed, certain), done
+    if "confirm" in script:
+        assert done["asked"] == ["Really order?"]
+
+
+def test_an_order_that_goes_on_in_another_tab_is_told_and_sent_once(order, monkeypatch):
+    prepare, press, _, _ = order
+    monkeypatch.setattr(Shop, "last_page", LAST_PAGE.replace('action="/orders"', 'action="/orders" target="_blank"'))
+    card = prepare()
+    done = press(card)
+    assert done.output["pressed"] and done.output["other_tab"] and Shop.orders == ["token=&terms=on"], (done, Shop.orders)
+    assert press(card).output["reason"] == "already_used" and len(Shop.orders) == 1
+
+
+def test_a_click_without_a_receipt_is_never_certain_and_never_repeated(order, monkeypatch):
+    from playwright.async_api import ElementHandle
+
+    prepare, press, _, _ = order
+    card, click, clicks = prepare(), ElementHandle.click, []
+
+    async def lost(self, **kw):
+        await click(self, **kw)
+        if not kw.get("trial"):
+            clicks.append(kw)
+            raise TimeoutError("no receipt")
+
+    monkeypatch.setattr(ElementHandle, "click", lost)
+    done = press(card)
+    assert done.output["pressed"] and done.output["certain"] is False, done
+    assert press(card).output["reason"] == "already_used"
+    assert Shop.orders == ["token=&terms=on"] and len(clicks) == 1
+
+
+def test_another_address_stops_the_order_although_every_text_is_the_same(order, monkeypatch):
+    prepare, press, _, _ = order
+    monkeypatch.setattr(Shop, "last_page", LAST_PAGE + ADDRESSES)
+    card = prepare()
+    chosen = {row["text"]: row.get("chosen") for row in card["places"]}
+    assert (chosen["12 Elm Street"], chosen["9 Oak Road"], chosen["Your order"]) == (True, False, None)
+    other = ADDRESSES.replace('"true"', '"x"').replace('"false"', '"true"').replace('"x"', '"false"')
+    monkeypatch.setattr(Shop, "last_page", LAST_PAGE + other)
+    assert press(card).output["reason"] == "choice_changed" and Shop.orders == []
+
+
+def test_the_time_limit_never_closes_a_tab_whose_order_has_begun(order):
+    from nullion.plugins.browser_plugin import order_page
+
+    prepare, press, _, endpoint = order
+    card = prepare()
+    assert press(card).output["pressed"]
+    order_page._expire(card["order_tab"])
+    assert any(url.endswith("/orders") for url in _tabs(endpoint))
+    late = prepare()
+    order_page._expire(late["order_tab"])
+    assert press(late).output["reason"] == "already_used" and len(Shop.orders) == 1
+
+
+def test_a_second_real_click_is_held_while_the_page_is_busy(shop):
+    import subprocess
+    import sys
+
+    from nullion.plugins.browser_plugin.press_guard import arm_script, order_page_script, verdict_script
+
+    _, _, _, endpoint, site = shop
+    script = "const free = Date.now() + 700; while (Date.now() < free);"
+    done = """<script>document.forms[0].onsubmit = event => { event.preventDefault(); window.sent = (window.sent || 0) + 1; """ + script + "}</script>"
+    Shop.last_page = LAST_PAGE + done
+    code = """import sys, json
+from playwright.sync_api import sync_playwright
+endpoint, site, read, arm, verdict = json.loads(sys.stdin.read())
+with sync_playwright() as playwright:
+    page = playwright.chromium.connect_over_cdp(endpoint).contexts[0].new_page()
+    page.goto(site + "/checkout/last")
+    page.evaluate("document.forms[0].terms.checked = true")
+    button = page.evaluate(read)["buttons"][0]
+    page.evaluate(arm.replace('"AMOUNTS"', json.dumps(button["amounts"])))
+    page.get_by_role("button").dblclick()
+    print(json.dumps([page.evaluate("window.sent"), page.evaluate(verdict)]))
+    page.close()
+"""
+    arm = arm_script(allowed=True, single=True, confirmed={"control": "Place order", "amounts": "AMOUNTS", "url": site})
+    ran = subprocess.run([sys.executable, "-c", code], text=True, capture_output=True, timeout=60, input=json.dumps(
+        [endpoint, site, order_page_script("Place order"), arm, verdict_script()]))
+    sent, seen = json.loads(ran.stdout or f'["{ran.returncode}", {{}}]')
+    assert sent == 1 and seen["passed"] and seen["held"]["why"] == "already_pressed", ran.stderr
+
+
+@pytest.mark.parametrize("page,control,reason", [
+    ("Place order", "Pay now", "button_not_clear"), ("<button>Place order</button>", "Place order", "button_not_clear"),
+    ("Show details", "Show details", "button_not_an_order")])
+def test_an_unclear_button_gives_no_card(order, shop, monkeypatch, page, control, reason):
+    from nullion.tools import ToolInvocation
+
+    _, _, tools, endpoint = order
+    monkeypatch.setattr(Shop, "last_page", LAST_PAGE + page if page.startswith("<") else LAST_PAGE.replace("Place order", page))
+    before = _tabs(endpoint)
+    got = tools.prepare_order(ToolInvocation("a", "browser_run_task", "fixture", {}), shop[4] + "/checkout/last", control)
+    assert got.output["reason"] == reason and _tabs(endpoint) == before and not Shop.orders, got
+    acting = tools.prepare_order(ToolInvocation("a", "browser_run_task", "fixture", {}), shop[4] + "/order/submit", "Place order")
+    assert acting.output["reason"] == "address_refused"

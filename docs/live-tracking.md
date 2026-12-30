@@ -50,8 +50,31 @@ There is no dedicated `/track` or `/live` slash command. The agent tools are
 - If you ask for it, a match can also put something in the cart: "When it's back,
   add two to my cart and tell me". You can say that at setup or later about a
   running tracker. The alert goes out first. Then Nullion tries once and sends a
-  second message with the result. It never presses a button that buys or reserves,
-  and it never tries again, also not after a restart. The cart is in the browser on
+  second message with the result. It stops before paying and never tries again,
+  also not after a restart. Some sites have no cart button, only one like "Buy
+  tickets" that leads to the cart. Nullion asks when you set the tracker up whether it
+  may press one such button once. Only the number of an option, right after that
+  question or as a reply to it, counts as your yes. Without it Nullion presses only cart
+  buttons. If you also ask it to buy, you then get a card with the final price as the shop's
+  last page shows it. Only a 1 right after that card or as a reply to it orders, once. The
+  offer lasts nine minutes. If a price, the item or anything else on the card changed by
+  then, nothing is ordered.
+  You can also set limits ahead: exactly how many, the highest total with all fees, until
+  when, and what not to buy. Nullion shows them in one question, and only your 1 in answer
+  to it allows the order. Then it orders once without asking again, if the shop's last page
+  clearly fits all of them, and tells you what it ordered. Your yes includes the shop's
+  ordinary terms of sale, never a newsletter, insurance, a subscription or saving a card.
+  An extra that the shop has already selected makes Nullion ask first, and so does a choice whose state it can't read.
+  A free gift that the shop adds is fine if it costs nothing now or later, asks nothing of you and isn't on your list.
+  It goes by what the shop's last page says: something on your list that the page doesn't mention counts as not
+  included. It doesn't read the terms behind a link, only what the box and its links say.
+  Two things have limits: Nullion doesn't see a free extra inside a part of the page that is embedded from elsewhere.
+  And if a choice only looks selected, without the page saying so, it depends on the model to notice that.
+  The yes counts for the condition and the end time that the question shows. If the condition
+  changes or you stop the tracker, it is over. If the total is higher, in another currency or not clear, if something on your list may
+  be in the order, or if anything else is open, it orders nothing and sends the card
+  instead. Any change of the limits needs a new yes. Nullion types no card details, passwords or addresses, so the
+  shop has to know them already, and it can't offer the order in every shop. The cart is in the browser on
   the computer that runs Nullion. If a visible browser is used there, the shop's page
   is left open, so you can go to the cart. Nullion shows the message of yours that
   this comes from. After a try, only a new request of yours starts another one.

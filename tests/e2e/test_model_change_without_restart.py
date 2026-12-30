@@ -325,6 +325,7 @@ def test_settings_page_says_when_a_choice_was_not_taken_over(home, provider):
             page.route("**/api/config", lambda route: route.fulfill(
                 json={"ok": True, "live_swap_error": "no connection"}) if route.request.method == "POST"
                 else route.continue_())
+            expect(page.locator("#settings-overlay .modal-body")).not_to_have_attribute("inert", "")
             page.evaluate("saveConfig()")
             expect(feedback).to_contain_text("could not start: no connection")
             expect(feedback).to_have_class("err")

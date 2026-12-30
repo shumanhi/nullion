@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import stat
+from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -22,6 +23,7 @@ from nullion.agent_turn.policy import (
     _completion_review_scope_contract,
     _required_attachment_extensions_from_turn_scope,
     _required_embedded_media_extensions_from_turn_scope,
+    _scope_names,
     _scope_outputs,
     _scope_required_tool_names,
     _state_is_scheduled_task_run,
@@ -1182,8 +1184,9 @@ def _required_embedded_media_extensions_from_turn_state(state: Mapping[str, obje
 def _unused_commands(state, results, required_tools):
     """Name the planned commands that never ran in a request for files, facts and links.
 
-    ``release_unneeded_command`` in policy.py is another rule. It is for answers without files and wants proof
-    from a planned outside source. Here the finished files are the proof, and the caller checks them.
+    ``release_unneeded_command`` in policy.py is another rule. It is for answers whose proof is a planned outside
+    source. Here the finished files are the proof, and the caller checks them. If no file is asked for, a later plan must have
+    chosen other tools instead of the command, and what those tools read in this run must prove every part.
 
     Limit: if the person asked for the command itself and the plan names only the file, the missing run is not
     noticed here. A goal of its own for the command keeps it required. A scheduled task always keeps it, because
@@ -1197,11 +1200,24 @@ def _unused_commands(state, results, required_tools):
     outcomes = getattr(state.get("workflow_checkpoint"), "outcomes", None) or {}
     required = [row for row in outcomes.values() if row["required"]]
     others = [row for row in required if row["kind"] != "artifact"]
-    if (not commands or _state_is_scheduled_task_run(state) or len(others) == len(required) or _command_attempted(results, commands)
+    if (not commands or not required or _state_is_scheduled_task_run(state) or _command_attempted(results, commands)
             or any(row["kind"] not in RESEARCH_ANSWER_OUTCOME_KINDS - {"computation"} or row["status"] != "verified"
-                   for row in others)):
+                   for row in others)
+            or not (state.get("artifacts") if len(others) < len(required) else _proven_by_later_plan(outcomes, results, commands))):
         return set()
     return commands
+
+
+def _proven_by_later_plan(outcomes, results, commands):
+    """Whether the newest plan that chose tools left the commands out, and its tools' own results prove every required part."""
+    from nullion.request_outcomes import current_run_verified_evidence
+
+    chosen = next((names for scope in _scope_outputs(reversed(tuple(results)))
+                   if (names := _scope_names(scope.get("selected_tool_names")))), set())
+    if not chosen or chosen & commands:
+        return False
+    proven = Counter(key for key, result, _, _ in current_run_verified_evidence(outcomes, results) if result.tool_name in chosen)
+    return all(row.get("evidence") and proven[key] == len(row["evidence"]) for key, row in outcomes.items() if row["required"])
 
 
 def _completed_alternative_artifact_methods(state, required_tools, unavailable_tools):
@@ -1369,4 +1385,6 @@ def _required_delivery_tools(state, tool_results, artifacts):
                 {**state, "tool_results": tool_results, "artifacts": artifacts}, required, unavailable
             )
         )
+    elif required and not _required_attachment_extensions_from_turn_state(state):
+        required.difference_update(_unused_commands({**state, "artifacts": ()}, tool_results or (), required))
     return required

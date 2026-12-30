@@ -419,6 +419,10 @@ def requested_publisher_leads(candidates, plans, query):
             yield url
 
 
+# A whole day in an address, such as /2026/12/31/ or 20261231.
+_ADDRESS_DAY = re.compile(r"(?<!\d)(20\d\d)([-/]?)(0[1-9]|1[0-2])\2(0[1-9]|[12]\d|3[01])(?!\d)")
+
+
 def rank_listing_links(rows, query, windows, *, publishers=(), observed_titles=(), requirements=None):
     """Use one local index for unranked links. Date hints never verify a record."""
     if not rows or (len(rows) < 2 and not requirements) or not (query or windows or publishers):
@@ -426,6 +430,18 @@ def rank_listing_links(rows, query, windows, *, publishers=(), observed_titles=(
     days = {window["start"] for window in windows if window.get("start") and window["start"] == window.get("end")}
     starts = [{stamp["value"][:10] for stamp in row.get("timestamps", ())
                if stamp.get("property") == "startDate" and stamp.get("value")} for row in rows]
+    ends = [window.get("end") for window in windows]
+    last = max(ends) if ends and all(ends) else None
+
+    def begins_later(i):
+        """Whether the card's start, or else a day still to come in the address, lies after the requested ones.
+
+        An earlier start can be a run. A day in an address that has passed can be when an article was written."""
+        if starts[i]:
+            return bool(last) and min(starts[i]) > last
+        shown = {f"{year}-{month}-{day}" for year, _, month, day in _ADDRESS_DAY.findall(urlsplit(rows[i]["url"]).path)}
+        return bool(last and shown) and min(shown) > max(last, date.today().isoformat())
+
     try:
         index = PassageIndex(" ".join((row.get("title") or "", row.get("snippet") or "",
                                        urlsplit(row["url"]).path if days else "")) for row in rows)
@@ -444,7 +460,7 @@ def rank_listing_links(rows, query, windows, *, publishers=(), observed_titles=(
         record = bool(row.get("record_title") or corroborated)
         # A card's own start takes precedence over a date in its URL or snippet.
         day_hint = 2 * bool(days & starts[i]) if starts[i] else int(i in dated)
-        return day_hint, record, bool(corroborated), publisher, scores.get(i, 0)
+        return not begins_later(i), day_hint, record, bool(corroborated), publisher, scores.get(i, 0)
 
     order = sorted(range(len(rows)), key=priority, reverse=True)
     ranked = [rows[i] for i in order]

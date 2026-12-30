@@ -2371,10 +2371,14 @@ def _reply_is_failed_artifact_producer_setup_reply(
 
 
 def met_limit_reply(result: ToolResult) -> str:
-    """Say that a command probably met Nullion's own limits. Empty for every other result."""
-    if not isinstance(result.output, dict) or not result.output.get("nullion_limits"):
+    """Say who refused something to a command: Nullion's own limits or the system. Empty for every other result."""
+    if not isinstance(result.output, dict):
         return ""
-    return ("The last command seems to have met one of Nullion's own limits, so it wasn't completed. Commands can't read "
+    if isinstance(block := result.output.get("system_block"), dict):
+        return str(block.get("told") or "")
+    if not result.output.get("nullion_limits"):
+        return ""
+    return ("The last command met one of Nullion's own limits, so it wasn't completed. Commands can't read "
             "Nullion's keys and settings, change its own files, open its pages or start another browser.")
 
 
@@ -2771,8 +2775,8 @@ def _evaluate_fulfillment(
             # fulfillment, not ownership. Keep its findings and add the exact
             # native limitation once through the shared message renderer.
             if preserve_authored_reply and has_publishable_output and authored_reply and response not in authored_reply:
-                from nullion.chat_text import UserMessage, render_user_message
-                response = render_user_message(UserMessage(paragraphs=(authored_reply,), footer=response))
+                from nullion.next_steps import add_above_menu
+                response = add_above_menu(authored_reply, response)
             elif preserve_authored_reply and has_publishable_output and response in authored_reply:
                 response = authored_reply
             return ResponseFulfillmentDecision(False, response, tuple(missing),

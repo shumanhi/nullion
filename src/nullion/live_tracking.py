@@ -20,7 +20,7 @@ import threading
 import time
 from typing import Any, Callable, TypedDict
 from uuid import uuid4
-from nullion import tracker_cart_step
+from nullion import tracker_cart_step, tracker_order
 from nullion.cron_changes import record_tracker_change
 from nullion.delivery_acknowledgement import UnconfirmedDelivery
 
@@ -1137,7 +1137,13 @@ class LiveTrackerStore:
                     state TEXT NOT NULL, deliver_before TEXT NOT NULL, next_attempt TEXT NOT NULL,
                     token TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,
                     text TEXT NOT NULL);
-            """ + tracker_cart_step.TABLE)
+            """ + tracker_cart_step.TABLE + tracker_order.TABLE)
+            # A database from before the press of one "Buy tickets" button has the table without its answer.
+            if "press" not in {row[1] for row in db.execute("PRAGMA table_info(live_tracker_cart_steps)")}:
+                db.execute("BEGIN IMMEDIATE")
+                if "press" not in {row[1] for row in db.execute("PRAGMA table_info(live_tracker_cart_steps)")}:
+                    db.execute("ALTER TABLE live_tracker_cart_steps ADD COLUMN press TEXT NOT NULL DEFAULT ''")
+                db.commit()
             if "kind" not in {row[1] for row in db.execute("PRAGMA table_info(live_tracker_choices)")}:
                 db.execute("BEGIN IMMEDIATE")
                 # Another service may have completed the one-time migration
@@ -1269,9 +1275,17 @@ class LiveTrackerStore:
         with self.connection() as db:
             return tracker_cart_step.get(db, ident)
 
+    def cart_questions(self, conversation_id):
+        with self.connection() as db:
+            return tracker_cart_step.open_questions(db, conversation_id, utcnow())
+
     def change_cart_step(self, ident, workspace_id, conversation_id, *, request_id, step=None, confirmed=False,
-                         require_start_receipt=False):
-        """Save, confirm or remove the step after the match. The tracker itself stays as it is."""
+                         require_start_receipt=False, answers=None, option=None):
+        """Save, confirm or remove the step after the match. The tracker itself stays as it is.
+
+        `answers` is the step whose question the person saw, and `option` the number they gave. If another step or question
+        took its place, nothing changes.
+        """
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT payload FROM live_trackers WHERE id=? AND workspace_id=?", (ident, workspace_id)).fetchone()
@@ -1281,10 +1295,16 @@ class LiveTrackerStore:
             if (step is not None or confirmed) and (
                     job["state"] not in {"active", "blocked"} or job["expires_at"] <= timestamp(utcnow())):
                 raise ValueError("Resume this saved tracker to start a new window")
-            before = tracker_cart_step.public(tracker_cart_step.get(db, ident))
+            saved = tracker_cart_step.get(db, ident)
+            if answers is not None and (saved is None or any(saved[key] != answers[key] for key in ("id", "state", "press", "buy_limits"))):
+                return None
+            before = tracker_cart_step.public(saved)
             changed = confirmed
             if step is not None:
                 changed = tracker_cart_step.save(db, ident, step)
+            elif option is not None:
+                tracker_cart_step.answer(db, saved, option)
+                changed = saved["state"] == "needs_yes"
             elif confirmed:
                 tracker_cart_step.confirm(db, ident, request_id)
             else:
@@ -1369,7 +1389,7 @@ class LiveTrackerStore:
                     job["notification_status"] = "canceled"
                 self._save(db, job)
             db.execute(
-                "UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind!='cart_step' AND state IN ('pending','sending')",
+                "UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind NOT IN ('cart_step','order') AND state IN ('pending','sending')",
                 (ident,),
             )
             # A step that waits for a match stays with the tracker. One whose match has come must not start any more.
@@ -1414,7 +1434,10 @@ class LiveTrackerStore:
             job = json.loads(row["payload"])
             if (step := tracker_cart_step.get(db, ident)) and step["state"] == "started":
                 raise LiveTrackerDeletionBusy("I'm putting the item in the cart right now. Try deleting this tracker again after the result.")
+            if (tracker_order.get(db, ident) or {}).get("state") == "started":
+                raise LiveTrackerDeletionBusy("I'm placing the order right now. Try deleting this tracker again after the result.")
             db.execute("DELETE FROM live_tracker_cart_steps WHERE tracker_id=?", (ident,))
+            db.execute("DELETE FROM live_tracker_orders WHERE tracker_id=?", (ident,))
             # An old create retry must not bring back a deleted tracker.
             db.execute(
                 "INSERT INTO live_tracker_deleted_requests VALUES (?,?,?,?)",
@@ -1448,7 +1471,7 @@ class LiveTrackerStore:
             if job["state"] == "matched":
                 job["extension_count"] = job.get("extension_count", 0) + 1
                 job["baseline_on_next_match"] = _needs_match_baseline(job)
-                db.execute("UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind!='cart_step' AND state IN ('pending','sending')", (ident,))
+                db.execute("UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind NOT IN ('cart_step','order') AND state IN ('pending','sending')", (ident,))
             job.update(
                 state="active",
                 consecutive_errors=0,
@@ -1525,7 +1548,7 @@ class LiveTrackerStore:
                        require_start_receipt=True, window_start_checks=job["checks"], window_restart_key=request_key)
             job['window_match_count'] = 0
             job.pop("window_extension_choice_id", None)
-            db.execute("UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind!='cart_step' AND state IN ('pending','sending')", (ident,))
+            db.execute("UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind NOT IN ('cart_step','order') AND state IN ('pending','sending')", (ident,))
             db.execute("INSERT INTO live_tracker_restarts VALUES (?,?,?,?,?)",
                        (request_key, ident, workspace_id, conversation_id, job["expires_at"]))
             self._save(db, job)
@@ -1600,7 +1623,7 @@ class LiveTrackerStore:
                 # A queued or leased alert for the superseded filter must not
                 # be delivered after the new condition has been accepted.
                 db.execute("UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind='matched' AND state IN ('pending','sending')", (ident,))
-                tracker_cart_step.condition_changed(db, ident)
+                tracker_cart_step.condition_changed(db, ident, job['matcher'])
             db.execute('INSERT INTO live_tracker_restarts VALUES (?,?,?,?,?)', (request_key,ident,workspace_id,conversation_id,job['expires_at']))
             # Clearing the lease invalidates any in-flight result for the old
             # timing configuration without discarding its durable baseline.
@@ -1700,7 +1723,7 @@ class LiveTrackerStore:
             else:
                 job.update(state="stopped", last_outcome="stopped", notification_status=None)
             db.execute(
-                "UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind!='cart_step' AND state IN ('pending','sending')",
+                "UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind NOT IN ('cart_step','order') AND state IN ('pending','sending')",
                 (job["id"],),
             )
             self._save(db, job)
@@ -1708,10 +1731,10 @@ class LiveTrackerStore:
                        (option, json.dumps(job), ident))
             return job, True
 
-    def _notice(self, db, job, kind, text, now, *, notice_id=None):
+    def _notice(self, db, job, kind, text, now, *, notice_id=None, deliver_before=None):
         from nullion.chat_text import render_user_message
         text = render_user_message(text)
-        deadline = (
+        deadline = deliver_before or (
             min(datetime.fromisoformat(job["expires_at"]), now + timedelta(seconds=60))
             if kind == "matched"
             else datetime.fromisoformat(job["expires_at"])
@@ -1741,10 +1764,17 @@ class LiveTrackerStore:
     def _match_notice(self, db, job, outcome, now):
         from nullion.chat_text import UserMessage, render_user_message
         next_step = tuple(filter(None, [tracker_cart_step.matched(db, job["id"], now)]))
+        offers_purchase = tracker_order.wanted(db, job["id"])
         if not job.get('stop_after_match', True):
             text = render_user_message(UserMessage(title=f"Live tracker: {job['name']}",
                 summary=outcome.summary, kind='update', paragraphs=next_step,
                 footer=f"Checked {local_time(timestamp(now))}. Tracking continues until {local_time(job['expires_at'])}."))
+            self._notice(db, job, 'matched', text, now)
+            return
+        if offers_purchase:
+            # Its card asks for a number too, and one number must never answer two questions.
+            text = render_user_message(UserMessage(title=f"Live tracker: {job['name']}", summary=outcome.summary, kind='update',
+                paragraphs=(*next_step, f"Checked {local_time(timestamp(now))}. Tracking has stopped. Ask me if I should go on.")))
             self._notice(db, job, 'matched', text, now)
             return
         notice_id = job["id"] + ":matched" + (
@@ -2260,6 +2290,7 @@ class LiveTrackerEngine:
         self._running = {}
         self._sending = {}
         self._cart_steps = {}
+        self._orders, self._order_tabs = {}, {}
         self._owned_sources = set()
         self._prepared_sources = set()
         graph = StateGraph(_ProbeState)
@@ -2598,6 +2629,47 @@ class LiveTrackerEngine:
             tracker_cart_step.finish(self.store, step, {"state": "not_done", "reason": "The step could not start."}, utcnow())
             log.warning("Unable to start a cart step", exc_info=True)
 
+    def _run_order(self, job, order):
+        result = {"state": "unclear"} if order["state"] == "started" else {"state": "void"}
+        try:
+            result = tracker_order.work(
+                job, order, registry=self.registry, model_client=self.model_client, stopped=tracker_order.stop_checker(self.store, order),
+                runtime_store=self.runtime_store() if callable(self.runtime_store) else self.runtime_store)
+        except Exception:
+            log.warning("Order stopped early: %s", job["id"], exc_info=True)
+        finally:
+            try:
+                saved = tracker_order.finish(self.store, order, result, utcnow())
+                if saved and result["state"] == "offered":
+                    self._order_tabs[order["id"]] = result["tab"]
+                elif result.get("tab"):
+                    tracker_order.close(self.registry, result["tab"])
+            finally:
+                self._orders.pop(job["id"], None)
+                self._wake.set()
+
+    def _start_order(self):
+        """One at a time and beside the checks, like a cart step."""
+        for _thread, order in tuple(self._orders.values()):
+            tracker_order.renew(self.store, order, utcnow())
+        if self._orders:
+            return
+        if self._order_tabs:
+            for ident, tab in tracker_order.settled_tabs(self.store, self._order_tabs).items():
+                self._order_tabs.pop(ident)
+                threading.Thread(target=tracker_order.close, args=(self.registry, tab), daemon=True, name="live-order-tab").start()
+        if (claim := tracker_order.claim(self.store, utcnow())) is None:
+            return
+        job, order = claim
+        thread = threading.Thread(target=self._run_order, args=(job, order), daemon=True, name="live-order")
+        self._orders[job["id"]] = (thread, order)
+        try:
+            thread.start()
+        except RuntimeError:
+            self._orders.pop(job["id"], None)
+            tracker_order.finish(self.store, order, {"state": "not_bought" if order["state"] == "started" else "void"}, utcnow())
+            log.warning("Unable to start an order", exc_info=True)
+
     def tick(self):
         if self._stop.is_set():
             return
@@ -2644,6 +2716,7 @@ class LiveTrackerEngine:
                     log.warning("Unable to start live alert worker", exc_info=True)
                     break
             self._start_cart_step()
+            self._start_order()
 
     def _loop(self):
         while not self._stop.is_set():

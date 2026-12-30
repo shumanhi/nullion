@@ -131,7 +131,6 @@ def test_preferences_load_save_prompt_profile_and_timezone(tmp_path, monkeypatch
                 "persona": "x" * 400,
                 "sentinel_risk_level": 99,
                 "sentinel_mode": "bad",
-                "outbound_request_mode": "bad",
                 "approval_strictness": "bad",
                 "timezone": "UTC",
                 "emoji_level": "none",

@@ -1,5 +1,9 @@
 """One step after a live tracker's match: put the named item in the cart, once.
 
+Some sites have no cart button, only one like "Buy tickets" that leads to the cart. `press_guard.py` holds such a
+button. For one step and one press it may let it through, but only after the person's own yes: the number of an option,
+as the answer to exactly this question (`press` is `yes` or `no`).
+
 The tracker only reads. When its condition comes true, the alert goes out first. Then this step runs a single time
 through the website worker, with its usual limits for buying, booking, sign-ins and approvals. A second message says
 how it ended. Whatever happens after the start, nothing starts it again, because a second try could add the item twice.
@@ -10,7 +14,7 @@ starts at most one try.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 from http.client import HTTPException
 import json
@@ -20,6 +24,8 @@ import urllib.request
 from urllib import robotparser
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
+
+from nullion import tracker_order
 
 log = logging.getLogger(__name__)
 
@@ -34,8 +40,13 @@ MAX_STEPS = 20
 MAX_ROBOTS_BYTES = 500_000
 MAX_PAGE_CHARS = 16_000
 
-LIMITS = ("The cart is on the computer Nullion runs on. I never press a button that buys or reserves, "
-          "and I try only once.")
+LIMITS = "The cart is on the computer Nullion runs on. I stop before paying, and I try only once."
+CART_BUTTON_ONLY = "I press only a button for the cart, never one that buys or reserves."
+PRESS_ALLOWED = ("If the page has no cart button, I may press one button like “Buy tickets” once, but only if what it sends "
+                 "clearly changes just the cart.")
+PRESS_QUESTION = ("If the page has no cart button, may I press one button like “Buy tickets” once? It normally leads to the "
+                  "cart. If what it sends isn't clearly just a change of the cart, I send nothing and give you the link. "
+                  "If you're signed in there with a saved card, I can't fully rule out that the shop orders at once.")
 
 SCHEMA = {
     "type": "object",
@@ -47,11 +58,13 @@ SCHEMA = {
         "asked_words": {"type": "string", "minLength": 1, "maxLength": 500,
                         "description": "Exact copy of the user's own words that ask for the cart, from their message in this chat. Keep "
                                        "their language and typos."},
+        "offer_purchase": tracker_order.OFFER_SCHEMA,
+        "buy_limits": tracker_order.LIMITS_SCHEMA,
     },
     "required": ["item", "url", "asked_words"],
     "additionalProperties": False,
     "description": "Only if the user asked in their own words that something is put in the cart when the condition is met. "
-                   "Nullion then alerts them and tries it once. It can't buy, book or reserve. Once it was tried, only a new request in the user's current "
+                   "Nullion then alerts them and tries it once. By itself it can't buy, book or reserve. Once it was tried, only a new request in the user's current "
                    "message sets up another one.",
 }
 
@@ -61,7 +74,8 @@ TABLE = """
         message TEXT NOT NULL, conversation_id TEXT NOT NULL, said_in TEXT NOT NULL,
         request_id TEXT NOT NULL, host_notice TEXT NOT NULL DEFAULT '',
         start_after TEXT NOT NULL DEFAULT '', start_before TEXT NOT NULL DEFAULT '',
-        token TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '', stop_asked INTEGER NOT NULL DEFAULT 0);
+        token TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '', stop_asked INTEGER NOT NULL DEFAULT 0,
+        press TEXT NOT NULL DEFAULT '');
     CREATE TABLE IF NOT EXISTS live_tracker_cart_messages (
         conversation_id TEXT NOT NULL, request_id TEXT NOT NULL, message_hash TEXT NOT NULL,
         PRIMARY KEY (conversation_id, request_id, message_hash));
@@ -91,6 +105,21 @@ def person_messages(invocation, runtime_store, conversation_id) -> list[dict]:
         for row in reversed(earlier) if (text := _spaces(row.get("user"))))]
 
 
+def answers_before(runtime_store, conversation_id, *, limit=8) -> list[dict]:
+    """The answers of this chat as the person got them, newest first."""
+    from nullion.turn_dispatch_choices import _as_shown
+
+    read = getattr(runtime_store, "list_recent_conversation_events_after_reset", None)
+    turns = read(conversation_id, event_type="conversation.chat_turn", limit=limit) if callable(read) else []
+    return [_as_shown(runtime_store, conversation_id, turn) for turn in reversed(turns)]
+
+
+def said_only_now(invocation, value) -> bool:
+    """Whether the words for this step stand in the message that is being answered. Older words only repeat the saved step."""
+    now = person_messages(invocation, None, "")
+    return bool(now) and _spaces(value.get("asked_words")) in now[0]["text"]
+
+
 def request_id(invocation) -> str:
     """The same for every call that answers one message of the person, also when the message runs a second time.
 
@@ -101,7 +130,7 @@ def request_id(invocation) -> str:
 
 def prepare(value, *, invocation, runtime_store, conversation_id, tracker_urls=()) -> dict:
     """Check a step before anything is saved."""
-    from nullion.users import member_principal
+    from nullion.users import is_owner_chat, member_principal
 
     if not isinstance(value, dict) or any(not _spaces(value.get(key)) for key in SCHEMA["required"]):
         raise CartStepError("Give cart_step an item, a url and asked_words.")
@@ -115,11 +144,23 @@ def prepare(value, *, invocation, runtime_store, conversation_id, tracker_urls=(
     if not messages:
         raise CartStepError("A cart step can only be set up in a chat, in the user's own words.")
     words = _spaces(value["asked_words"])
+    if not any(char.isalpha() for char in words):
+        # A number answers a question. As a request it would replace the step, and the question would come again.
+        raise CartStepError("A number is no request for the cart. If the user means yes to the question about this cart step, call "
+                            "again with cart_step_confirmed=true and without cart_step.")
     # Whether the words mean a cart can't be checked here. The person sees the whole message with the step.
     said = next((message for message in messages if words in message["text"]), None)
     if said is None:
         raise CartStepError("asked_words must be an exact copy from the user's message. Their latest message is: "
                             + messages[0]["text"][:600] + " If they did not ask for the cart, leave cart_step out.")
+    try:
+        limits = tracker_order.read_limits(value.get("buy_limits"), datetime.now(timezone.utc))
+    except ValueError as exc:
+        raise CartStepError(str(exc)) from exc
+    offer = value.get("offer_purchase") is True or limits is not None
+    if offer and not is_owner_chat(conversation_id, None):
+        raise CartStepError("An order can only be offered in the admin's private chat. Leave offer_purchase and buy_limits out and tell the user that "
+                            "the item only goes in the cart.")
     robots: dict[str, str] = {}
     refused = None
     for address in dict.fromkeys([url, *tracker_urls]):
@@ -131,7 +172,7 @@ def prepare(value, *, invocation, runtime_store, conversation_id, tracker_urls=(
             break
     return {"id": uuid4().hex, "state": "needs_yes" if refused else "waiting", "item": _spaces(value["item"]),
             "url": url, "message": said["text"], "conversation_id": conversation_id, "said_in": said["request_id"],
-            "said_now": said["current"], "request_id": request_id(invocation),
+            "said_now": said["current"], "offer_purchase": offer, "buy_limits": limits, "request_id": request_id(invocation),
             "host_notice": urlsplit(refused).hostname if refused else ""}
 
 
@@ -175,11 +216,19 @@ def _stamp(value: datetime) -> str:
 
 def get(db, ident) -> dict | None:
     row = db.execute("SELECT * FROM live_tracker_cart_steps WHERE tracker_id=?", (ident,)).fetchone()
-    return dict(row) if row else None
+    if row is None:
+        return None
+    return {**dict(row), "offer_purchase": tracker_order.wanted(db, ident), "buy_limits": tracker_order.limits_of(db, ident),
+            "purchase_over": (tracker_order.get(db, ident) or {}).get("state") == "void"}
 
 
 def public(step: dict | None) -> dict | None:
-    return {key: step[key] for key in ("state", "item", "url")} if step else None
+    if not step:
+        return None
+    limits = step.get("buy_limits")
+    return {**{key: step[key] for key in ("state", "item", "url")}, **({"offer_purchase": True} if step.get("offer_purchase") else {}),
+            **({"buy_limits": {"count": limits["count"], "max_total": limits["max"], "until": limits["until"], "not_to_buy": limits["not_to_buy"],
+                               "confirmed": limits["allowed"]}} if limits else {})}
 
 
 def _message_hash(text: str) -> str:
@@ -223,23 +272,97 @@ def save(db, ident, step: dict) -> bool:
     db.execute("DELETE FROM live_tracker_cart_steps WHERE tracker_id=?", (ident,))
     db.execute(f"INSERT INTO live_tracker_cart_steps(tracker_id,said_in,{','.join(keys)}) VALUES ({','.join('?' * (len(keys) + 2))})",
                (ident, step["said_in"], *(step[key] for key in keys)))
+    tracker_order.want(db, ident, step)
     return True
 
 
+def open_question(step) -> bool:
+    return step["state"] == "needs_yes" or step["state"] == "waiting" and not step["press"]
+
+
+def options(step) -> int:
+    return 3 if step["state"] == "needs_yes" or step.get("buy_limits") else 2
+
+
+def asks(step, reply) -> bool:
+    """Whether that answer showed the open question of this step, with this item. Nobody can answer what they didn't see."""
+    from nullion.chat_text import render_user_message
+
+    def plain(text):
+        return _spaces(render_user_message(text))
+    return bool(step) and open_question(step) and plain(_set_up(step)) in plain(str(reply or ""))
+
+
+def something_newer_asks(runtime_store, conversation_id, asking, steps, number=None) -> bool:
+    """Whether a card or notice below that answer can take the person's answer. Not all of them are turns of the chat.
+
+    With a number, a list counts only if it has that number. Words can answer any of them.
+    """
+    from nullion.approval_context import approval_belongs_to_conversation
+    from nullion.approvals import ApprovalStatus
+    from nullion.chat_store import get_chat_store
+    from nullion.markdown_tables import markdown_numbered_groups
+
+    try:
+        # The chat history saves whole seconds. The answer itself stands there too, and it is told apart by its question.
+        asked_at = datetime.fromisoformat(asking["created_at"]).replace(microsecond=0)
+        newer = [row for row in get_chat_store().load_messages(conversation_id, limit=32)
+                 if row.get("role") == "bot" and datetime.fromisoformat(row["created_at"]) >= asked_at
+                 and (row.get("metadata") or {}).get("runtime_turn_id") != asking.get("turn_id")
+                 and not all(asks(step, row.get("text")) for step in steps)]
+        return any(number is None or number in group
+                   for row in newer for group in markdown_numbered_groups(str(row.get("text") or ""))[0]) or any(
+            approval.status is ApprovalStatus.PENDING and approval.created_at >= asked_at
+            and approval_belongs_to_conversation(runtime_store, approval, conversation_id) for approval in runtime_store.list_approval_requests())
+    except (KeyError, TypeError, ValueError):
+        return True  # Without a time nobody can tell which came last.
+
+
+def open_questions(db, conversation_id, now: datetime) -> list[dict]:
+    """The open questions of the trackers in this chat that still run."""
+    rows = db.execute("SELECT s.* FROM live_tracker_cart_steps s JOIN live_trackers t ON t.id=s.tracker_id WHERE s.conversation_id=? "
+                      "AND (s.state='needs_yes' OR s.state='waiting' AND s.press='') AND json_extract(t.payload,'$.state') IN ('active','blocked') "
+                      "AND json_extract(t.payload,'$.expires_at')>?", (conversation_id, _stamp(now)))
+    return [get(db, row["tracker_id"]) for row in rows]
+
+
 def confirm(db, ident, request_id) -> None:
-    """The person's yes to a site that wants no programs. It has to come in a later message than the question."""
+    """The person's yes in words to a site that wants no programs. It has to come in a later message than the question.
+
+    Words never allow the press of a button like "Buy tickets". That question is asked next, and only its number counts.
+    """
     step = get(db, ident)
     if step is None or step["state"] not in {"needs_yes", "waiting"}:
         raise CartStepError("No cart step of this tracker is waiting for a yes.")
+    if step.get("buy_limits") and not step["press"]:
+        raise CartStepError("Only the user's own number in answer to the question about these limits counts.")
     if step["state"] == "needs_yes":
         if step["request_id"] == request_id:
             raise CartStepError("Ask the user first and wait for their answer. Nothing was changed.")
         db.execute("UPDATE live_tracker_cart_steps SET state='waiting' WHERE tracker_id=?", (ident,))
 
 
+def answer(db, step, option: int) -> None:
+    """Save the person's own number. No model reads or gives this answer, and it counts only for this step."""
+    if step.get("buy_limits"):
+        if option == 3:
+            cancel(db, step["tracker_id"])
+            return
+        tracker_order.allow(db, step["tracker_id"], option == 1)
+        db.execute("UPDATE live_tracker_cart_steps SET state='waiting',press=? WHERE tracker_id=?",
+                   ("yes" if option == 1 else "no", step["tracker_id"]))
+        return
+    if step["state"] == "needs_yes" and option == 3:
+        cancel(db, step["tracker_id"])
+        return
+    db.execute("UPDATE live_tracker_cart_steps SET state='waiting',press=? WHERE tracker_id=?",
+               ("yes" if option == 1 else "no", step["tracker_id"]))
+
+
 def cancel(db, ident, *, states=("needs_yes", "waiting", "due")) -> None:
     db.execute(f"UPDATE live_tracker_cart_steps SET state='canceled' WHERE tracker_id=? AND state IN "
                f"({','.join('?' * len(states))})", (ident, *states))
+    tracker_order.withdraw(db, ident)
 
 
 def matched(db, ident, now: datetime) -> str:
@@ -258,13 +381,18 @@ def matched(db, ident, now: datetime) -> str:
 
 def ask_to_stop(db, ident) -> None:
     """The person stopped the tracker. A try that is running ends as soon as the website worker looks up."""
+    if tracker_order.limits_of(db, ident):
+        # The yes to one button like "Buy tickets" was part of the yes to buy, so it ends with it.
+        db.execute("UPDATE live_tracker_cart_steps SET press='' WHERE tracker_id=? AND state='waiting'", (ident,))
     cancel(db, ident, states=("due",))
     db.execute("UPDATE live_tracker_cart_steps SET stop_asked=1 WHERE tracker_id=? AND state='started'", (ident,))
 
 
-def condition_changed(db, ident) -> None:
+def condition_changed(db, ident, matcher) -> None:
     """The match belongs to the old condition, so the step waits for a match of the new one."""
     db.execute("UPDATE live_tracker_cart_steps SET state='waiting' WHERE tracker_id=? AND state='due'", (ident,))
+    if tracker_order.condition_changed(db, ident, matcher):
+        db.execute("UPDATE live_tracker_cart_steps SET press='' WHERE tracker_id=? AND state='waiting'", (ident,))
 
 
 def explain(step: dict | None, note: str = "") -> str:
@@ -280,12 +408,36 @@ def _set_up(step):
     if step and step["state"] in {"due", "started"}:
         return "The one try to fill the cart has already begun. I'll tell you how it went."
     if step and step["state"] == "waiting":
-        return f"When the condition is met, I alert you and then try to put this in the cart: {step['item']}. {LIMITS}"
-    if step and step["state"] == "needs_yes":
-        return (f"{step['host_notice']} asks programs like me to stay away from this page. If it notices, it may block you "
-                f"or your account. Should I still try once to put this in the cart there: {step['item']}? "
-                f"Reply with a number:\n\n1. Yes, try it once.\n2. No, only alert me.\n\n{LIMITS}")
-    return ""
+        set_up = f"When the condition is met, I alert you and then try to put this in the cart: {step['item']}. {LIMITS}"
+        limits = step.get("buy_limits")
+        if limits and limits["allowed"]:
+            return (f"I alert you, put this in the cart and buy it: {step['item']}.\n\n{tracker_order.limits_text(limits)}\n\n"
+                    f"{tracker_order.LIMITS_RULES} {tracker_order.LIMITS_TERMS}")
+        if limits and not step["press"]:
+            return _question(step)
+        if step.get("offer_purchase"):
+            set_up += " " + tracker_order.WITH_THE_CART
+        elif step.get("purchase_over"):
+            set_up += " I no longer buy it or offer the order, because the tracker was stopped. Tell me if you want that again."
+        return f"{set_up} {PRESS_ALLOWED if step['press'] == 'yes' else CART_BUTTON_ONLY}" + (
+            "" if step["press"] else f"\n\n{_question(step)}")
+    return _question(step) if step and step["state"] == "needs_yes" else ""
+
+
+def _question(step):
+    offer = f" {tracker_order.WITH_THE_CART}" if step.get("offer_purchase") else ""
+    if limits := step.get("buy_limits"):
+        site = (f"{step['host_notice']} asks programs like me to stay away from this page. If it notices, it may block you or your account.\n\n"
+                if step["state"] == "needs_yes" else "")
+        return (f"May I buy this for you without asking again: {step['item']}?\n\nShop: {urlsplit(step['url']).hostname}\n\n"
+                f"{tracker_order.limits_text(limits)}\n\n{tracker_order.LIMITS_RULES}\n\n{tracker_order.LIMITS_TERMS}\n\n{tracker_order.LIMITS_PRESS}\n\n{site}"
+                f"Reply with a number:\n\n{tracker_order.LIMITS_OPTIONS}")
+    if step["state"] != "needs_yes":
+        return f"{PRESS_QUESTION} Reply with a number:\n\n1. Yes, one such button once.\n2. No, only a cart button."
+    return (f"{step['host_notice']} asks programs like me to stay away from this page. If it notices, it may block you "
+            f"or your account. Should I still try once to put this in the cart there: {step['item']}? {LIMITS}{offer}\n\n"
+            f"{PRESS_QUESTION} Reply with a number:\n\n1. Yes, try it, also with one such button.\n"
+            "2. Yes, try it, but only with a cart button.\n3. No, only alert me.")
 
 
 # The run itself. The store below owns every change of state.
@@ -362,6 +514,8 @@ def _close(store, db, job, step, result, now) -> None:
     """End the step for good, with its message in the same transaction."""
     db.execute("UPDATE live_tracker_cart_steps SET state=?,token='',lease_until='' WHERE tracker_id=?",
                (result["state"], step["tracker_id"]))
+    if tracker_order.after_cart(db, step, result):
+        result = {**result, "offer": True}
     store._notice(db, job, NOTICE_KIND, _result_message(job, step, result), now, notice_id=f"{job['id']}:{NOTICE_KIND}:{step['id']}")
 
 
@@ -374,8 +528,10 @@ def _result_message(job, step, result):
         rows = [("The shop's page is open there now, so you can go to the cart." if result.get("opened") else
                  "Nullion's browser runs hidden there, so you can't see this cart." if result.get("hidden") else
                  "I couldn't open the shop's page there for you."),
-                "Many shops hold a cart only for a short time. I pressed nothing that buys or reserves."]
-        rows = [where + " " + rows[0], rows[1]]
+                "Many shops hold a cart only for a short time. " + (
+                    f"I pressed “{result['pressed']}” once to get there and paid nothing." if result.get("pressed") else
+                    "I pressed nothing that buys or reserves.")]
+        rows = [where + " " + rows[0], rows[1], *(["I'm now looking up the final price and " + ("order it if it fits your limits." if (step.get("buy_limits") or {}).get("allowed") else "show it to you.")] if result.get("offer") else [])]
     elif result["state"] == "not_done":
         title, summary = "Not in the cart", f"I couldn't put this in the cart: {step['item']}."
         rows = [result["reason"]] if result.get("reason") else []
@@ -406,6 +562,8 @@ def _invocation(job, step):
         "user_request": goal, "request_time_context": build_request_time_context(load_preferences()),
         # Nobody is there to answer. A card that is allowed later would start the try again, outside its record.
         "_scheduled_alert_read_existing_permissions_only": True,
+        # Only this key allows the press. The step is saved as started before the call, so no second run gets it.
+        **({"_one_cart_press": {"item": step["item"], "url": step["url"]}} if step.get("press") == "yes" else {}),
     })
 
 
@@ -446,9 +604,20 @@ def _judge(step, invocation, result, status, registry, model_client) -> dict:
             [{"title": page.get("title") or "", "address": page.get("source_url") or "", "text": text[:MAX_PAGE_CHARS]}],
             model_client)
         if seen.status == "matched":
-            return {"state": "done", "summary": seen.summary, **_open(invocation, step["url"], registry)}
+            press = output.get("cart_press")
+            pressed = _spaces(press.get("control"))[:80] if isinstance(press, dict) and press.get("used") else ""
+            return {"state": "done", "summary": seen.summary, "pressed": pressed, "cart_url": _cart_address(page.get("source_url")), **_open(invocation, step["url"], registry)}
         # A part that was cut off can hold the cart.
         shown = seen.status if len(text) <= MAX_PAGE_CHARS else "unknown"
+    press = output.get("cart_press")
+    if isinstance(press, dict) and press.get("used"):
+        button = f"“{_spaces(press.get('control'))[:80]}”"
+        if press.get("reason") == "nothing_sent" and shown == "no_match":
+            return {"state": "not_done", "reason": f"I pressed {button} once, but what it wanted to send wasn't clearly just a "
+                                                   "change of the cart. So nothing was sent."}
+        # What the press did there is known only from the cart, and that did not show the item.
+        return {"state": "unclear", "reason": f"I pressed {button} once. What came after it doesn't show the item in a cart. "
+                                              "I filled in no personal or payment details."}
     audit = output.get("execution_audit") or {}
     untouched = audit.get("read_only_actions_only") is True or (
         shown == "no_match" and audit.get("page_may_be_submitted") is False and audit.get("sent_in_background") is False)
@@ -460,6 +629,13 @@ def _judge(step, invocation, result, status, registry, model_client) -> dict:
                     and row.get("evidence_kind") == "source_blocker" and _spaces(row.get("value"))), "")
     said = f"The website says: “{blocked[:200]}”" if blocked else ""
     return {"state": state, "reason": said}
+
+
+def _cart_address(url) -> str:
+    """Where the cart was seen, unless opening that address could change it again."""
+    from nullion.plugins.browser_plugin.press_guard import acting_address
+
+    return "" if not url or acting_address(url, own_page=True) else url
 
 
 def _open(invocation, url, registry) -> dict:

@@ -132,6 +132,8 @@ class TaskTabs:
         page.on("download", lambda download: asyncio.create_task(download.cancel()))
         page.on("popup", lambda opened: self.preparing.append(asyncio.create_task(self._prepare_opened(opened))))
         page.on("framenavigated", self.sent.opened_document)
+        if self.sent.cart_press:
+            await self.sent.cart_press.watch(self.context, page)
         await page.route("**/*", self._route_request)
 
     async def _record(self, page):

@@ -57,7 +57,7 @@ from nullion.skill_pack_catalog import get_skill_pack_catalog_entry, list_availa
 from nullion.system_context import build_system_context_snapshot, format_system_context_for_prompt
 from nullion.tips import format_setup_tip
 from nullion.memory import (
-    MEMORY_GROUP_NAMES, UserMemoryEntry, effective_memory_kind, memory_entries_for_owner, memory_owner_for_web_admin,
+    MEMORY_GROUP_NAMES, UserMemoryEntry, memory_entries_for_owner, memory_owner_for_web_admin,
 )
 from nullion.messaging_adapters import list_platform_delivery_receipts
 from nullion.session_stop import (
@@ -1857,7 +1857,7 @@ def _format_memory_entry(entry: UserMemoryEntry, index: int) -> str:
     updated = _memory_timestamp(entry)
     from nullion.preferences import format_user_datetime
     suffix = f" • {format_user_datetime(updated, date_style='configured')}" if updated else ""
-    group = MEMORY_GROUP_NAMES[effective_memory_kind(entry, datetime.now(UTC))]
+    group = MEMORY_GROUP_NAMES[entry.kind]
     end = f"until {format_user_datetime(entry.expires_at, date_style='configured')}" if entry.expires_at else "no end date"
     return _display_ref(f"{entry.key} — {value} [{group}, {end}]{suffix}", index)
 
@@ -2055,7 +2055,10 @@ def _update_app(
     if result.success:
         # update_restart.py says when Nullion is back.
         ignored = ignore_check_failures and any(step.step == "health" and not step.ok for step in result.steps)
-        return update_text("installing", latest=latest, channel=channel, detail="Failed checks were ignored." if ignored else "")
+        notes = ["Failed checks were ignored."] if ignored else []
+        if any(step.step == "snapshot" and not step.ok for step in result.steps):
+            notes.append("No new copy of your data could be made before this update.")
+        return update_text("installing", latest=latest, channel=channel, detail=" ".join(notes))
     if result.already_running:
         return update_text("running", channel=channel)
     if result.busy:

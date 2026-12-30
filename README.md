@@ -238,7 +238,7 @@ that's private. Found a security problem? Please don't post it there. The
 
 ## Updates and help
 
-See the [release notes](docs/releases/v0.14.0.md) for what's new and what to
+See the [release notes](docs/releases/v0.14.1.md) for what's new and what to
 check after an update.
 
 Update an installed copy to the latest release:

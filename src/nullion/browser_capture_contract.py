@@ -357,10 +357,10 @@ def capture_receipt_matches_extent(output: Mapping, extent: object = None, *, im
 
 
 def verified_capture_png(path: Path, output: Mapping, extent: object = None) -> bool:
-    from PIL import Image
+    from nullion.picture_files import open_picture
 
     try:
-        with Image.open(path) as image:
+        with open_picture(path) as image:
             if image.format != "PNG" or not capture_receipt_matches_extent(output, extent, image_size=image.size):
                 return False
             if capture_pixels_required(output.get("page_url"), output.get("has_document_content")):
