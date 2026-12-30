@@ -865,7 +865,8 @@ def test_gap_summary_uses_applicable_subjects_only(count, extra):
     answer = render_research_items(tuple(row.presentation for row in rows), partial_gaps=partial,
                                     captions={'links': '全部不明'})
     # The other items lack it too, but it does not apply to them, so none is named.
-    assert '全部不明' not in answer and f'({count-1}/{count})' in answer
+    lacking = ' · '.join(names[1:count]) if count <= 4 else f'{count-1}/{count}'
+    assert answer.count('全部不明') == 1 and (f'(missing for {lacking})' in answer or f'(missing for {count-1}/{count})' in answer)
 
 
 @given(st.permutations(('甲', '乙', '丙')))

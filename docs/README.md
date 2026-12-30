@@ -24,7 +24,7 @@ This docs folder is written for a mixed audience:
 - For commands and setup, use [Commands](commands.md) and
   [Configuration](configuration.md).
 - For time-sensitive monitoring, use [Live tracking](live-tracking.md).
-- For release highlights, see the [v0.13.2 release notes](releases/v0.13.2.md).
+- For release highlights, see the [v0.14.0 release notes](releases/v0.14.0.md).
 - For contributors, use [Architecture](architecture.md) and
   [Testing](e2e-testing.md).
 
@@ -33,7 +33,9 @@ This docs folder is written for a mixed audience:
 Core interfaces:
 
 - Web UI on localhost, usually `http://localhost:8742`
-- Native webview and tray companion through `nullion-tray` / `nullion-webview`
+- Desktop app: a Nullion icon in Applications, the Windows Start menu or the Linux app menu. It opens the native
+  window and starts Nullion first if it isn't running
+- Tray companion through `nullion-tray`; the window alone through `nullion-webview`
 - Telegram operator through `nullion-telegram`
 - Slack adapter through `nullion-slack`
 - Discord adapter through `nullion-discord`
@@ -51,7 +53,7 @@ Core systems:
 - Doctor health actions and safe recovery
 - Recovery control plane for service restart, config snapshots, runtime restore,
   and Telegram takeover when the normal adapter is down
-- Builder skill proposals, learned skills, and memory compaction
+- Builder proposals for connector workflows, and memory compaction
 - Builder-reviewed capability dependency proposals for local document,
   spreadsheet, PDF, image, presentation, and audio workflows
 - LangChain adapters that expose Nullion tools as structured tools and wrap
@@ -266,9 +268,8 @@ marks the active task frame cancelled when possible.
 ## Capability dependencies
 
 Some local artifact workflows need optional Python packages. Settings ->
-Learning and planning -> Capability dependencies shows the supported catalog
-and creates Builder proposal cards before installing packages. Built-in
-catalog entries include pandas, openpyxl, Pillow, pypdf, python-docx,
+Packages shows the supported catalog and creates Builder
+proposal cards before installing packages. Built-in catalog entries include pandas, openpyxl, Pillow, pypdf, python-docx,
 python-pptx, and soundfile. Custom PyPI or GitHub package requests also create
 a reviewable Builder proposal instead of installing silently.
 

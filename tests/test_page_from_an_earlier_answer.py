@@ -4,8 +4,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from nullion.agent_orchestrator import _agent_turn_route_after_model
 from nullion.agent_turn import reply
 from nullion.page_answer import _local_time
+from nullion.request_outcomes import found_links_reply
 from nullion.tools import ToolResult
 
 
@@ -48,7 +50,7 @@ def test_only_the_action_under_review_holds_back_the_pages(monkeypatch, current,
     results = [_click("c1", ready=False), _snapshot("p1")]
     if not current:
         results += [_click("c2", ready=True), _snapshot("p2")]
-    budget = SimpleNamespace(past_question_limit=lambda: False, finish_research=lambda reason: None)
+    budget = SimpleNamespace(past_question_limit=lambda: False, finish_research=lambda reason: None, list_given_up=False)
     turn = SimpleNamespace(results=results, budget=budget, max_iterations=None, iterations=3, usage={},
                            state={"publication_after_controls": {"invocation_id": "c1", "refresh_call_id": "p1"}})
     step = SimpleNamespace(
@@ -57,4 +59,24 @@ def test_only_the_action_under_review_holds_back_the_pages(monkeypatch, current,
         items=(), standalone=True, _record=lambda *args, **kwargs: None, _progress=dict)
     method = next(vars(kind)["_write_without_items"] for kind in vars(reply).values()
                   if isinstance(kind, type) and "_write_without_items" in vars(kind))
-    assert bool(method(step)) is written
+    update = method(step)
+    assert bool(update) is written
+    if written:
+        # The step before asked for tools. Running it again would plan the same list once more, without end.
+        assert _agent_turn_route_after_model({"stop_reason": "tool_use", "content": ["the plan"], **update}) == "model"
+        assert method(step) is None
+
+
+@pytest.mark.parametrize("titles", [["Verslag van de raad", "Notulen 1998"], ["会議の記録", "議事録"]])
+def test_a_request_without_an_answer_still_shows_what_came_up(titles):
+    search = "https://search.example.org/results?q=x"
+    links = [{"url": f"https://archive.example.org/{index}", "text": f"{title}\narchive.example.org", "heading_link": True,
+              "listing_heading_link": True, "listing_candidate": True, "listing_content_link": True}
+             for index, title in enumerate(titles)]
+    page = {"url": search, "atomic_text_capture": True, "text": "\n".join(row["text"] for row in links), "links": links}
+    found = ToolResult("s", "browser_read_pages", "completed", {
+        "result_kind": "browser_page_collection", "documents": [page], "pages": [{"status": "completed", "page_url": search, "read_kind": "text"}]})
+    text = found_links_reply([found])
+    assert all(title in text and row["url"] in text for title, row in zip(titles, links))
+    assert search not in text and "haven’t checked" in text
+    assert found_links_reply([]) == ""

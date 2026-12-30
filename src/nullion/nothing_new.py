@@ -9,15 +9,24 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from nullion import not_there
+
 FIELD = "nothing_new"
-# What the mark may hold. Each check of an update accepts this, and only an alert job is offered it.
-MARK = {FIELD: {"const": True}}
+# What the marks may hold. Each check of an update accepts them, and only an alert job is offered them.
+# Set by the code, never by the model: the run called this goal "nothing new" and could not know it. It is open and not checked.
+UNCHECKED = "not_checked"
+MARK = {FIELD: {"const": True}, not_there.FIELD: {"const": True}}
 _SIGN_IN = "source_authentication_required"
 # The page itself did not open, or showed nothing at all. Other reasons say that the way of reading it did not fit, or that
 # our browser was down.
 _PAGE_FAILURES = frozenset({"source_error", "source_timeout", "source_empty", _SIGN_IN})
 # Reading the page again in the same run changes nothing about these.
 _LASTING_REFUSALS = frozenset({401, 402, 403, 404, 410, 429, 451})
+
+
+class StaysOpen(ValueError):
+    """This run can't show that a goal has nothing new. That is no fault in the answer, so the rest of it still counts."""
+
 
 _DESCRIPTION = (
     "With status verified, when the pages opened in this run show that this goal has no new item: there is none, or "
@@ -26,8 +35,8 @@ _DESCRIPTION = (
 )
 GUIDANCE = (
     " When the opened pages show nothing new for a goal, close it with status verified, nothing_new true and the "
-    "passages that list the current items. Once every goal is closed, answer with one short sentence and stop. "
-    "The scheduler does not send that sentence. When a needed page still fails after a second try, close the goals that "
+    "passages that list the current items. Leave such a goal out of an answer that reports news. Once every goal is closed, answer with one short sentence and stop. "
+    "The scheduler does not send that sentence." + not_there.GUIDANCE + " When a needed page still fails after a second try, close the goals that "
     "depend on it with status blocked and cite /pages/<index>/requested_url of its failed read, with that address as "
     "value. Don't open it again."
 )
@@ -40,9 +49,12 @@ def is_offered(registry):
     return isinstance(getattr(registry, "scheduled_delivery_history", None), ScheduledDeliveryHistory)
 
 
-def add_field(updates):
-    """Offer the mark in a goal update form."""
-    updates["items"]["properties"][FIELD] = {**MARK[FIELD], "description": _DESCRIPTION}
+def add_field(updates, *, account_reads=False):
+    """Offer the marks in a goal update form. After a read of a personal account nothing counts as "nothing new"."""
+    fields = updates["items"]["properties"]
+    if not account_reads:
+        fields[FIELD] = {**MARK[FIELD], "description": _DESCRIPTION}
+    fields[not_there.FIELD] = {**MARK[not_there.FIELD], "description": not_there.DESCRIPTION}
     return updates
 
 
@@ -186,6 +198,7 @@ def unread_sites(results, goals, *, stopped=False):
     """The websites whose closed pages these goals name as the reason that they are blocked.
 
     A run that was stopped after the same failed read twice had no step left to name one, so all its closed pages count.
+    A goal that was wrongly called "nothing new" names none either, so there every page counts that stayed closed.
     """
     from nullion.search_coverage import page_address
 
@@ -194,6 +207,8 @@ def unread_sites(results, goals, *, stopped=False):
              if ref["invocation_id"] in calls for page in _cited_pages(calls[ref["invocation_id"]], ref["json_pointer"])]
     if stopped:
         pages += [page for rows in tries.values() if len(rows) > 1 for page in rows]
+    if any(goal.get(UNCHECKED) for goal in goals):
+        pages += [page for rows in tries.values() for page in rows]
     return tuple(dict.fromkeys(address[0] for page in pages if (address := page_address(page["requested_url"])) in tries))
 
 
@@ -234,9 +249,9 @@ def check(outcome, refs, results, registry):
         # What stays open in mail or a calendar can be an obligation that nobody confirmed.
         raise ValueError("A check of a personal account cannot be closed as nothing new. Leave the goal pending")
     if unread := unread_pages(results):
-        raise ValueError("These pages were not read, so the goal stays open: " + ", ".join(unread[:5]))
+        raise StaysOpen("These pages were not read, so the goal stays open: " + ", ".join(unread[:5]))
     if _no_search_answered(results):
-        raise ValueError("None of the searches of this run gave results, so the goal stays open")
+        raise StaysOpen("None of the searches of this run gave results, so the goal stays open")
     from nullion.cron_delivery import _captured_page_address
     from nullion.search_coverage import is_results_page
 

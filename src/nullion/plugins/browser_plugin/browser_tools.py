@@ -29,6 +29,7 @@ from nullion.plugins.browser_plugin.browser_observation import (
     DEFAULT_ACTION_OBSERVATION_SECONDS,
     DOCUMENT_READY_SECONDS,
     PRIVATE_CONTROL_SELECTOR as _PRIVATE_CONTROL_SELECTOR,
+    ENTRY_NOTE,
     RENDERED_TEXT,
     CHOICE_ROLES,
     details_to_send_script,
@@ -437,19 +438,7 @@ def _browser_snapshot_script(*, max_elements: int = 120, prefer_content_controls
       if (dataRows.length === 6) break;
     }}
   }}
-  // A list can state an entry's condition only in its markup, such as a closed
-  // ticket whose reason sits in a data attribute. Report it next to the text.
-  const entryNote = (el) => {{
-    for (const {{name, value}} of el.attributes) {{
-      const note = (name === 'title' || name.startsWith('data-')) ? textOf(value) : '';
-      // Prose only: separate words, or a script that is written without spaces.
-      if (note && note.length <= 160 && !/[{{}}<>\\[\\]=\\/]/.test(note)
-          && (/\\p{{L}}\\s+\\p{{L}}/u.test(note) || /[^\\u0000-\\u024F]/.test(note))
-          && !textOf(el.innerText).includes(note)) return note;
-    }}
-    return '';
-  }};
-  const entryTag = 'li,tr,[role="listitem"],[role="row"]';
+  {ENTRY_NOTE}
   const entryRows = [];
   for (const list of new Set(Array.from(scope.querySelectorAll(entryTag)).map(el => el.parentElement))) {{
     if (!list || list.closest('header,nav,footer,[role="navigation"]')) continue;
@@ -4827,6 +4816,32 @@ class BrowserTools:
     def session_browser_connection(self, invocation):
         getter = getattr(self._backend, 'browser_task_connection', None)
         return _run(getter(self._session_id(invocation))) if callable(getter) else None
+
+    def open_for_person(self, invocation, url):
+        """Runtime-only: leave this page open in the visible browser for the person. Nullion never closes that tab.
+
+        Only for a page to look at, such as a filled cart, never for an address that adds, orders or sends something.
+        """
+        from .person_tab import NOT_OPENED, open_tab_for_person
+
+        def not_opened(reason, message=None):
+            return _fail(invocation, message or NOT_OPENED[reason], {"opened_for_person": False, "reason": reason})
+
+        if self._link_key(invocation, url) in self._held_links:
+            return not_opened("needs_the_persons_press")  # A yes for that press stays as it is.
+        try:
+            self._policy.check_url(url, allow_private_host=_principal_allows_private_host_navigation(invocation.principal_id))
+        except BrowserPolicyViolation as error:
+            return not_opened("address_refused", str(error))
+        try:
+            # The same connection as tasks get. Another browser would not have the cart.
+            connection = None if self.session_browser_mode(invocation) == "headless" else self.session_browser_connection(invocation)
+        except Exception:
+            logger.warning("No browser connection to open a page for the person", exc_info=True)
+            return not_opened("browser_unavailable")
+        if reason := open_tab_for_person(url, connection[0] if connection else None):
+            return not_opened(reason)
+        return _ok(invocation, {"opened_for_person": True, "page_url": url})
 
     @_serialized_browser_operation
     def saved_form_post(self, invocation, source_url, submission, option_value):

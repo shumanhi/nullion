@@ -46,7 +46,7 @@ from nullion.platform_activity import (
 )
 from nullion.chat_operator import activity_trace_enabled_for_chat
 from nullion.session_stop import stop_session_async, stop_session_reply
-from nullion.chat_streaming import LatestTextUpdateQueue
+from nullion.answer_preview import AnswerPreview
 from nullion.turn_dispatch_graph import GLOBAL_TURN_DISPATCH_TRACKER
 from nullion.turn_relationship_evidence import has_structured_turn_relationship_evidence
 from nullion.users import load_user_registry, messaging_target, resolve_messaging_user
@@ -194,91 +194,19 @@ async def _edit_discord_message(message, text: str) -> bool:
         return False
 
 
-class _DiscordTextDeltaStreamer:
-    def __init__(self, *, loop, channel, publication_gate=None) -> None:
-        self._loop = loop
-        self._channel = channel
-        self._publication_gate = publication_gate
-        self._message = None
-        self._parts: list[str] = []
-        self._last_update_at = 0.0
-        self._last_text = ""
-        self._stopped = False
-        self._updates = LatestTextUpdateQueue(loop, self._publish_draft)
+_DISCORD_TEXT_LIMIT = 1900
 
-    @property
-    def text(self) -> str:
-        return "".join(self._parts)
 
-    async def _send_or_edit(self, text: str) -> bool:
-        if self._publication_gate is not None and not await self._publication_gate.wait():
-            await self.discard()
-            return False
-        delivered = await self._publish(text)
-        if self._publication_gate is not None and not await self._publication_gate.wait():
-            await self.discard()
-            return False
-        return delivered
+def _discord_answer_preview(*, loop, send, publication_gate, **chat) -> AnswerPreview:
+    async def edit(message, text):
+        await publication_gate.guard(message.edit)(content=sanitize_external_inline_markup(text))
 
-    async def discard(self):
-        message, self._message = self._message, None
-        delete = getattr(message, "delete", None)
-        if callable(delete):
-            try:
-                await delete()
-            except Exception:
-                logger.warning("Could not withdraw a superseded Discord draft", exc_info=True)
+    async def remove(message):
+        await message.delete()
 
-    async def supersede(self) -> None:
-        self._stopped = True
-        try:
-            await self._updates.drain()
-        except Exception:
-            logger.debug("Discord draft update failed before withdrawal", exc_info=True)
-        await self.discard()
-
-    async def _publish(self, text: str) -> bool:
-        if self._message is not None and self._last_text == text:
-            return True
-        rendered = sanitize_external_inline_markup(text or "")
-        if self._message is None:
-            send = getattr(self._channel, "send", None)
-            if send is None:
-                return False
-            self._message = await send(rendered)
-            self._last_text = text
-            return True
-        delivered = await _edit_discord_message(self._message, rendered)
-        if delivered:
-            self._last_text = text
-        return delivered
-
-    def emit(self, delta: str) -> None:
-        if self._stopped or not delta or self._channel is None:
-            return
-        self._parts.append(delta)
-        if self._publication_gate is not None and not self._publication_gate.can_publish():
-            return
-        text = self.text
-        now = time.monotonic()
-        if self._last_text and now - self._last_update_at < 0.35 and len(text) - len(self._last_text) < 48:
-            return
-        self._last_update_at = now
-        self._updates.submit(text)
-
-    async def _publish_draft(self, text: str) -> None:
-        if not self._stopped:
-            await self._send_or_edit(text)
-
-    async def finish(self, final_text: str | None) -> bool:
-        try:
-            await self._updates.drain()
-        except Exception:
-            logger.warning("Draft update failed before finalization", exc_info=True)
-        text = str(final_text or "")
-        if not text or self._message is None:
-            return False
-        return await self._send_or_edit(text)
+    return AnswerPreview(loop=loop, send=lambda text: send(sanitize_external_inline_markup(text)), edit=edit, remove=remove,
+                         publication_gate=publication_gate,
+                         fits=lambda text: len(sanitize_external_inline_markup(text)) <= _DISCORD_TEXT_LIMIT, **chat)
 
 
 async def _deliver_discord_task_status(
@@ -623,14 +551,14 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
         sent_without_words=not text and bool(ingress.attachments),
     )
     _mark_timing("turn_registered")
-    text_streamer = _DiscordTextDeltaStreamer(loop=asyncio.get_running_loop(), channel=message.channel,
-        publication_gate=turn_registration.publication_gate)
     async def withdraw_sent(sent):
         delete = getattr(sent, "delete", None)
         if callable(delete):
             await delete()
     delivery_channel = SimpleNamespace(send=turn_registration.publication_gate.guard(
         message.channel.send, withdraw=withdraw_sent))
+    preview = _discord_answer_preview(loop=asyncio.get_running_loop(), send=delivery_channel.send,
+        publication_gate=turn_registration.publication_gate, service=service, chat_id=ingress.operator_chat_id)
 
     from nullion.request_progress import RequestProgressDelivery
     async def send_progress(text):
@@ -654,8 +582,8 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
                 ingress,
                 turn_dispatch_decision=turn_registration.decision,
                 cancellation_checker=turn_registration.is_cancelled,
-                text_delta_callback=text_streamer.emit,
-                activity_callback=progress_delivery.emit,
+                text_delta_callback=preview.emit,
+                activity_callback=preview.activity_callback(progress_delivery.emit),
             )
             await progress_delivery.freeze()
             reply = turn_result.reply
@@ -666,7 +594,6 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
                 from nullion.table_delivery import settle_table_delivery
 
                 await asyncio.to_thread(settle_table_delivery, getattr(service, "runtime", None), table_state, None)
-            await text_streamer.discard()
             turn_outcome = "superseded"
             _log_turn_timing(turn_outcome)
             return
@@ -676,16 +603,24 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
         hard_limit_card = getattr(turn_result, "hard_limit_control", None)
         final_channel = delivery_channel
         outbound_message_id = None
+        outbound_ids = []
         delivery_options = {}
         track_receipt = table_state is not None or getattr(turn_result, "access_review", None) is not None
-        if track_receipt or hard_limit_card:
-            await text_streamer.supersede()
+        if hard_limit_card or track_receipt and table_state is None:
+            await preview.discard()
+        elif table_state is not None:
+            from nullion.table_delivery import answer_for_screen
+
+            # The preview goes after the finished answer has arrived.
+            reply, table_state = answer_for_screen(reply, table_state, await preview.stop())
 
         if track_receipt:
             async def send_with_receipt(*args, **kwargs):
                 nonlocal outbound_message_id
                 sent = await delivery_channel.send(*args, **kwargs)
                 outbound_message_id = _optional_message_text(getattr(sent, "id", None)) or outbound_message_id
+                if outbound_message_id is not None and outbound_message_id not in outbound_ids:
+                    outbound_ids.append(outbound_message_id)
                 return sent
 
             final_channel = SimpleNamespace(send=send_with_receipt)
@@ -728,7 +663,7 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
             reply_already_sent=reply_already_sent and table_state is None and not hard_limit_card,
             publication_gate=turn_registration.publication_gate,
             send_text=_send_text,
-            finalize_stream=text_streamer.finish if not track_receipt and not hard_limit_card else None,
+            finalize_stream=preview.finish if not track_receipt and not hard_limit_card else None,
             send_attachments=lambda initial_text, paths: _send_discord_reply_files(
                 final_channel,
                 text=initial_text,
@@ -740,10 +675,15 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
         if table_state is not None:
             from nullion.table_delivery import settle_table_delivery
 
-            await asyncio.to_thread(settle_table_delivery, service.runtime, table_state, delivery.receipt)
+            from dataclasses import replace
+
+            await asyncio.to_thread(settle_table_delivery, service.runtime, table_state,
+                replace(delivery.receipt, delivery_progress={"message_ids": outbound_ids})
+                if len(outbound_ids) > 1 and delivery.receipt.status == "succeeded" else delivery.receipt)
         _mark_timing("delivery_complete")
         _log_turn_timing(turn_outcome)
     finally:
+        await preview.discard()
         await progress_delivery.finish()
         await turn_registration.finish()
         await reports.finish(delivery.publication_receipt if delivery is not None else None)
@@ -771,6 +711,21 @@ def discord_update_notice_target(settings):
     channel = str(os.environ.get('NULLION_DISCORD_OPERATOR_CHANNEL_ID') or '').strip()
     user = str(settings.discord.operator_user_id or '').strip()
     return 'channel:' + channel if channel else ('user:' + user if user else '')
+
+
+async def send_owner_message(settings: NullionSettings, text: str, tips: str = "") -> bool:
+    """One message to the owner, from a program that doesn't run the Discord app itself.
+
+    The chosen channel can have other readers, so the tips go to the private chat only."""
+    import discord
+
+    target = discord_update_notice_target(settings)
+    if not target:
+        return False
+    async with discord.Client(intents=discord.Intents.none()) as client:
+        await client.login(settings.discord.bot_token)
+        return await send_discord_update_notice(
+            client, target, "\n\n".join(filter(None, (text, tips if target.startswith("user:") else ""))))
 
 
 async def run_discord_app(

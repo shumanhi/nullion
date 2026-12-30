@@ -102,7 +102,7 @@ unchanged; parallel inspections must not erase one another's findings.
 | `NULLION_BROWSER_PREFERRED` | Preferred visible browser app |
 | `NULLION_BROWSER_CDP_URL` | Managed browser CDP endpoint, when configured |
 | `NULLION_BROWSER_WORKER_PYTHON` | Optional interpreter override for the browser worker subprocess |
-| `NULLION_BROWSER_NAVIGATION_ENGINE` | Defaults to Playwright. Set `stagehand` with the optional extra for isolated adaptive navigation in a temporary profile. Shared browsers keep Playwright. |
+| `NULLION_BROWSER_NAVIGATION_ENGINE` | Defaults to Playwright. Set `stagehand` for isolated adaptive navigation in a temporary profile. Shared browsers keep Playwright. |
 | `NULLION_BROWSER_SEARCH_ENGINES` | Search engines for browser research, in order and separated by spaces. Each is `default` for the managed browser's own engine, or an HTTPS search address with `{searchTerms}` in its query. Defaults to the browser's own engine, Google, Bing and DuckDuckGo. An engine that refuses or shows a check rests for 15 minutes |
 | `NULLION_BROWSER_ALLOWED_DOMAINS` | Comma-separated domains the browser may open; empty allows all |
 | `NULLION_BROWSER_BLOCKED_DOMAINS` | Comma-separated domains the browser never opens |
@@ -236,15 +236,19 @@ it is kept. You can edit the text, add other words that should find it, bring
 back the earlier text, or delete it. In your private chat, use `/memory` to see
 entries and `/memory delete` to remove them.
 
+Entries are sorted into three groups: **Preferences**, **Setup and projects** and
+**About you**. The group doesn't say how long an entry stays. Each one shows its
+end date, or that it has none.
+
 **Settings → General → Memory & Learning** turns memory on or off and sets how
 many entries each workspace can keep.
 
 | Setting | Meaning |
 | --- | --- |
 | `NULLION_MEMORY_ENABLED` | Remember facts across conversations |
-| `NULLION_MEMORY_LONG_TERM_LIMIT` | Most long-term entries per workspace: default 100, at most 200 |
-| `NULLION_MEMORY_MID_TERM_LIMIT` | The same for mid-term entries |
-| `NULLION_MEMORY_SHORT_TERM_LIMIT` | The same for short-term entries |
+| `NULLION_MEMORY_LONG_TERM_LIMIT` | Most entries in **Preferences** per workspace: default 100, at most 200 |
+| `NULLION_MEMORY_MID_TERM_LIMIT` | The same for **Setup and projects** |
+| `NULLION_MEMORY_SHORT_TERM_LIMIT` | The same for **About you** |
 | `NULLION_MEMORY_SMART_CLEANUP_ENABLED` | Delete the oldest facts when memory is full; off by default. Facts you wrote or edited are never removed |
 
 ## Data and encryption
@@ -285,8 +289,23 @@ required key cannot be decrypted. See [Security](../SECURITY.md).
 
 **Settings → Doctor → Stored data retention** sets the age at which stored data
 may be cleaned up, and for which kinds of data. The default is **Never**.
-An age limit doesn't reliably delete chats yet: old chats that were removed can come
-back. Your saved memory and the record of job changes are not part of this setting.
+With an age limit, older chats are deleted for good, once a day. Nullion asks you first.
+A limit that was set before Nullion asked this question leaves your chats alone until you
+save it again and agree. Your saved memory
+and the record of job changes are not part of this setting.
+
+Deleting a chat, a day in the chat history, or old chats by age removes the messages
+from the chat list and the database. They can't be brought back. **Delete day** removes
+the messages of that day in your time zone, and a question and its answer always go
+together. These stay:
+
+- files, memories, tasks, trackers, scheduled jobs and records of what Nullion did
+- what a scheduled job already sent, so that it doesn't report the same thing again.
+  It no longer appears in your chats
+- when chats are deleted by age: requests that wait for your approval, with their text,
+  until you answer or they expire after 30 days. Deleting a chat or a day ends them
+- database backups made before an update, until newer ones replace them. Nullion keeps
+  the last three, and never deletes copies you made yourself
 
 A request that waits for your approval ends after 30 days without an answer, and
 Nullion deletes what it saved for it. Ask again if you still need it.

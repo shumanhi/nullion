@@ -1788,13 +1788,6 @@ def test_shared_reuse_projects_one_widest_window_with_original_receipts(requests
         assert ('data' in p) != bool(p.get('shared_capture'))
 
 
-@given(st.integers(1, 6), st.sampled_from(["", "🌨", "—"]))
-def test_nonlexical_samples_preserve_source_order(count, empty):
-    from nullion.research_ranking import diverse_passage_indices
-    assert list(diverse_passage_indices([empty] * 8, '道', count)) == list(range(count))
-    assert list(diverse_passage_indices(['道'] * 8, empty, count)) == list(range(count))
-
-
 @given(LABELS, st.booleans(), st.booleans(), st.sampled_from(['empty','disabled','private','omitted','stale','new','none','filled','uncertain','conflict']))
 def test_captured_blocker_keeps_the_current_control_and_no_other_values(label, reverse, compact, state):
     from nullion.research_presentation import research_read_limits
@@ -1982,6 +1975,15 @@ def test_control_progress_excludes_focus_only(label, focused, changed):
     before = dict(actions=[dict(target='a', name=label)], controls=[dict(value='')])
     after = dict(actions=[dict(target='a', name=label, focused=focused)], controls=[dict(value=label if changed else '')])
     assert _action_progress(before, after) is changed
+
+
+@pytest.mark.parametrize("own,changed", [("予約", False), ("完了", True)])
+def test_a_changed_box_is_no_progress_of_a_step(own, changed):
+    from nullion.plugins.browser_plugin.adaptive_browser import _action_progress
+
+    before = dict(actions=[], controls=[], text="予約\n\n空席", boxes="\n\n空席")
+    for boxes in ("", "\n\n満席"):
+        assert _action_progress(before, dict(before, text=own + boxes, boxes=boxes)) is changed
 
 
 @given(st.booleans(), st.booleans(), st.booleans(), LABELS)

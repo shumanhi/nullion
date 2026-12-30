@@ -164,13 +164,13 @@ def test_a_count_of_open_details_goes_only_if_every_open_item_says_so():
     marked = ResearchItem('Nord', URL, (fact('Preis', None, 'Ab 9 Euro.'),), '')
     silent = ResearchItem('Ost', 'https://b.test/', (fact('Preis'),), '')
     settled = ResearchItem('West', 'https://c.test/', (fact('Preis', '9 Euro'),), '')
-    assert 'Preis (Ost)' in render_research_items((marked, silent), partial_gaps=(('Preis', 1, 2),))
+    assert 'Preis (missing for Ost)' in render_research_items((marked, silent), partial_gaps=(('Preis', 1, 2),))
     assert 'Preis (' not in render_research_items((marked, settled), partial_gaps=(('Preis', 1, 2),))
 
 
 def test_a_long_list_of_items_with_an_open_detail_gets_their_number():
     items = tuple(ResearchItem(f'Haus {n}', f'https://a{n}.test/', (fact('Preis', '9 Euro' if n == 0 else None),), '') for n in range(5))
-    assert 'Preis (4/5)' in render_research_items(items, partial_gaps=(('Preis', 4, 5),))
+    assert 'Preis (missing for 4/5)' in render_research_items(items, partial_gaps=(('Preis', 4, 5),))
 
 
 @pytest.mark.parametrize('headline', ['Kaffee auf https://a.test/x', 'Kaffee auf WWW.a.test', 'Kaffee ' * 20])

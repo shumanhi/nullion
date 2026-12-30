@@ -4,7 +4,7 @@ import pytest
 from nullion.agent_turn.reports import _completion_review_request_context
 from nullion.chat_text import render_report_message
 from nullion.preferences import Preferences
-from tests.test_reviewed_presentation_correction import correction_payload
+from tests.report_presentation_fixture import report_fixture
 
 
 def test_draft_expansion_cannot_override_saved_detail_policy_or_invalidate_review_context(monkeypatch):
@@ -21,7 +21,7 @@ def test_draft_expansion_cannot_override_saved_detail_policy_or_invalidate_revie
 
 @pytest.mark.parametrize('emoji', ['none','minimal','expressive'])
 def test_report_and_fallback_share_emoji_policy_and_preserve_required_content(emoji):
-    message=correction_payload()['supported_findings'][0]['text']['message']
+    message, _, _ = report_fixture()
     result=render_report_message(message,preferences=Preferences(emoji_level=emoji))
     assert result.count('📊')==(0 if emoji=='none' else 1)
     assert '$720' in result and '$760' in result and 'Historical detail' not in result

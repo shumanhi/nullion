@@ -59,7 +59,6 @@ from nullion.health_action_notices import health_action_notice
 from nullion.messaging_adapters import (
     DeliveryContract,
     PlatformDeliveryReceipt,
-    WORKING_ACK_TEXT,
     is_retryable_messaging_delivery_error,
     messaging_chat_enabled,
     execute_platform_reply_delivery,
@@ -69,7 +68,6 @@ from nullion.messaging_adapters import (
     retry_messaging_delivery_operation,
     sanitize_external_inline_markup,
     save_messaging_attachment,
-    should_emit_separate_working_ack,
     telegram_attachment_upload_limit_bytes,
 )
 from nullion.messaging_delivery_contract import (
@@ -79,6 +77,7 @@ from nullion.messaging_delivery_contract import (
 from nullion.shared_location import SharedLocation
 from nullion.table_delivery import (
     TableDeliveryScope,
+    answer_for_screen,
     replace_answer_with_offer,
     settle_table_delivery,
     table_delivery_contract,
@@ -427,7 +426,6 @@ def _ingress_dedupe_key(*, request_id: str | None, message_id: str | None) -> st
     return message_id
 
 
-
 def _principal_id_for_telegram_message(message, settings: NullionSettings | None) -> str:
     chat = None if message is None else getattr(message, "chat", None)
     chat_id = None if chat is None else getattr(chat, "id", None)
@@ -481,7 +479,6 @@ async def _answer_callback_query_safely(callback_query, *args, **kwargs) -> bool
     except Exception:
         logger.warning("Could not answer Telegram callback query after retries", exc_info=True)
         return False
-
 
 
 from nullion.delivery_acknowledgement import DeliveryRevoked, UnconfirmedDelivery, deliver_attachment_batch
@@ -986,6 +983,11 @@ class _TelegramTextDeltaStreamer:
                 raise self._unconfirmed_delivery
             if self._previews_over and not final:
                 return False
+            if not text and self._paragraphs and not final:
+                # The beginning was not the answer. The finished one becomes a message of its own.
+                self._previews_over = True
+                await self._withdraw()
+                return False
             try:
                 delivered = await self._publish(text, final=final)
                 if final and delivered:
@@ -1013,7 +1015,7 @@ class _TelegramTextDeltaStreamer:
             return False
         plain_text = sanitize_external_inline_markup(text or "")
         rendered, formatting_kwargs = format_telegram_text(text) if final or self._paragraphs else (plain_text, {})
-        if final and _should_disable_web_preview(text):
+        if final and _should_disable_web_preview(text) or self._paragraphs and not final:
             formatting_kwargs = {**formatting_kwargs, "disable_web_page_preview": True}
         if self._sent_message is None:
             reply_text = getattr(self._message, "reply_text", None)
@@ -1068,8 +1070,19 @@ class _TelegramTextDeltaStreamer:
         self._updates.submit(text)
 
     def show_paragraphs(self, text: str) -> None:
-        """Show the finished paragraphs of an answer that is still being written, in place of the ones before."""
-        if (not text or self._previews_over or self._message is None or len(format_telegram_text(text)[0]) > _TELEGRAM_MESSAGE_CHUNK_SIZE
+        """Show the finished paragraphs of an answer that is still being written, in place of the ones before.
+
+        Without any text, take back what is shown."""
+        from nullion.telegram_formatting import telegram_html_to_plain
+
+        if not text and self._paragraphs:
+            self._parts = []
+            self._updates.submit("")
+            return
+
+        # Telegram's limit counts what the reader sees, so the addresses of the links cost nothing.
+        seen = telegram_text_units(telegram_html_to_plain(format_telegram_text(text)[0]))
+        if (not text or self._previews_over or self._message is None or seen > _TELEGRAM_MESSAGE_CHUNK_SIZE
                 or self._publication_gate is not None and not self._publication_gate.can_publish()):
             return
         self._paragraphs, self._parts = True, [text]
@@ -1556,7 +1569,7 @@ def _approval_card_actions(approval, *, display=None) -> tuple[tuple[str, str], 
         return (("Delete", "allow_once"), ("Deny", "deny"))
     if isinstance(context, dict):
         tool_name = str(context.get("tool_name") or "").strip()
-        if tool_name == "delete_live_tracker":
+        if tool_name == "delete_live_tracker" or context.get("asks_each_time") is True:
             choices = (display or approval_display_from_request(approval)).choices
             return tuple(zip(choices, ("allow_once", "deny"), strict=True))
         if tool_name == "email_send":
@@ -2420,19 +2433,6 @@ async def _send_or_edit_telegram_task_status_message(
     return delivered_status
 
 
-
-
-
-
-async def _stop_telegram_status_typing_for_group(
-    typing_tasks: dict[tuple[str, str], asyncio.Task[None]],
-    *,
-    chat_id: str,
-    group_id: str,
-) -> None:
-    await _stop_typing_keepalive(typing_tasks.pop((chat_id, group_id), None))
-
-
 def _cancel_telegram_status_typing_for_group(
     typing_tasks: dict[tuple[str, str], asyncio.Task[None]],
     *,
@@ -3257,53 +3257,6 @@ async def _send_typing_indicator(message, *, runtime: PersistentRuntime, text: s
         raise
 
 
-async def _send_telegram_chat_typing_indicator(
-    bot,
-    *,
-    chat_id: str,
-    runtime: PersistentRuntime,
-    text: str | None,
-) -> None:
-    if bot is None or not chat_id:
-        return
-    send_chat_action = getattr(bot, "send_chat_action", None)
-    if send_chat_action is None:
-        return
-    try:
-        await retry_messaging_delivery_operation(
-            lambda: send_chat_action(chat_id=chat_id, action="typing")
-        )
-    except Exception as exc:
-        _report_runner_health_issue(
-            runtime,
-            issue_type=HealthIssueType.DEGRADED,
-            message="Telegram typing indicator failed.",
-            chat_id=chat_id,
-            text=text,
-            stage="typing_indicator",
-            detail=_typing_indicator_failure_detail(exc),
-        )
-        raise
-
-
-async def _send_telegram_chat_typing_indicator_by_token(
-    bot_token: str,
-    *,
-    chat_id: str,
-    runtime: PersistentRuntime,
-    text: str | None,
-) -> None:
-    if not bot_token or not chat_id:
-        return
-    try:
-        from telegram import Bot  # type: ignore[import]
-    except Exception:
-        logger.debug("Telegram typing indicator skipped because python-telegram-bot is unavailable", exc_info=True)
-        return
-    async with build_telegram_bot(Bot, bot_token) as bot:
-        await _send_telegram_chat_typing_indicator(bot, chat_id=chat_id, runtime=runtime, text=text)
-
-
 async def _run_typing_keepalive(message, *, runtime: PersistentRuntime, text: str | None) -> None:
     while True:
         try:
@@ -3318,33 +3271,6 @@ async def _run_typing_keepalive(message, *, runtime: PersistentRuntime, text: st
         if asyncio.current_task().cancelling():
             return
         await asyncio.sleep(_TYPING_KEEPALIVE_INTERVAL_SECONDS)
-
-
-async def _run_telegram_chat_typing_keepalive(
-    bot_token: str,
-    *,
-    chat_id: str,
-    runtime: PersistentRuntime,
-    text: str | None,
-) -> None:
-    if not bot_token or not chat_id:
-        return
-    from telegram import Bot
-    # Reuse the HTTP pool for this active status lifetime, rather than opening
-    # and tearing down a bot/connection pool every two seconds.
-    async with build_telegram_bot(Bot, bot_token) as bot:
-        while True:
-            try:
-                async with asyncio.timeout(2.5):
-                    await _send_telegram_chat_typing_indicator(
-                        bot, chat_id=chat_id, runtime=runtime, text=text)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.debug('Telegram status typing refresh failed; retrying', exc_info=True)
-            if asyncio.current_task().cancelling():
-                return
-            await asyncio.sleep(_TYPING_KEEPALIVE_INTERVAL_SECONDS)
 
 
 def _typing_indicator_failure_detail(exc: BaseException) -> str:
@@ -3364,7 +3290,6 @@ async def _stop_typing_keepalive(task: asyncio.Task[None] | None) -> None:
         pass
 
 
-
 def _should_quote_reply(text: str | None) -> bool:
     if text is None:
         return False
@@ -3377,7 +3302,6 @@ def _should_quote_reply(text: str | None) -> bool:
     if head in {"/chat", "/proposals", "/proposal", "/accept-proposal", "/reject-proposal", "/archive-proposal"}:
         return False
     return True
-
 
 
 def _report_runner_health_issue(
@@ -3611,9 +3535,14 @@ async def _deliver_approval_resume_reply(
                     request_id=request_id, scope=scope,
                 )
                 state = rendered.table_delivery_state if rendered is not None else None
+                if state is not None and not table_offer_source_is_current(runtime, state):
+                    # Nobody could pick a format any more, so the table comes without the choices.
+                    rendered, state = project_table_reply(
+                        table_source.reply, table_source.tool_results, platform="telegram", conversation_id=None,
+                        turn_id=None, request_id=request_id, scope=None), None
                 if rendered is not None and state is None:
                     reply = rendered.text or reply
-                elif state is not None and table_offer_source_is_current(runtime, state):
+                elif state is not None:
                     replace_answer_with_offer(runtime.store, state, rendered.text)
                     receipts: list[PlatformDeliveryReceipt] = []
                     await _deliver_reply(message, rendered.text, **delivery, turn_id=state.source_turn_id,
@@ -3621,7 +3550,7 @@ async def _deliver_approval_resume_reply(
                     if receipts:
                         await asyncio.to_thread(settle_table_delivery, runtime, state, receipts[-1])
                         _cache_runtime_checkpoint_signature(runtime)
-                        if table_offer_was_saved(runtime, state):
+                        if table_offer_was_saved(runtime, state) or state.first_file_number is not None:
                             return receipts[-1]
                         receipt = receipts[-1]
                         if receipt.status == "succeeded" and receipt.message_id:
@@ -3912,7 +3841,6 @@ def _natural_overlap_ack(prompt: str, *, dispatch_decision: TurnDispatchDecision
     return ""
 
 
-
 def _busy_chat_ack_text(
     text: str | None,
     *,
@@ -3935,38 +3863,10 @@ def _busy_chat_ack_text(
     return finish_chat_reply(ack, message_kind="update") if ack else None
 
 
-def _foreground_working_ack_text(
-    text: str | None,
-    *,
-    chat_id: str | None,
-    settings: NullionSettings,
-    dispatch_decision: TurnDispatchDecision | None = None,
-) -> str | None:
-    if text is None:
-        return None
-    prompt = _chat_prompt_for_message(text)
-    if prompt is None:
-        return None
-    if not settings.telegram.chat_enabled:
-        return None
-    if not _is_authorized_chat(chat_id, settings):
-        return None
-    if _local_chat_reply_body(prompt) is not None:
-        return None
-    ack = _natural_overlap_ack(prompt, dispatch_decision=dispatch_decision)
-    if ack:
-        return ack
-    return WORKING_ACK_TEXT
-
-
 def _is_admin_telegram_identity(chat_id: str | None, settings: NullionSettings) -> bool:
     if not _is_authorized_chat(chat_id, settings):
         return False
     return resolve_messaging_user("telegram", chat_id, settings).role == "admin"
-
-
-def _telegram_tool_event_should_emit_working_ack(event: dict[str, str]) -> bool:
-    return should_emit_separate_working_ack(event)
 
 
 class MissingTelegramBotTokenError(ValueError):
@@ -5751,6 +5651,9 @@ class ChatOperatorService:
                 _log_turn_timing(turn_outcome)
                 return
 
+            if table_delivery_state is not None and text_streamer is not None:
+                reply, table_delivery_state = answer_for_screen(
+                    reply, table_delivery_state, text_streamer.text if text_streamer.shows_paragraphs else "")
             stream_final_reply = (
                 isinstance(text_for_ack, str)
                 and not text_for_ack.strip().startswith("/")
@@ -6444,7 +6347,6 @@ class ChatOperatorService:
             stop_signals=None,
         )
         return app
-
 
 
 def _build_chat_model_client(settings: NullionSettings, *, surface: str) -> object | None:

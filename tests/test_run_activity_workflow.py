@@ -399,25 +399,23 @@ async def test_telegram_task_status_does_not_keep_platform_typing_alive(tmp_path
     )
 
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
-    started: list[tuple[str, str]] = []
+    started: list[str | None] = []
     refreshed: list[str] = []
     cancelled: list[str] = []
 
-    async def fake_keepalive(bot_token, *, chat_id, runtime, text):
-        del runtime
-        started.append((bot_token, chat_id))
+    async def fake_keepalive(*_args, chat_id=None, **_kwargs):
+        started.append(chat_id)
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
             cancelled.append(chat_id)
             raise
 
-    async def fake_refresh(bot_token, *, chat_id, runtime, text):
-        del bot_token, runtime, text
+    async def fake_refresh(*_args, chat_id=None, **_kwargs):
         refreshed.append(chat_id)
 
-    monkeypatch.setattr("nullion.telegram_app._run_telegram_chat_typing_keepalive", fake_keepalive)
-    monkeypatch.setattr("nullion.telegram_app._send_telegram_chat_typing_indicator_by_token", fake_refresh)
+    monkeypatch.setattr("nullion.telegram_app._run_typing_keepalive", fake_keepalive)
+    monkeypatch.setattr("nullion.telegram_app._send_typing_indicator", fake_refresh)
 
     class Bot:
         def __init__(self) -> None:
@@ -1143,7 +1141,7 @@ def test_run_activity_trace_and_append_reply_cover_tools_skills_mini_agents_and_
     )
 
     assert trace.startswith("Activity\n✓ Preparing request")
-    assert "✓ Using learned skill" in trace
+    assert "✓ Using skill" in trace
     assert "✓ Running model and tools" in trace
     assert "✓ Mini-Agents" in trace
     assert "☐ Explore" in trace

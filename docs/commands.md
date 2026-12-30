@@ -6,7 +6,7 @@ Permissions and adapter support still apply. Telegram group commands can include
 `@bot_username`; underscore aliases in Telegram's menu map to the same commands.
 
 There is no live-tracker or cron-management slash-command family. Ask in chat or
-use **Settings → Crons**. Agent tool names such as `create_live_tracker` and
+use **Scheduled** and **Trackers** in the Web menu. Agent tool names such as `create_live_tracker` and
 `create_cron` are not slash commands. `/stop` cancels active session work, also
 while an answer is being written; it does not mean “delete every schedule or
 stop every persistent tracker.”
@@ -68,15 +68,10 @@ are placeholders. Numbered selections accept the displayed number where offered.
 | `/revoke-grant <n\|grant_id>` | Revoke one permission grant |
 | `/proposals` | List Builder proposals |
 | `/proposal <n\|proposal_id>` | Show one Builder proposal |
-| `/accept-proposal <n\|proposal_id>` | Accept a saved skill proposal |
+| `/accept-proposal <n\|proposal_id>` | Accept a Builder proposal |
 | `/reject-proposal <n\|proposal_id>` | Reject a saved proposal |
 | `/archive-proposal <n\|proposal_id>` | Archive a saved proposal |
 | `/reminder cancel <task_id>` | Cancel a pending reminder |
-| `/skills` | List saved skills |
-| `/skill <n\|skill_id>` | Show one saved skill |
-| `/skill-history <n\|skill_id>` | Show one skill revision history |
-| `/update-skill <skill_id> <field> <value>` | Update one skill field |
-| `/revert-skill <skill_id> <revision>` | Revert to a prior skill revision |
 | `/ping` | Liveness check |
 | `/version` | Show installed version |
 | `/health` | Show runtime health summary |
@@ -100,14 +95,12 @@ are placeholders. Numbered selections accept the displayed number where offered.
 | `/restore` | Restore newest backup |
 | `/restore latest` | Restore newest backup |
 | `/restore <generation>` | Restore a specific backup |
-| `/auto-skill [conv_id]` | Scan conversation history and propose automatable skills |
-| `/accept-skill <n>` | Accept skill proposal number n from the last /auto-skill run |
 
 ### Who can use which command
 
 The admin can use every command in a private chat. Members can use `/help`,
 `/chat`, `/planner`, `/stop`, `/new`, `/verbose`, `/performance`, `/thinking`,
-`/streaming`, `/memory`, `/reminder`, `/models`, `/skills`, `/skill`, `/tools`,
+`/streaming`, `/memory`, `/reminder`, `/models`, `/tools`,
 `/ping`, `/version`, `/health` and `/uptime`. Other commands change Nullion itself
 or show other people's work, so they stay with the admin.
 

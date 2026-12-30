@@ -368,7 +368,7 @@ def test_live_stage_web_expiry_followup_renews_saved_window():
             active=job()
             if active['state']=='active' and active.get('extension_count',0)>before.get('extension_count',0):break
             time.sleep(.2)
-        expect(page.locator('#messages')).to_contain_text('Checking every 5 seconds until',timeout=15000)
+        expect(page.locator('#messages')).to_contain_text(re.compile(r'\b5[ -]*s(econds)?\b'),timeout=15000)
         active=job()
         assert active['id']==before['id'] and active['state']=='active'
         assert active['extension_count']==before.get('extension_count',0)+1

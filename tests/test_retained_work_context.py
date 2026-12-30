@@ -463,6 +463,15 @@ def test_complete_text_reference_binds_only_the_displayed_native_scope(mode):
         _resolve_excerpt_reference({**proof, 'quote': '25 ユーロ'}, [receipt])
     # Words that stand there twice name no single place. They prove as much as the page cited without a quote.
     assert _resolve_excerpt_reference({**proof, 'quote': '会場案内'}, [receipt]) == _resolve_excerpt_reference(proof, [receipt])
+    # A whole page can prove that something isn't on it, in an answer and in a report file. Nothing else can use it.
+    from nullion.request_outcomes import _evidence
+
+    for proves in ({'research_answer': True}, {'sourced_report': True}):
+        assert _evidence([proof], 'verified', [receipt], **proves)[0]['json_pointer'] == '/documents/0/truncated'
+        with pytest.raises(ValueError, match='reviewed scope'):
+            _evidence([proof], 'verified', [receipt], kind='computation', **proves)
+    with pytest.raises(ValueError, match='reviewed scope'):
+        _evidence([proof], 'verified', [receipt])
     receipt.output['documents'][0]['text'] += '追加の案内。'
     with pytest.raises(ValueError, match='displayed for this request'):
         _resolve_excerpt_reference(proof, [receipt])

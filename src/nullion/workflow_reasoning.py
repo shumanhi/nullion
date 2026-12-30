@@ -90,7 +90,6 @@ def active_action_review(spec, invocation):
     return reviewer(spec, invocation)
 
 
-
 def option_label(value):
     """Number structured choices once, regardless of provider punctuation."""
     import re
@@ -148,65 +147,6 @@ class OutcomeReviewReceipt:
     binding: str
     disposition: str
     components: tuple[tuple[str, str], ...] = ()
-
-
-@dataclass(frozen=True)
-class ActionReview:
-    decision: str
-    issues: tuple[str, ...] = ()
-    question: str | None = None
-    options: tuple[str, ...] = ()
-    error: str | None = None
-    protocol_errors: tuple[str, ...] = ()
-    issue_kind: str | None = None
-    step_effect: str | None = None
-    concern_scopes: tuple[str, ...] = ()
-    advisory: bool = False
-
-
-def action_review_evidence(results, *, max_results=16, max_chars=24000):
-    """Bound source examples without flattening away their contract envelope."""
-    selected = list(results)[-max_results:]
-    per_result = max(1000, max_chars // max(1, len(selected)))
-    evidence = []
-    for result in selected:
-        remaining = per_result
-        omitted = []
-        def bounded(value, path=(), depth=0):
-            nonlocal remaining
-            if depth > 8 or remaining <= 0:
-                omitted.append(list(path))
-                return None
-            if isinstance(value, dict):
-                # Scalars and small contract objects survive large collections.
-                keys = sorted(value, key=lambda key: (
-                    3 if isinstance(value[key], (list, tuple)) else 2 if isinstance(value[key], dict)
-                    else 1 if isinstance(value[key], str) else 0,
-                    len(value[key]) if isinstance(value[key], (list, tuple, str)) else 0))
-                output = {}
-                for key in keys[:64]:
-                    remaining -= len(str(key)) + 4
-                    output[str(key)] = bounded(value[key], (*path, str(key)), depth + 1)
-                if len(keys) > 64: omitted.append(list(path))
-                return output
-            if isinstance(value, (list, tuple)):
-                rows = [bounded(item, (*path, index), depth + 1) for index, item in enumerate(value[:3])]
-                if len(value) > 3: omitted.append(list(path))
-                return rows
-            if isinstance(value, str):
-                cap = max(0, min(1200, remaining))
-                if len(value) > cap: omitted.append(list(path))
-                remaining -= min(len(value), cap)
-                return value[:cap]
-            if value is None or isinstance(value, (bool, int, float)):
-                remaining -= 16
-                return value
-            return bounded(str(value), path, depth)
-        output = bounded(result.output)
-        evidence.append({'invocation_id': result.invocation_id, 'tool_name': result.tool_name,
-            'status': result.status, 'error': result.error, 'output': output,
-            'omitted_paths': omitted})
-    return evidence
 
 
 def compact_evidence_value(value, *, max_chars):
@@ -324,24 +264,6 @@ def evidence_outline(value, *, max_chars):
                 seen.add(item)
             used += cost
     return shown or None
-
-
-def review_response_schema(schema, *, inspection_invocation_ids=()):
-    """Describe both valid protocol responses while retained inspection is open."""
-    identities = sorted(set(inspection_invocation_ids))
-    if not identities:
-        return schema
-    inspection = {"type": "object", "additionalProperties": False,
-        "required": ["disposition", "evidence_requests"],
-        "properties": {"disposition": {"const": "inspect_evidence"},
-            "evidence_requests": {**INSPECTION_BATCH_SCHEMA,
-                "items": {**INSPECTION_REQUEST_SCHEMA,
-                    "required": ["invocation_id", "json_pointer", "offset", "length"],
-                    "properties": {"invocation_id": {"enum": identities},
-                        **{key: {name: value for name, value in field.items() if name != "default"}
-                           for key, field in INSPECTION_REQUEST_SCHEMA["properties"].items()
-                           if key in {"json_pointer", "offset", "length"}}}}}}}
-    return {"oneOf": [schema, inspection]}
 
 
 def supports_cursor_pagination(spec):
@@ -745,7 +667,7 @@ def shared_evidence_lengths(lengths, max_chars):
 
 
 def retained_review_inspections(cache, *, results, references=None, max_chars=RETAINED_INSPECTION_CHAR_BUDGET,
-                                adjacent_starts=()):
+                                adjacent_starts=(), newest_whole=False):
     """Re-read same-request windows only while their complete source is unchanged.
 
     Callers scope this cache to their existing request/contract identity. Stored
@@ -780,6 +702,18 @@ def retained_review_inspections(cache, *, results, references=None, max_chars=RE
     budget = max(0, min(max_chars, RETAINED_INSPECTION_CHAR_BUDGET))
     if budget <= 0:
         return []
+    if newest_whole and requests[0]['length'] <= budget:
+        # An even share would cut every opened text at once, and each would be opened again.
+        # Once a piece of a text doesn't fit, its later pieces leave too, so that no scrap stands for the text.
+        room, whole, left = budget, [], set()
+        for row in requests:
+            place = row['invocation_id'], row['json_pointer']
+            if place in left or row['length'] > room:
+                left.add(place)
+                continue
+            room -= row['length']
+            whole.append(row)
+        requests = whole
     if sum(row['length'] for row in requests) > budget:
         # Carryover is a preview, not another full source dump. Share its
         # allowance across every retained window so late sources remain visible.
@@ -806,12 +740,6 @@ def retained_review_inspections(cache, *, results, references=None, max_chars=RE
         return []
     return [{**window, 'invocation_id': aliases.get(window['invocation_id'], window['invocation_id'])}
         for window in windows if window.get('shown_chars')]
-
-
-def assess_action(*, model_client, request, context, invocation, spec, evidence, now, retained_results=(), inspection_cache=None):
-    """Retired compatibility hook; native tool admission remains authoritative."""
-    return ActionReview("proceed", ())
-
 
 
 WORKFLOW_REASONING_INSTRUCTION = (
@@ -880,34 +808,6 @@ def deferred_execution_receipts(results):
             indexes[identity] = len(receipts)
             receipts.append(current)
     return receipts
-
-
-def accepted_setup_only_contract(requirements, results, *, read_tool_names=()):
-    """Separate accepted setup from an independently requested source lookup.
-
-    The existing model-produced material contract decides the requested
-    outcomes. Only real accepted receipts can establish this narrower phase;
-    source facts, comparisons and files always retain search coverage.
-    """
-    rows = tuple(requirements)
-    accepted_tools = {row['tool_name'] for row in deferred_execution_receipts(results)}
-    execution_tools = accepted_tools | set(read_tool_names)
-    if not rows or not accepted_tools:
-        return False
-    setup_action = False
-    for row in rows:
-        eligible = set(row.eligible_evidence_tool_names)
-        if row.requirement_kind == 'action':
-            if not eligible or not eligible <= execution_tools:
-                return False
-            setup_action = setup_action or bool(eligible & accepted_tools)
-        elif row.requirement_kind == 'constraint':
-            if row.delivery_required and (not eligible or not eligible <= execution_tools):
-                return False
-        elif row.requirement_kind != 'reasoned_answer' or eligible:
-            return False
-    return setup_action
-
 
 
 _ReceiptText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]

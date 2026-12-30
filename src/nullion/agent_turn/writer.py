@@ -28,6 +28,7 @@ from nullion.agent_turn.destinations import (
     _public_research_scope,
     _publication_receipts,
     _required_public_document_urls,
+    _supplied_pages,
     _unrestricted_comparison,
 )
 from nullion.agent_turn.discovery import (
@@ -40,6 +41,7 @@ from nullion.agent_turn.discovery import (
     _preferred_link,
 )
 from nullion.agent_turn.policy import (
+    _words_of_the_person,
     tool_request_brought_nothing,
     _completion_review_original_request,
     _public_read_request,
@@ -65,6 +67,7 @@ from nullion.prompt_injection import (
 )
 from nullion.redaction import redact_value
 from nullion.search_coverage import BROWSER_LISTING_TOOLS, browser_page_collection
+from nullion.skill_library import skill_guidance
 from nullion.source_selection import pending_source_resolution, pending_source_selection
 from nullion.tools import ToolSideEffectClass
 
@@ -103,54 +106,6 @@ def _render_captured_rows(turn: _ModelRequest, capture):
         turn.budget.source_completed,
         turn.checkpoint.discovered_sources,
     )
-
-
-def _cited_document_scope(turn: _ModelRequest, writer: _WriterPlan):
-    if (
-        not writer.bounded
-        or writer.sections
-        or writer.required_action
-        or _state_is_scheduled_task_run(turn.state)
-        or _turn_has_artifact_delivery_contract(turn.state)
-    ):
-        return None
-    outcomes = turn.checkpoint.outcomes
-    if any(row.get("itemized") or row["kind"] not in {"fact", "source_link"} for row in outcomes.values()):
-        return None
-    request = _public_read_request(turn.state)
-    targets = _explicit_read_targets(request)
-    if not targets:
-        return None
-    source_urls = _required_public_document_urls(request, turn.results, turn.budget.source_completed)
-    current_reads = [row for row in _current_completed_receipts(turn.results) if turn.budget.source_completed(row)]
-    if len(source_urls) != len(targets) or len(current_reads) != 1:
-        return None
-    (read,) = current_reads
-    documents = read.output.get("documents") if isinstance(read.output, Mapping) else None
-    if (
-        not browser_page_collection(read)
-        or not isinstance(documents, list)
-        or len(documents) != len(targets)
-        or any(
-            not isinstance(doc, Mapping)
-            or doc.get("atomic_text_capture") is not True
-            or doc.get("truncated") is not False
-            for doc in documents
-        )
-        or any(not isinstance(doc.get("url"), str) for doc in documents)
-        or {doc["url"] for doc in documents} != source_urls
-    ):
-        return None
-    batch = len(documents) > 1
-    # Plain document batches support whole-scope findings. Rendered
-    # comparisons need the individual panel and page passages instead.
-    if batch != any(doc.get("observed_text") for doc in documents):
-        return None
-    source_ids = [key for key, row in outcomes.items() if row["kind"] == "source_link"]
-    if batch and len(source_ids) > 1:
-        return None  # Separate link objectives need an explicit assignment.
-    facts = {key: row for key, row in outcomes.items() if row["kind"] == "fact"}
-    return (facts, source_ids, source_urls) if facts else None
 
 
 def _plan_writer(prepared: _PreparedModel):
@@ -310,7 +265,7 @@ def _plan_writer(prepared: _PreparedModel):
         )
     writer.articles_as_items = bool(writer.items) and all(plan.get("articles_as_items") for plan in writer.items)
     explicit_sources = (
-        _explicit_read_targets(_public_read_request(turn.state)) if writer.itemized else ()
+        _supplied_pages(turn.state) if writer.itemized else ()
     )
     writer.open_shortlist = (
         writer.itemized
@@ -373,13 +328,9 @@ def _plan_writer(prepared: _PreparedModel):
             and source.unopened_links
         )
     )
-    # An explicit title selection needs the captured link choices. The
-    # dedicated passage writer accepts only section and inspection tools.
-    writer.cited_scope = _cited_document_scope(turn, writer) if turn.listing is None else None
     writer.prose_pages = bool(
         writer.bounded
         and not writer.itemized
-        and not writer.cited_scope
         and not writer.sections
         and not writer.required_action
         and not prompt.production
@@ -419,6 +370,24 @@ def may_show_early(turn, writer, scope):
         and not any(map(usable_mail_read, turn.results))
         and not (pending_source_selection(turn.results) or pending_source_resolution(turn.results)
                  or pending_tracking_clarification(turn.results))
+    )
+
+
+def may_show_reply_early(turn, prompt, options, budget):
+    """Whether the first step of a chat request can show its plain words while it writes them.
+
+    Nothing has run yet, and no goal, file or saved work is open that could send the words back or replace them.
+    Mail, calendar and file requests answer after a tool, so they are shown in one piece, as before."""
+    from nullion.request_outcomes import pending
+
+    return bool(
+        budget is not None and not budget.answer_shown and not turn.results and not turn.verified_delivery
+        and turn.compact_listing is None and not (prompt.production or prompt.message_only_repair)
+        and "text_delta_callback" not in options  # This step already shows each word.
+        and not (turn.checkpoint is not None and pending(turn.checkpoint.outcomes))
+        and not (turn.state.get("artifacts") or turn.state.get("is_request_recovery"))
+        and not _state_is_scheduled_task_run(turn.state) and not _turn_has_artifact_delivery_contract(turn.state)
+        and not _agent_turn_was_cancelled(turn.state)
     )
 
 
@@ -753,10 +722,9 @@ def _compact_public_research_messages(
         # Only search results came back. There is no page to number.
         indexed.skip = None
     metadata_chars = len(metadata_text)
-    panel_batch = writer.cited_scope and len(writer.cited_scope[2]) > 1
     required_document_urls = _required_public_document_urls(request, packet_results, turn.budget.source_completed)
     base_packet_chars = publication_evidence_chars(
-        metadata_chars + len(packet_request), batch=bool(panel_batch or required_document_urls)
+        metadata_chars + len(packet_request), batch=bool(required_document_urls)
     )
     base_handoff_chars = metadata_chars + base_packet_chars
     indexed.metrics["request_metadata_chars"] = metadata_chars
@@ -880,7 +848,7 @@ def _page_message(
     indexed = attempt.evidence
     questions = packet_request, *(row['description'] for row in turn.checkpoint.outcomes.values())
     pages = PageEvidence(packet_results, turn.budget.source_completed, retained=allow_parent_observations,
-                         request=' '.join(questions), questions=questions,
+                         request=' '.join(questions), questions=questions, person=_words_of_the_person(turn.state),
                          zone=((turn.state.get("tool_flow_context") or {}).get("request_time_context") or {}).get("timezone"))
     pages.forecast_references = {field["evidence_ref"]: field["invocation_id"] for field in metadata.get("daily_forecasts", ())}
     pages.account_references = {field["evidence_ref"]: field["invocation_id"] for field in metadata.get("native_account_fields", ())}
@@ -1024,6 +992,8 @@ def _index_research_evidence(
                 "text only for specific context no longer visible.",
                 lookups["ranges"],
             )
+        if guidance := skill_guidance(turn.results):
+            handoff[-1]["content"].append({"type": "text", "text": guidance})
         options["messages"] = handoff
         indexed.displayed.update(indexed.excerpts)
     if prompt.destination_handoff and phase == "research":

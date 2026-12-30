@@ -229,7 +229,7 @@ def compact_scope_evidence(output: Mapping[str, object], *, original_chars: int)
         'connector_source_user_requested', 'connector_source_unavailable',
         'connector_source_evidence_required', 'missing_connector_app_scope',
         'source_artifact_delivery_requested', 'read_only_source_delivery', 'read_only_local_scope',
-        'direct_read_complete_request', 'suppress_activity', 'learned_browser_skill',
+        'direct_read_complete_request', 'suppress_activity',
         'superseded_unselected_required_tool_names',
     )
     compact = {key: output[key] for key in keys if key in output}

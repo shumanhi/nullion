@@ -22,7 +22,7 @@ def answer_in_pieces(once, call, request, assemble, *, tell, extra, failures, mo
     """The response to ``request``: from its pieces if the provider can send them, else from the normal call.
 
     ``once`` asks for the pieces without retries, and ``call`` sends the normal request. ``assemble`` puts the pieces
-    together and passes on each new part of the first tool call. A refused key, a missing payment and the end of the time
+    together and passes on each new part of the first tool call and of the plain text. A refused key, a missing payment and the end of the time
     limit are raised as before. ``abandoned`` says that nobody waits for the answer any longer, so nothing is sent again.
     """
     from nullion.model_clients import ModelClientTimeoutError, is_model_timeout_error
@@ -95,6 +95,8 @@ def responses_api(events, feed):
         kind = getattr(event, "type", "")
         if kind == "response.output_item.added" and getattr(event.item, "type", None) == "function_call":
             names[event.output_index] = event.item.name
+        elif kind == "response.output_text.delta":
+            feed(None, event.delta)
         elif kind == "response.function_call_arguments.delta" and names and event.output_index == min(names):
             feed(names[event.output_index], event.delta)
         elif kind in {"response.completed", "response.incomplete", "response.failed", "response.cancelled"}:
@@ -116,6 +118,7 @@ def chat_completions(chunks, feed):
                 parts.extend(content)
             elif content:
                 text.append(content)
+                feed(None, content)
             for name in ("reasoning_content", "reasoning", "thinking"):
                 if isinstance(value := getattr(delta, name, None), str):
                     thoughts.setdefault(name, []).append(value)
@@ -175,6 +178,7 @@ def anthropic_messages(events, feed):
             block, delta = blocks[event.index], event.delta
             if delta.type == "text_delta":
                 block.text += delta.text
+                feed(None, delta.text)
             elif delta.type == "thinking_delta":
                 block.thinking += delta.thinking
             elif delta.type == "input_json_delta" and event.index in arguments:

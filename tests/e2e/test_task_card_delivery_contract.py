@@ -50,6 +50,7 @@ def test_native_aggregator_renders_current_work_and_preserves_quiet_final(tmp_pa
         pw, browser, page, errors = _open_page(server.base_url)
         try:
             expect(page.locator('#status-label')).to_contain_text('Connected')
+            page.wait_for_function('() => _chatSaveEnabled')  # The first load of the chat is over and replaces nothing any more.
             conversation = page.evaluate("localStorage.getItem('nullion_conv_id')")
             registry = TaskRegistry()
             task = TaskRecord('task','group',conversation,'telegram_chat','確認','確認',

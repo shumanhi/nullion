@@ -339,6 +339,8 @@ def register_browser_tools(
                     "ready_selector": {"type":"string","minLength":1,"maxLength":500,
                         "description":"Observed selector for the primary native read or native control capture. This condition never starts an adaptive worker."},
                     "user_input": BrowserInputQuestion.model_json_schema(),
+                    "fills_cart": {"type":"boolean","default":False,
+                        "description":"True only if the user asked to put something in a cart or basket, or to change one. Looking up a price, stock, dates or delivery is not that. Without it, nothing is added to a cart."},
                     "interaction_reason": {"type":"string","minLength":1,"maxLength":1000,
                         "description":"Required for adaptive_interaction. Name the values that must be set or the controls that must be used to get the answer; more research alone is not sufficient."}},
                     "required": ["task", "url"], "additionalProperties": False},

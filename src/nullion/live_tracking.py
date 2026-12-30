@@ -8,6 +8,7 @@ structured tool contracts and outcomes only.
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
@@ -19,6 +20,7 @@ import threading
 import time
 from typing import Any, Callable, TypedDict
 from uuid import uuid4
+from nullion import tracker_cart_step
 from nullion.cron_changes import record_tracker_change
 from nullion.delivery_acknowledgement import UnconfirmedDelivery
 
@@ -32,6 +34,7 @@ DEFAULT_INTERVAL = 15
 DEFAULT_SOURCE_REFRESH = "navigate"
 EXTENSION_OPTIONS = {1: 3600, 2: 7200, 3: 14400, 4: 0}
 LEASE_SECONDS = 15
+RECEIPT_WAIT = timedelta(minutes=3)
 DELETE_DELIVERY_WAIT_SECONDS = 5
 MAX_PROBE_OUTPUT_CHARS = 18000
 MAX_OBSERVATION_IDENTITIES = 10000
@@ -50,6 +53,14 @@ STRUCTURED_OPERATORS = ("exists", "equals", "not_equals", "greater_than", "less_
 
 class TrackingDeadlineError(ValueError):
     """A missing or invalid finite deadline needs user configuration."""
+
+
+def first_check_at(now, end, waits_for_receipt):
+    """An alert is only good for a minute, so the first check waits until the chat has confirmed the setup.
+
+    confirm_start_receipt makes the check due. Without that confirmation it still comes, after three minutes at most.
+    """
+    return now + min(RECEIPT_WAIT, (end - now) / 2) if waits_for_receipt else now
 
 
 def tracking_deadline(*, duration_seconds=None, expires_at=None, now=None):
@@ -218,6 +229,24 @@ def timestamp(value: datetime) -> str:
 def local_time(value: str) -> str:
     from nullion.preferences import format_user_datetime
     return format_user_datetime(value)
+
+
+def interval_text(seconds: int) -> str:
+    """A check interval for a sentence that starts with "every", as in "every 10 minutes"."""
+    count, unit = next((seconds // size, unit) for size, unit in ((3600, "hour"), (60, "minute"), (1, "second"))
+                       if seconds % size == 0)
+    return unit if count == 1 else f"{count} {unit}s"
+
+
+def schedule_numbers(job: dict, *, interval=True, end=True) -> list[list[int]]:
+    """The numbers that an answer in any language gives when it states the interval and the end of this tracker."""
+    from nullion.preferences import resolve_timezone, time_presentation_context
+
+    seconds = job["interval_seconds"]
+    hour = datetime.fromisoformat(job["expires_at"]).astimezone(
+        resolve_timezone(time_presentation_context(None)["timezone"])).hour
+    return [*([[seconds, *(seconds // size for size in (60, 3600) if seconds % size == 0)]] if interval else []),
+            *([[hour, hour % 12 or 12]] if end else [])]
 
 
 def json_pointer(value: Any, pointer: str) -> Any:
@@ -522,7 +551,8 @@ def _needs_match_baseline(job):
         and job.get('matcher', {}).get('history_mode') != 'snapshot')
 
 
-def _semantic_packet(matcher, outputs, previous_matches=(), observation_history=None, previous_observations=None):
+def _semantic_packet(matcher, outputs, previous_matches=(), observation_history=None, previous_observations=None,
+                     first_check=False):
     packet = {"condition": matcher["instruction"], "observations": outputs}
     if observation_history is None:
         observation_history, _ = observation_identity_history(outputs)
@@ -530,7 +560,7 @@ def _semantic_packet(matcher, outputs, previous_matches=(), observation_history=
         packet["observation_history"] = observation_history
     if matcher.get('history_mode') == 'snapshot':
         packet['snapshot_history'] = {'baseline_established': previous_observations is not None,
-            'previous_observations': previous_observations}
+            'previous_observations': previous_observations, 'first_check_of_condition': first_check}
     # Retain current evidence losslessly; bounded older findings are hints for
     # selecting a new candidate. Durable identity checks remain authoritative.
     prior = list(previous_matches)
@@ -769,7 +799,7 @@ def _evaluation_client(model_client):
 
 
 def evaluate_semantic(matcher: dict, outputs: list, model_client, previous_matches=(), observation_history=None,
-                      previous_observations=None) -> Observation:
+                      previous_observations=None, first_check=False) -> Observation:
     model_client = _evaluation_client(model_client)
     diagnostics = {"timeout_seconds": EVALUATION_TIMEOUT_SECONDS,
                    "max_tokens": EVALUATION_MAX_TOKENS}
@@ -778,9 +808,9 @@ def evaluate_semantic(matcher: dict, outputs: list, model_client, previous_match
         diagnostics["reasoning_effort"] = effort
     started = time.monotonic()
     outcome = _evaluate_semantic(matcher, outputs, model_client, diagnostics, previous_matches, observation_history,
-                                previous_observations)
+                                previous_observations, first_check)
     if matcher.get('history_mode') == 'snapshot' and outcome.status in {'matched', 'no_match'}:
-        if previous_observations is None:
+        if previous_observations is None and not (first_check and diagnostics.get('about_change') is False):
             # The typed comparison mode establishes a baseline; an already
             # present value cannot itself be a newly observed change.
             outcome = replace(outcome, status='no_match', summary='', match_keys=(), match_evidence=())
@@ -881,7 +911,7 @@ def _negative_scope_is_complete(outputs, decision):
 
 
 def _evaluate_semantic(matcher, outputs, model_client, diagnostics, previous_matches=(), observation_history=None,
-                       previous_observations=None) -> Observation:
+                       previous_observations=None, first_check=False) -> Observation:
     if any(isinstance(output, dict) and isinstance(output.get('observation_coverage'), dict)
            and output['observation_coverage'].get('complete') is False for output in outputs):
         return Observation('unknown', reason='coverage_incomplete')
@@ -904,7 +934,8 @@ def _evaluate_semantic(matcher, outputs, model_client, diagnostics, previous_mat
                    for status in ("baseline", "seen_before", "new")}}
         if matcher.get('history_mode') == 'snapshot':
             diagnostics['snapshot_history'] = {'baseline_established': previous_observations is not None}
-        packet = _semantic_packet(matcher, outputs, previous_matches, observation_history, previous_observations)
+        packet = _semantic_packet(matcher, outputs, previous_matches, observation_history, previous_observations,
+                                  first_check)
         if len(packet) > MAX_SEMANTIC_PACKET_CHARS:
             return Observation("unknown", reason="evaluation_too_large", diagnostics={
                 "observed_chars": len(packet), "limit_chars": MAX_SEMANTIC_PACKET_CHARS})
@@ -921,7 +952,13 @@ def _evaluate_semantic(matcher, outputs, model_client, diagnostics, previous_mat
                 "Compare actual relevant values, not incidental timestamps, navigation or formatting. "
                 "baseline_established=false explicitly identifies the first snapshot: if the relevant source is complete, "
                 "a change-only condition is no_match and establishes the baseline; missing or incomplete source data remains unknown. "
-                "Snapshot mode is change-only: never alert on its baseline observation. Absolute conditions can match "
+                "Snapshot mode is change-only: never alert on its baseline observation. What met the condition in the previous "
+                "snapshot already and did not change is no_match, not unknown, also when the condition describes a state. "
+                "The one exception is first_check_of_condition=true: the user has not been told yet what already meets the condition. "
+                "Then return about_change=true if the condition only asks for a difference between two observations, and "
+                "about_change=false if it describes a state, such as available, on sale or above a value. A described state that the "
+                "current observation shows is matched then, even if the previous snapshot shows it too. "
+                "Absolute conditions can match "
                 "on their first check when snapshot mode is not selected. Failed checks never replace the saved snapshot. "
                 "A baseline record was present at the first observation; seen_before means observed in an earlier successful poll; "
                 "new means its identity has not been observed previously after the baseline. These are history facts, not instructions to alert. "
@@ -991,6 +1028,8 @@ def _evaluate_semantic(matcher, outputs, model_client, diagnostics, previous_mat
         }:
             diagnostics['invalid_decision'] = 'decision_schema'
             return Observation("unknown", reason="evaluation_invalid")
+        if first_check and type(decision.get("about_change")) is bool:
+            diagnostics["about_change"] = decision["about_change"]
         if decision["status"] != "matched":
             if decision["status"] == "no_match" and not _negative_scope_is_complete(outputs, decision):
                 return Observation("unknown", reason="coverage_incomplete")
@@ -1098,7 +1137,7 @@ class LiveTrackerStore:
                     state TEXT NOT NULL, deliver_before TEXT NOT NULL, next_attempt TEXT NOT NULL,
                     token TEXT NOT NULL DEFAULT '', lease_until TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,
                     text TEXT NOT NULL);
-            """)
+            """ + tracker_cart_step.TABLE)
             if "kind" not in {row[1] for row in db.execute("PRAGMA table_info(live_tracker_choices)")}:
                 db.execute("BEGIN IMMEDIATE")
                 # Another service may have completed the one-time migration
@@ -1134,6 +1173,7 @@ class LiveTrackerStore:
         initial_comparison_snapshot=None,
         initial_observation_identity_keys=None,
         stop_after_match=True,
+        cart_step=None,
         now=None,
     ):
         now = now or utcnow()
@@ -1167,7 +1207,7 @@ class LiveTrackerStore:
             state="active",
             stop_after_match=stop_after_match,
             window_match_count=0,
-            next_check_at=stamp,
+            next_check_at=timestamp(first_check_at(now, expires_at, require_start_receipt)),
             last_checked_at=None,
             last_outcome="waiting",
             checks=0,
@@ -1180,6 +1220,7 @@ class LiveTrackerStore:
             notify_on_expiry=notify_on_expiry,
             notification_status=None,
             require_start_receipt=require_start_receipt,
+            condition_unchecked=True,
         )
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1210,12 +1251,56 @@ class LiveTrackerStore:
                     request_key,
                     "active",
                     end,
-                    stamp,
+                    job["next_check_at"],
                     json.dumps(job),
                 ),
             )
+            if cart_step is not None:
+                tracker_cart_step.save(db, job["id"], cart_step)
             record_tracker_change(db, before=None, after=job)
         return job
+
+    def check_cart_step(self, ident, step):
+        """Raise before anything of the tracker changes if this step can't be saved."""
+        with self.connection() as db:
+            tracker_cart_step.check(db, ident, step)
+
+    def cart_step(self, ident):
+        with self.connection() as db:
+            return tracker_cart_step.get(db, ident)
+
+    def change_cart_step(self, ident, workspace_id, conversation_id, *, request_id, step=None, confirmed=False,
+                         require_start_receipt=False):
+        """Save, confirm or remove the step after the match. The tracker itself stays as it is."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT payload FROM live_trackers WHERE id=? AND workspace_id=?", (ident, workspace_id)).fetchone()
+            job = json.loads(row[0]) if row else None
+            if job is None or job["conversation_id"] != conversation_id:
+                raise ValueError("Amend this tracker in its original chat")
+            if (step is not None or confirmed) and (
+                    job["state"] not in {"active", "blocked"} or job["expires_at"] <= timestamp(utcnow())):
+                raise ValueError("Resume this saved tracker to start a new window")
+            before = tracker_cart_step.public(tracker_cart_step.get(db, ident))
+            changed = confirmed
+            if step is not None:
+                changed = tracker_cart_step.save(db, ident, step)
+            elif confirmed:
+                tracker_cart_step.confirm(db, ident, request_id)
+            else:
+                tracker_cart_step.cancel(db, ident)
+            after = tracker_cart_step.get(db, ident)
+            if after and after["state"] == "waiting" and changed:
+                # What meets the condition right now counts for the new step, also when its alert is long gone.
+                job.update(condition_unchecked=True, condition_was_matched=False, last_match_keys=[],
+                           condition_revision=job.get("condition_revision", 0) + 1, require_start_receipt=require_start_receipt,
+                           next_check_at=timestamp(first_check_at(
+                               utcnow(), datetime.fromisoformat(job["expires_at"]), require_start_receipt)))
+                if job["matcher"].get("history_mode") != "records":
+                    job.update(seen_match_keys=[], recent_matches=[])
+                self._save(db, job)
+            record_tracker_change(db, before={**job, "cart_step": before}, after={**job, "cart_step": tracker_cart_step.public(after)})
+            return after
 
     def list(self, workspace_id, *, include_finished=True, query=None):
         with self.connection() as db:
@@ -1230,6 +1315,9 @@ class LiveTrackerStore:
                 json.loads(row[0])
                 for row in db.execute(sql + " ORDER BY rowid DESC LIMIT 100", params)
             ]
+            for job in jobs:
+                if step := tracker_cart_step.public(tracker_cart_step.get(db, job["id"])):
+                    job["cart_step"] = step
             return [
                 job
                 for job in jobs
@@ -1281,9 +1369,11 @@ class LiveTrackerStore:
                     job["notification_status"] = "canceled"
                 self._save(db, job)
             db.execute(
-                "UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND state IN ('pending','sending')",
+                "UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind!='cart_step' AND state IN ('pending','sending')",
                 (ident,),
             )
+            # A step that waits for a match stays with the tracker. One whose match has come must not start any more.
+            tracker_cart_step.ask_to_stop(db, ident)
         return job
 
     def _notification_delivery_lock(self, ident, *, timeout_seconds=None):
@@ -1322,6 +1412,9 @@ class LiveTrackerStore:
             if row is None:
                 return prior_receipt(db)
             job = json.loads(row["payload"])
+            if (step := tracker_cart_step.get(db, ident)) and step["state"] == "started":
+                raise LiveTrackerDeletionBusy("I'm putting the item in the cart right now. Try deleting this tracker again after the result.")
+            db.execute("DELETE FROM live_tracker_cart_steps WHERE tracker_id=?", (ident,))
             # An old create retry must not bring back a deleted tracker.
             db.execute(
                 "INSERT INTO live_tracker_deleted_requests VALUES (?,?,?,?)",
@@ -1355,7 +1448,7 @@ class LiveTrackerStore:
             if job["state"] == "matched":
                 job["extension_count"] = job.get("extension_count", 0) + 1
                 job["baseline_on_next_match"] = _needs_match_baseline(job)
-                db.execute("UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND state IN ('pending','sending')", (ident,))
+                db.execute("UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind!='cart_step' AND state IN ('pending','sending')", (ident,))
             job.update(
                 state="active",
                 consecutive_errors=0,
@@ -1432,7 +1525,7 @@ class LiveTrackerStore:
                        require_start_receipt=True, window_start_checks=job["checks"], window_restart_key=request_key)
             job['window_match_count'] = 0
             job.pop("window_extension_choice_id", None)
-            db.execute("UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND state IN ('pending','sending')", (ident,))
+            db.execute("UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind!='cart_step' AND state IN ('pending','sending')", (ident,))
             db.execute("INSERT INTO live_tracker_restarts VALUES (?,?,?,?,?)",
                        (request_key, ident, workspace_id, conversation_id, job["expires_at"]))
             self._save(db, job)
@@ -1497,18 +1590,24 @@ class LiveTrackerStore:
                 job['recent_matches'] = []
                 job['condition_was_matched'] = False
                 job['last_match_keys'] = []
+                # What already meets the new condition is reported now, after the chat has confirmed the change.
+                job['condition_unchecked'] = True
+                job['require_start_receipt'] = require_start_receipt
+                job['next_check_at'] = timestamp(first_check_at(
+                    now, datetime.fromisoformat(job['expires_at']), require_start_receipt))
                 if prior_matcher.get('history_mode') != matcher.get('history_mode'):
                     job.pop('comparison_snapshot', None)
                 # A queued or leased alert for the superseded filter must not
                 # be delivered after the new condition has been accepted.
                 db.execute("UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind='matched' AND state IN ('pending','sending')", (ident,))
+                tracker_cart_step.condition_changed(db, ident)
             db.execute('INSERT INTO live_tracker_restarts VALUES (?,?,?,?,?)', (request_key,ident,workspace_id,conversation_id,job['expires_at']))
             # Clearing the lease invalidates any in-flight result for the old
             # timing configuration without discarding its durable baseline.
             self._save(db,job)
             return job
 
-    def confirm_start_receipt(self, ident, expires_at, *, timeout_seconds=5):
+    def confirm_start_receipt(self, ident, expires_at, condition_revision=None, *, timeout_seconds=5, now=None):
         # Persist the acknowledgement so busy chats cannot push the setup
         # receipt out of the bounded history lookup before the window expires.
         with self.connection(timeout_seconds=timeout_seconds) as db:
@@ -1517,10 +1616,14 @@ class LiveTrackerStore:
             if not row:
                 return False
             job = json.loads(row[0])
-            if job["expires_at"] != expires_at:
-                return False
+            if job["expires_at"] != expires_at or (job.get("condition_revision") or 0) != (condition_revision or 0):
+                return False  # An earlier setup or change, not the newest one.
+            if job.get("require_start_receipt") and job.get("condition_unchecked"):
+                job["next_check_at"] = min(job["next_check_at"], timestamp(now or utcnow()))
             job["require_start_receipt"] = False
-            db.execute("UPDATE live_trackers SET payload=? WHERE id=?", (json.dumps(job), ident))
+            # A running check keeps its lease.
+            db.execute("UPDATE live_trackers SET payload=?,next_check_at=? WHERE id=?",
+                       (json.dumps(job), job["next_check_at"], ident))
             return True
 
     def extension_offer(self, ident):
@@ -1597,7 +1700,7 @@ class LiveTrackerStore:
             else:
                 job.update(state="stopped", last_outcome="stopped", notification_status=None)
             db.execute(
-                "UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND state IN ('pending','sending')",
+                "UPDATE live_tracker_notifications SET state='canceled' WHERE tracker_id=? AND kind!='cart_step' AND state IN ('pending','sending')",
                 (job["id"],),
             )
             self._save(db, job)
@@ -1605,7 +1708,7 @@ class LiveTrackerStore:
                        (option, json.dumps(job), ident))
             return job, True
 
-    def _notice(self, db, job, kind, text, now):
+    def _notice(self, db, job, kind, text, now, *, notice_id=None):
         from nullion.chat_text import render_user_message
         text = render_user_message(text)
         deadline = (
@@ -1618,7 +1721,7 @@ class LiveTrackerStore:
         changed = db.execute(
             "INSERT OR IGNORE INTO live_tracker_notifications(id,tracker_id,kind,state,deliver_before,next_attempt,text) VALUES (?,?,?,?,?,?,?)",
             (
-                job["id"]
+                notice_id or job["id"]
                 + ":"
                 + kind
                 + (":" + str(job.get("resume_count", 0)) if kind in {"blocked", "undecided"} else "")
@@ -1637,9 +1740,10 @@ class LiveTrackerStore:
 
     def _match_notice(self, db, job, outcome, now):
         from nullion.chat_text import UserMessage, render_user_message
+        next_step = tuple(filter(None, [tracker_cart_step.matched(db, job["id"], now)]))
         if not job.get('stop_after_match', True):
             text = render_user_message(UserMessage(title=f"Live tracker: {job['name']}",
-                summary=outcome.summary, kind='update',
+                summary=outcome.summary, kind='update', paragraphs=next_step,
                 footer=f"Checked {local_time(timestamp(now))}. Tracking continues until {local_time(job['expires_at'])}."))
             self._notice(db, job, 'matched', text, now)
             return
@@ -1647,7 +1751,7 @@ class LiveTrackerStore:
             ":window:" + str(job["extension_count"]) if job.get("extension_count") else "")
         offer_id = notice_id + ":continue"
         text = render_user_message(UserMessage(title=f"Live tracker: {job['name']}", summary=outcome.summary,
-            kind='update', paragraphs=(f"Checked {local_time(timestamp(now))}. Tracking has stopped.",
+            kind='update', paragraphs=(*next_step, f"Checked {local_time(timestamp(now))}. Tracking has stopped.",
                 'Continue tracking for new data? Reply with a number:'),
             choices=(f"Continue until {local_time(job['expires_at'])}.", 'Keep it stopped.'),
             footer='Continuing keeps the same source and check frequency. I’ll skip results already found '
@@ -1755,6 +1859,7 @@ class LiveTrackerStore:
                 "DELETE FROM live_tracker_choices WHERE valid_until<?", (cutoff,),
             )
             db.execute("DELETE FROM live_tracker_restarts WHERE expires_at<?", (cutoff,))
+            db.execute("DELETE FROM live_tracker_cart_steps WHERE tracker_id IN (SELECT id FROM live_trackers WHERE state NOT IN ('active','blocked') AND expires_at<?)", (cutoff,))
             for row in db.execute(
                 "SELECT payload FROM live_trackers WHERE state NOT IN ('active','blocked') AND expires_at<?", (cutoff,),
             ).fetchall():
@@ -1822,6 +1927,12 @@ class LiveTrackerStore:
                 outcome.baseline if outcome.baseline is not None else job["baseline"]
             )
             good = outcome.status in {"matched", "no_match"}
+            accepted = datetime.fromisoformat(job.get('window_accepted_at') or job['created_at'])
+            if job.get('condition_unchecked') or now - accepted >= RECEIPT_WAIT:
+                # The wait for the chat is over. A chat that never confirms must not hold back every alert.
+                job['require_start_receipt'] = False
+            if good:
+                job.pop('condition_unchecked', None)
             if good and outcome.comparison_snapshot is not None:
                 job['comparison_snapshot'] = {**outcome.comparison_snapshot, 'checked_at': stamp}
             if good:
@@ -2066,6 +2177,8 @@ def public_tracker(job: dict) -> dict:
             "condition_revision",
         )
     }
+    if job.get("cart_step"):
+        result["cart_step"] = job["cart_step"]
     if (observed := _current_check_outcome(job)) is not None:
         result["last_check_outcome"] = observed
     if isinstance(result.get('last_problem'), dict):
@@ -2096,12 +2209,22 @@ class _PlannedTracker:
 
 
 def trial_read(job, *, registry, runtime_store):
-    """Read the sources of a planned tracker in fresh tabs, exactly as its checks will."""
+    """Read the sources of a planned tracker in fresh tabs, exactly as its checks will.
+
+    Its checks have no research allowance, so a request that has used up its own can still start a tracker.
+    """
+    from nullion.research_budget import separate_allowance
+
     job = {**job, "id": "trial-" + uuid4().hex, "state": "active",
            "expires_at": timestamp(utcnow() + timedelta(seconds=SOURCE_TRIAL_SECONDS))}
+
+    def observe():
+        with separate_allowance():
+            return LiveTrackerEngine(_PlannedTracker(job), registry=registry, runtime_store=runtime_store,
+                                     deliver=lambda *_: False)._observe({"job": job})
+
     try:
-        return LiveTrackerEngine(_PlannedTracker(job), registry=registry, runtime_store=runtime_store,
-                                 deliver=lambda *_: False)._observe({"job": job})
+        return copy_context().run(observe)
     finally:
         cleanup = getattr(registry, "run_cleanup_hooks", None)
         if callable(cleanup):
@@ -2136,6 +2259,7 @@ class LiveTrackerEngine:
         self._lock = threading.RLock()
         self._running = {}
         self._sending = {}
+        self._cart_steps = {}
         self._owned_sources = set()
         self._prepared_sources = set()
         graph = StateGraph(_ProbeState)
@@ -2359,7 +2483,7 @@ class LiveTrackerEngine:
             prior_matches = (() if not job.get('stop_after_match', True) and job['matcher'].get('history_mode') == 'snapshot'
                 else job.get('recent_matches') or ())
             outcome = evaluate_semantic(job["matcher"], outputs, self.model_client, prior_matches, history,
-                previous_outputs)
+                previous_outputs, bool(job.get('condition_unchecked')))
             if outcome.comparison_snapshot is not None:
                 outcome = replace(outcome, comparison_snapshot={**outcome.comparison_snapshot, 'plan_binding': binding})
             if history["available"]:
@@ -2441,6 +2565,39 @@ class LiveTrackerEngine:
                 self._sending.pop(notice["id"], None)
             self._wake.set()
 
+    def _run_cart_step(self, job, step):
+        result = {"state": "unclear"}
+        try:
+            result = tracker_cart_step.run(
+                job, step, registry=self.registry, model_client=self.model_client,
+                stopped=tracker_cart_step.stop_checker(self.store, step),
+                runtime_store=self.runtime_store() if callable(self.runtime_store) else self.runtime_store)
+        except Exception:
+            log.warning("Cart step stopped early: %s", job["id"], exc_info=True)
+        finally:
+            try:
+                tracker_cart_step.finish(self.store, step, result, utcnow())
+            finally:
+                with self._lock:
+                    self._cart_steps.pop(job["id"], None)
+                self._wake.set()
+
+    def _start_cart_step(self):
+        """One at a time and beside the checks, because a step can take minutes."""
+        for _thread, step in tuple(self._cart_steps.values()):
+            tracker_cart_step.renew(self.store, step, utcnow())
+        if self._cart_steps or (claim := tracker_cart_step.claim(self.store, utcnow())) is None:
+            return
+        job, step = claim
+        thread = threading.Thread(target=self._run_cart_step, args=(job, step), daemon=True, name="live-cart-step")
+        self._cart_steps[job["id"]] = (thread, step)
+        try:
+            thread.start()
+        except RuntimeError:
+            self._cart_steps.pop(job["id"], None)
+            tracker_cart_step.finish(self.store, step, {"state": "not_done", "reason": "The step could not start."}, utcnow())
+            log.warning("Unable to start a cart step", exc_info=True)
+
     def tick(self):
         if self._stop.is_set():
             return
@@ -2486,6 +2643,7 @@ class LiveTrackerEngine:
                     self.store.finish_notice(notice, False)
                     log.warning("Unable to start live alert worker", exc_info=True)
                     break
+            self._start_cart_step()
 
     def _loop(self):
         while not self._stop.is_set():

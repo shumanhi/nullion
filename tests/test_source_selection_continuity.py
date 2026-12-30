@@ -75,8 +75,6 @@ def test_independent_turn_exposes_recall_without_search_or_classifier(runtime, m
     visible = {d['name'] for d in scoped.list_tool_definitions()}
     assert {'chat_history_search', 'memory_search'} <= visible
     assert not {'email_search', 'calendar_list', 'memory_save'} & visible
-    assert chat_operator._plain_no_tool_common_retries_may_bypass(
-        SimpleNamespace(final_text='A complete answer.', tool_results=[], artifacts=[], suspended_for_approval=False), scoped)
 
 
 def test_alternative_scope_clears_pending_question_without_granting_account_access(runtime):

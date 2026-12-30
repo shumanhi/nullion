@@ -149,15 +149,15 @@ def _build_icon_image(online: bool = False, *, size: int = 64):
 
     # High-resolution robot source; downsampled for a crisp tray icon and reused
     # directly for launcher/app switcher contexts.
-    draw.rounded_rectangle(box((10, 16, 54, 56)), radius=round(13 * scale), fill=(87, 70, 230, 255), outline=(42, 31, 126, 255), width=width(3))
+    draw.rounded_rectangle(box((10, 16, 54, 56)), radius=round(13 * scale), fill=(47, 95, 232, 255), outline=(27, 63, 174, 255), width=width(3))
     draw.rounded_rectangle(box((17, 23, 47, 48)), radius=round(8 * scale), fill=(250, 252, 255, 255))
     draw.line((round(32 * scale), round(16 * scale), round(32 * scale), round(8 * scale)), fill=(250, 252, 255, 255), width=width(4))
-    draw.ellipse(box((27, 3, 37, 13)), fill=(250, 252, 255, 255), outline=(42, 31, 126, 255), width=width(2))
-    draw.rounded_rectangle(box((5, 29, 12, 43)), radius=round(3 * scale), fill=(87, 70, 230, 255), outline=(42, 31, 126, 255), width=width(2))
-    draw.rounded_rectangle(box((52, 29, 59, 43)), radius=round(3 * scale), fill=(87, 70, 230, 255), outline=(42, 31, 126, 255), width=width(2))
-    draw.ellipse(box((22, 31, 29, 38)), fill=(29, 27, 45, 255))
-    draw.ellipse(box((35, 31, 42, 38)), fill=(29, 27, 45, 255))
-    draw.rounded_rectangle(box((25, 43, 39, 47)), radius=round(2 * scale), fill=(128, 116, 255, 255))
+    draw.ellipse(box((27, 3, 37, 13)), fill=(250, 252, 255, 255), outline=(27, 63, 174, 255), width=width(2))
+    draw.rounded_rectangle(box((5, 29, 12, 43)), radius=round(3 * scale), fill=(47, 95, 232, 255), outline=(27, 63, 174, 255), width=width(2))
+    draw.rounded_rectangle(box((52, 29, 59, 43)), radius=round(3 * scale), fill=(47, 95, 232, 255), outline=(27, 63, 174, 255), width=width(2))
+    draw.ellipse(box((22, 31, 29, 38)), fill=(11, 26, 69, 255))
+    draw.ellipse(box((35, 31, 42, 38)), fill=(11, 26, 69, 255))
+    draw.rounded_rectangle(box((25, 43, 39, 47)), radius=round(2 * scale), fill=(126, 160, 255, 255))
 
     badge = (34, 211, 153, 255) if online else (154, 153, 170, 255)
     draw.ellipse(box((45, 45, 61, 61)), fill=badge, outline=(11, 11, 13, 255), width=width(2))
@@ -182,7 +182,6 @@ class NullionTray:
         self._next_check = 0.0
         self.icon = None
         self._mac_handler = None
-        self._webview_process: subprocess.Popen | None = None
 
     def run(self) -> None:
         if sys.platform == "darwin":
@@ -283,36 +282,11 @@ class NullionTray:
         self._open_webview("#approvals")
 
     def _open_webview(self, path: str = "") -> None:
-        if self._webview_process is not None and self._webview_process.poll() is None:
-            if sys.platform == "darwin":
-                subprocess.run(
-                    [
-                        "osascript",
-                        "-e",
-                        f'tell application "System Events" to set frontmost of first process whose unix id is {self._webview_process.pid} to true',
-                    ],
-                    check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            return
-        command = [
-            sys.executable,
-            "-m",
-            "nullion.webview_app",
-            "--host",
-            self.host,
-            "--port",
-            str(self.port),
-            "--browser-fallback",
-        ]
-        if path:
-            command.extend(["--path", path])
-        env_file = os.environ.get("NULLION_ENV_FILE")
-        if env_file:
-            command.extend(["--env-file", env_file])
+        from nullion.desktop_entrypoint import open_window
+
+        env_file = Path(os.environ.get("NULLION_ENV_FILE") or _default_env_file()).expanduser()
         try:
-            self._webview_process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            open_window(port=self.port, env_file=env_file, path=path, host=self.host)
         except Exception:
             webbrowser.open(f"{self.base_url}{path}")
 

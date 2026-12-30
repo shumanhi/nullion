@@ -83,7 +83,8 @@ def test_every_confirmed_start_and_place_reaches_the_reader(hour, minute, place)
     ("Mood Ring, 1260 Myrtle Ave", "Dec 26, 10 PM, Mood Ring, 1260 Myrtle Ave", "2026-12-26T22:00", "2026-12-26, 10:00 PM · Mood Ring, 1260 Myrtle Ave"),
     ("Mood Ring, 21+", "Dec 26, 10 PM, Mood Ring, 21+", "2026-12-26T22:00", "2026-12-26, 10:00 PM · Mood Ring, 21+"),
     ("Doors 9 PM at Mood Ring", "Dec 26, Doors 9 PM, show 10 PM, Mood Ring", "2026-12-26T22:00", "2026-12-26, 10:00 PM · Doors 9 PM at Mood Ring"),
-    ("10 AM at Mood Ring", "Dec 26, 10 PM, Mood Ring", "2026-12-26T10:00", "2026-12-26")])
+    ("10 AM at Mood Ring", "Dec 26, 10 PM, Mood Ring", "2026-12-26T10:00",
+     "2026-12-26 · “Dec 26, 10 PM, Mood Ring” (I couldn’t confirm this on the page)")])
 def test_a_number_beside_the_place_does_not_cost_the_time(text, quote, at, shown, match):
     spec = night() if match == "overlap" else when("2026-12-26", "2026-12-26", match="schedule")
     reply = render_research_items((start("Lichterfest", text, quote, at, f"Lichterfest\n{quote}", spec=spec).presentation,))

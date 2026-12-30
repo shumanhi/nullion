@@ -26,3 +26,10 @@ def test_names_that_every_way_sets_are_left_alone():
     assert not hits("def f(a):\n if a:\n  b = 1\n else:\n  raise ValueError\n return b")
     assert not hits("def f(a):\n if not a or not (b := a.b):\n  return None\n return b")
     assert not hits("def f(a):\n while True:\n  b = a()\n  if b:\n   break\n return b")
+
+
+def test_every_name_is_imported_or_set():
+    """Moved code that lost its import only fails once somebody's request gets there."""
+    assert checker.all_unknown_names(ROOT / "src/nullion") == []
+    assert checker.unknown_names("def f(a):\n return gone(a)", "x.py") == ["x.py:f gone"]
+    assert not checker.unknown_names("import re\ndef f(a):\n global b\n b = len(a)\ndef g():\n return re, b, f")

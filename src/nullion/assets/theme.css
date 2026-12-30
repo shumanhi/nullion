@@ -1,0 +1,93 @@
+/* The look of Nullion: every color, corner, shadow and text size, once.
+   web_theme.py puts this file into the web app and into the Mac app's loading window.
+   Screens use these names and never write a color of their own.
+   The *-rgb names are for see-through tints: rgb(var(--accent-rgb) / 0.12). */
+:root {
+  color-scheme: light;
+  --bg: #ffffff;            /* the page */
+  --sidebar: #f3f5f9;
+  --surface: #ffffff;       /* cards and windows */
+  --surface2: #f3f5f9;      /* fields and quiet buttons */
+  --surface3: #e8ecf4;      /* pressed, or on top of surface2 */
+  --border: #dde2ec;
+  --border-strong: #8791a5; /* the edge of a control that has no other sign */
+  --text: #111725;
+  --muted: #566074;
+  --faint: #5d6779;
+  --accent: #1f4fd8;
+  --accent-text: #1f4fd8;   /* links, icons and labels in the accent color */
+  --accent-visited: #6b3fa0;
+  --on-accent: #ffffff;
+  --accent-soft: #e8eefd;
+  --user-message: #e8eefd;
+  --green: #1a7a45;
+  --yellow: #8a5300;
+  --red: #b3261e;
+  --blue: var(--accent-text);
+  --ink-rgb: 17 23 37;
+  --accent-rgb: 31 79 216;
+  --green-rgb: 26 122 69;
+  --yellow-rgb: 178 110 0;
+  --red-rgb: 179 38 30;
+  --shadow-rgb: 16 26 54;
+  --scrim: rgb(17 23 37 / 0.42);
+  --code-bg: #f3f5f9;
+  --knob: #ffffff;
+  --shadow-sm: 0 1px 2px rgb(var(--shadow-rgb) / 0.06);
+  --shadow-md: 0 8px 28px rgb(var(--shadow-rgb) / 0.14);
+  --shadow-lg: 0 24px 64px rgb(var(--shadow-rgb) / 0.22);
+
+  --radius-sm: 6px;
+  --radius: 8px;
+  --radius-lg: 12px;
+  --radius-bubble: 14px;
+  --radius-full: 999px;
+
+  --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-base: 15px;
+  --text-lg: 17px;
+  --text-xl: 20px;
+}
+@media (max-width: 768px) {
+  :root { --text-xs: 13px; --text-sm: 14px; --text-md: 15px; --text-base: 16px; }
+}
+/* Dark, once for the setting and once for a device that is dark while the setting is automatic.
+   web_theme.py fills in both places from this one block. */
+@dark {
+  color-scheme: dark;
+  --bg: #0f1218;
+  --sidebar: #0b0e13;
+  --surface: #171b23;
+  --surface2: #1c212b;
+  --surface3: #262d3a;
+  --border: #2a313e;
+  --border-strong: #67748c;
+  --text: #eceff6;
+  --muted: #9ba5b8;
+  --faint: #8b96aa;
+  --accent: #8caeff;
+  --accent-text: #8caeff;
+  --accent-visited: #c4b0f5;
+  --on-accent: #0a1638;
+  --accent-soft: #1b2745;
+  --user-message: #1f2d54;
+  --green: #6dd39a;
+  --yellow: #f0c069;
+  --red: #ff9a92;
+  --ink-rgb: 236 239 246;
+  --accent-rgb: 140 174 255;
+  --green-rgb: 109 211 154;
+  --yellow-rgb: 240 192 105;
+  --red-rgb: 255 154 146;
+  --shadow-rgb: 0 0 0;
+  --scrim: rgb(0 0 0 / 0.6);
+  --code-bg: #0b0e13;
+  --knob: #ffffff;
+  --shadow-sm: none;
+  --shadow-md: 0 8px 28px rgb(0 0 0 / 0.45);
+  --shadow-lg: 0 24px 64px rgb(0 0 0 / 0.6);
+}

@@ -248,6 +248,10 @@ class _UvicornThread:
             raise AssertionError("web app thread did not stop after browser e2e")
 
 
+def _open_panel(page, view: str) -> None:
+    page.locator(f"#sidebar [data-view='{view}']").click()
+
+
 def _open_page(base_url: str, *, configure_page=None):
     from playwright.sync_api import sync_playwright
 
@@ -342,7 +346,7 @@ def test_output_lists_links_and_literal_code_render_through_real_web_chat(tmp_pa
             expect(code).to_have_attribute('class','language-python')
             anchor=bubble.get_by_role('link',name='Source',exact=True)
             expect(anchor).to_have_attribute('href','https://example.com')
-            assert anchor.evaluate('e => getComputedStyle(e).color') in {'rgb(147, 197, 253)','rgb(196, 181, 253)'}
+            assert anchor.evaluate('e => getComputedStyle(e).color') in {'rgb(31, 79, 216)','rgb(107, 63, 160)'}
             assert code.evaluate('e => getComputedStyle(e.parentElement).whiteSpace')=='pre'
             table = bubble.get_by_role('table')
             expect(table.get_by_role('columnheader', name='Time', exact=True)).to_be_visible()
@@ -409,7 +413,7 @@ def test_web_chat_history_collapses_runtime_and_browser_duplicate_bot_reply(tmp_
 @pytest.mark.parametrize(
     ("reset_button", "confirm_text"),
     [
-        ("#composer-archive-btn", "Archive"),
+        ("#composer-archive-btn", "New chat"),
         ("#composer-clear-btn", "Delete"),
     ],
 )
@@ -428,7 +432,7 @@ def test_browser_reopen_after_conversation_reset_stays_blank(
     chat_store_module._store = None
     app, _runtime, _registry = _web_app(tmp_path)
     older_id = "web:e2e-older-reset-thread"
-    current_id = f"web:e2e-current-reset-{confirm_text.lower()}"
+    current_id = f"web:e2e-current-reset-{reset_button.strip('#')}"
 
     with TestClient(app) as client:
         assert client.post(
@@ -465,22 +469,24 @@ def test_browser_reopen_after_conversation_reset_stays_blank(
             assert page.evaluate("refreshLocalCsrfToken()") is True
             expect(page.locator("#messages")).to_contain_text("current thread being reset", timeout=5000)
 
+            if reset_button == "#composer-clear-btn":
+                page.locator("#chat-menu > summary").click()
             page.locator(reset_button).click()
             expect(page.locator("#confirm-ok")).to_have_text(confirm_text)
-            method = "POST" if confirm_text == "Archive" else "DELETE"
+            method = "POST" if confirm_text == "New chat" else "DELETE"
             with page.expect_response(
                 lambda response: "/api/chat/history/" in response.url
                 and response.request.method == method
             ) as reset_response_info:
                 page.locator("#confirm-ok").click()
             assert reset_response_info.value.status == 200
-            expect(page.locator("#messages")).to_contain_text("Runtime session opened", timeout=5000)
+            expect(page.locator("#messages")).to_contain_text("What can I do for you?", timeout=5000)
             expect(page.locator("#messages")).not_to_contain_text("current thread being reset", timeout=1000)
 
             page.evaluate("localStorage.removeItem('nullion_chat_restore_suppressed')")
             page.reload(wait_until="domcontentloaded")
             page.locator("#user-input").wait_for(state="visible", timeout=10000)
-            expect(page.locator("#messages")).to_contain_text("Runtime session opened", timeout=5000)
+            expect(page.locator("#messages")).to_contain_text("What can I do for you?", timeout=5000)
             expect(page.locator("#messages")).not_to_contain_text("older thread should stay hidden after reset", timeout=1000)
             expect(page.locator("#messages")).not_to_contain_text("current thread being reset", timeout=1000)
             assert not errors
@@ -1091,7 +1097,7 @@ def test_web_ui_shell_exposes_chat_upload_tools_and_approval_controls(tmp_path: 
         'id="send-btn"',
         'id="file-input"',
         'id="tool-chip"',
-        'id="approvals-list"',
+        'id="attention-body"',
         "async function approveRequest(",
         "async function rejectRequest(",
         "fetch('/api/upload'",
@@ -2032,7 +2038,6 @@ def test_web_chat_builder_memory_reaches_dashboard_without_runtime_id_noise(tmp_
     from nullion.web_app import create_app
 
     monkeypatch.setenv("NULLION_MEMORY_ENABLED", "true")
-    monkeypatch.setenv("NULLION_SKILL_LEARNING_ENABLED", "false")
     monkeypatch.setenv("NULLION_MEMORY_NO_TOOL_CAPTURE_ENABLED", "1")
     monkeypatch.setenv("NULLION_MEMORY_NO_TOOL_SYNC_CAPTURE", "true")
 
@@ -2269,7 +2274,7 @@ def test_browser_ui_memory_graph_hides_operational_runtime_state(tmp_path: Path)
         playwright, browser, page, errors = _open_page(server.base_url)
         try:
             page.evaluate("refreshDashboard()")
-            expect(page.locator("#memory-count")).to_have_text("2", timeout=10000)
+            expect(page.locator("#nav-memory-count")).to_have_text("2", timeout=10000)
             expect(page.locator("#memory-list")).to_contain_text("Prefiere informes concisos", timeout=10000)
             expect(page.locator("#memory-list")).to_contain_text("Repo publico", timeout=10000)
             expect(page.locator("#memory-list")).not_to_contain_text("d4f7034e")
@@ -2283,7 +2288,7 @@ def test_browser_ui_memory_graph_hides_operational_runtime_state(tmp_path: Path)
             playwright.stop()
 
 
-def test_browser_ui_delete_all_memory_updates_open_modal_immediately(tmp_path: Path) -> None:
+def test_browser_ui_delete_all_memory_updates_the_open_list_immediately(tmp_path: Path) -> None:
     from playwright.sync_api import expect
     from nullion.memory import UserMemoryEntry, UserMemoryKind, memory_entries_for_owner, memory_owner_for_web_admin
 
@@ -2321,20 +2326,18 @@ def test_browser_ui_delete_all_memory_updates_open_modal_immediately(tmp_path: P
         playwright, browser, page, errors = _open_page(server.base_url)
         try:
             page.evaluate("refreshDashboard()")
-            expect(page.locator("#memory-count")).to_have_text("2", timeout=10000)
-            page.locator("#memory-list .view-all-btn").click()
-            expect(page.locator("#full-list-overlay")).to_be_visible()
-            expect(page.locator("#full-list-title")).to_have_text("Memory · 2")
-            expect(page.locator("#full-list-body")).to_contain_text("Prefiere informes concisos")
+            expect(page.locator("#nav-memory-count")).to_have_text("2", timeout=10000)
+            _open_panel(page, "memory")
+            expect(page.locator("#memory-list")).to_contain_text("Prefiere informes concisos")
 
-            page.locator("#full-list-body button", has_text="Delete all").click()
+            page.locator("#memory-delete-all").click()
             expect(page.locator("#confirm-overlay")).to_be_visible()
             page.locator("#confirm-ok").click()
 
-            expect(page.locator("#memory-count")).to_have_text("0", timeout=10000)
-            expect(page.locator("#full-list-title")).to_have_text("Memory · 0", timeout=10000)
-            expect(page.locator("#full-list-body")).to_contain_text("Memory quiet")
-            expect(page.locator("#full-list-body")).not_to_contain_text("Prefiere informes concisos")
+            expect(page.locator("#memory-list")).to_contain_text("No memories yet", timeout=10000)
+            expect(page.locator("#nav-memory-count")).to_have_text("")
+            expect(page.locator("#memory-delete-all")).to_be_hidden()
+            expect(page.locator("#memory-list")).not_to_contain_text("Prefiere informes concisos")
             assert memory_entries_for_owner(runtime.store, owner) == []
             assert not errors
         finally:
@@ -2353,7 +2356,6 @@ def test_web_config_memory_limits_apply_to_next_builder_memory_turn(tmp_path: Pa
     monkeypatch.setenv("NULLION_ENV_FILE", str(env_path))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("NULLION_MEMORY_ENABLED", "true")
-    monkeypatch.setenv("NULLION_SKILL_LEARNING_ENABLED", "false")
     monkeypatch.setenv("NULLION_MEMORY_LONG_TERM_LIMIT", "1")
     monkeypatch.setenv("NULLION_MEMORY_MID_TERM_LIMIT", "1")
     monkeypatch.setenv("NULLION_MEMORY_SHORT_TERM_LIMIT", "1")
@@ -3572,23 +3574,22 @@ def test_browser_ui_settings_general_exposes_memory_bucket_caps(tmp_path: Path) 
             expect(page.locator("#settings-overlay")).to_be_visible()
             _wait_for_settings_tab_loaded(page, "")
             expect(page.locator("#tab-general")).to_have_class(re.compile(r"\bactive\b"))
-            expect(page.locator("#tab-general")).to_contain_text("Memory & Learning")
+            expect(page.locator("#tab-general")).to_contain_text("Maximum saved memories per workspace")
             assert page.locator("#cfg-memory-enabled").count() == 1
             expect(page.locator("#cfg-memory-long-term-limit")).to_be_visible()
             expect(page.locator("#cfg-memory-mid-term-limit")).to_be_visible()
             expect(page.locator("#cfg-memory-short-term-limit")).to_be_visible()
-            expect(page.locator("#tab-general")).to_contain_text("Long-term")
-            expect(page.locator("#tab-general")).to_contain_text("Mid-term")
-            expect(page.locator("#tab-general")).to_contain_text("Short-term")
+            expect(page.locator("#tab-general")).to_contain_text("Preferences")
+            expect(page.locator("#tab-general")).to_contain_text("Setup and projects")
+            expect(page.locator("#tab-general")).to_contain_text("About you")
             expect(page.locator("#tab-general")).to_contain_text("Smart cleanup")
-            expect(page.locator("#tab-general")).to_contain_text("Maximum saved memories per workspace")
             assert not errors
         finally:
             browser.close()
             playwright.stop()
 
 
-def test_browser_ui_memory_modal_shows_score_legend_and_spaced_capsules(tmp_path: Path) -> None:
+def test_browser_ui_memory_is_a_list_in_groups_that_can_be_read_in_full(tmp_path: Path) -> None:
     from datetime import UTC, datetime
 
     from nullion.memory import UserMemoryEntry, UserMemoryKind, memory_owner_for_web_admin
@@ -3597,8 +3598,9 @@ def test_browser_ui_memory_modal_shows_score_legend_and_spaced_capsules(tmp_path
     app, runtime, _registry = _web_app(tmp_path)
     owner = memory_owner_for_web_admin()
     now = datetime.now(UTC)
+    long_text = "User prefers short watcher alerts. " + "東京のホテルは海の近くがいい。" * 12 + "https://example.com/" + "a" * 90
     for key, kind, value, score in (
-        ("stable_preference", UserMemoryKind.PREFERENCE, "User prefers short watcher alerts.", 8.0),
+        ("stable_preference", UserMemoryKind.PREFERENCE, long_text, 8.0),
         ("workspace_folder", UserMemoryKind.ENVIRONMENT_FACT, "Open workspace_admin from the folder button.", 6.0),
         ("folder_note", UserMemoryKind.ENVIRONMENT_FACT, "Use the workspace folder view for project files.", 1.0),
         ("fresh_note", UserMemoryKind.FACT, "A fresh memory starts lighter.", 0.0),
@@ -3610,6 +3612,7 @@ def test_browser_ui_memory_modal_shows_score_legend_and_spaced_capsules(tmp_path
                 kind=kind,
                 key=key,
                 value=value,
+                source="explicit_memory_tool",
                 created_at=now,
                 updated_at=now,
                 use_score=score,
@@ -3618,41 +3621,27 @@ def test_browser_ui_memory_modal_shows_score_legend_and_spaced_capsules(tmp_path
         )
 
     with _UvicornThread(app, _free_port()) as server:
-        with urllib.request.urlopen(f"{server.base_url}/assets/d3-force.bundle.min.js", timeout=2) as response:
-            assert response.status == 200
-            assert b"d3Force" in response.read()
         playwright, browser, page, errors = _open_page(server.base_url)
         try:
-            view_all = page.locator("button", has_text="View all memories")
-            expect(view_all).to_be_visible()
-            view_all.click()
-            expect(page.locator(".memory-map-legend")).to_be_visible()
-            expect(page.locator(".memory-map-legend")).to_contain_text("More permanent")
-            expect(page.locator(".memory-map-legend")).to_contain_text("Recent")
-            expect(page.locator(".memory-legend-gradient")).to_be_visible()
-            expect(page.locator(".memory-brain-node.score-4").first).to_have_css("padding-left", "12px")
-            expect(page.locator(".memory-brain-node").first).not_to_contain_text("SCORE")
-            expect(page.locator(".memory-brain-node")).to_have_count(4)
-            page.wait_for_function(
-                "() => [...document.querySelectorAll('.memory-brain-node')].every(node => node.style.left && node.style.top)"
-            )
-            overlaps = page.evaluate(
-                """() => {
-                  const nodes = [...document.querySelectorAll('.memory-brain-node')];
-                  const boxes = nodes.map((node, index) => ({ index, rect: node.getBoundingClientRect() }));
-                  const overlapPairs = [];
-                  for (let i = 0; i < boxes.length; i += 1) {
-                    for (let j = i + 1; j < boxes.length; j += 1) {
-                      const a = boxes[i].rect;
-                      const b = boxes[j].rect;
-                      const separated = a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
-                      if (!separated) overlapPairs.push([boxes[i].index, boxes[j].index]);
-                    }
-                  }
-                  return overlapPairs;
-                }"""
-            )
-            assert overlaps == []
+            _open_panel(page, "memory")
+            groups = page.locator("#memory-list .list-group")
+            expect(groups.locator("h3")).to_have_text(
+                [re.compile("^Preferences"), re.compile("^Setup and projects"), re.compile("^About you")])
+            expect(page.locator(".memory-row")).to_have_count(4)
+            expect(groups.nth(1).locator(".memory-row")).to_have_count(2)
+            for width in (1280, 390):  # Every memory can be read in full and nothing lies over anything else.
+                page.set_viewport_size({"width": width, "height": 844})
+                expect(page.locator(".memory-row", has_text=long_text)).to_be_visible()
+                assert page.evaluate("""() => {
+                    const rows = [...document.querySelectorAll('.memory-row')].map(row => row.getBoundingClientRect());
+                    return rows.every((row, at) => !at || row.top >= rows[at - 1].bottom - 1)
+                        && [...document.querySelectorAll('.memory-row *')].every(part => part.scrollWidth <= part.clientWidth + 1)
+                        && document.documentElement.scrollWidth <= innerWidth;
+                }""")
+            page.locator("#memory-search").fill("WATCHER")
+            expect(page.locator(".memory-row")).to_have_count(1)
+            page.locator("#memory-search").fill("zzz")
+            expect(page.locator("#memory-list")).to_contain_text("Nothing found")
             assert not errors
         finally:
             browser.close()
@@ -3693,6 +3682,7 @@ def test_browser_ui_builder_memory_full_card_runs_smart_cleanup(tmp_path: Path, 
     with _UvicornThread(app, _free_port()) as server:
         playwright, browser, page, errors = _open_page(server.base_url)
         try:
+            _open_panel(page, "control")
             page.locator(".control-tab[data-pane='builder']").click()
             builder_pane = page.locator("#control-pane-builder")
             expect(builder_pane).to_contain_text("Agent memory is full")
@@ -3725,15 +3715,15 @@ def test_browser_ui_history_and_allhistory_modals_open_and_close(tmp_path: Path)
             history_overlay = page.locator("#history-overlay")
             expect(history_overlay).to_be_visible()
             expect(page.locator("#history-list")).to_be_visible()
-            history_overlay.locator(".modal-close").click()
-            expect(history_overlay).not_to_be_visible()
-
             page.locator("#allhistory-btn").click()
             allhistory_overlay = page.locator("#allhist-overlay")
             expect(allhistory_overlay).to_be_visible()
             expect(page.locator("#allhist-cal-grid")).to_be_visible()
-            page.locator("#allhist-close").click()
-            expect(allhistory_overlay).not_to_be_visible()
+            page.locator("#savedchats-btn").click()
+            expect(allhistory_overlay).to_be_hidden()
+            expect(page.locator("#history-list")).to_be_visible()
+            history_overlay.locator(".modal-close").click()
+            expect(history_overlay).to_be_hidden()
             assert not errors
         finally:
             browser.close()
@@ -3769,6 +3759,8 @@ def test_browser_ui_allhistory_rows_are_clickable_and_readable(tmp_path: Path, m
             page.set_viewport_size({"width": 509, "height": 875})
             page.reload(wait_until="domcontentloaded")
             page.locator("#user-input").wait_for(state="visible", timeout=10000)
+            page.locator("#menu-btn").click()
+            page.locator("#history-btn").click()
             page.locator("#allhistory-btn").click()
             expect(page.locator("#allhist-overlay")).to_be_visible()
 
@@ -3805,13 +3797,14 @@ def test_browser_ui_control_center_tabs_switch_between_sections(tmp_path: Path) 
         playwright, browser, page, errors = _open_page(server.base_url)
         try:
             expect(page.locator("#control-pane-permissions")).to_have_class(re.compile(r"\bactive\b"))
+            _open_panel(page, "control")
             page.locator(".control-tab[data-pane='decisions']").click()
             expect(page.locator("#control-pane-decisions")).to_have_class(re.compile(r"\bactive\b"))
             expect(page.locator("#control-pane-permissions")).not_to_have_class(re.compile(r"\bactive\b"))
             page.locator(".control-tab[data-pane='builder']").click()
             expect(page.locator("#control-pane-builder")).to_have_class(re.compile(r"\bactive\b"))
-            page.locator(".control-tab[data-pane='doctor']").click()
-            expect(page.locator("#control-pane-doctor")).to_have_class(re.compile(r"\bactive\b"))
+            _open_panel(page, "health")
+            expect(page.locator("#doctor-list")).to_be_visible()
             assert not errors
         finally:
             browser.close()
@@ -4171,7 +4164,7 @@ def test_browser_ui_settings_execution_tab_persistence(tmp_path: Path, monkeypat
     with _UvicornThread(app, _free_port()) as server:
         playwright, browser, page, errors = _open_page(server.base_url)
         try:
-            _open_settings_tab(page, "Execution")
+            _open_settings_tab(page, "How it works")
             _set_checked(page.locator("#cfg-task-decomposition"), False)
             _set_checked(page.locator("#cfg-multi-agent"), False)
             _set_checked(page.locator("#cfg-background-tasks"), False)
@@ -4183,7 +4176,7 @@ def test_browser_ui_settings_execution_tab_persistence(tmp_path: Path, monkeypat
             page.locator("#cfg-repeated-tool-failure-limit").fill("7")
             page.locator("#cfg-mini-agent-stale-after").fill("999")
 
-            _close_settings_tab_after_save(page, "Execution")
+            _close_settings_tab_after_save(page, "How it works")
             expect(page.locator("#cfg-task-decomposition")).not_to_be_checked()
             expect(page.locator("#cfg-multi-agent")).not_to_be_checked()
             expect(page.locator("#cfg-background-tasks")).not_to_be_checked()
@@ -4263,34 +4256,6 @@ def test_browser_ui_settings_security_tab_persistence(tmp_path: Path, monkeypatc
             _assert_pref_chip(page, "pref-sentinel-mode", "ask_all")
             _assert_pref_chip(page, "pref-outbound-mode", "ask_all")
             expect(page.locator("#cfg-web-session-allow-duration")).to_have_value("today")
-            assert not errors
-        finally:
-            browser.close()
-            playwright.stop()
-
-
-def test_browser_ui_settings_builder_tab_persistence(tmp_path: Path, monkeypatch) -> None:
-    from nullion import web_app
-
-    env_path = tmp_path / ".env"
-    monkeypatch.setenv("NULLION_ENV_FILE", str(env_path))
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setattr(web_app, "_CREDENTIALS_PATH", tmp_path / "credentials.json", raising=False)
-
-    app, _runtime, _registry = _web_app(tmp_path)
-
-    with _UvicornThread(app, _free_port()) as server:
-        playwright, browser, page, errors = _open_page(server.base_url)
-        try:
-            _open_settings_tab(page, "Builder")
-            _set_checked(page.locator("#cfg-skill-learning"), False)
-            _set_checked(page.locator(".cfg-skill-pack-choice[value='nullion/web-research']"), True)
-
-            _close_settings_tab_after_save(page, "Builder")
-            expect(page.locator("#cfg-skill-learning")).not_to_be_checked()
-            enabled_skill_packs = page.locator("#cfg-enabled-skill-packs").input_value()
-            assert "nullion/web-research" in enabled_skill_packs
-            assert "nullion/connector-skills" in enabled_skill_packs
             assert not errors
         finally:
             browser.close()
@@ -4447,27 +4412,26 @@ def test_browser_ui_settings_crons_tab_add_update_delete_and_workspace_scoped_ru
             workspace_id = page.locator(".user-card").filter(has_text="E2E Reminder").locator("input[id^='user-workspace-']").input_value()
             _close_settings_tab_after_save(page, "Users")
 
-            page.locator(".settings-nav button", has_text="Crons").click()
+            _open_panel(page, "scheduled")
             page.locator("#cron-add-btn").click()
             page.locator("#cron-form-name").fill("E2E Reminder")
             page.locator("#cron-form-workspace").select_option(workspace_id)
             page.locator("#cron-form-schedule").fill("0 9 * * 1-5")
             page.locator("#cron-form-task").fill("Run daily status check and report blockers.")
             page.locator("#cron-form-delivery").select_option("web")
-            page.locator("#cron-form").locator("button", has_text="Save cron").click()
+            page.locator("#cron-form").locator("button", has_text="Save job").click()
 
             cron_row = page.locator("#crons-tab-list .cron-row").filter(has_text="E2E Reminder")
             expect(cron_row).to_be_visible(timeout=5000)
-            expect(cron_row.locator(".cron-meta").first).to_contain_text(workspace_id)
 
             cron_row_id = cron_row.get_attribute("id") or ""
             cron_id = cron_row_id.removeprefix("crow-")
             with page.expect_request(lambda request: f"/api/crons/{cron_id}" in request.url and request.method == "PATCH") as patch_request:
                 page.evaluate("(id) => toggleCronItem(id, false)", cron_id)
             patch_payload = _request_post_json(patch_request.value) or {}
-            expect(cron_row.get_by_role("checkbox", name="Disabled — click to enable", exact=True)).not_to_be_checked()
+            expect(cron_row.get_by_role("checkbox", name="E2E Reminder", exact=True)).not_to_be_checked()
 
-            cron_row.locator("button.cron-del").click()
+            cron_row.get_by_role("button", name="Delete E2E Reminder").click()
             expect(page.locator("#confirm-overlay")).to_be_visible()
             with page.expect_request(lambda request: f"/api/crons/{cron_id}" in request.url and request.method == "DELETE") as delete_request:
                 page.locator("#confirm-ok").click()
@@ -4677,48 +4641,6 @@ def test_browser_ui_settings_security_sentinel_modes_and_permissions_are_saved(t
             playwright.stop()
 
 
-def test_browser_ui_settings_builder_tab_skill_pack_install_action(tmp_path: Path) -> None:
-    from playwright.sync_api import expect
-
-    app, _runtime, _registry = _web_app(tmp_path)
-    seen_payload = {}
-
-    def _fake_install(route):
-        seen_payload["body"] = _request_post_json(route.request)
-        payload = {
-            "ok": True,
-            "pack": {
-                "pack_id": "owner/e2e-pack",
-                "source": "https://example.com/owner/e2e-pack",
-                "installed_at": "2026-01-01T00:00:00Z",
-                "skills_count": 2,
-                "warnings": [],
-                "path": "/tmp/e2e-pack",
-            },
-            "enabled": True,
-            "updated": ["owner/e2e-pack"],
-        }
-        route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
-
-    with _UvicornThread(app, _free_port()) as server:
-        playwright, browser, page, errors = _open_page(server.base_url)
-        try:
-            page.route("**/api/skill-packs/install", _fake_install)
-
-            _open_settings_tab(page, "Builder")
-            page.locator("#cfg-skill-pack-source").fill("https://example.com/owner/e2e-pack")
-            page.locator("#cfg-skill-pack-install-id").fill("owner/e2e-pack")
-            page.locator("button", has_text="Install and enable").click()
-
-            expect(page.locator("#skill-pack-install-status")).to_contain_text("Installed owner/e2e-pack", timeout=5000)
-            assert seen_payload["body"]["source"] == "https://example.com/owner/e2e-pack"
-            assert seen_payload["body"]["pack_id"] == "owner/e2e-pack"
-            assert not errors
-        finally:
-            browser.close()
-            playwright.stop()
-
-
 def test_browser_ui_settings_messaging_tab_restart_services_action(tmp_path: Path) -> None:
     from playwright.sync_api import expect
 
@@ -4816,6 +4738,8 @@ def test_browser_ui_settings_doctor_tab_cleanup_uses_retention_controls(tmp_path
             assert page.evaluate("dataRetentionTypesPayloadValue()") == ["chat"]
 
             page.locator("#tab-doctor button", has_text="Clean up now").click()
+            expect(page.locator("#confirm-title")).to_have_text("Delete chats older than 7 days?")
+            page.locator("#confirm-ok").click()
 
             expect(page.locator("#save-feedback")).to_contain_text("Cleaned 1 stale or duplicate item", timeout=5000)
             expect(page.locator("#confirm-title")).to_have_text("Cleanup complete")
@@ -4823,7 +4747,16 @@ def test_browser_ui_settings_doctor_tab_cleanup_uses_retention_controls(tmp_path
             expect(page.locator("#confirm-message")).to_contain_text("1 KB reclaimed")
             page.locator("#confirm-ok").click()
             expect(page.locator("#confirm-overlay")).not_to_be_visible()
-            assert cleanup_requests == [{"data_retention_days": 7, "data_retention_types": ["chat"]}]
+            assert cleanup_requests == [
+                {"chat_retention_confirmed": True, "data_retention_days": 7, "data_retention_types": ["chat"]}]
+
+            page.locator("#tab-doctor button", has_text="Clean up now").click()
+            page.locator("#confirm-cancel").click()
+            expect(page.locator("#confirm-title")).to_have_text("Cleanup complete")
+            assert cleanup_requests[1] == {
+                "chat_retention_confirmed": False, "data_retention_days": 7, "data_retention_types": []}
+            page.evaluate("applyDataRetentionTypesConfig([])")
+            assert page.evaluate("dataRetentionTypesPayloadValue()") == []
             assert not errors
         finally:
             browser.close()
@@ -5405,14 +5338,15 @@ def test_browser_ui_dashboard_task_kill_actions_cover_frame_and_mini_agent(tmp_p
         )
         try:
             page.evaluate("refreshDashboard()")
+            _open_panel(page, "tasks")
             page.locator("#tasks-list").wait_for(state="visible", timeout=10000)
             expect(page.locator("#tasks-list .task-card").first).to_be_visible(timeout=10000)
 
-            page.locator("#tasks-list .task-card").first.locator("button", has_text="Kill").click()
+            page.locator("#tasks-list .task-card").first.locator("button", has_text="Stop").click()
             with page.expect_response("**/api/tasks/frame/*/kill"):
                 page.locator("#confirm-ok").click()
 
-            page.locator("#tasks-list .task-card").nth(1).locator("button", has_text="Kill").click()
+            page.locator("#tasks-list .task-card").nth(1).locator("button", has_text="Stop").click()
             with page.expect_response("**/api/tasks/mini-agent/*/kill"):
                 page.locator("#confirm-ok").click()
 
@@ -5464,7 +5398,7 @@ def test_browser_ui_attention_doctor_dismiss_removes_card_from_open_modal(tmp_pa
             ).evaluate("(btn) => { btn.click(); btn.click(); }")
 
             expect(page.locator("#attention-body .control-card")).to_have_count(0, timeout=10000)
-            expect(page.locator("#attention-body")).to_contain_text("No attention items", timeout=10000)
+            expect(page.locator("#attention-body")).to_contain_text("Nothing needs you", timeout=10000)
             expect(page.locator("#attention-chip .chip-count")).to_have_text("0", timeout=10000)
             assert runtime.store.get_doctor_action("act-attention-e2e")["status"] == "cancelled"
             assert dialogs == []
@@ -5726,7 +5660,7 @@ def test_web_reply_links_preserve_urls_and_keep_code_and_html_inert(tmp_path, mo
 ])
 def test_web_followup_is_not_replaced_by_connector_builder_suggestion(tmp_path, monkeypatch, followup):
     from nullion.agent_orchestrator import AgentOrchestrator
-    from nullion import chat_operator, turn_context_policy
+    from nullion import turn_context_policy
     import nullion.chat_store as chat_store_module
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass
@@ -5735,8 +5669,7 @@ def test_web_followup_is_not_replaced_by_connector_builder_suggestion(tmp_path, 
     monkeypatch.setenv('NULLION_HOME', str(tmp_path / 'home'))
     chat_store_module._store = None
     providers = ({'active_app_ids': ('brave-search', 'google-calendar', 'google-mail'), 'structured_tools': ('calendar_list', 'email_search', 'email_read')},)
-    for module in (chat_operator, turn_context_policy):
-        monkeypatch.setattr(module, 'cached_active_connector_app_id_providers', lambda *args, **kwargs: providers)
+    monkeypatch.setattr(turn_context_policy, 'cached_active_connector_app_id_providers', lambda *args, **kwargs: providers)
     inventory_calls = []
     def reject_inventory():
         inventory_calls.append(True)

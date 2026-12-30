@@ -389,7 +389,6 @@ def test_config_api_exposes_every_supported_provider_and_runtime_toggle(tmp_path
         "doctor_enabled",
         "smart_cleanup_enabled",
         "memory_enabled",
-        "skill_learning",
         "web_access",
         "browser_enabled",
         "file_access",
@@ -823,7 +822,6 @@ def test_settings_save_hot_swaps_running_messaging_service_config(tmp_path: Path
                 "browser_enabled": False,
                 "tg_streaming_enabled": False,
                 "activity_trace": False,
-                "enabled_skill_packs": "nullion/example-skill",
             },
         )
         assert disabled.status_code == 200
@@ -833,7 +831,6 @@ def test_settings_save_hot_swaps_running_messaging_service_config(tmp_path: Path
         assert service.bot_token == "654321:abcdefghijklmnopqrstuvwxyz"
         assert service.operator_chat_id == "456"
         assert service.settings.telegram.chat_enabled is False
-        assert service.settings.enabled_skill_packs == ("nullion/example-skill",)
         assert service.model_client is None
         assert service.agent_orchestrator is None
         assert service.handle_text_message(text="hello", chat_id="456") is None
@@ -855,7 +852,6 @@ def test_settings_save_hot_swaps_running_messaging_service_config(tmp_path: Path
                 "browser_enabled": True,
                 "tg_streaming_enabled": True,
                 "activity_trace": True,
-                "enabled_skill_packs": "",
             },
         )
         assert reenabled.status_code == 200
@@ -864,7 +860,6 @@ def test_settings_save_hot_swaps_running_messaging_service_config(tmp_path: Path
         assert service.refresh_live_configuration() is True
         assert service.operator_chat_id == "789"
         assert service.settings.telegram.chat_enabled is True
-        assert service.settings.enabled_skill_packs == ()
         assert service.model_client.provider == "openai"
         assert service.model_client.model == "gpt-reenabled-e2e"
         assert service.agent_orchestrator.model_client is service.model_client

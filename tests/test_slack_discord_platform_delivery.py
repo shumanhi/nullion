@@ -13,7 +13,6 @@ from nullion.slack_app import (
     handle_slack_message,
     _format_slack_reply,
     _send_slack_callable_with_plain_fallback,
-    _slack_plain_format_fallback_text,
     _slack_reply_chunks,
 )
 
@@ -53,9 +52,6 @@ def test_slack_chunks_keep_plain_fallback_clean():
     chunks = _slack_reply_chunks("<b>Result:</b> **No new mentions**", limit=100)
 
     assert chunks == [("Result: *No new mentions*", "Result: **No new mentions**")]
-    fallback = _slack_plain_format_fallback_text(chunks[0][1])
-    assert "<b>" not in fallback
-    assert "</b>" not in fallback
 
 
 @pytest.mark.asyncio

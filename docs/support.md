@@ -393,8 +393,8 @@ Include:
 
 Use an explicit event, condition and end time, such as “watch this source every
 15 seconds for two hours, then stop.” Nullion should use a live tracker and ask
-numbered questions when the lifetime or schedule is unclear. Check **Settings →
-Crons → Live trackers** for the actual state. No dedicated `/track` command is
+numbered questions when the lifetime or schedule is unclear. Check
+**Trackers** in the Web menu for the actual state. No dedicated `/track` command is
 required. See [Live tracking](live-tracking.md).
 
 ### A live tracker stopped without a match
@@ -410,7 +410,7 @@ expired deadline. The Web service must be running even for Telegram alerts.
 ### Checks are late or queued
 
 Live checks and scheduled assistant jobs have separate parallel limits under
-Crons. A source can take longer than the requested interval; raising capacity
+**Settings → How it works**. A source can take longer than the requested interval; raising capacity
 does not speed up an individual slow source or bypass its rate limits. Inspect
 the last-check time and count before assuming the job has stopped. A browser
 restart can invalidate a prepared tab even though its tracker record survives.

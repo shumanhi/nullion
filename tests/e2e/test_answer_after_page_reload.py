@@ -311,8 +311,9 @@ def test_a_question_before_a_delete_shows_after_the_reload(tmp_path, monkeypatch
                 page.wait_for_timeout(250)
             assert running_requests() == 0 and selected.exists()
             page.goto(server.base_url, wait_until="domcontentloaded")
-            # The card in the chat belongs to the live request. A page opened later has it in its list of approvals.
-            expect(page.locator("#approvals-list")).to_contain_text("alt.txt", timeout=20000)
+            # The card in the chat belongs to the live request. A page opened later has it under "Needs you".
+            page.locator("#sidebar [data-view='attention']").click()
+            expect(page.locator("#attention-body")).to_contain_text("alt.txt", timeout=20000)
         finally:
             go_on.set()
             browser.close()

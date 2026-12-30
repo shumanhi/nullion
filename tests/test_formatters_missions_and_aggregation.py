@@ -14,8 +14,6 @@ from tests.workflow_provider_protocol import group_provider_reply
 from nullion.chat_streaming import (
     ChatPlatformCapabilities,
     ChatStreamingMode,
-    chunk_chat_text,
-    iter_chat_text_chunks,
     platform_supports_text_streaming,
     select_chat_streaming_mode,
     streaming_enabled_by_default,
@@ -132,7 +130,7 @@ def test_markdown_table_rendering_expands_compacted_model_table_rows() -> None:
     assert " · " not in rendered
 
 
-def test_chat_streaming_modes_and_chunking() -> None:
+def test_chat_streaming_modes() -> None:
     chunks = ChatPlatformCapabilities("chunks", supports_chunks=True)
     edits = ChatPlatformCapabilities("edits", supports_message_edits=True)
     typing = ChatPlatformCapabilities("typing", supports_typing_indicator=True)
@@ -146,14 +144,6 @@ def test_chat_streaming_modes_and_chunking() -> None:
     assert select_chat_streaming_mode(typing, streaming_enabled=True) is ChatStreamingMode.TYPING_ONLY
     assert select_chat_streaming_mode(quiet) is ChatStreamingMode.FINAL_ONLY
     assert select_chat_streaming_mode(chunks, streaming_enabled=False) is ChatStreamingMode.FINAL_ONLY
-
-    assert chunk_chat_text("") == []
-    with pytest.raises(ValueError):
-        chunk_chat_text("hello", max_chars=7)
-    split = chunk_chat_text("alpha beta gamma " + ("x" * 130), max_chars=20)
-    assert "alpha beta gamma " in split
-    assert all(len(part) <= 40 for part in split)
-    assert list(iter_chat_text_chunks("alpha beta", max_chars=20)) == ["alpha beta"]
 
 
 def test_thinking_display_helpers_obey_env_and_structured_blocks(monkeypatch) -> None:

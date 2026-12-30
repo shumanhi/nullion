@@ -1175,8 +1175,6 @@ def test_chat_media_hydration_and_artifact_notice(monkeypatch, tmp_path) -> None
         f"Done\n**File:** [image.png](sandbox:artifacts/{existing.name})"
     ) == "Done"
     assert web_app._web_screenshot_reply("https://example.com") == "Done — captured a screenshot of https://example.com."
-    failure = SimpleNamespace(url="https://example.com", error="")
-    assert "did not complete" in web_app._web_screenshot_failure_reply(failure)
 
 
 def test_web_artifact_notice_summarizes_multi_artifact_payloads(tmp_path) -> None:
@@ -3663,23 +3661,6 @@ def test_reporting_doctor_and_chat_service_helpers(monkeypatch) -> None:
 
 
 def test_message_history_error_and_activity_helpers(monkeypatch) -> None:
-    messages = [
-        {"role": "system", "content": "sys"},
-        {"role": "user", "content": [{"type": "text", "text": "old"}]},
-        {"role": "assistant", "content": "Approval required for tool", "metadata": {"approval_notice": True}},
-        {"role": "user", "content": "new"},
-    ]
-    assert web_app._text_from_message_content(messages[1]["content"]) == "old"
-    assert web_app._text_from_message_content(123) == ""
-    assert web_app._text_from_message_content([{"type": "image", "text": "ignored"}]) == ""
-    assert web_app._last_user_text_from_snapshot(messages) == "new"
-    assert web_app._last_user_text_from_snapshot([]) is None
-    assert web_app._last_user_text_from_snapshot([{"role": "assistant", "content": "x"}]) is None
-    assert web_app._resume_history_from_snapshot(messages) == messages[:1]
-    assert web_app._resume_history_from_snapshot([]) == []
-    assert web_app._is_stale_approval_notice({"role": "user", "content": "approval required"}) is False
-    assert web_app._is_stale_approval_notice({"role": "assistant", "content": "Tool approval requested: x"}) is False
-    assert web_app._is_stale_approval_notice({"role": "assistant", "content": "x", "metadata": {"approval_notice": True}})
     label, detail, is_web = web_app._approval_display_from_request(None)
     assert label and isinstance(detail, str) and is_web is False
     assert web_app._approval_trigger_flow_label_from_request(None) is None
@@ -3821,11 +3802,6 @@ def test_message_history_error_and_activity_helpers(monkeypatch) -> None:
     assert web_app._web_tool_result_detail(ToolResult("9", "tool", "completed", {})) is None
     assert web_app._web_tool_result_detail(ToolResult("10", "list_crons", "completed", {"crons": [{"task": "private"}]})) == "1 scheduled task"
 
-    emitted: list[dict[str, str]] = []
-    shared_chat._emit_skill_usage_activity(emitted.append, ["Skill A", "Skill A"])
-    shared_chat._emit_skill_usage_activity(emitted.append, [])
-    assert len(emitted) == 1 and tuple(emitted[0]["skill_titles"]) == ("Skill A",)
-    assert emitted[-1]["id"] == "skill"
     assert shared_chat._mini_agent_activity_detail(SimpleNamespace(task_status_detail="ready"), 2) == "ready"
     assert isinstance(shared_chat._mini_agent_activity_detail(SimpleNamespace(task_titles=["A", "B"]), 2), str)
 
@@ -5228,17 +5204,6 @@ def test_dashboard_cleanup_prunes_old_and_duplicate_records(monkeypatch) -> None
 
 
 def test_suspended_turn_config_feature_and_credentials_helpers(monkeypatch, tmp_path) -> None:
-    store = FakeStore()
-    runtime = FakeRuntime(store)
-    web_app._store_web_screenshot_suspended_turn(
-        runtime,
-        approval_id="approval-1",
-        conversation_id="conv",
-        user_text="screenshot https://example.com",
-    )
-    assert store.suspended[0].approval_id == "approval-1"
-    assert runtime.checkpoints == 1
-
     monkeypatch.delenv("NULLION_MEMORY_ENABLED", raising=False)
     assert web_app._feature_enabled("NULLION_MEMORY_ENABLED") is True
     monkeypatch.delenv("NULLION_SMART_CLEANUP_ENABLED", raising=False)
@@ -5249,7 +5214,7 @@ def test_suspended_turn_config_feature_and_credentials_helpers(monkeypatch, tmp_
     assert web_app._feature_enabled("NULLION_MEMORY_ENABLED") is False
 
 
-    web_app._remember_web_explicit_memory(runtime, user_message="remember this")
+    web_app._remember_web_explicit_memory(FakeRuntime(FakeStore()), user_message="remember this")
 
     with monkeypatch.context() as browser_patch:
         browser_patch.setenv("NULLION_BROWSER_ENABLED", "false")
@@ -5311,7 +5276,7 @@ def test_suspended_turn_config_feature_and_credentials_helpers(monkeypatch, tmp_
     assert default_env == tmp_path / ".nullion" / ".env"
 
 
-def test_doctor_data_cleanup_merges_builder_duplicates_without_age_retention(monkeypatch) -> None:
+def test_doctor_data_cleanup_leaves_saved_skills_alone(monkeypatch) -> None:
     monkeypatch.delenv("NULLION_DATA_RETENTION_DAYS", raising=False)
     store = RuntimeStore()
     first = create_skill_result(
@@ -5356,14 +5321,14 @@ def test_doctor_data_cleanup_merges_builder_duplicates_without_age_retention(mon
 
     assert first.created is True
     assert duplicate.created is False
-    assert counts["skills"] == 1
+    assert "skills" not in counts
     assert counts["chat_events"] == 0
-    assert len(store.skills) == 1
-    assert "legacy" in next(iter(store.skills.values())).tags
+    assert set(store.skills) == {first.skill.skill_id, "legacy-duplicate"}
     assert len(store.conversation_events) == 1
 
 
 def test_doctor_data_cleanup_respects_explicit_retention_days(monkeypatch) -> None:
+    monkeypatch.setenv("NULLION_CHAT_RETENTION_CONFIRMED_DAYS", "30")
     monkeypatch.setenv("NULLION_DATA_RETENTION_DAYS", "30")
     monkeypatch.delenv("NULLION_DATA_RETENTION_TYPES", raising=False)
     store = RuntimeStore()

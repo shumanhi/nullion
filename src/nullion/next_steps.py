@@ -14,6 +14,9 @@ from jsonschema import Draft202012Validator
 FIELD = 'next_steps'
 NOTHING_NEXT = 'nothing_next'
 OPTED_OUT = 'user_opt_out'
+# Nullion's own menu below an answer that is not complete. Its second option ends the request.
+GO_ON = {'question': 'Continue or stop?', 'options': ['Continue with the same requirements', 'Stop here']}
+STOP_OPTION = 2
 
 _WHAT = ('one short question and two to four distinct options in the answer language, for what you can do next with this very result, '
          'such as acting on it, showing other choices or a reminder. State no findings or counts in them. '

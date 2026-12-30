@@ -335,6 +335,7 @@ class _ToolBatch:
         callback = self.state.get("foreground_event_callback")
         if callback is not None and not _agent_turn_was_cancelled(self.state):
             from nullion.request_progress import tool_operation_progress
+            from nullion.run_activity import loaded_skills, skill_activity_event
 
             try:
                 spec = _tool_spec_for_name(self.registry, result.tool_name)
@@ -349,6 +350,8 @@ class _ToolBatch:
                 operation = tool_operation_progress(result, spec)
                 if operation is not None:
                     callback(operation)
+                if skills := loaded_skills((result,)):
+                    callback(skill_activity_event(skills))
             except Exception:
                 logger.debug("Tool lifecycle progress failed; execution continues", exc_info=True)
         if self.source_progress_active and not _agent_turn_was_cancelled(self.state):
@@ -387,6 +390,7 @@ class _ToolBatch:
                     "detail": f"Pages checked: {pages} · Findings: {findings}",
                     "operation_id": operation_id,
                     "source_progress": counts.get("source_progress"),
+                    "current_sources": counts.get("current_sources"),
                     "activity_phase": counts.get("activity_phase"),
                     "observed_progress": {
                         "pages_checked": pages,
@@ -2916,3 +2920,15 @@ def _prior_source_step_context(results: Iterable[ToolResult]) -> list[dict[str, 
         if len(steps) == 6:
             break
     return list(reversed(steps))
+
+
+def read_ahead(turn, invocation, stopped):
+    """A page read that starts while its plan is still written (`early_search`). Its call counts it, so it has no share in the limits of the request."""
+    from nullion.agent_turn.state import _agent_turn_was_cancelled
+    from nullion.langchain_adapters import invoke_scoped_tool
+    from nullion.research_budget import separate_allowance
+    from nullion.tools import tool_execution_cancellation_scope
+
+    with separate_allowance(), tool_execution_cancellation_scope(
+            lambda: stopped.is_set() or _agent_turn_was_cancelled(turn.state)):
+        return invoke_scoped_tool(invocation, tool_registry=turn.registry, policy_store=turn.state.get("runtime_store"))

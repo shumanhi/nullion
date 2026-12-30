@@ -21,6 +21,7 @@ from nullion.agent_turn.destinations import (
     _control_handoff,
     _publication_scope,
     _reader_needs_scope_correction,
+    _supplied_pages,
     _unattempted_public_listing_links,
     scope_selected,
 )
@@ -30,6 +31,7 @@ from nullion.agent_turn.limits import (
     _is_focused_artifact_model_registry,
     _model_create_accepts_timeout,
 )
+from nullion.agent_turn.list_plan import ask_only_whether
 from nullion.agent_turn.listings import (
     _listing_selection_model_input,
     _offer_optional_listing_selection,
@@ -74,6 +76,7 @@ from nullion.search_coverage import (
     browser_page_collection,
 )
 from nullion.shown_once import is_note
+from nullion.skill_library import SKILL_TOOL
 from nullion.tools import (
     ToolSideEffectClass,
     normalize_tool_status,
@@ -96,28 +99,8 @@ def _focused_local_tools(tools, scope):
     return [tool for tool in tools if tool["name"] not in hidden]
 
 
-def _plans_without_lists(results, outcomes):
-    """Whether this turn selected its tools and neither selected nor used any for the web.
-
-    List plans describe finds on the web. `request_outcomes` drops them from a new goal whose call
-    names only other capabilities, yet they are half of the form that goes along with every model call.
-    """
-    from nullion.search_coverage import PUBLIC_RESEARCH_TOOLS
-
-    selections = [result.output for result in results if result.tool_name == "request_tool_scope"
-                  and result.status == "completed" and isinstance(result.output, Mapping)]
-    capabilities = {name for output in selections for name in output.get("capabilities") or ()}
-    # A web research tool can also be selected by its name alone, or stand in for a reader that failed.
-    # Opening a page, such as a local file in the browser, is not research and needs no list.
-    tools = {result.tool_name for result in results}.union(*(
-        output.get(field) or () for output in selections for field in ("selected_tool_names", "required_tool_names")))
-    return (bool(capabilities) and not capabilities & {"web", "browser"}
-            and not tools & (PUBLIC_RESEARCH_TOOLS | {"web_fetch"})
-            and not any(row.get("itemized") for row in outcomes.values()))
-
-
-def _foreground_scope_definition(tool, *, initial, lists=True):
-    """Expose update fields only after the graph has something to update, and list plans only where they can apply."""
+def _foreground_scope_definition(tool, *, initial):
+    """Expose update fields only after the graph has something to update. `list_plan` asks for the plan of a list."""
     if not ((tool.get("input_schema") or {}).get("properties") or {}).get("required_outcomes"):
         return tool
     if initial:
@@ -141,12 +124,8 @@ def _foreground_scope_definition(tool, *, initial, lists=True):
         ),
     }
     fields = {**fields, "kind": foreground}
-    if not lists and fields.pop("itemized", None):
-        declaration = {**declaration, "description": " ".join(filter(None, (declaration.get("description"), (
-            "If the request also needs a list or comparison from the web, first select web alone. The form "
-            "then offers a list plan, which can be added to an open goal by repeating its ID."))))}
     properties["required_outcomes"] = {**declaration, "items": {**items, "properties": fields}}
-    return {**tool, "input_schema": {**schema, "properties": properties}}
+    return ask_only_whether({**tool, "input_schema": {**schema, "properties": properties}})
 
 
 def _without_first_plan(turn, tools):
@@ -648,11 +627,11 @@ def _assess_captured_sources(turn, source, checkpoint, current_results, current_
         source.ledger, current_results, current_source_ids, explicit_targets
     )
     selected_sources = set(scope.get("selected_tool_names") or ()) & turn.budget.source_names
-    untried_source = bool(selected_sources - turn.budget.attempted_sources)
+    source.untried_source = bool(selected_sources - turn.budget.attempted_sources)
     source.needs_destination = source.requested_link_pending and bool(
-        source.unopened_links or captured_destinations_remain or untried_source
+        source.unopened_links or captured_destinations_remain or source.untried_source
     )
-    source.pending_fact_destination = (captured_destinations_remain or untried_source) and any(
+    source.pending_fact_destination = (captured_destinations_remain or source.untried_source) and any(
         row["required"] and row["kind"] == "fact" and row["status"] == "pending"
         for row in checkpoint.outcomes.values()
     )
@@ -701,7 +680,7 @@ def _assess_captured_sources(turn, source, checkpoint, current_results, current_
         and not source.control_handoff
         and bounded_targets_read
         and not (
-            captured_destinations_remain or source.unopened_links or untried_source or source.recovery_pending
+            captured_destinations_remain or source.unopened_links or source.untried_source or source.recovery_pending
         )
     ):
         source.public_handoff = True
@@ -727,7 +706,7 @@ def _assess_captured_sources(turn, source, checkpoint, current_results, current_
         and repeated_browser_batch(turn.results, source.metadata)
     )
     source.stalled_reads = source.stalled_destination_selection
-    if not source.stalled_reads and can_publish and not untried_source and not source.recovery_pending:
+    if not source.stalled_reads and can_publish and not source.untried_source and not source.recovery_pending:
         cached = inspection_progress(turn.results, source.metadata, interleaved_source_names=turn.budget.source_names,
                                      count_cached_reads=True)
         source.stalled_reads = (cached.with_cached_read if bounded_targets_read else cached.cached_only) >= 2
@@ -893,7 +872,7 @@ def _only_public_reads(results):
     from nullion.retained_work_context import INSPECT_TOOL
     from nullion.source_observation_contract import failed_browser_preflight
 
-    reads = {"request_tool_scope", "web_search", "browser_read_pages"}
+    reads = {"request_tool_scope", "web_search", "browser_read_pages", SKILL_TOOL}
     unfinished = False
     for row in results:
         if row.tool_name == "browser_run_task" and failed_browser_preflight(row) is not None:
@@ -1096,6 +1075,40 @@ def _must_write_now(turn):
     )
 
 
+def _check_before_writing(turn: _ModelRequest, source: _SourceContext, prompt: _ModelPrompt):
+    """Offer the file tools once the facts are settled, so that the file is written a single time.
+
+    This lasts three model calls at most, and ends when a reply brought no result. Only the offer changes: the tools stay
+    in the turn's scope, so a program may still write, and a file comes out even when a fact stays open.
+    """
+    from nullion.artifacts import STRUCTURED_ARTIFACT_WRITERS
+    from nullion.request_outcomes import pending
+    from nullion.tools import native_tool_metadata
+
+    state = turn.state
+    still_open = pending(turn.checkpoint.outcomes).values() if turn.checkpoint else ()
+    if (not {"fact", "artifact"} <= {row["kind"] for row in still_open}
+            or state.get("artifacts") or _state_is_scheduled_task_run(state)
+            or state.get("is_request_recovery") or state.get("artifact_selection_pending")
+            or turn.max_iterations is not None and turn.max_iterations - turn.iterations < 6  # Keep steps for the file.
+            or turn.budget is not None and turn.budget.writing()):
+        return
+    calls, seen = state.get("file_held_back") or (0, -1)
+    offered = {tool["name"] for tool in prompt.options["tools"]}
+    writers = offered & (STRUCTURED_ARTIFACT_WRITERS | {"file_write"})
+    if (calls >= 3 or seen == len(turn.results) or not writers or "request_tool_scope" not in offered
+            or not any(row.status == "completed" and row.tool_name != "request_tool_scope"
+                       and getattr(native_tool_metadata(source.registry, row.tool_name), "side_effect_class", None)
+                       == ToolSideEffectClass.READ for row in turn.results)):
+        return
+    turn.state = {**state, "file_held_back": [calls + 1, len(turn.results)]}
+    prompt.options["tools"] = [tool for tool in prompt.options["tools"] if tool["name"] not in writers]
+    prompt.options["messages"] = [*prompt.options["messages"], {"role": "user", "content": [{"type": "text", "text":
+        "Settle the open facts before the file is written. Record each one with outcome_updates in request_tool_scope, "
+        "citing what was read, and read a missing page now. The file tools (" + ", ".join(sorted(writers))
+        + ") are granted and come back right after this check. Do not ask for them and do not write the file's text yet."}]}]
+
+
 def _prepare_read_tools(turn: _ModelRequest, source: _SourceContext, prompt: _ModelPrompt):
     from nullion.retained_work_context import INSPECT_DEFINITION
 
@@ -1131,13 +1144,12 @@ def _prepare_read_tools(turn: _ModelRequest, source: _SourceContext, prompt: _Mo
             or (
                 selected_reads == {"browser_read_pages"}
                 and (source.scope.get("browser_only") or (
-                    len(turn.results) == 1
-                    and turn.results[0].tool_name == "request_tool_scope"
-                    and turn.results[0].status == "completed"
+                    len(turn.steps) == 1
+                    and turn.steps[0].tool_name == "request_tool_scope"
+                    and turn.steps[0].status == "completed"
                     and set(source.scope.get("required_tool_names") or ()) == selected_reads
                     and not source.scope.get("unavailable_tools")
                     and not turn.pending_report_outcomes
-                    and not source.scope.get("learned_browser_skill")
                     and not source.scope.get("public_source_scope")
                 ))
                 and source.itemized
@@ -1173,9 +1185,8 @@ def _prepare_read_tools(turn: _ModelRequest, source: _SourceContext, prompt: _Mo
           and _only_public_reads(turn.results)):
         source_tools = _compact_public_reads(source.scope, source.registry)
         if (source_tools and "web_search" in source_tools and "browser_read_pages" in source_tools
-                and len(turn.results) == 1 and turn.results[0].tool_name == "request_tool_scope"
-                and not source.scope.get("public_source_scope") and not source.scope.get("listing_snapshot")
-                and not source.scope.get("learned_browser_skill")):
+                and len(turn.steps) == 1 and turn.steps[0].tool_name == "request_tool_scope"
+                and not source.scope.get("public_source_scope") and not source.scope.get("listing_snapshot")):
             source.advise(
                 "For public discovery without a supplied destination, use web_search first. "
                 "Find specific source or location pages instead of guessing paths. Batch independent lookups. "
@@ -1183,8 +1194,8 @@ def _prepare_read_tools(turn: _ModelRequest, source: _SourceContext, prompt: _Mo
                 "Establish which items qualify before looking for each item's additional links."
             )
         direct_discovery = (
-            not scope_selected(source.scope, source.registry) and not first_read_outcomes and len(turn.results) == 1
-            and turn.results[0].tool_name == "web_search"
+            not scope_selected(source.scope, source.registry) and not first_read_outcomes and len(turn.steps) == 1
+            and turn.steps[0].tool_name == "web_search"
             and _unattempted_public_listing_links(turn.results, source.metadata)
         )
         # A scope may select search alone while the runtime requires a page
@@ -1196,8 +1207,8 @@ def _prepare_read_tools(turn: _ModelRequest, source: _SourceContext, prompt: _Mo
             and not turn.state.get("public_destination_recovery_attempted")
             and not any(row.tool_name == "browser_read_pages" for row in turn.results)
         ):
-            if (selected_reads == {"web_search"} and len(turn.results) == 1
-                    and turn.results[0].tool_name == "request_tool_scope"):
+            if (selected_reads == {"web_search"} and len(turn.steps) == 1
+                    and turn.steps[0].tool_name == "request_tool_scope"):
                 source.advise(
                     "The scope was granted. No search has run and no sources have been read. "
                     "Call web_search now with the public query. Wait for results before answering."
@@ -1394,7 +1405,7 @@ def _prepare_read_tools(turn: _ModelRequest, source: _SourceContext, prompt: _Mo
                 and not source.ledger["observed_sources"]
                 and not source.ledger["truncated"]
                 and all(
-                    result.status == "completed" and result.tool_name in {"request_tool_scope", "web_search"}
+                    result.status == "completed" and result.tool_name in {"request_tool_scope", "web_search", SKILL_TOOL}
                     for result in turn.results
                 )
                 and all(prompt.candidates.get(row["url"]) == row["title"] for row in source.ledger["candidates"])
@@ -1544,8 +1555,6 @@ def _prepare_read_tools(turn: _ModelRequest, source: _SourceContext, prompt: _Mo
                 and not turn.state.get("is_request_recovery")
                 and not (turn.checkpoint and turn.checkpoint.outcomes)
                 and not _state_is_scheduled_task_run(turn.state),
-                lists=_state_is_scheduled_task_run(turn.state) or not _plans_without_lists(
-                    turn.results, turn.checkpoint.outcomes if turn.checkpoint else {}),
             )
         break
     prompt.options["tools"] = _without_settled_updates(turn, _without_first_plan(turn, prompt.options["tools"]))
@@ -1793,8 +1802,6 @@ def _apply_model_instructions(turn: _ModelRequest, source: _SourceContext, promp
                 "Use reasonable creative defaults. Do not ask for optional details. Only report an access "
                 "limit after a tool reports it. For ordinary conversation answer directly."
             )
-        # A scheduled run has no itemized goals, so their settings would only mislead it.
-        lists = not _state_is_scheduled_task_run(turn.state)
         prompt.options["system"] += (
             "\nPlan only the requested outcomes. Format, tone, ordering and brevity guide the reply, "
             "never separate facts to prove. One status or interactive availability check is a plain fact "
@@ -1805,18 +1812,10 @@ def _apply_model_instructions(turn: _ModelRequest, source: _SourceContext, promp
             "For lists keep inferred details optional. Exclude details the user says are unnecessary. "
             "Distinguish a requested exclusion from a detail the user does not need checked. "
             "One reason per recommendation is enough. "
-            + ("Use itemized.timing only for per-item dates. " if lists else "") +
             "Shared inputs for one interactive search belong "
             "in its description. Preserve both endpoints and all other parameters when submitting that search. "
-            + ("Use opening_hours for visits and schedule for events. " if lists else "") +
             "Action limits are instructions, never facts to prove. "
-            + ("For any part of a day, even without explicit hours, set precision=time and local start_time, "
-               "end_time and timezone. For whole dates require clocks only when requested. "
-               "Keep a single field for each fact. Quote requested links or "
-               "preferences in request_excerpt. " if lists else "") +
             "A comparison can have a negative answer. "
-            + ("For an open list with no separate fields send fields=[] and one plain search query. Omit defaults. "
-               if lists else "")
         )
         if turn.iterations == 1 and not turn.state.get("is_request_recovery") and not _state_is_scheduled_task_run(turn.state):
             scope_tool = next(tool for tool in prompt.options["tools"] if tool["name"] == "request_tool_scope")
@@ -1827,8 +1826,7 @@ def _apply_model_instructions(turn: _ModelRequest, source: _SourceContext, promp
                     "include concise subject queries in initial_public_search, or initial_public_pages for known URLs. "
                     "When searching, put the subject, location, dates and constraints in the query. Omit instructions "
                     "about presentation. Keep literal public names and abbreviations in the query. "
-                    "Only user inclusion conditions qualify items. Keep inferred preferences optional and do not "
-                    "invent a minimum or require extra details, except the compared details when the user asks for a comparison without naming them. Include independent queries for distinct source roles. "
+                    "Include independent queries for distinct source roles. "
                     "Resolve public follow-up subjects and dates in this plan. Do not include private context. "
                     "Cover independent sources and requested link types in this batch. The runtime opens "
                     "the pages and their relevant links before your final answer. Never guess detail links. "
@@ -1839,14 +1837,10 @@ def _apply_model_instructions(turn: _ModelRequest, source: _SourceContext, promp
             prompt.options["system"] += _write_scope_guidance(scope_tool)
             if "required_outcomes" in (scope_tool.get("input_schema", {}).get("properties") or {}):
                 prompt.options["system"] += (
-                    "\nWhen the user asks generally what one named news site shows now, plan one required fact, not itemized. "
+                    "\nWhen the user asks generally what one named news site shows now, plan one required fact, not a list. "
                     "Describe it as that site's current headlines, each with its own story link, and plan only that page. "
                     "For any other news briefing, or when the user asks for details of the stories, "
-                    "plan the stories as items with itemized.articles_as_items=true. "
-                    "Use synthesis for what happened. Use the opened article for its item_page link. "
-                    "For every itemized plan the title supplies the item name. If requested separately use "
-                    "presentation=item_identity. Never request the name again as a synthesis or detail. "
-                    "For research about subjects mentioned in articles, keep the subjects as items."
+                    "plan the stories as a list."
                 )
     if (not turn.results and turn.iterations == 1
             and not turn.state.get("is_request_recovery") and not _state_is_scheduled_task_run(turn.state)
@@ -1870,11 +1864,11 @@ def _apply_model_instructions(turn: _ModelRequest, source: _SourceContext, promp
                 "Honor browser-only and supplied-source constraints. Prior answers and section links "
                 "cannot establish current news. Use fresh sources before answering."
             )
-    if (len(turn.results) == 1 and turn.results[0].tool_name == "request_tool_scope"
+    if (len(turn.steps) == 1 and turn.steps[0].tool_name == "request_tool_scope"
             and not turn.state.get("is_request_recovery") and not _state_is_scheduled_task_run(turn.state)
-            and turn.results[0].status == "completed"
-            and _account_read_ready(turn.results[0].output or {}, prompt.options["tools"])):
-        scope = turn.results[0].output
+            and turn.steps[0].status == "completed"
+            and _account_read_ready(turn.steps[0].output or {}, prompt.options["tools"])):
+        scope = turn.steps[0].output
         if not (turn.checkpoint and turn.checkpoint.outcomes):
             focused = _focus_initial_account_read(scope, prompt.options["tools"])
             if focused is not prompt.options["tools"]:
@@ -1891,10 +1885,10 @@ def _apply_model_instructions(turn: _ModelRequest, source: _SourceContext, promp
             "schema. Prefer a supported relative window for a relative period. Check returned dates and "
             "use returned IDs for any required details."
         )
-    if (len(turn.results) == 1 and turn.results[0].tool_name == "request_tool_scope"
-            and turn.results[0].status == "completed" and not turn.state.get("is_request_recovery")
+    if (len(turn.steps) == 1 and turn.steps[0].tool_name == "request_tool_scope"
+            and turn.steps[0].status == "completed" and not turn.state.get("is_request_recovery")
             and not _state_is_scheduled_task_run(turn.state)):
-        prompt.options["system"] += _account_action_guidance(turn.results[0].output or {}, prompt.options["tools"])
+        prompt.options["system"] += _account_action_guidance(turn.steps[0].output or {}, prompt.options["tools"])
     if (turn.results and source.scope and source.scope.get("artifact_extensions")
             and not turn.state.get("artifacts") and not turn.state.get("is_request_recovery")
             and not _state_is_scheduled_task_run(turn.state)):
@@ -1954,6 +1948,8 @@ def _apply_model_instructions(turn: _ModelRequest, source: _SourceContext, promp
     _state_link_rules_once(source, prompt)
     # Tool-bearing drafts are provisional until the common outcome gate has
     # checked them. Plain message-only turns retain streaming in their one call.
+    # One exception: `writer.may_show_reply_early` shows the finished paragraphs of a longer
+    # first reply, and `take_back_reply` removes them if they were not the answer.
     if turn.results or prompt.options.get("tools"):
         text_delta_callback = None
     if text_delta_callback is not None:
@@ -2055,12 +2051,15 @@ def _offer_inline_draft(writer: _WriterPlan, options):
     )
 
 
-def _only_answers_open(checkpoint, scope, registry, results):
-    """Whether only answers are left to give. A plan can require a change that it lists in no goal."""
+def _only_answers_open(checkpoint, scope, registry, results, *, written_now=()):
+    """Whether only answers are left to give. A plan can require a change that it lists in no goal.
+
+    `written_now` names other kinds that the step itself can still write, such as a draft.
+    """
     from nullion.request_outcomes import RESEARCH_ANSWER_OUTCOME_KINDS
 
     if checkpoint is None or any(
-            row["kind"] not in RESEARCH_ANSWER_OUTCOME_KINDS and row["kind"] != "read_coverage"
+            row["kind"] not in RESEARCH_ANSWER_OUTCOME_KINDS and row["kind"] not in {"read_coverage", *written_now}
             for row in checkpoint.outcomes.values() if row["required"] and row["status"] != "verified"):
         return False
     done = {result.tool_name for result in results if result.status == "completed"}
@@ -2117,21 +2116,29 @@ def _configure_attempt(
         protect_answer=True,
         required_action=writer.required_action,
         force_answer=(force_research_answer or last_execution_call),
+        # Without a plan, nothing says that something is still owed.
+        open_work=lambda: turn.checkpoint is not None and not _only_answers_open(
+            turn.checkpoint, source.scope or {}, turn.registry, turn.results,
+            written_now=("inline_draft",) if writer.inline_draft is not None else ()),
     )
     research_attempt = prepare_model_request(attempt.options, turn.budget, **research_options)
     attempt.phase = research_attempt.phase if research_attempt is not None else None
     attempt.timeout = research_attempt.time_limit if research_attempt is not None else None
+    if research_attempt is not None and getattr(prepared.provider.client, "ends_when_silent", False):
+        attempt.writing_limit = research_attempt.writing_limit
     # The round only limits work that has an answer to fall back on. A resumed
     # request may have to write that answer again.
     if (turn.budget is not None and turn.state.get("retained_itemized_results")
             and (second_round := turn.budget.second_round_remaining()) is not None):
         attempt.timeout = min(second_round, attempt.timeout) if attempt.timeout is not None else second_round
+        attempt.writing_limit = None
         if isinstance(attempt.options.get("timeout"), (int, float)):
             attempt.options["timeout"] = max(.1, min(attempt.options["timeout"], second_round))
     if turn.compact_listing is not None:
         attempt.options.update(_listing_selection_model_input(turn.state, turn.compact_listing))
         attempt.options.pop("text_delta_callback", None)
         attempt.timeout = min(attempt.timeout, 12.0) if attempt.timeout is not None else 12.0
+        attempt.writing_limit = None
         if "timeout" in attempt.options:
             attempt.options["timeout"] = min(attempt.options["timeout"], attempt.timeout)
     elif not turn.verified_delivery:
@@ -2153,7 +2160,7 @@ def _configure_attempt(
                 research_recovery_documents,
             )
 
-            targets = _explicit_read_targets(_public_read_request(turn.state))
+            targets = _supplied_pages(turn.state)
             if len(targets) == 1:
                 evidence = research_recovery_documents(
                     turn.results,

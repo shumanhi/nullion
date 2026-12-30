@@ -243,6 +243,12 @@ def normalize_outbound_network_selector(target: str) -> str:
     return _policy_domain_for_host(host)
 
 
+def recorded_site(target: str) -> str:
+    """Name the site of a network target for a saved record. The rest of an address can carry a key."""
+    parsed = urlparse(target if "://" in target else f"https://{target}")
+    return f"{parsed.scheme}://{parsed.hostname}" if parsed.hostname else ""
+
+
 def _selector_specificity(rule: BoundaryPolicyRule, request: BoundaryPolicyRequest) -> int:
     if rule.selector == "*":
         return 1

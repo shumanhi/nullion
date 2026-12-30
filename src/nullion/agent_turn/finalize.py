@@ -56,6 +56,7 @@ from nullion.agent_turn.receipts import (
     _post_tool_delivery_nudge,
     _raw_tool_payload_delivery_nudge,
     _repair_raw_tool_payload_final_text,
+    _short_answer_stands,
     _tool_result_completion_text,
     _tool_result_structured_text,
 )
@@ -1111,9 +1112,7 @@ class _ReplyDraft:
                     self.final_text = tool_completion_text
                 elif self.artifacts:
                     self.final_text = self.final_text
-                elif (structured_text := _tool_result_structured_text(self.tool_results)) is not None:
-                    self.final_text = structured_text
-                elif not self.state.get("post_tool_delivery_nudged", False):
+                elif not (self.state.get("short_answer_asked") or self.state.get("post_tool_delivery_nudged")):
                     self.messages.append(
                         {
                             "role": "assistant",
@@ -1124,7 +1123,11 @@ class _ReplyDraft:
                     self.messages.append(
                         {"role": "user", "content": [{"type": "text", "text": _post_tool_delivery_nudge()}]}
                     )
-                    return {"messages": self.messages, "post_tool_delivery_nudged": True}
+                    return {"messages": self.messages, "short_answer_asked": True}
+                elif self.final_text and _short_answer_stands(self.tool_results):
+                    pass  # Asked once more, the model kept its short answer, and all of the work is done.
+                elif (structured_text := _tool_result_structured_text(self.tool_results)) is not None:
+                    self.final_text = structured_text
                 else:
                     self.final_text = _last_useful_tool_message(self.tool_results)
             else:
@@ -1319,6 +1322,54 @@ class _ReplyDraft:
             or _required_embedded_media_extensions_from_turn_state(self.state)
         )
 
+    def _answer_no_round_can_complete(self, decision, missing_attachment, missing_required_tool):
+        """The partial answer to keep, and whether its source tools are closed. None when another round can still help."""
+        if decision.partial_report_ready and not is_raw_tool_payload_reply(
+            reply=decision.reply, tool_results=self.tool_results
+        ):
+            # The primary has consumed an exact native incomplete capture and
+            # chosen to report it. Keep the failure grade and native limitation;
+            # do not spend three more model calls requesting the same success.
+            return decision.reply, False
+        if decision.satisfied or not missing_required_tool:
+            return None
+        missing_tools = set(_missing_required_tool_names(decision.missing_requirements))
+        if not missing_tools:
+            return None
+        if (
+            missing_tools.issubset(self.state.get("research_final_closed_tools") or ())
+            and not missing_attachment
+            and not self.artifacts
+            and not _turn_has_artifact_delivery_contract(self.state)
+        ):
+            # The source tools are closed. Preserve the authored partial and
+            # its native limitation instead of retrying an unavailable step.
+            reply = decision.reply
+            if any(
+                is_raw_tool_payload_reply(reply=draft, tool_results=self.tool_results)
+                or is_safe_raw_tool_payload_replacement_reply(reply=draft, tool_results=self.tool_results)
+                for draft in (self.final_text, reply)
+            ):
+                reply = operation_failure_reply(self.tool_results, required_tool_names=missing_tools)
+            return reply, True
+        from nullion.agent_turn.policy import _nothing_saved_to_change
+        from nullion.request_outcomes import pending
+
+        if (not missing_attachment and self.final_text
+                and _nothing_saved_to_change(self.state.get("tool_registry"), self.tool_results, missing_tools)):
+            # Nothing is saved that the missing step could change. Another round cannot run it.
+            return self.final_text, False
+        workflow = self.state.get("workflow_checkpoint")
+        if missing_tools.issubset(
+                _terminally_unavailable_tool_names(self.tool_results)
+                | readers_stopped_by_sign_in(
+                    self.tool_results, open_goals=len(pending(workflow.outcomes)) if workflow else None)):
+            # The producer has considered the failure and returned a final
+            # answer. Scope retries cannot repair a native terminal blocker.
+            # Preserve its incomplete outcome and let a new user turn retry.
+            return self.final_text or decision.reply, False
+        return None
+
     def _request_missing_work(self):
         if self.should_enforce_fulfillment and self.state.get("runtime_store") is not None:
             decision = evaluate_response_fulfillment(
@@ -1345,69 +1396,16 @@ class _ReplyDraft:
             else:
                 missing_attachment = False
                 missing_required_tool = False
-            if decision.partial_report_ready and not is_raw_tool_payload_reply(
-                reply=decision.reply, tool_results=self.tool_results
-            ):
-                # The primary has consumed an exact native incomplete capture and
-                # chosen to report it. Keep the failure grade and native limitation;
-                # do not spend three more model calls requesting the same success.
+            if (kept := self._answer_no_round_can_complete(decision, missing_attachment, missing_required_tool)) is not None:
+                reply, closed = kept
                 return _complete_agent_turn(
                     self.state,
-                    final_text=decision.reply,
+                    final_text=reply,
                     response_fulfilled=False,
-                    completion_failure_reply=decision.reply,
+                    completion_failure_reply=reply,
+                    normal_finalization=closed,
                 )
             if not decision.satisfied and (missing_attachment or missing_required_tool):
-                missing_tools = set(_missing_required_tool_names(decision.missing_requirements))
-                if (
-                    missing_tools
-                    and missing_tools.issubset(self.state.get("research_final_closed_tools") or ())
-                    and not missing_attachment
-                    and not self.artifacts
-                    and not _turn_has_artifact_delivery_contract(self.state)
-                ):
-                    # The source tools are closed. Preserve the authored partial and
-                    # its native limitation instead of retrying an unavailable step.
-                    reply = decision.reply
-                    if any(
-                        is_raw_tool_payload_reply(reply=draft, tool_results=self.tool_results)
-                        or is_safe_raw_tool_payload_replacement_reply(reply=draft, tool_results=self.tool_results)
-                        for draft in (self.final_text, reply)
-                    ):
-                        reply = operation_failure_reply(self.tool_results, required_tool_names=missing_tools)
-                    return _complete_agent_turn(
-                        self.state,
-                        final_text=reply,
-                        response_fulfilled=False,
-                        completion_failure_reply=reply,
-                        normal_finalization=True,
-                    )
-                from nullion.agent_turn.policy import _nothing_saved_to_change
-                from nullion.request_outcomes import pending
-
-                workflow = self.state.get("workflow_checkpoint")
-                if (missing_tools and not missing_attachment and self.final_text
-                        and _nothing_saved_to_change(self.state.get("tool_registry"), self.tool_results, missing_tools)):
-                    # Nothing is saved that the missing step could change. Another round cannot run it.
-                    return _complete_agent_turn(
-                        self.state,
-                        final_text=self.final_text,
-                        response_fulfilled=False,
-                        completion_failure_reply=self.final_text,
-                    )
-                if missing_tools and missing_tools.issubset(
-                        _terminally_unavailable_tool_names(self.tool_results)
-                        | readers_stopped_by_sign_in(
-                            self.tool_results, open_goals=len(pending(workflow.outcomes)) if workflow else None)):
-                    # The producer has considered the failure and returned a final
-                    # answer. Scope retries cannot repair a native terminal blocker.
-                    # Preserve its incomplete outcome and let a new user turn retry.
-                    return _complete_agent_turn(
-                        self.state,
-                        final_text=self.final_text or decision.reply,
-                        response_fulfilled=False,
-                        completion_failure_reply=self.final_text or decision.reply,
-                    )
                 if missing_attachment:
                     artifact_scope = _maybe_widen_scope_for_missing_artifacts(
                         self.state, missing_requirements=decision.missing_requirements
@@ -1553,9 +1551,6 @@ class _ReplyDraft:
                 "messages": self.messages,
                 "raw_tool_payload_nudge_count": nudge_count,
                 "tool_results": self.tool_results,
-                "browser_terminal_revalidation_attempt_keys": list(
-                    self.state.get("browser_terminal_revalidation_attempt_keys") or []
-                ),
             }
         self.raw_payload_like = bool(
             is_raw_tool_payload_reply(reply=self.final_text, tool_results=self.tool_results)

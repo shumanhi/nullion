@@ -28,6 +28,8 @@ _PAUSE_REASONS = frozenset({'model_call_limit', 'native_call_limit'})
 # With one of these, the next call is the answer.
 _ANSWER_ONLY_REASONS = frozenset({'focused_limit', 'retained_inspection_limit', 'verified_public_outcomes',
                                   'scope_selection_stalled', 'code_mode_stopped', 'proof_refused'})
+# These requests went in circles, so more of the same is not offered for them.
+_CIRCLE_REASONS = frozenset({'scope_selection_stalled', 'proof_refused'})
 QUESTION_LIMIT = 'question_limit'
 JOB_TOKEN_LIMIT = 'job_token_limit'
 # Previously saved checkpoints can carry a deadline-only writing phase.
@@ -111,6 +113,8 @@ def _specs(registry):
 class ResearchModelAttempt:
     phase: str
     time_limit: float | None
+    # How long a call may go on that still sends its answer. The rest is for a shorter second try.
+    writing_limit: float | None = None
 
 
 @dataclass
@@ -140,6 +144,8 @@ class ResearchBudget:
     reads: dict = field(default_factory=dict)
     # Extra links already searched for this request, see agent_turn/link_lookup.py.
     link_lookup: object = None
+    # The first searches of a plan that was still being written, see agent_turn/early_search.py.
+    early_read: object = None
     # What this question's model requests already sent at their start.
     request_start: RequestStart = field(default_factory=RequestStart, repr=False)
     local_operations: set = field(default_factory=set)
@@ -167,9 +173,15 @@ class ResearchBudget:
     # The steps this turn may take at all.
     most_steps: int | None = None
     answers_past_limit: int = 0
+    # A list whose items couldn't be proven was given up once, so the answer is written from the pages.
+    list_given_up: bool = False
+    # Reading had ended for another reason, and then the total limit forced the final answer while an action or a
+    # file was still open.
+    left_unfinished: bool = False
     finishing: bool = False
     # A part of the answer was shown while it was written. Only the final message replaces it.
     answer_shown: bool = False
+    reply_shown: bool = False  # Plain words of a first step are on the screen, and nothing has followed them yet.
     lock: object = field(default_factory=threading.RLock, repr=False)
 
     def configure(self, registry, decision=None):
@@ -497,6 +509,13 @@ class ResearchBudget:
     def model_returned(self, elapsed):
         self.model_latency_high_water = max(self.model_latency_high_water, elapsed)
 
+    def explains_a_stop(self):
+        """Whether the answer has to say what a stopped request really did, and what it didn't.
+
+        A request can pass its total limit after its reading ended for another reason, with an action or a file open.
+        """
+        return self.reason in {QUESTION_LIMIT, 'proof_refused'} or self.left_unfinished
+
     def prompt(self, *, phase=None):
         if not self.active:
             return ''
@@ -504,14 +523,14 @@ class ResearchBudget:
         if phase == 'final_answer':
             guidance = ('Final answer pass. Answer the original request from the evidence already collected. '
                         'Give the supported findings now and name any specific missing fact.')
-            if self.reason in {QUESTION_LIMIT, 'proof_refused'}:
+            if self.explains_a_stop():
                 guidance += (' First say what this request really did or changed, what was not done and why, from the '
                              'step results. A completed step counts even if its goal was never recorded.')
             if self.job_reading_closed():
                 guidance += (' This job reached its reading limit. Report every finding from all that was read, one line for'
                              ' each with its proof, not only a status. State each finding once, with no paragraph that'
                              ' sums them up. Say in one short sentence what was not read or checked.')
-            if self.reason == QUESTION_LIMIT:
+            if self.reason == QUESTION_LIMIT or self.left_unfinished:
                 guidance += (' This request reached its limit. If anything it asked for is missing, say plainly that you'
                              ' stopped early and what is missing, so the person can decide whether to go on.')
         elif writing:
@@ -630,9 +649,7 @@ def capture_research_scope(registry):
             break
     evidence = None
     if underlying is not None:
-        saved = underlying._evidence
-        evidence = asdict(replace(saved, browser_skills=()))
-        evidence["browser_skills"] = [skill.skill_id for skill in saved.browser_skills]
+        evidence = asdict(underlying._evidence)
     return {'allowed_tools': sorted({spec.name for spec in _specs(registry)}),
             'scope': asdict(scope) if isinstance(scope, TurnToolScopeDecision) else None,
             'scope_evidence': evidence,
@@ -653,7 +670,7 @@ def suspended_research_scope(rows):
         if isinstance(row, dict) and isinstance(row.get('research_scope'), dict)), None)
 
 
-def restore_research_scope(registry, saved, *, store=None, principal_id=None):
+def restore_research_scope(registry, saved):
     """Rebuild the saved view over the currently registered, policy-checked tools."""
     from nullion.agent_turn.recovery import _FocusedRecoveryToolRegistry
     from nullion.turn_context_policy import ScopedTurnToolRegistry, TurnToolEvidence, TurnToolScopeDecision
@@ -663,16 +680,7 @@ def restore_research_scope(registry, saved, *, store=None, principal_id=None):
     if scope is not None and evidence is not None:
         scope_values = {name: tuple(value) if isinstance(value, list) else value for name, value in scope.items()}
         evidence_values = {name: tuple(value) if isinstance(value, list) else value for name, value in evidence.items()}
-        from nullion.skill_usage import browser_skills_for_principal
-
-        # An old snapshot may contain full records. Never restore saved
-        # instructions or permissions in place of the current owner's catalog.
-        ids = {item.get("skill_id") if isinstance(item, dict) else item
-               for item in evidence_values.pop("browser_skills", ()) or ()
-               if isinstance(item, str) or isinstance(item, dict) and isinstance(item.get("skill_id"), str)}
-        if ids:
-            evidence_values["browser_skills"] = tuple(
-                skill for skill in browser_skills_for_principal(store, principal_id) if skill.skill_id in ids)
+        evidence_values.pop("browser_skills", None)  # Saved before v0.14, when website skills were still learned.
         registry = ScopedTurnToolRegistry(registry, tool_scope_decision=TurnToolScopeDecision(**scope_values),
             evidence=TurnToolEvidence(**evidence_values))
     return _FocusedRecoveryToolRegistry(ensure_research_scope(registry), set(saved['allowed_tools']))
@@ -787,11 +795,13 @@ def research_context():
     if current_budget() is not None:
         yield current_budget()
         return
-    token = _current.set(ResearchBudget())
+    token = _current.set(budget := ResearchBudget())
     try:
-        yield current_budget()
+        yield budget
     finally:
         _current.reset(token)
+        if budget.early_read is not None:
+            budget.early_read.close()
 
 
 @contextmanager
@@ -874,17 +884,21 @@ def prepare_model(state):
 
 
 def prepare_model_request(kwargs, budget=None, *, production=False, protect_answer=False, force_answer=False,
-                          required_action=False):
-    """Apply shared call accounting to every model attempt, including retries."""
+                          required_action=False, open_work=None):
+    """Apply shared call accounting to every model attempt, including retries.
+
+    `open_work` says whether the request still owes an action or a file. It is only asked past the total limit.
+    """
     budget = budget or current_budget()
     if budget is None or not budget.active:
         return
     with budget.lock:
         phase = 'research'
-        remaining = None
+        remaining = writing_limit = None
         if budget.writing(reserve_answer=True):
             phase = 'writing'
             remaining = budget.writing_remaining()
+            writing_limit = remaining - budget.writing_window() / 4
             budget.writing_calls += 1
             definitions = kwargs.get('tools', ())
             budget.finishing = production or required_action
@@ -904,14 +918,25 @@ def prepare_model_request(kwargs, budget=None, *, production=False, protect_answ
                     definitions = []
                 else:
                     remaining = discretionary
+            if budget.reason != QUESTION_LIMIT:
+                budget.left_unfinished = (phase == 'final_answer' and open_work is not None
+                                          and budget.past_question_limit() and open_work())
+                if budget.left_unfinished and budget.reason not in _CIRCLE_REASONS:
+                    # This limit is what leaves the request unfinished.
+                    budget.reason = QUESTION_LIMIT
             source_names = budget.unconditional_sources()
             kwargs['tools'] = [tool for tool in definitions if tool.get('name') not in source_names]
         else:
             budget.model_calls += 1
-        if remaining is not None and not production and isinstance(kwargs.get('timeout'), (int, float)):
-            kwargs['timeout'] = max(.1, min(kwargs['timeout'], remaining))
+        if production:
+            remaining = writing_limit = None
+        if remaining is not None:
+            writing_limit = max(remaining, writing_limit)
+            if isinstance(kwargs.get('timeout'), (int, float)):
+                writing_limit = max(.1, min(kwargs['timeout'], writing_limit))
+                kwargs['timeout'] = max(.1, min(kwargs['timeout'], remaining))
         kwargs['system'] = str(kwargs.get('system') or '') + budget.prompt(phase=phase)
-        return ResearchModelAttempt(phase, remaining if not production else None)
+        return ResearchModelAttempt(phase, remaining, writing_limit)
 
 
 def _cache_key(spec, invocation):

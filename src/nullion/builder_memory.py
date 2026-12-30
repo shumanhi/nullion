@@ -51,6 +51,7 @@ from nullion.memory import (
     UserMemoryEntry,
     UserMemoryKind,
     _SECRET_OR_TOKEN_RE,
+    MEMORY_GROUP_NAMES,
     effective_memory_kind,
     memory_has_expired,
     temporary_memory_expiry,
@@ -200,13 +201,6 @@ def _memory_kind_value(kind: object) -> str:
     if value.endswith(".fact"):
         return UserMemoryKind.FACT.value
     return value
-
-
-_MEMORY_BUCKET_LABELS: dict[UserMemoryKind, str] = {
-    UserMemoryKind.PREFERENCE: "Long-term",
-    UserMemoryKind.ENVIRONMENT_FACT: "Mid-term",
-    UserMemoryKind.FACT: "Short-term",
-}
 
 
 class _BuilderMemoryState(TypedDict, total=False):
@@ -855,7 +849,7 @@ def memory_pressure_for_owner(
         limit = policy.limit_for_kind(kind)
         bucket = {
             "kind": kind.value,
-            "label": _MEMORY_BUCKET_LABELS[kind],
+            "label": MEMORY_GROUP_NAMES[kind],
             "count": count,
             "limit": limit,
             "full": count > 0 and count >= limit,

@@ -43,13 +43,9 @@ async def test_scheduled_critique_preserves_producer_findings(monkeypatch) -> No
     monkeypatch.setattr(deep_agent_runner, "nullion_tools_as_langchain_tools", fake_langchain_tools)
     monkeypatch.setattr(deep_agent_runner, "_deep_agent_meta_tools", lambda *_args, **_kwargs: [])
 
-    async def fail_completion(*_args, **_kwargs):  # noqa: ANN001
-        return {"status": "failure", "answer": "Insufficient verified evidence."}
-
     async def best_effort_fallback(*_args, **_kwargs):  # noqa: ANN001
         raise AssertionError("Rejected work must not be promoted by another summary")
 
-    monkeypatch.setattr(deep_agent_runner, "_scheduled_task_completion_decision", fail_completion)
     monkeypatch.setattr(deep_agent_runner, "_fallback_answer_from_tool_evidence", best_effort_fallback)
 
     task = TaskRecord(
@@ -110,13 +106,9 @@ async def test_scheduled_synthesis_does_not_need_editor_permission(monkeypatch) 
     monkeypatch.setattr(deep_agent_runner, "nullion_tools_as_langchain_tools", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(deep_agent_runner, "_deep_agent_meta_tools", lambda *_args, **_kwargs: [])
 
-    async def fail_completion(*_args, **_kwargs):  # noqa: ANN001
-        return {"status": "failure", "answer": "Insufficient verified evidence."}
-
     async def unexpected_fallback(*_args, **_kwargs):  # noqa: ANN001
         raise AssertionError("best-effort fallback should not run without completed tool evidence")
 
-    monkeypatch.setattr(deep_agent_runner, "_scheduled_task_completion_decision", fail_completion)
     monkeypatch.setattr(deep_agent_runner, "_fallback_answer_from_tool_evidence", unexpected_fallback)
 
     task = TaskRecord(

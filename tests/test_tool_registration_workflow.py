@@ -4364,9 +4364,7 @@ def test_cached_skill_pack_index_stays_compact_and_omits_full_docs(monkeypatch) 
     assert len(text) < 700
 
 
-def test_cron_schema_generation_does_not_depend_on_private_helper(monkeypatch) -> None:
-    monkeypatch.delattr(tools, "_cron_tool_properties")
-
+def test_cron_schemas_do_not_share_changeable_parts() -> None:
     create_schema = tools._default_input_schema_for_tool("create_cron")
     update_schema = tools._default_input_schema_for_tool("update_cron")
 

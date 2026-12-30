@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from nullion.cron_delivery import _apply_cron_alert_delivery_policy
+from nullion.cron_delivery import _UNDECIDED_NOTICE, _apply_cron_alert_delivery_policy
 from nullion.cron_execution_tools import CronExecutionToolRegistry, ScheduledDeliveryHistory, scheduled_model_tool
 from nullion.nothing_new import only_nothing_new, unread_pages
 from nullion.request_outcomes import apply_scope, continuation_update, outcome_only_scope_receipt, pending, research_answer_definition
@@ -152,6 +152,10 @@ def test_a_check_that_found_nothing_new_ends_silently_only_if_the_decision_agree
     result = {'response_fulfilled': True, '_cron_public_sources_only': True, 'tool_results': [read], 'text': '新しい催しはない'}
     _apply_cron_alert_delivery_policy(JOB, result, model_client=Provider(), workflow_checkpoint=_checkpoint([_update()], [read]))
     assert 'closed these findings as nothing new' in prompts[0]
+    if reason == 'insufficient_evidence':  # Every goal was proven, so the person is told that the check couldn't decide.
+        assert result['text'].startswith(_UNDECIDED_NOTICE) and '新しい催しはない' not in result['text']
+        assert result['cron_alert_delivery_reason'] == reason and not result.get('cron_report_failed')
+        return
     assert result['cron_alert_delivery_decision'] == 'silent'
     assert bool(result.get('cron_report_failed')) is not silent
     assert result['response_fulfilled'] is silent

@@ -462,6 +462,21 @@ def _command_after_runner(words, name):
     return rest
 
 
+def command_programs(command) -> list[str]:
+    """The program names in a command, for the record of what ran. Not reliable enough to allow anything by them:
+    a shell has too many ways to run something else under a harmless name. Empty when the command can't be read.
+    """
+    if not isinstance(command, str):
+        return []
+    try:
+        starts = [words[0] for segment in _shell_segments(_shell_lexemes(command))
+                  if (words := _strip_shell_wrappers(_shell_command_words(segment)[0]))]
+    except _ShellParseError:
+        return []
+    return list(dict.fromkeys(word.value.rsplit("/", 1)[-1][:60] for word in starts
+                              if not word.dynamic and re.fullmatch(r"[\w./+-]+", word.value)))[:20]
+
+
 def _filesystem_change_in(command):
     """Whether any word of a command names a program that changes files."""
     return any(Path(word).name.lower() in _TERMINAL_FILESYSTEM_MUTATION_COMMANDS or word in {'-delete', 'eval'}

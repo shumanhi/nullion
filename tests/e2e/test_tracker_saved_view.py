@@ -86,12 +86,12 @@ def board(tmp_path, monkeypatch):
 
     calls = []
 
-    def create(expected, *, landmark='Gleis', one_shot=True):
+    def create(expected, *, landmark='Gleis', one_shot=True, before=lambda read: read):
         step = {'tool_name': 'browser_extract_text', 'arguments': {
             'session_id': 'mine', 'selector': '#board p:last-of-type', 'ready_text': landmark}}
         read = run('browser_extract_text', **step['arguments'])
         assert read.status == 'completed', read
-        calls.append(read)
+        calls.append(before(read))
         return read, run('create_live_tracker', name='Brisa', duration_seconds=180, interval_seconds=5, probe=[step],
             stop_after_match=one_shot, matcher={'kind': 'structured', 'summary': 'Gleis',
                 'conditions': [{'step': 0, 'pointer': '/text', 'op': 'equals', 'value': expected}]},
@@ -155,6 +155,8 @@ def test_a_repeated_press_never_sends_anything(board):
     assert board.run('browser_click_element', session_id='mine', text='Merken').status == 'completed'
     _, created = board.create('Gleis 7', landmark='Brisa 10:20')
     assert created.status == 'completed' and created.output['state'] == 'active', created
+    # The first check waits until the chat has shown the tracker.
+    board.store.confirm_start_receipt(created.output['id'], created.output['expires_at'])
     sent = board.saved
     assert sent == 1, 'Only the press in the chat was sent'
     # The page tries again eleven seconds after its request was refused.
@@ -253,6 +255,25 @@ def test_a_page_that_looks_different_when_opened_again_gets_no_tracker(board):
     assert created.output['validation']['code'] == 'source_not_repeatable'
     assert created.output['validation']['problem']['code'] in {'source_not_ready', 'source_error'}
     assert board.store.list('workspace_admin') == []
+
+
+@pytest.mark.parametrize('met', [False, True])
+def test_a_request_that_used_up_its_reads_can_still_start_a_tracker(board, met):
+    from nullion.research_budget import current_budget, research_context
+
+    with research_context():
+        board.open()
+        board.run('browser_click_element', session_id='mine', text='West')
+
+        def close(read):
+            current_budget().finish_research('native_call_limit')
+            assert board.open().output['reason'] == 'research_budget_exhausted'
+            return read
+
+        _, created = board.create('Brisa 10:20' if met else 'Gleis 7', landmark='Brisa 10:20', before=close)
+        assert created.status == 'completed' and created.output['state'] == ('already_met' if met else 'active'), created
+        assert bool(created.output.get('current_result')) is met
+        assert current_budget().writing(), 'The trial read does not reopen the research'
 
 
 def test_a_condition_that_is_already_met_starts_no_one_shot_tracker(board):

@@ -32,6 +32,7 @@ from nullion.research_item_review import (
 )
 from nullion.cron_execution_tools import ScheduledDeliveryHistory
 from nullion.execution_outcome import unfinished_parts
+from nullion.skill_library import SKILL_TOOL, is_skill_read
 from nullion.tools import native_tool_metadata
 from nullion.source_observation_contract import source_execution_blocked
 from nullion.search_coverage import BROWSER_LISTING_TOOLS as _BROWSER_LISTING_TOOLS, BROWSER_PAGE_READERS
@@ -245,7 +246,7 @@ class _ScopeField(_ResearchField, total=False):
 
 class _RequestedCount(TypedDict):
     __pydantic_config__ = ConfigDict(extra='forbid')
-    count: Annotated[int, Field(ge=1, le=MAX_RESEARCH_ITEMS)]
+    count: Annotated[int, Field(ge=1, le=1000)]
     quote: Annotated[str, Field(min_length=1, max_length=200, description='Exact quantity or single-winner phrase. Exclude unrelated quantities.')]
 
 
@@ -297,7 +298,8 @@ class _RequestedKind(TypedDict):
     __pydantic_config__ = ConfigDict(extra='forbid')
     quote: Annotated[str, Field(min_length=1, max_length=120, description='The exact words of the request that name the kind.')]
     label: Annotated[str, Field(min_length=1, max_length=80, description=(
-        'The kind as a page would state it, precise enough to tell it from the others, such as Feature film.'))]
+        'The kind precise enough to tell it from similar ones, with a place or another limit that the request itself gives it, '
+        'such as Feature film or Cooking class in Lisbon.'))]
 
 
 class _NamedSource(TypedDict):
@@ -323,13 +325,14 @@ class _PlannerPlan(_PlanContext):
         'considered about the items, such as fit with something they own, a stated limit or one best pick. '
         'Skip the subject, quantity, output format and how to search.'))]]
     requested_kind: NotRequired[Annotated[list[_RequestedKind], Field(max_length=1, description=(
-        'The kind of item the user asks for, when the same pages also list other kinds, such as films beside series. '
-        'Use [] when a page would not mix kinds.'))]]
+        'The kind of item the user asks for. Every item is then asked whether it is one, and others are left out. '
+        'Use [] when the request names no kind, such as things to do.'))]]
     named_sources: NotRequired[Annotated[list[_NamedSource], Field(max_length=8, description=(
         'Each service, store or website the user names as a place the items can come from, when there are two or more. '
         'Use [] for one or none.'))]]
     saved_links: NotRequired[Annotated[list[_SavedLink], Field(max_length=3, description=(
         'Each link preference in known user memory that applies to these items. Use [] when none applies. '
+        'One about another kind of thing does not apply: a wish for films says nothing about concerts or opening hours. '
         'Never repeat one in fields.'))]]
 
 
@@ -397,6 +400,19 @@ def saved_link_decision(outcomes, *, required):
         **item['properties'], 'itemized': {**plan, 'properties': fields, 'required': needed}}}}
 
 
+LIST_GOAL = (
+    'A list is a goal for recommendations, comparisons or separate records, and whenever the answer names '
+    'several events, places, products or other things, also if the request asks no more than what there is. '
+    'Use one goal per collection. '
+    'For one subject’s status or available choices under given conditions, use ordinary facts. '
+    'The departures of one route, or the rows of one timetable or price list, are one ordinary fact.')
+
+
+def takes_lists(capabilities):
+    """List plans describe finds on the web. A new goal of a call that names only other tools gets none."""
+    return not capabilities or 'web' in capabilities
+
+
 def scope_properties(*, validate_update_tokens=True, planner=False):
     from nullion.nothing_new import MARK
     from nullion.notebook import SHAPE
@@ -409,7 +425,9 @@ def scope_properties(*, validate_update_tokens=True, planner=False):
             'items': {
             'type': 'object', 'additionalProperties': False, 'required': ['id', 'description'],
             'properties': {'id': {'type': 'string', 'minLength': 1, 'maxLength': 120},
-                'description': {'type': 'string', 'minLength': 1, 'maxLength': 1200},
+                'description': {'type': 'string', 'minLength': 1, 'maxLength': 1200, 'description': (
+                    'What the person asked for, with its names, dates and conditions, and nothing more. Never add a detail nobody asked for, '
+                    'such as a price or an official link when they ask what is on. An answer may still give it if the pages have it.')},
                 'answer_language': {'type': 'string', 'maxLength': 40,
                     'description': 'Always give this for facts: the English name of the language the answer is to be written in, such as '
                                    'English or Portuguese. It is the language of the person’s own message, unless they or their saved settings ask for another one.'},
@@ -425,15 +443,11 @@ def scope_properties(*, validate_update_tokens=True, planner=False):
                 'request_excerpt': {'type': 'string', 'minLength': 1, 'maxLength': 600,
                     'description': 'For a required standalone source link or source-coverage report alongside a shortlist, '
                                    'quote the exact words asking to receive that separate deliverable. Instructions to '
-                                   'search, open, or check sources only describe how to research. Put per-item links '
-                                   'in the itemized fields.'},
+                                   'search, open, or check sources only describe how to research. Links for each item '
+                                   'belong to the plan of the list.'},
                 'itemized': {**deepcopy(_research_plan_schema(planner)),
-                    'description': 'Use itemized for recommendations, comparisons or separate records, and whenever the answer names '
-                                   'several events, places, products or other things, also if the request asks no more than what there is. '
-                                   'Use one outcome per collection. Keep attributes and links for each item together '
+                    'description': LIST_GOAL + ' Keep attributes and links for each item together '
                                    'as fields on that item, never as parallel lists. '
-                                   'For one subject’s status or available choices under given conditions, use ordinary facts. '
-                                   'The departures of one route, or the rows of one timetable or price list, are one ordinary fact. '
                                    'Preserve the exact conditions and synthesize the answer across captured evidence. '
                                    'For one best choice in open discovery use allow_alternative_items=true with requested_count.count=1, '
                                    'even when comparing many sources. Otherwise specify requested_count only for an explicit quantity. '
@@ -454,7 +468,7 @@ def scope_properties(*, validate_update_tokens=True, planner=False):
                                 'delivery_target': {'type': 'string'}}}}}}},
             'description': (
                 'Stable IDs for requested outcomes only. Omit defaults, intermediate steps and prohibitions. '
-                'Keep IDs across scope changes. Only repeat an existing declaration to add an itemized plan to a pending fact. '
+                'Keep IDs across scope changes. Only repeat an existing declaration to turn a pending fact into a list. '
                 'fact for underlying data, observations, recalled links or testing a working URL. Reversible search forms '
                 'prepare facts. For an expressly accepted alternative, include an observed blocker in the same fact. '
                 'source_link for a source read, listed_link for destination URLs copied from the link index. '
@@ -705,16 +719,6 @@ def register_reviewed_scope_reference(result, text_pointer, *, receipt):
     if _pointer(result.output, pointer) is not False:
         return None
     return _remember_evidence_reference(result, pointer, None, False, receipt, reviewed_scope=True)
-
-
-def without_evidence_references(rows):
-    """Copies of serialized tool results that leave out the references their reads have issued."""
-    copies = []
-    for row in rows:
-        kept = {key: value for key, value in (row.get('response_requirements') or {}).items() if key != _EXCERPT_REFERENCES}
-        row = {key: value for key, value in row.items() if key != 'response_requirements'}
-        copies.append({**row, 'response_requirements': kept} if kept else row)
-    return copies
 
 
 def excerpt_references(result):
@@ -1266,6 +1270,14 @@ def _without_column_numbers(quote, result, pointer):
     return as_on_the_page(quote, [text]) or quote
 
 
+def _runs_a_job(registry):
+    while registry is not None:
+        if getattr(registry, 'scheduled_task_execution_registry', False):
+            return True
+        registry = getattr(registry, '_delegate', None)
+    return False
+
+
 def _evidence(refs, status, results, *, allow_retained=False, kind='fact', registry=None,
               research_answer=False, sourced_report=False, displayed_excerpts=None, pages=None):
     from nullion.absent_files import proves_absence
@@ -1312,7 +1324,7 @@ def _evidence(refs, status, results, *, allow_retained=False, kind='fact', regis
         elif 'evidence_ref' in ref:
             ref = _resolve_excerpt_reference(ref, by_id.values(),
                 displayed_excerpts=displayed_excerpts if research_answer and kind == 'fact' else None)
-            if ref.pop('reviewed_scope', False) and (not research_answer or kind != 'fact'):
+            if ref.pop('reviewed_scope', False) and (not (research_answer or sourced_report) or kind != 'fact'):
                 raise ValueError('A reviewed scope can only support a research fact limited to the checked text')
             # A message that was read stands on its own, even if another one of its group could not be read.
             read = by_id.get(ref['invocation_id'])
@@ -1335,6 +1347,8 @@ def _evidence(refs, status, results, *, allow_retained=False, kind='fact', regis
             result = by_id.get(ref['invocation_id'])
         if result is None or result.tool_name in {'request_tool_scope', 'inspect_retained_evidence'}:
             raise ValueError('Use the original same-request receipt')
+        if is_skill_read(result) and (research_answer or sourced_report or _runs_a_job(registry)):
+            raise ValueError('A skill says how to work. It is no source for a fact')
         if status == 'pending':
             checked.append(deepcopy(ref))
             continue
@@ -1922,7 +1936,7 @@ def _requested_detail_fields(details, fields, request):
 
 
 def _requested_kind_fields(kinds, fields, request):
-    """Ask each item for the kind the user named. Another kind excludes it, and an unstated one is shown as not confirmed."""
+    """Ask of each item whether it is of the kind the user named. Another kind is left out, and an unclear one is shown as not confirmed."""
     from nullion.evidence_alignment import title_key
 
     # A field with the same words owns the decision, also as a strict filter.
@@ -2001,6 +2015,16 @@ def proposed_required_action(outcomes, declarations):
     return any(required is True and kind == 'action' for required, kind in requirements.values())
 
 
+def list_goal_in_words(row, *more):
+    """A list's goal with everything that it asks for each item, and `more`, in its description. Reads a raw plan, too."""
+    plan, words = row.get('itemized') or {}, row['description']
+    fields = [field for field in (plan.get('answer'), *(plan.get('timing') or ()), *(plan.get('fields') or ())) if field]
+    labels = (*more, *(field['label'] for field in fields if field.get('required', True) and field.get('label')))
+    missing = [label for label in dict.fromkeys(labels) if not (
+        re.search(rf'(?<!\d){label}(?!\d)', words) if label.isdecimal() else label.casefold() in words.casefold())]
+    return {**row, 'description': (f"{words} ({', '.join(missing)})" if missing else words)[:1200]}
+
+
 def apply_scope(outcomes, arguments, results, *, allow_retained=False, registry=None,
                 research_answer=False, sourced_report=False, displayed_excerpts=None, user_message=None,
                 request_time_context=None, pages=None, field_decisions=None, preference_sources=(),
@@ -2008,6 +2032,7 @@ def apply_scope(outcomes, arguments, results, *, allow_retained=False, registry=
                 scope_receipt=None, run_results=None):
     """Apply an admitted scope, checking any quoted user evidence by literal match."""
     from jsonschema import ValidationError
+    from nullion.nothing_new import UNCHECKED
 
     if isinstance(arguments.get('required_outcomes'), list):
         declared, saved_links, requested_details, requested_kind, named_sources = _take_planner_checks(
@@ -2025,7 +2050,7 @@ def apply_scope(outcomes, arguments, results, *, allow_retained=False, registry=
     # Only the declaring scope knows whether a new outcome refers to
     # account records. Later lookups cannot erase earlier web requirements.
     capabilities = arguments.get('capabilities')
-    if capabilities and 'web' not in capabilities:
+    if not takes_lists(capabilities):
         declarations = [{k: v for k, v in row.items() if k != 'itemized'}
                         if row.get('kind', 'fact') == 'fact' and row['id'] not in outcomes
                         else row for row in declarations]
@@ -2042,8 +2067,17 @@ def apply_scope(outcomes, arguments, results, *, allow_retained=False, registry=
             row = declarations[n] = {**row, 'required': requirements[row['id']][0]}
         if plan := row.get('itemized'):
             plan = dict(plan)
-            if count := plan.pop('requested_count', None):
-                plan.update(minimum=count['count'], minimum_request_excerpt=count['quote'])
+            count = plan.pop('requested_count', None)
+            if count and count['count'] > MAX_RESEARCH_ITEMS:
+                if current_request is not None and ' '.join(count['quote'].split()) not in current_request:
+                    count = None
+                elif not (outcomes.get(row['id']) or {}).get('itemized'):
+                    # More than the form for items holds. As one answer with a table, nothing is cut off unseen.
+                    declarations[n] = {**{k: v for k, v in list_goal_in_words(row, str(count['count'])).items()
+                                          if k != 'itemized'}, 'kind': 'fact'}
+                    continue
+            if count:
+                plan.update(minimum=min(count['count'], MAX_RESEARCH_ITEMS), minimum_request_excerpt=count['quote'])
             # Bind timing exactly once. Stored plans already contain these fields.
             plan['fields'] = [dict(field) for field in (*plan.pop('timing', ()), *plan['fields'])]
             if 'answer' in plan:
@@ -2131,7 +2165,7 @@ def apply_scope(outcomes, arguments, results, *, allow_retained=False, registry=
             if exact:
                 itemized['exact_format_excerpt'] = exact
             sources = (prior_plan.get('named_sources') if prior_plan is not None else
-                       _stated_sources(named_sources.get(row['id'], ()), current_request) if open_shortlist else None)
+                       _stated_sources(named_sources.get(row['id'], ()), current_request or binding_request) if open_shortlist else None)
             if sources:
                 itemized['named_sources'] = sources
             # Counts come from the planner or its checkpoint. A quote is diagnostic only.
@@ -2254,10 +2288,18 @@ def apply_scope(outcomes, arguments, results, *, allow_retained=False, registry=
             from nullion.nothing_new import check
 
             check(outcome, refs, results if run_results is None else run_results, registry)
+        if row.get('not_there') and row['status'] == 'verified':
+            from nullion.not_there import check
+
+            if row.get('nothing_new'):
+                raise ValueError('A goal is closed either as nothing new or as not there')
+            check(outcome, refs, results if run_results is None else run_results, registry)
         outcome.update(status='pending' if partial_batch else row['status'], evidence=refs)
-        outcome.pop('nothing_new', None)
-        if row.get('nothing_new') and outcome['status'] == 'verified':
-            outcome['nothing_new'] = True
+        outcome.pop(UNCHECKED, None)
+        for mark in ('nothing_new', 'not_there'):
+            outcome.pop(mark, None)
+            if row.get(mark) and outcome['status'] == 'verified':
+                outcome[mark] = True
         outcome.pop('reopened_because', None)
         outcome.pop('finding', None)
         outcome.pop('_blocked_after', None)
@@ -3003,10 +3045,10 @@ def research_answer_definition(checkpoint, *, account_reads=False, max_findings=
     if kinds.intersection({'action', 'inline_draft'}) or not kinds.intersection(RESEARCH_ANSWER_OUTCOME_KINDS):
         return None
     updates = research_update_schema()
-    if nothing_new and not account_reads:
+    if nothing_new:
         from nullion.nothing_new import add_field
 
-        add_field(updates)
+        add_field(updates, account_reads=account_reads)
     evidence_item = updates['items']['properties']['evidence']['items']
     itemized = {key: row['itemized'] for key, row in outcomes.items() if row.get('itemized')}
     from nullion.llama_research_writer import destination_checks_schema, publication_submission_schema
@@ -3645,6 +3687,14 @@ def _captured_listing_excerpt(native):
     return structured_fallback
 
 
+def found_links_reply(results, *, limit=5):
+    """The results that came up in a request that ended without an answer. None of them counts as a source."""
+    from nullion.research_presentation import render_unchecked_links
+
+    listing = _captured_listing_excerpt(tuple(results or ()))
+    return render_unchecked_links(listing.linked_rows[:limit]) if listing and listing.linked_rows else ''
+
+
 def _record_itemized_outcomes(checkpoint, outcomes, items, *, diagnostics=None, ranking_reviews=None):
     evidence, visible = reviewed_selection(items, outcomes, diagnostics=diagnostics, ranking_reviews=ranking_reviews)
     updated = dict(checkpoint.outcomes)
@@ -3673,10 +3723,15 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
         return answer + f'\n\n{link}'
 
     itemized = {key: row for key, row in checkpoint.outcomes.items() if row.get('itemized')}
-    from nullion.nothing_new import is_offered
+    from nullion.nothing_new import UNCHECKED, StaysOpen, is_offered
 
-    Draft202012Validator(research_answer_definition(checkpoint, max_findings=MAILBOX_FINDINGS, nothing_new=is_offered(registry))[
-        'input_schema']).validate(arguments)
+    form = research_answer_definition(checkpoint, max_findings=MAILBOX_FINDINGS, nothing_new=is_offered(registry))['input_schema']
+    if itemized:
+        from nullion.page_answer import read_items_schema
+
+        # The items were read one by one. What the form asks of the writer is not what they have to be now.
+        form['properties']['items']['items'] = read_items_schema(itemized)
+    Draft202012Validator(form).validate(arguments)
     if is_offered(registry) and not research_has_account_reads(results, source_completed, registry):
         from nullion.nothing_new import refuse_without_goals
 
@@ -3788,6 +3843,12 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
                 sourced_report=sourced_report, displayed_excerpts=displayed_excerpts,
                 pages=pages, run_results=results)
         except (ValueError, KeyError, IndexError, TypeError) as error:
+            if isinstance(error, StaysOpen):
+                # As if the answer had left it pending. The delivery names it, the other goals go out, and it never ends as nothing new.
+                checkpoint.outcomes = {**checkpoint.outcomes, row['id']: {**checkpoint.outcomes[row['id']], UNCHECKED: True}}
+                if citation_diagnostics is not None:
+                    citation_diagnostics.append('goal_stays_open')
+                continue
             retained_listing = False
             # A mixed proof cannot complete the fact. Its independent content
             # references can still supply literal excerpts for the partial reply.
@@ -4137,7 +4198,7 @@ def _opened_url_fields(result):
 
 def eligible_public_source_receipt(result):
     return (result.status == 'completed' and not result.error and isinstance(result.output, Mapping)
-            and result.tool_name not in {'code_mode', 'terminal_exec', 'request_tool_scope', 'inspect_retained_evidence'}
+            and result.tool_name not in {'code_mode', 'terminal_exec', 'request_tool_scope', 'inspect_retained_evidence', SKILL_TOOL}
             and not source_execution_blocked(result.output))
 
 
@@ -4349,6 +4410,15 @@ def _render_citation_markers(answer, sources):
     text = _replace_research_prose_markers(answer, _GROUPED_CITATION, render)
     # A machine-readable answer has to stay parseable.
     return text if not unchecked or _is_json(text) else text + '\n\n' + _LISTED_ROWS_STATUS
+
+
+def show_page_links(answer, addresses, *, growing=False):
+    """Links in place of evidence IDs whose addresses were just looked up, drawn as in a checked answer.
+
+    While an answer is still ``growing``, a page that nobody opened has no remark. One sentence below the finished answer names it."""
+    sources = {identity: (address['kind'] if address['kind'] == 'listed_link' and not growing else 'passage', address['url'], None, False)
+               for identity, address in addresses.items()}
+    return _citations_close_list_rows(_collapse_adjacent_citations(_render_citation_markers(answer, sources).strip()))
 
 
 def _is_json(text):
@@ -4872,6 +4942,8 @@ def _research_read_receipts(results, source_completed, registry, *, facts=()):
 
     native = {}
     for result in results:
+        if is_skill_read(result):
+            continue
         if source_execution_blocked(result.output):
             if (facts and result.tool_name in BROWSER_PAGE_READERS and result.status == 'completed'
                     and not result.error and result.output.get('executed') is not False
@@ -6426,6 +6498,40 @@ def _titled_as(label, titles):
         for title in (re.findall(r'\w+', title) for title in titles) for start in range(len(title)))
 
 
+def _seen_in_full(url, *groups):
+    """The one seen address that a written address shortens, or None. A writer leaves out what looks like ballast in a long one.
+
+    The written path ends in a record number. Before it parts can be missing, behind it only additions such as ref=2, and
+    parameters. Everything else can be a page of its own. The first group with an address that fits decides.
+    """
+    from urllib.parse import parse_qsl, urlsplit
+
+    def split(address):
+        full = urlsplit(address)
+        return ((full.hostname or '').removeprefix('www.'), full.port, [part for part in full.path.split('/') if part],
+                set(parse_qsl(full.query, keep_blank_values=True)), full.fragment)
+
+    try:
+        site, port, parts, given, place = split(url)
+        if not parts or len(parts[-1]) < 5 or not any(map(str.isdigit, parts[-1])):
+            return None
+        for seen in groups:
+            found = {}
+            for address in seen:
+                host, its_port, path, query, fragment = split(address)
+                while len(path) > len(parts) and '=' in path[-1]:
+                    path.pop()
+                if ((host, its_port) == (site, port) and given <= query and place in ('', fragment)
+                        and (path == parts or len(parts) > 1 and path[-len(parts):] == parts)):
+                    # Places on one page are one address.
+                    found.setdefault(address.split('#', 1)[0], []).append(address)
+            if found:
+                return min(next(iter(found.values())), key=len) if len(found) == 1 else None
+    except ValueError:
+        pass
+    return None
+
+
 def ground_research_links(answer, results, source_completed, ledger=None, *, preserve_citation_markers=False,
                           url_allowed=None):
     """Render public citations as captured URLs with source status."""
@@ -6456,6 +6562,8 @@ def ground_research_links(answer, results, source_completed, ledger=None, *, pre
     def render(original, label, words, *, already_qualified=False):
         url = unescape(original.rstrip('.,'))
         suffix = original[len(original.rstrip('.,')):]
+        if url not in opened and url not in known and (full := _seen_in_full(url, opened, known)):
+            url, original = full, full + suffix
         if public_source_url(url) is None or (url_allowed is not None and not url_allowed(url)):
             return None, suffix
         if (url in opened or url in known) and site_service_address(url) and (

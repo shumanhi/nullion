@@ -84,16 +84,18 @@ def test_a_moved_page_is_not_opened_again(asked, direct, reused):
         assert found.items[0]['reused_from']['invocation_id'] == 'one'
 
 
-def _items(values, issue=None, *, minimum=None, note=None):
+def _items(values, issue=None, *, minimum=None, note=None, kind=None):
     from nullion.research_item_review import _FieldReview, _VerifiedResearchItem
     from nullion.research_presentation import ResearchItem, ResearchItemField
 
     plan = {'minimum': minimum or len(values), 'allow_alternative_items': True, 'fields': [
         {'id': 'name', 'kind': 'fact', 'label': '名前', 'required': True, 'qualifies_item': True},
-        {'id': 'price', 'kind': 'fact', 'label': '価格', 'required': True}]}
+        {'id': 'price', 'kind': 'fact', 'label': '価格', 'required': True},
+        *([{'id': 'requested_kind', 'kind': 'fact', 'label': kind, 'required': False, 'requested_kind': True}] if kind else [])]}
     rows = []
     for index, value in enumerate(values):
         fields = (ResearchItemField('名前', 'fact', f'品{index}'), ResearchItemField('価格', 'fact', value, statement=note if value is None else None))
+        fields += (ResearchItemField(kind, 'fact', kind),) if kind else ()
         item = ResearchItem(f'品{index}', f'https://shop.test/{index}', fields, '')
         rows.append(_VerifiedResearchItem(item, 'x', {}, _FieldReview.assess(plan, fields, None), ('x', item.source_url, ()),
                                           evidence_issues=(('price', issue),) if issue and value is None else ()))
@@ -233,6 +235,35 @@ def _named(item, outcomes, name):
 
     review = _FieldReview.assess(outcomes['x']['itemized'], item.presentation.fields, name)
     return replace(item, requested_subject=name, review=review)
+
+
+@pytest.mark.parametrize('kind, profile, expected', [
+    ('京都の茶碗の店', None, ['品0 京都の茶碗の店 価格', '品1 京都の茶碗の店 価格']),
+    ('Töpferei in Graz', None, ['品0 Töpferei in Graz 価格', '品1 Töpferei in Graz 価格']),
+    ('Töpferei Ringstraße 4711', 'Ringstraße 4711', ['品0 価格', '品1 価格']),  # A saved detail stays here.
+    # Harmless alone, but with the number in the name it repeats the saved address.
+    ('Töpferei an der Ringstraße', 'Ringstraße 1', ['品0 Töpferei an der Ringstraße 価格', '品1 価格']),
+])
+def test_the_search_for_a_detail_says_what_kind_of_thing_the_item_is(monkeypatch, kind, profile, expected):
+    from urllib.parse import parse_qs, urlsplit
+
+    from nullion.agent_turn.discovery import _one_more_look
+    from nullion.plugins.browser_plugin import browser_config
+    from nullion.research_budget import research_context
+
+    monkeypatch.setenv('NULLION_BROWSER_SEARCH_ENGINES', 'https://one.test/find?q={searchTerms}')
+    monkeypatch.setattr(browser_config, '_refused_until', {})
+    items, outcomes = _items([None, None], kind=kind)
+    tools = ToolRegistry()
+    tools.register(ToolSpec('browser_read_pages', 'Read', ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 5,
+                            independent_batch=('pages', 'independent_pages')), lambda _: None)
+    turn = {'tool_registry': tools, 'tool_results': [], 'user_message': '店', 'tool_flow_context': {'user_profile_context': profile}}
+    with research_context() as budget:
+        budget.activate()
+        budget.finish_research('planned_reads_complete')
+        found = _one_more_look(turn, outcomes, budget, items=items, unopened=set())
+    opened = [page['url'] for page in found['pending_tool_batch'][0]['input']['pages']]
+    assert [parse_qs(urlsplit(url).query)['q'][0] for url in opened] == expected
 
 
 def test_a_named_item_without_any_record_is_looked_up(monkeypatch):

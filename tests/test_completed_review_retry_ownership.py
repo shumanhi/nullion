@@ -3,7 +3,6 @@ from types import SimpleNamespace
 import pytest
 from nullion.tools import ToolResult,ToolRegistry
 from nullion.execution_review_evidence import record_execution_review
-from nullion.chat_operator import _run_chat_turn_common_retries
 from nullion.turn_context_policy import TurnToolEvidence
 
 @pytest.mark.parametrize('change',[None,'request','draft','evidence','incomplete','forged','artifact','pending_source'])

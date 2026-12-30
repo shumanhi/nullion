@@ -2777,6 +2777,9 @@ def _save_runtime_store_sqlite(
     merge_existing: bool = True,
     payload: dict[str, object] | None = None,
 ) -> Path:
+    from nullion.chat_deletion import forget_deleted_messages
+
+    forget_deleted_messages(store, path)
     # Records missing here may have been removed on purpose, so only a merge that is owed is forced.
     merge_existing = merge_existing or store._merge_owed
     if (marks := _known_history(store, Path(path))) is not None:

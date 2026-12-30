@@ -218,14 +218,14 @@ def test_discarded_lazy_settings_never_reappear_or_save_from_another_tab(
             page.locator('.settings-nav button',has_text=tab).click()
             expect(page.locator(selector)).to_have_value(original)
             page.locator(selector).fill(discarded)
-            page.locator('#settings-overlay').get_by_role('button',name='Close',exact=True).click()
+            page.locator('#settings-overlay').locator('.page-back').click()
             page.get_by_role('button',name='Discard changes',exact=True).click()
             expect(page.locator('#settings-overlay')).to_be_hidden()
             page.locator('#settings-btn').click()
             expect(page.locator(selector)).to_have_value(original)
             page.locator(selector).fill(discarded)
             page.locator('.settings-nav button',has_text='General').click()
-            page.locator('#settings-overlay').get_by_role('button',name='Close',exact=True).click()
+            page.locator('#settings-overlay').locator('.page-back').click()
             page.get_by_role('button',name='Discard changes',exact=True).click()
             expect(page.locator('#settings-overlay')).to_be_hidden()
             page.locator('#settings-btn').click()
@@ -351,8 +351,8 @@ def test_restart_reconciles_tracker_at_status_api_and_ui(environment):
     with _UvicornThread(_app(runtime),_free_port()) as server:
         playwright,browser,page,errors=_open_page(server.base_url)
         try:
-            page.locator('#settings-btn').click()
-            page.locator('.settings-nav button',has_text='Crons').click()
+            page.locator('#sidebar [data-view="scheduled"]').click()
+            page.locator('.cron-row summary',has_text='Details').first.click()
             expect(page.locator('.cron-health').first).to_contain_text('Check interrupted',timeout=10000)
             with sqlite3.connect(home/'runtime.db') as conn:
                 assert conn.execute("SELECT status FROM cron_tracker_runs WHERE run_id='abandoned'").fetchone()==('interrupted',)

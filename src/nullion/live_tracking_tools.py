@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import os
 
+from nullion import tracker_cart_step
 from nullion.observation_replay import validated_observation_setup
 from nullion.cron_lookup import only_target
 from nullion.cron_changes import CHANGE_PERIOD_PROPERTIES, TRACKER_COLLECTION, inventory_changes, recorded_from
@@ -23,7 +24,9 @@ from nullion.live_tracking import (
     STRUCTURED_OPERATORS,
     public_tracker,
     utcnow,
+    interval_text,
     local_time,
+    schedule_numbers,
     validate_plan,
     validate_prepared_observations,
     evaluate_semantic,
@@ -273,6 +276,26 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
                 'snapshot for changes to existing values/content, or current to evaluate each reading independently.',
                 code='comparison_history_mode_required', allowed_history_modes=['records', 'snapshot', 'current'])
 
+    def cart_step(invocation, args, probe):
+        """The checked step after the match, or None. Its site is asked before anything is saved."""
+        if args.get("cart_step") is None:
+            return None
+        runtime_store = getattr(registry, "live_tracker_runtime_store_getter", None)
+        read = [url for step in probe if isinstance(url := (step.get("arguments") or {}).get("url"), str)]
+        try:
+            return tracker_cart_step.prepare(
+                args["cart_step"], invocation=invocation, conversation_id=_conversation(invocation), tracker_urls=read,
+                runtime_store=runtime_store() if callable(runtime_store) else None)
+        except tracker_cart_step.CartStepError as exc:
+            raise LiveTrackerPlanError(str(exc), code="invalid_cart_step") from exc
+
+    def cart_words(invocation, step):
+        """What the person is told about the step after the match."""
+        runtime_store = getattr(registry, "live_tracker_runtime_store_getter", None)
+        return tracker_cart_step.explain(step, tracker_cart_step.permission_note(
+            step, principal_id=invocation.principal_id, registry=registry,
+            runtime_store=runtime_store() if callable(runtime_store) else None))
+
     def creation_review_context(invocation, retained_results):
         """Project exact prepared bindings without IO, execution or permission."""
         from jsonschema import validate, ValidationError
@@ -344,7 +367,7 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
                             "No live trackers."
                             if not jobs
                             else "\n\n".join(
-                                f"{i}. {j['name']} — {j['state']}; checks every {j['interval_seconds']} seconds; ends {local_time(j['expires_at'])}."
+                                f"{i}. {j['name']} — {j['state']}; checks every {interval_text(j['interval_seconds'])}; ends {local_time(j['expires_at'])}."
                                 for i, j in enumerate(jobs, 1)
                             )
                         ),
@@ -360,7 +383,11 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
                 if not isinstance(ident,str) or not ident:
                     raise ValueError('Choose a live tracker from list_live_trackers first')
                 duration = args.get('duration_seconds')
-                if duration is None and args.get('expires_at') is None and args.get('interval_seconds') is None and args.get('stop_after_match') is None and args.get('matcher') is None:
+                cart_change = (args.get('cart_step') is not None or args.get('cart_step_confirmed') is True
+                               or args.get('remove_cart_step') is True)
+                window_change = any(args.get(key) is not None for key in (
+                    'duration_seconds', 'expires_at', 'interval_seconds', 'stop_after_match', 'matcher'))
+                if not window_change and not cart_change:
                     return ToolResult(invocation.invocation_id,invocation.tool_name,'failed',
                         _duration_clarification(creating=False),'Choose the new tracking window')
                 saved = store.get(ident, workspace)
@@ -379,17 +406,35 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
                     # not discard browser state or require redundant source IO.
                 request_key = (invocation.capsule_id or invocation.invocation_id)+':update:'+ident+':' + hashlib.sha256(
                     json.dumps(args,sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:16]
-                job = store.update_window(ident,workspace,_conversation(invocation),request_key=request_key,
+                after_match = cart_step(invocation, args, saved['probe'])
+                if after_match is not None:
+                    store.check_cart_step(ident, after_match)
+                job = saved if not window_change else store.update_window(ident,workspace,_conversation(invocation),request_key=request_key,
                     duration_seconds=duration,expires_at=args.get('expires_at'),interval_seconds=args.get('interval_seconds'),
                     stop_after_match=args.get('stop_after_match'), matcher=matcher,
                     require_start_receipt='prepared_observations' in (invocation.flow_context or {}))
-                summary = (f"Live tracker “{job['name']}” is {job['state']}. Checking every {job['interval_seconds']} seconds "
+                if cart_change:
+                    confirmed = args.get('cart_step_confirmed') is True
+                    if confirmed and not tracker_cart_step.person_messages(invocation, None, _conversation(invocation)):
+                        raise ValueError("Only the user can give this yes, in their chat.")
+                    store.change_cart_step(ident, workspace, _conversation(invocation), step=after_match, confirmed=confirmed,
+                                           request_id=tracker_cart_step.request_id(invocation),
+                                           require_start_receipt='prepared_observations' in (invocation.flow_context or {}))
+                    job = store.get(ident, workspace)
+                summary = (f"Live tracker “{job['name']}” is {job['state']}. Checking every {interval_text(job['interval_seconds'])} "
                            f"until {local_time(job['expires_at'])}. "
-                           + ('Its alert condition was updated; its saved source is unchanged.' if matcher is not None
-                              else 'Its saved source and condition are unchanged.'))
-                output = {**public_tracker(job),'deferred_execution':_deferred_execution_receipt(job,duration),
+                           + ('Its alert condition was updated' + (' and will be checked in a moment' if job['state'] == 'active' else '')
+                              + '; its saved source is unchanged.' if matcher is not None
+                              else 'Its saved source and condition are unchanged.')
+                           + (' Nothing is put in the cart any more.' if args.get('remove_cart_step') is True and after_match is None else ''))
+                changed_interval = args.get('interval_seconds') is not None
+                changed_end = duration is not None or args.get('expires_at') is not None
+                cart = store.cart_step(ident)
+                output = {**public_tracker({**job, 'cart_step': tracker_cart_step.public(cart)}),'deferred_execution':_deferred_execution_receipt(job,duration),
                     'message':summary,'action_receipt':_action_receipt(action='updated',object_type='live_tracker',
-                        object_id=job['id'],object_name=job['name'],summary=summary,delivery_required=True)}
+                        object_id=job['id'],object_name=job['name'],summary=summary,delivery_required=True,
+                        restated_by=schedule_numbers(job, interval=changed_interval or not changed_end, end=changed_end or not changed_interval),
+                        must_say=cart_words(invocation, cart) if cart_change else '')}
             elif invocation.tool_name in {"stop_live_tracker", "resume_live_tracker"}:
                 ident = args.get("id")
                 if not isinstance(ident, str) or not ident:
@@ -424,12 +469,13 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
                     raise ValueError("That live tracker is not in this workspace")
                 summary = f"Live tracker “{job['name']}” is {job['state']}."
                 if job["state"] == "active":
-                    summary += (f" Checking every {job['interval_seconds']} seconds until {local_time(job['expires_at'])}. "
+                    summary += (f" Checking every {interval_text(job['interval_seconds'])} until {local_time(job['expires_at'])}. "
                                 + ('Stopping after the first match. ' if job.get('stop_after_match', True)
                                    else 'I’ll keep checking and alert on new changes until the end time. ')
                                 + "I’ll notify you when this window ends.")
+                cart = store.cart_step(ident)
                 output = {
-                    **public_tracker(job),
+                    **public_tracker({**job, "cart_step": tracker_cart_step.public(cart)}),
                     **({"deferred_execution": _deferred_execution_receipt(job, duration)} if job["state"] == "active" else {}),
                     "source_status": "pending" if not job.get("checks") else job.get("last_outcome"),
                     "message": summary,
@@ -440,6 +486,9 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
                         object_name=job["name"],
                         summary=summary,
                         delivery_required=True,
+                        restated_by=schedule_numbers(job) if job["state"] == "active" else [],
+                        must_say=(cart_words(invocation, cart)
+                                  if job["state"] == "active" or cart and cart["state"] == "started" else ""),
                     ),
                 }
             else:
@@ -536,13 +585,14 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
                     validate_prepared_observations(probe, matcher, {
                         json.dumps(step, ensure_ascii=False, sort_keys=True, default=str): output
                         for step, output in zip(probe, observations, strict=True)})
+                after_match = cart_step(invocation, args, probe)
                 evaluator = getattr(registry, "live_tracker_model_client_getter", None)
                 check = None
                 initial_snapshot = None
                 initial_record_keys = None
                 if matcher["kind"] == "semantic" and prepared is not None and callable(evaluator):
                     outputs = observations
-                    check = evaluate_semantic(matcher, outputs, evaluator())
+                    check = evaluate_semantic(matcher, outputs, evaluator(), first_check=True)
                     if check.status not in {"matched", "no_match"}:
                         problem = observation_problem(check)
                         raise LiveTrackerPlanError("The prepared source cannot evaluate this condition: " + problem["message"] +
@@ -567,8 +617,9 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
                         initial_record_keys = prepared_record_identity_keys(outputs)
                 if matcher["kind"] == "structured" and prepared is not None:
                     check = evaluate_structured(matcher, observations, None)
-                if (check is not None and check.status == "matched" and args.get("stop_after_match", False)
-                        and matcher.get("history_mode", "current") == "current"):
+                # With a cart step it starts all the same: its first check alerts and does the step.
+                if (after_match is None and check is not None and check.status == "matched" and args.get("stop_after_match", False)
+                        and matcher.get("history_mode", "current") != "records"):
                     # A tracker that stops at its first match would only repeat this answer at once.
                     summary = "No tracker was started, because the condition is already met."
                     return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
@@ -606,10 +657,12 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
                     initial_comparison_snapshot=initial_snapshot,
                     initial_observation_identity_keys=initial_record_keys,
                     stop_after_match=args.get('stop_after_match', False),
+                    cart_step=after_match,
                     now=now,
                 )
+                cart = store.cart_step(job["id"])
                 summary = (
-                    f"Live tracker “{job['name']}” is {job['state']}. Checking every {job['interval_seconds']} seconds "
+                    f"Live tracker “{job['name']}” is {job['state']}. Checking every {interval_text(job['interval_seconds'])} "
                     f"until {local_time(job['expires_at'])}. "
                     + ('Stopping after the first match.' if job.get('stop_after_match', True)
                        else 'I’ll keep checking for new changes until the end time.')
@@ -619,7 +672,7 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
                     if hosts:
                         summary += " Monitoring " + ", ".join(hosts) + "."
                 output = {
-                    **public_tracker(job),
+                    **public_tracker({**job, "cart_step": tracker_cart_step.public(cart)}),
                     **({"deferred_execution": _deferred_execution_receipt(job, duration, job["created_at"])}
                        if job['state'] == 'active' else {}),
                     **({"source_preparation": {"status": "verified", "admitted_probe_count": len(probe)}}
@@ -632,6 +685,8 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
                         object_name=job["name"],
                         summary=summary,
                         delivery_required=True,
+                        restated_by=schedule_numbers(job) if job['state'] == 'active' else [],
+                        must_say=cart_words(invocation, cart) if job['state'] == 'active' else "",
                         details=["I’ll alert you in this chat."] if job['state'] == 'active' else [],
                     ),
                 }
@@ -714,6 +769,7 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
                 "notify_on_expiry": {"type": "boolean", "default": True},
                 "stop_after_match": {"type":"boolean","default":False,
                     "description":"Default false: keep checking for new changes until the mandatory end time, without continuation prompts after alerts. Use true only for an explicitly requested one-shot alert."},
+                "cart_step": tracker_cart_step.SCHEMA,
                 "source_refresh": {"type": "string", "enum": ["reuse", "navigate"], "default": DEFAULT_SOURCE_REFRESH,
                     "description": "Default navigate refreshes the saved source in the same worker tab for each check; it does not create another tab or restart the assistant. Choose reuse only for a verified self-updating page whose DOM stays current without navigation. Startup replay rebuilds a missing worker tab; it does not replace the saved polling plan."},
                 "probe": {
@@ -816,13 +872,16 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
                 "description":"Full requested duration from this update's acceptance; do not subtract prior setup time."},
             "expires_at":{"type":"string","format":"date-time","description":"Exact future deadline with time zone, instead of duration_seconds."},
             "interval_seconds":{"type":"integer","minimum":MIN_INTERVAL,"maximum":MAX_INTERVAL},
-            "stop_after_match":{"type":"boolean","description":"False keeps monitoring new changes until the saved deadline; true explicitly requests a one-shot alert."}},"required":["id"]},
+            "stop_after_match":{"type":"boolean","description":"False keeps monitoring new changes until the saved deadline; true explicitly requests a one-shot alert."},
+            "cart_step": tracker_cart_step.SCHEMA,
+            "cart_step_confirmed":{"type":"boolean","description":"True only after the user said yes, in a later message, to the question whether the cart step may be tried on a site that wants no programs."},
+            "remove_cart_step":{"type":"boolean","description":"True if the user wants only the alert from now on, or answered no to that question."}},"required":["id"]},
     }
     # Both mutations use the same validated condition schema, not separate
     # vendor-specific filter parameters or natural-language routing rules.
     schemas['update_live_tracker']['properties']['matcher'] = {
         **schemas['create_live_tracker']['properties']['matcher'],
-        'description': 'Complete replacement alert condition. Preserve saved history_mode unless the user changes comparison semantics. Omit to retain the condition. Never change the deadline or cadence unless requested.'}
+        'description': 'Complete replacement alert condition. What already meets it is reported at once. Preserve saved history_mode unless the user changes comparison semantics. Omit to retain the condition. Never change the deadline or cadence unless requested.'}
     descriptions = {
         "create_live_tracker": (
             "Create finite live tracking from tested native READ probes, never code_mode or batch/delegated executors. "
@@ -838,6 +897,7 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
             "To amend active timing use update_live_tracker; never stop and recreate a valid saved source merely to correct its duration or cadence. "
             "For continuation of an existing saved tracker, use list_live_trackers and resume_live_tracker with its id and a user-selected new duration or expires_at; "
             "reuse its stored probe instead of creating a duplicate or preparing the source again. Request that scope when needed. "
+            "If the user also asked that something is put in the cart when the condition is met, pass cart_step. Without it the tracker only alerts. "
             "Never claim a live tracker was created if its result is a clarification or failure."
         ),
         "list_live_trackers": "List temporary live trackers, their deadlines, check frequency, current state and last check in this workspace. Distinct from recurring crons. "
@@ -846,7 +906,7 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
             "Set changes_since and changes_until for a certain period.",
         "stop_live_tracker": "Stop one temporary live tracker by id, from current conversation context or list_live_trackers. When only one tracker is active, stop that one without asking which. Say which one was stopped. Does not delete recurring crons.",
         "delete_live_tracker": "Permanently remove one exact live tracker and cancel its future checks and alerts. Use list_live_trackers to resolve the target in the current workspace. Only use this when the user asks to remove the tracker permanently. Use stop_live_tracker for a tracker they may want to resume.",
-        "update_live_tracker": "Amend an active or paused live tracker's alert condition (matcher), end time, cadence, or stop_after_match policy in its original chat. Read the saved matcher with list_live_trackers, then pass the complete revised matcher to change which updates qualify. Reuses its id, source and observation history; does not restart or extend the window for a condition-only update. A paused tracker stays paused. Set stop_after_match=false to keep alerting on new changes until the deadline, without per-alert continuation choices. Use duration_seconds for the full requested new window from acceptance, or expires_at for an exact future deadline; never both. Omitted fields keep their saved values. For finished trackers use resume_live_tracker.",
+        "update_live_tracker": "Amend an active or paused live tracker's alert condition (matcher), end time, cadence, stop_after_match policy, or what it puts in the cart after a match (cart_step) in its original chat. Read the saved matcher with list_live_trackers, then pass the complete revised matcher to change which updates qualify. Reuses its id, source and observation history; does not restart or extend the window for a condition-only update. A paused tracker stays paused. Set stop_after_match=false to keep alerting on new changes until the deadline, without per-alert continuation choices. Use duration_seconds for the full requested new window from acceptance, or expires_at for an exact future deadline; never both. Omitted fields keep their saved values. For finished trackers use resume_live_tracker.",
         "resume_live_tracker": "Continue a matched tracker for new results, or resume a blocked or stopped tracker after its source/access issue was resolved. Reuse the saved tracker rather than creating a duplicate. Previously found results are skipped. Without duration_seconds, preserves an unexpired deadline. For an expired tracker, reuse the saved setup with an explicit user-selected duration_seconds. If no duration is known, call this tool without it to offer numbered continuation choices; do not repeat the identical failed call.",
     }
     for name, schema in schemas.items():

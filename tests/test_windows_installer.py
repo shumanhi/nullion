@@ -100,7 +100,7 @@ def test_windows_installer_initializes_playwright_runtime_flag() -> None:
     assert "$PLAYWRIGHT_RUNTIME_READY = $false" in text
     assert "if ($script:PLAYWRIGHT_RUNTIME_READY) { return $true }" in text
     assert "$pwPython = Join-Path $NULLION_VENV_DIR" in text
-    assert '& $pwPython -m pip install --quiet --no-cache-dir "playwright>=1.46" "playwright-stealth>=2.0.3"' in text
+    assert "playwright>=" not in text  # It comes with the other libraries, in the tested version.
     assert "$pwPip" not in text
 
 

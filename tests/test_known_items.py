@@ -173,3 +173,49 @@ def test_a_reminder_deleted_by_another_service_is_gone(tmp_path):
     assert "velvet comet boots" in known_items_context(there, "workspace_admin", "velvet comet?", past=PAST)
     here.cancel_reminder(row.task_id)
     assert known_items_context(there, "workspace_admin", "velvet comet?", past=PAST) is None
+
+
+def checked(own, name="Velvet Comet NYE", **changes):
+    now = datetime.now(UTC)
+    own.tracker(name, **{"last_checked_at": (now - timedelta(minutes=20)).isoformat(), "checks": 3, "last_check_revision": 0,
+                         "next_check_at": (now + timedelta(minutes=10)).isoformat(), **changes})
+    return json.loads(own.ask("velvet comet?").splitlines()[1])
+
+
+@pytest.mark.parametrize("outcome,changes,said", [
+    ("no_match", {}, "the condition was not met"),
+    ("matched", {}, "the condition was met"),
+    ("no_match", {"stop_after_match": False}, "nothing new"),
+    ("no_match", {"stop_after_match": False, "condition_was_matched": True}, "nothing new, and the condition was still met"),
+    ("unknown", {}, "the check failed or gave no clear answer, so this is unknown"),
+    ("source_error", {}, "the check failed or gave no clear answer, so this is unknown"),
+])
+def test_a_tracker_says_what_its_last_check_found_and_when(own, outcome, changes, said):
+    row = checked(own, last_outcome_before_expiry=outcome, **changes)
+    assert row["last check"] == said and row["checked at"] and "old" not in row
+    # The condition stands there without its address.
+    assert "ticket can be bought" in row["condition"] and "example.org" not in row["condition"]
+
+
+@pytest.mark.parametrize("changes", [
+    {"state": "stopped"}, {"next_check_at": (datetime.now(UTC) - timedelta(hours=2)).isoformat()}])
+def test_an_old_check_is_named_as_old(own, changes):
+    assert checked(own, last_outcome_before_expiry="no_match", **changes)["old"]
+
+
+def test_a_check_from_before_a_change_is_not_told(own):
+    row = checked(own, last_outcome_before_expiry="matched", condition_revision=1)
+    assert row["last check"].startswith("none since") and "checked at" not in row
+
+
+def test_a_job_says_how_its_last_run_ended(own, tmp_path):
+    from nullion.tracker_status import finish_check, start_check
+
+    job = crons.add_cron("Velvet Comet report", "0 9 * * *", "Report")
+    own.runtime.checkpoint_path = tmp_path / "health.db"
+    assert "last check" not in own.ask("velvet comet?").splitlines()[1]
+    start_check(own.runtime.checkpoint_path, job, "run-1")
+    assert '"last check": "running now"' in own.ask("velvet comet?")
+    finish_check(own.runtime.checkpoint_path, job, "run-1", {"cron_run_failed": True})
+    row = json.loads(own.ask("velvet comet?").splitlines()[1])
+    assert row["last check"] == "ended without a confirmed result" and row["checked at"]

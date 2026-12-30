@@ -64,7 +64,24 @@ def test_a_writer_that_ignores_an_unread_time_confirms_nothing(tmp_path, monkeyp
             or replies[0].count(" ‡") >= 2 and "‡ I couldn’t confirm this on the page" in replies[0]), replies[0]
 
 
-def ask(tmp_path, monkeypatch, queries, pages, open_list, more=(), unread=None, said=None, replies=None):
+def test_a_wish_for_a_link_on_a_named_site_is_looked_up_though_the_plan_gives_no_address(tmp_path, monkeypatch):
+    wish = "Ajoute une Clips vidéo pour chaque idée."
+    fields = [{"id": "where", "label": "Où", "role": "requested_fact"},
+              {"id": "clip", "label": "Clips vidéo", "kind": "source_link", "role": "optional_if_available",
+               "link_authority": "publisher", "request_excerpt": wish}]
+    replies = []
+    clips = {"https://www.clips.com/1": "Musée du Port | Vidéo", "https://www.clips.com/2": "Patinoire Centrale | Avis | Vidéo"}
+    ask(tmp_path, monkeypatch, list(QUERIES.values()), PAGES, False, {"fields": fields}, replies=replies, clips=clips,
+        question=f"Que faire en ville ? {wish}")
+    museum, rink, concert = (replies[0].split(f"**{name}**")[1] for name, _ in PLACES.values())
+    # Its title has only the name, so it is marked. The other title names something else.
+    assert "[Clips vidéo](https://www.clips.com/1) (I couldn’t confirm this on the page)" in museum.split("**Patinoire")[0], replies[0]
+    assert "clips.com/2" not in replies[0]
+    assert "**Links I couldn’t find:** Clips vidéo (missing for Patinoire Centrale · Concert au Temple)" in concert, replies[0]
+
+
+def ask(tmp_path, monkeypatch, queries, pages, open_list, more=(), unread=None, said=None, replies=None, clips=(),
+        question="Que faire en ville ?"):
     """Ask once in the real chat. The reply must name every place. Returns the pages of each read."""
     from fastapi.testclient import TestClient
     from nullion.agent_orchestrator import AgentOrchestrator
@@ -91,7 +108,13 @@ def ask(tmp_path, monkeypatch, queries, pages, open_list, more=(), unread=None, 
             name, address = PLACES.get(pages[url], ("Archives", "Fermé"))
             return {"url": landed(url), "document_title": name, "atomic_text_capture": True, "links": [],
                     "text": f"{name}\nAdresse : {address}\n" + (f"{said}\n" if said else "")}
+        if url in clips:
+            return {"url": url, "document_title": clips[url], "atomic_text_capture": True, "links": [], "text": clips[url]}
         query = parse_qs(urlsplit(url).query)["q"][0]
+        if clips and query not in queries:
+            shown = {page: title for page, title in clips.items() if title.split(" | ")[0] in query}
+            return {"url": url, "document_title": f"{query} - Recherche", "publisher_collection": True, "links": [
+                {"text": title, "url": page, "listing_content_link": True} for page, title in shown.items()]}
         found = [page for page, key in pages.items() if len(queries) == 1 or key == query.split()[-1]]
         names = [PLACES.get(pages[page], ("Archives",))[0]
                  + (f"\nhttps://site{n}.test › page" if page in HIDDEN else "") for n, page in enumerate(found)]
@@ -150,7 +173,7 @@ def ask(tmp_path, monkeypatch, queries, pages, open_list, more=(), unread=None, 
 
     with TestClient(create_app(runtime, AgentOrchestrator(model_client=Model()), registry)) as client:
         response = client.post("/api/chat", json={"conversation_id": f"web:list-{open_list}",
-                                                  "text": "Que faire en ville ?"})
+                                                  "text": question})
     assert response.status_code == 200
     assert len(requests) == 2, [[tool["name"] for tool in request["tools"]] for request in requests]
     rule = "These parts of the request could not be checked"

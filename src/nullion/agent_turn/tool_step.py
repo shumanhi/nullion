@@ -271,26 +271,21 @@ def _continue_after_batch(state, candidate_state, update, workflow, messages, ne
         from nullion.execution_outcome import ExecutionStatus, prepared_answer_matches
 
         prepared = candidate_state.get("completion_prepared_answer")
+        reply = None
         if (
             prepared_answer_matches(
                 prepared, _completion_review_original_request(candidate_state), tool_results, ready_paths
             )
             and prepared.outcome.status == ExecutionStatus.SUCCEEDED
         ):
+            reply = prepared.outcome.user_visible_message
+        elif all(row["kind"] == "artifact" for row in workflow.outcomes.values() if row["required"]):
+            reply = _completed_required_artifact_reply(ready_paths)
+        if reply is not None:
             update.update(
                 _complete_agent_turn(
                     {**candidate_state, "artifacts": list(ready_paths), "scheduled_verified_delivery": True},
-                    final_text=prepared.outcome.user_visible_message,
-                    response_fulfilled=True,
-                    normal_finalization=True,
-                )
-            )
-            return update
-        if all(row["kind"] == "artifact" for row in workflow.outcomes.values() if row["required"]):
-            update.update(
-                _complete_agent_turn(
-                    {**candidate_state, "artifacts": list(ready_paths), "scheduled_verified_delivery": True},
-                    final_text=_completed_required_artifact_reply(ready_paths),
+                    final_text=reply,
                     response_fulfilled=True,
                     normal_finalization=True,
                 )

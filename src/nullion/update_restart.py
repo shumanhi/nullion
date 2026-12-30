@@ -5,7 +5,10 @@ the hold on scheduled tasks until Nullion runs again. It loads all its code firs
 """
 from __future__ import annotations
 
+import asyncio
 from contextlib import suppress
+from functools import partial
+from importlib import import_module
 import json
 import logging
 import os
@@ -21,13 +24,14 @@ from nullion import desktop_entrypoint, gateway_notifications, service_control, 
 from nullion import telegram_formatting, telegram_transport  # noqa: F401
 from nullion.config import load_env_file_into_environ
 from nullion.plugins.browser_plugin import desktop_restart  # noqa: F401
-from nullion.update_notifications import update_text
+from nullion.update_notifications import update_text, update_tips
 
 log = logging.getLogger(__name__)
 _REPLY_SECONDS = 5.0  # The answer of the old program still has to reach the chat.
 _LOCK_SECONDS = 900
 _READY_SECONDS = 180.0  # A busy computer needs more than a minute for the first start of new code.
 _LOAD_SECONDS = 30.0
+_SEND_SECONDS = 30.0
 _CLOSING = ("online", "restored", "restart_failed", "not_running")
 _STABLE_SECONDS = 8.0  # A program that ends right after its start gets a new pid within this time.
 
@@ -140,12 +144,46 @@ def _restart(before: dict[str, int], port: int) -> str:
     return ", ".join(missing)
 
 
-def _say(kind: str, text: str, settings) -> None:
-    """Tell the web chat and Telegram. Only the owner of this installation can act on a problem."""
-    plain = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1: \2", text).replace("**", "").replace("\n", " · ")
+def _other_apps(settings) -> list:
+    """The senders of the chat apps besides Telegram that are switched on. Their code is loaded with the first call."""
+    needed = {"slack": ("slack_sdk.web.async_client", "nullion.markdown_tables"), "discord": ("discord",)}
+    found = []
+    for name, modules in needed.items():
+        app = getattr(settings, name)
+        if app.enabled and app.bot_token:
+            try:
+                for module in modules:
+                    import_module(module)
+                found.append((name, import_module(f"nullion.{name}_app").send_owner_message))
+            except Exception:
+                log.warning("The message about the update can't go to %s", name, exc_info=True)
+    return found
+
+
+def _say(kind: str, words, settings, tips: str = "") -> None:
+    """Tell the web chat and every chat app. Only the owner of this installation can act on a problem or a tip.
+
+    ``words`` gives the text for a channel, because each app writes a command in its own way."""
+    text = words(channel="telegram")
+    for_owner = f"{text}\n\n{tips}" if tips else text
+    plain = re.sub(r"\n+", " · ", re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1: \2", for_owner).replace("**", ""))
     gateway_notifications.record_gateway_lifecycle_event(kind, plain)
-    gateway_notifications.notify_telegram_gateway_event(text, settings=settings, async_delivery=False,
-                                                        operator_only=kind != "online")
+    gateway_notifications.notify_telegram_gateway_event(for_owner, settings=settings, async_delivery=False, to="owner")
+    if kind == "online":
+        gateway_notifications.notify_telegram_gateway_event(text, settings=settings, async_delivery=False, to="others")
+    for name, send in _other_apps(settings):
+        try:
+            asyncio.run(asyncio.wait_for(send(settings, words(channel=name), tips), _SEND_SECONDS))
+        except Exception:
+            log.warning("The message about the update did not reach %s", name, exc_info=True)
+
+
+def _tips(old: str, new: str) -> str:
+    try:
+        return update_tips(old, new)
+    except Exception:  # A tip is never worth a wrong word about the update itself.
+        log.warning("The tips of the update could not be read", exc_info=True)
+        return ""
 
 
 def _restarted_since(moment: str) -> bool:
@@ -165,12 +203,13 @@ def finish(plan: dict) -> str:
     """Do the last step and return the kind of its closing message. Chat was promised one, so every fault is said there."""
     settings = gateway_notifications._load_notification_settings()
     gateway_notifications._compiled_gateway_notification_graph()
-    unclear = update_text("unclear")  # Its words are loaded before a way back replaces files.
+    update_text("unclear")  # The words and the chat apps are loaded before a way back replaces files.
+    _other_apps(settings)
     try:
         return _finish(plan, settings)
     except Exception as exc:
         log.exception("The last step of the update failed")
-        _say("restart_failed", f"{unclear}\n{exc}", settings)
+        _say("restart_failed", partial(update_text, "unclear", detail=str(exc)), settings)
         return "restart_failed"
 
 
@@ -185,7 +224,7 @@ def _finish(plan: dict, settings) -> str:
         if plan["commit"] != (found := updater._current_commit_full()):
             if plan.get("old_updater") and found == plan.get("from_commit"):
                 return ""  # The old updater went back to the version that still runs.
-            _say("restart_failed", update_text("unclear", detail=f"Another version than {new} is installed now, so nothing was "
+            _say("restart_failed", partial(update_text, "unclear", detail=f"Another version than {new} is installed now, so nothing was "
                                                "changed or restarted."), settings)
             return "restart_failed"
         if store:
@@ -206,20 +245,21 @@ def _finish(plan: dict, settings) -> str:
             desktop_entrypoint.schedule_desktop_reload(port=port, delay_seconds=10)
         missing = _restart(before, port)
         if not before and not missing and not _running(port):
-            kind, text = "not_running", f"{new} is installed. Nullion was not running, so there was nothing to restart."
+            kind = "not_running"
+            words = partial(str.format, "{0} is installed. Nullion was not running, so there was nothing to restart.", new)
         elif not missing:
-            kind, text = "online", update_text("done", latest=new, detail=by_hand)
+            kind, words = "online", partial(update_text, "done", latest=new, detail=by_hand)
         else:
             kind, reason = "restart_failed", f"Not running: {missing}."
             log.error("Not running after the update: %s", missing)
             snapshot = Path(plan["snapshot"]) if plan.get("snapshot") else None
             if changed := _changed_since(plan["commit"]):
-                text = update_text("unclear", detail=f"{reason} {old} was not brought back, because {changed}.")
+                words = partial(update_text, "unclear", detail=f"{reason} {old} was not brought back, because {changed}.")
             elif snapshot and snapshot.is_dir() and updater.rollback(snapshot) and not (missing := _restart(before, port)):
-                kind, text = "restored", update_text("failed", current=old, detail=f"{new} did not start.")
+                kind, words = "restored", partial(update_text, "failed", current=old, detail=f"{new} did not start.")
             else:
-                text = update_text("unclear", detail=f"Not running: {missing}." if missing else reason)
-        _say(kind, text, settings)
+                words = partial(update_text, "unclear", detail=f"Not running: {missing}." if missing else reason)
+        _say(kind, words, settings, _tips(old, new) if kind == "online" else "")
         return kind
     finally:
         if store:

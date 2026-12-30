@@ -179,10 +179,7 @@ def test_elapsed_window_shared_by_calendar_adapters(minutes, offset):
 @given(window=st.sampled_from(["today", "tomorrow", "this_weekend"]))
 @settings(deadline=None)
 def test_retry_uses_original_calendar_day(window):
-    from nullion.chat_operator import _filter_direct_safe_read_arguments
-    args = {"window": window, "provider_id": "fixture"}
-    selected = _filter_direct_safe_read_arguments("calendar_list", args)
-    assert selected.items() >= args.items()
+    selected = {"window": window, "provider_id": "fixture"}
     stamp = datetime.fromisoformat("2026-12-20T04:59Z")
     with MonkeyPatch.context() as patch:
         patch.setattr("nullion.preferences.time_presentation_context", lambda: {"timezone": "America/New_York"})

@@ -78,6 +78,14 @@ def memory_has_expired(entry: UserMemoryEntry, now: datetime) -> bool:
     return entry.expires_at is not None and entry.expires_at <= now
 
 
+# The names people see. How long an entry stays depends on its own end date, not on its group.
+MEMORY_GROUP_NAMES = {
+    UserMemoryKind.PREFERENCE: "Preferences",
+    UserMemoryKind.ENVIRONMENT_FACT: "Setup and projects",
+    UserMemoryKind.FACT: "About you",
+}
+
+
 def effective_memory_kind(entry: UserMemoryEntry, now: datetime) -> UserMemoryKind:
     if entry.calendar_start is not None and entry.calendar_start <= now + timedelta(days=7):
         return UserMemoryKind.FACT

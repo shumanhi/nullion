@@ -77,20 +77,6 @@ def _image_block_data_url(block: dict[str, Any]) -> str | None:
     return f"data:{media_type};base64,{data}"
 
 
-def _extract_jwt_claim(token: str, claim: str) -> str | None:
-    """Decode a JWT payload (no signature verification) and return a claim value."""
-    try:
-        parts = token.split(".")
-        if len(parts) < 2:
-            return None
-        payload_b64 = parts[1]
-        padding = (4 - len(payload_b64) % 4) % 4
-        payload = json.loads(base64.urlsafe_b64decode(payload_b64 + "=" * padding))
-        return payload.get(claim)
-    except Exception:
-        return None
-
-
 def _jwt_is_expired(token: str, *, leeway_seconds: int = 60) -> bool:
     """Check if a JWT's `exp` claim has passed (plus a small leeway).
 
@@ -699,7 +685,9 @@ _argument_reader: ContextVar[object | None] = ContextVar("nullion_argument_reade
 
 @contextmanager
 def follow_tool_arguments(reader):
-    """Tell ``reader`` about each start of an answer and each new piece of a tool's arguments, on any connection that can."""
+    """Tell ``reader`` about each start of an answer, each new piece of a tool's arguments and each piece of plain text.
+
+    Plain text comes with None as its name. A connection that gets its answer in one piece tells nothing."""
     token = _argument_reader.set(reader)
     try:
         yield
@@ -1701,7 +1689,6 @@ class AnthropicMessagesModelClient(ModelHealthSource):
         return self._parse_response(response)
 
 
-
 @dataclass(slots=True)
 class CodexResponsesModelClient(ModelHealthSource):
     """Model client for ChatGPT Codex OAuth.
@@ -2175,6 +2162,7 @@ class CodexResponsesModelClient(ModelHealthSource):
                             delta = ev.get("delta", "")
                             text_parts.append(delta)
                             received_output |= bool(delta)
+                            _tell_argument_reader("feed", None, delta)
                             if text_delta_callback is not None and delta:
                                 try:
                                     text_delta_callback(delta)

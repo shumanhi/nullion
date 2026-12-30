@@ -9,8 +9,9 @@ import pytest
 @pytest.mark.parametrize('surface', ['telegram', 'slack', 'discord'])
 async def test_slow_draft_transport_does_not_backpressure_tokens_or_reorder_final(surface):
     from nullion.telegram_app import _TelegramTextDeltaStreamer
-    from nullion.slack_app import _SlackTextDeltaStreamer
-    from nullion.discord_app import _DiscordTextDeltaStreamer
+    from nullion.slack_app import _slack_answer_preview
+    from nullion.discord_app import _discord_answer_preview
+    from nullion.turn_dispatch_graph import TurnPublicationGate
     entered, release = asyncio.Event(), asyncio.Event()
     calls = []
     async def deliver(text=None, **kwargs):
@@ -22,12 +23,13 @@ async def test_slow_draft_transport_does_not_backpressure_tokens_or_reorder_fina
     if surface == 'telegram':
         streamer = _TelegramTextDeltaStreamer(loop=loop, message=SimpleNamespace(reply_text=deliver))
     elif surface == 'discord':
-        streamer = _DiscordTextDeltaStreamer(loop=loop, channel=SimpleNamespace(send=deliver))
+        streamer = _discord_answer_preview(loop=loop, send=deliver, publication_gate=TurnPublicationGate())
     else:
         async def update(**kwargs):
             await deliver(**kwargs)
-            return {'ok':True}
-        streamer = _SlackTextDeltaStreamer(loop=loop, client=SimpleNamespace(chat_update=update), channel='x', ts='1')
+            return {'ok':True, 'ts':'1'}
+        streamer = _slack_answer_preview(loop=loop, channel='x', topic={}, publication_gate=TurnPublicationGate(),
+            client=SimpleNamespace(chat_postMessage=update, chat_update=update, chat_delete=None))
     started = time.perf_counter()
     await asyncio.to_thread(streamer.emit, '初稿')
     await asyncio.wait_for(entered.wait(), .5)

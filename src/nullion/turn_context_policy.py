@@ -17,6 +17,8 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from nullion import runtime_cache
 from nullion.browser_capture_contract import supplied_page_matches
+from nullion.signed_in_pages import acting_browser_tool
+from nullion.personal_sources import SAVED_WITH_NULLION, owner_private_chat, source_guide, source_rules
 from nullion.public_reading import (
     normalize_capability as _normalize_scope_capability, only_reads_public_pages, reads_public_pages,
 )
@@ -34,8 +36,6 @@ from nullion.cron_execution_tools import (
     CRON_EXECUTION_BLOCKED_CAPABILITY_TAGS,
     CRON_EXECUTION_BLOCKED_TOOLS,
 )
-from nullion.skill_usage import selected_browser_skill
-from nullion.skills import SkillRecord
 from nullion.task_frames import TaskFrameContinuationMode, extract_url_target
 from nullion.tools import (
     MAX_PUBLIC_SEARCH_BATCH,
@@ -309,7 +309,7 @@ _LOCAL_FILE_TOOLS_BESIDE_SHELL = frozenset({"file_read", "archive_extract"})
 _REUSABLE_LOCAL_TOOLS = frozenset({"local_tool_search", "local_tool_read", "local_tool_save", "local_tool_run"})
 _SCOPE_REQUEST_TOOL_NAME = "request_tool_scope"
 _PLAIN_DIRECT_SAFE_READ_TOOLS = frozenset({"market_quote", "weather_forecast", "chat_history_search", "memory_search",
-                                         "web_search", "browser_read_pages"})
+                                         "web_search", "browser_read_pages", "skill_pack_read"})
 _RESEARCH_EFFORT_GUIDANCE = (
     "Choose once before reading for the whole request, including continued work. Focused for one subject "
     "including corroboration, standard for shortlists, extended for substantial comparisons or dependent "
@@ -373,7 +373,7 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
         "to choose one eligible job. Changes require mutate and exact mutation tool. Standalone cron writes: one "
         "action with cron_write.fields and saved update ID when fully representable. Separate independent lookups. "
         "Use personal_tasks for task lists, conversation_history for past turns, memory_search for preferences. "
-        "Request authorized saves explicitly and verify receipts. Use skill_pack for pack docs, settings_read for "
+        "Request authorized saves explicitly and verify receipts. Use skill_pack to read a listed skill or pack docs, settings_read for "
         "configuration, settings_update for reviewed changes. Prefer native file_search and file_read over local_shell. "
         "Search local_tools before creating reusable helpers; explicitly select local_tool_save if authorized. "
         "Existing documents: chat_history_search with artifact_extensions. For unchanged files set "
@@ -783,6 +783,27 @@ def _explicit_scope_tool_names(arguments: Mapping[str, object]) -> tuple[str, ..
         if isinstance(value, str) and value.strip()))
 
 
+def _with_own_page_alone(arguments: Mapping[str, object]) -> dict[str, object]:
+    """Reading the user's own page brings no tool that clicks, types or hands the page to the browser worker.
+
+    Named readers of public pages stay. Without one, the whole web group stays out.
+    """
+    arguments = dict(arguments)
+    for key in ("tool_names", "required_tool_names"):
+        if isinstance(arguments.get(key), list):
+            arguments[key] = [name for name in arguments[key] if not acting_browser_tool(name)]
+    for key in ("site_values", "browser_action_confirmation", "browser_details_question"):
+        arguments.pop(key, None)
+    if any(_exact_scope_tools_for_capability("web", (name,)) for name in _explicit_scope_tool_names(arguments)):
+        return arguments
+    capabilities = arguments.get("capabilities")
+    others = [value for value in (capabilities if isinstance(capabilities, list) else ()) if _normalize_scope_capability(value) != "web"]
+    arguments["capabilities"] = others or ["connector"]
+    for key in ("initial_public_search", "initial_public_pages", "backup_public_pages", "named_site_search_pages"):
+        arguments.pop(key, None)
+    return arguments
+
+
 def _with_site_worker(arguments: Mapping[str, object], available: Iterable[str]) -> dict[str, object]:
     """Values that a site needs first take the browser worker. Reading a page would show only its general details."""
     arguments = dict(arguments)
@@ -877,7 +898,6 @@ def compact_initial_scope(tool):
         "connector_app_ids", "scheduler_action", "tracking_mode", "tracking_details_quote", "tracked_fact_id", "initial_public_search",
         "initial_public_pages", "backup_public_pages", "named_site_search_pages", "site_values", "source_artifact_delivery_requested",
         "source_artifact_request_evidence",
-        "learned_skill_id",
     }
     if "calendar_list" in names:
         fields.add("inline_source_table")
@@ -943,8 +963,15 @@ def compact_initial_scope(tool):
             "Use data supplied in the message directly. For revisions inspect the original first. Deliver existing files without recreating them. "
             "A text preview cannot deliver a file. "
         )
+    guide = source_guide(names)
+    if not guide or guide not in str(tool.get("description")):
+        guide = ""  # Only the owner's private chat has it.
+    # Models write the fields in this order, so the searches can start before the goals are written.
+    from nullion.agent_turn.early_search import PLAN_START
+
+    projected = {**{key: projected[key] for key in PLAN_START if key in projected}, **projected}
     return {**tool, "input_schema": {**schema, "properties": projected, "required": required},
-            "description": files + public + "Activate tools to perform the request on the user's computer. "
+            "description": files + public + guide + "Activate tools to perform the request on the user's computer. "
             "Select capabilities and exact tool_names. Include all essential tools in required_tool_names. "
             "For new files specify artifact_extensions. For requested account reads quote source_evidence "
             "and set source_user_requested. This only selects tools. Execute them next."}
@@ -1156,7 +1183,6 @@ class TurnToolEvidence:
     linked_user_messages: tuple[str, ...] = ()
     retained_read_available: bool = False
     submitted_user_message: str | None = None
-    browser_skills: tuple[SkillRecord, ...] = ()
     saved_context_available: bool = False
     # The user replied to a message of Nullion, and the jobs and reminders of the exchange just before.
     quoted_message: bool = False
@@ -1525,6 +1551,7 @@ class ScopedTurnToolRegistry:
                     required_tool_names=tuple(name for name in decision.required_tool_names if name not in drop_capture_only))
         self.source_artifact_extensions = frozenset(source_extensions)
         self._active_connector_read_tools: frozenset[str] | None = None
+        self._has_listed_skills: bool | None = None
         # Retry helpers can rebuild a scoped view around a protected registry.
         # Retain that request contract on the view returned to finalization too,
         # not only on the registry used while invoking its tools.
@@ -1674,6 +1701,12 @@ class ScopedTurnToolRegistry:
         except KeyError:
             return False
         return bool(tags.intersection(_SKILL_PACK_CAPABILITY_TAGS))
+
+    def _skills_to_choose_from(self) -> bool:
+        """Whether a person wrote or installed skills. The model picks one by its description, in any request."""
+        if self._has_listed_skills is None:
+            self._has_listed_skills = _has_listed_skills(self)
+        return self._has_listed_skills
 
     def _is_plain_independent_turn(self) -> bool:
         substantive_requested_tool_names = set(
@@ -1892,6 +1925,8 @@ class ScopedTurnToolRegistry:
                 and not self.turn_tool_scope_decision.source_artifact_retrieval_only
                 and self.turn_tool_scope_decision.scheduler_action not in {"mutate", "run"}):
             # With only the command line in view, a file that was sent is read through it and waits for an approval.
+            return True
+        if tool_name == "skill_pack_read" and self._skills_to_choose_from():
             return True
         if tool_name in {"chat_history_search", "memory_search"}:
             try:
@@ -2260,19 +2295,6 @@ class ScopedTurnToolRegistry:
                                "supplied page contents. It disables interaction and further navigation. "
                                "Omit for unrelated tasks.",
             }
-        if self._evidence.browser_skills and set(names).intersection(_BROWSER_INTERACTION_SCOPE_TOOLS):
-            catalogue = "\n".join(
-                f"{skill.skill_id}: {' '.join(skill.title.split())[:70]} | {' '.join(skill.trigger.split())[:110]}"
-                for skill in self._evidence.browser_skills
-            )
-            properties["learned_skill_id"] = {
-                "type": "string",
-                "enum": [skill.skill_id for skill in self._evidence.browser_skills],
-                "description": (
-                    "Select a matching read-only learned browser skill with the current browser tools. "
-                    "Omit when none applies. For a matching skill, start from its destination before searching.\n" + catalogue
-                ),
-            }
         if not self.turn_tool_scope_decision.allow_web_tools:
             properties.pop("browser_action_confirmation", None)
             properties.pop("browser_details_question", None)
@@ -2288,6 +2310,8 @@ class ScopedTurnToolRegistry:
             description += (" Set public_source_scope=listed_items for comparisons of listed items, even when "
                             "the listing is specified. For traversal select public_source_scope=follow_links and open the linked "
                             "destination before citing it. Only an explicit evidence restriction overrides this.")
+        if not restricted and owner_private_chat(self):
+            description = source_guide(names) + description
         return replace(_SCOPE_REQUEST_TOOL_SPEC, input_schema=schema, description=description)
 
     def _scoped_spec(self, spec):
@@ -2297,7 +2321,7 @@ class ScopedTurnToolRegistry:
         # Code Mode's describe_tool. Keep approval and permission metadata intact.
         schema = dict(spec.input_schema or {})
         fields = dict(schema.get("properties") or {})
-        for field in ("interaction_reason", "user_input", "max_steps"):
+        for field in ("interaction_reason", "user_input", "max_steps", "fills_cart"):
             fields.pop(field, None)
         fields["execution_kind"] = {"type": "string", "enum": ["read"], "default": "read"}
         return replace(spec, input_schema={**schema, "properties": fields},
@@ -3019,6 +3043,9 @@ class ScopedTurnToolRegistry:
                     [*scope_arguments["required_tool_names"], *others]))
             invocation = replace(invocation, arguments=scope_arguments)
             scope_arguments = dict(scope_arguments)
+        if "own_page_read" in _explicit_scope_tool_names(scope_arguments):
+            scope_arguments = _with_own_page_alone(scope_arguments)
+            invocation = replace(invocation, arguments=scope_arguments)
         browser_only = self.turn_tool_scope_decision.browser_only or scope_arguments.get("browser_only") is True
         selected = _explicit_scope_tool_names(scope_arguments)
         # Some models repeat the exact tool IDs in the capability field.
@@ -3046,8 +3073,7 @@ class ScopedTurnToolRegistry:
         # A read-only public list needs one batch reader with or without
         # an API. Do not turn individual discovery steps into requirements.
         browser_discovery = ((browser_only or "web_search" not in self._delegate_tool_names())
-            and not source_scope and not self._evidence.has_url_target
-            and not scope_arguments.get("learned_skill_id"))
+            and not source_scope and not self._evidence.has_url_target)
         batch_read = (item_reader and (source_scope == "supplied_only" or browser_discovery)
                       and _batch_item_read(scope_arguments, self.turn_tool_scope_decision, selected))
         if batch_read:
@@ -3061,7 +3087,6 @@ class ScopedTurnToolRegistry:
                 scope_arguments.pop("initial_public_search", None)
         elif (item_reader and (source_scope == "listed_items" or (
                     not source_scope and not self._evidence.has_url_target
-                    and not scope_arguments.get("learned_skill_id")
                     and scope_arguments.get("evidence_policy", "fresh") == "fresh"
                     and not scope_arguments.get("listing_snapshot")))
                     and "browser_read_pages" in _explicit_scope_tool_names(scope_arguments)
@@ -3528,7 +3553,8 @@ class ScopedTurnToolRegistry:
                 if (spec.side_effect_class == ToolSideEffectClass.READ
                         and {"connector", "account_read"}.issubset(spec.capability_tags)):
                     read_targets.append(name)
-            if len(read_targets) == 1:
+            # With saved chats or memory beside it, the account is one of several places to look.
+            if len(read_targets) == 1 and not SAVED_WITH_NULLION.intersection(explicitly_requested_tools):
                 # The model selected one exact authorized account read, not
                 # merely generic capability discovery. Keep that read in the
                 # completion contract even if it omitted the redundant field.
@@ -3536,6 +3562,9 @@ class ScopedTurnToolRegistry:
         connector_account_workflow = connector_source_user_requested and (
             "connector" in capabilities or self.turn_tool_scope_decision.connector_source_user_requested
         )
+        if "own_page_read" in explicitly_requested_tools:
+            tool_names = tuple(name for name in tool_names if not acting_browser_tool(name))
+            required_tool_names = tuple(name for name in required_tool_names if not acting_browser_tool(name))
         if connector_account_workflow:
             tool_names = tuple(tool_name for tool_name in tool_names if tool_name not in _LOCAL_SHELL_TOOLS)
             required_tool_names = tuple(
@@ -4190,11 +4219,6 @@ class ScopedTurnToolRegistry:
                     "scheduler_toggle_enabled": widened.turn_tool_scope_decision.scheduler_toggle_enabled,
                     "scheduler_selection_policy": widened.turn_tool_scope_decision.scheduler_selection_policy,
                     "scheduler_target_scope": widened.turn_tool_scope_decision.scheduler_target_scope,
-                    **({"learned_browser_skill": learned_skill}
-                       if set(callable_tool_names).intersection(_BROWSER_INTERACTION_SCOPE_TOOLS)
-                       and (learned_skill := selected_browser_skill(
-                           self._evidence.browser_skills, scope_arguments.get("learned_skill_id")))
-                       else {}),
                     "available_tools": list(callable_tool_names),
                     "selected_tool_names": sorted(selected_tool_names),
                     "required_tool_names": list(callable_required_tool_names),
@@ -4234,6 +4258,13 @@ class ScopedTurnToolRegistry:
                         "No account read is authorized by this metadata result. Do not offer unrelated sources."
                         if source_resolution_required
                         else (
+                        "The account tools are not open yet, because source_user_requested and source_evidence were missing. "
+                        "The user lets you read calendar and email here for a detail of their own life that the request needs. "
+                        "If that is the case, send the same request again with source_user_requested=true and, as "
+                        "source_evidence, the user's exact words about that detail, copied from the current request. "
+                        "This opens reading only."
+                        if connector_source_evidence_required and not connector_write_tool_requested and owner_private_chat(self)
+                        else (
                         "Connected-account tools were not exposed because the request did not include verified "
                         "current-turn source evidence. Retry only if the user selected that source, and include "
                         "an exact source_evidence quote from the current request or its structurally linked user request for a read-only source."
@@ -4247,6 +4278,7 @@ class ScopedTurnToolRegistry:
                         if source_selection_required
                         else (
                         "Tool scope updated. Continue the same user request using the newly available tools."
+                        + (source_rules(explicitly_requested_tools.intersection(callable_tool_names)) if owner_private_chat(self) else "")
                         + (f" {', '.join(sorted(waits_for_job))}: closed, because a change named with a new job waits for "
                            "that job. If the user wants it done now, request it in a plan without create_cron."
                            if waits_for_job else "")
@@ -4261,6 +4293,7 @@ class ScopedTurnToolRegistry:
                         )
                         )
                         )
+                        )
                     ),
                     "suppress_activity": True,
                 },
@@ -4270,7 +4303,7 @@ class ScopedTurnToolRegistry:
                     "pages": list(dict.fromkeys(
                         url for key in ("named_site_search_pages", "initial_public_pages")
                         if isinstance(urls := invocation.arguments.get(key), list) for url in urls if isinstance(url, str))),
-                    "named_source": bool(source_scope or self._evidence.has_url_target),
+                    "named_source": bool(source_scope),
                 }} if "web" in capabilities and any(invocation.arguments.get(key) for key in (
                     "initial_public_search", "initial_public_pages", "named_site_search_pages")) else None,
             ),
@@ -5719,14 +5752,9 @@ def build_turn_tool_scope_decision(
         skill_pack_index = ""
     else:
         try:
-            from nullion.config import load_settings
-            from nullion.skill_pack_installer import format_cached_enabled_skill_pack_index_for_prompt
+            from nullion.skill_library import enabled_pack_ids, owner_uses, skills_prompt
 
-            settings = load_settings()
-            skill_pack_index = format_cached_enabled_skill_pack_index_for_prompt(
-                tuple(getattr(settings, "enabled_skill_packs", ()) or ()),
-                max_total_chars=900,
-            )
+            skill_pack_index = skills_prompt(enabled_pack_ids(), owner=owner_uses(registry), builtin=True)
         except Exception:
             skill_pack_index = ""
     cache_key = _tool_scope_cache_key(
@@ -5951,7 +5979,7 @@ def build_turn_tool_scope_decision(
         "Do not request terminal_exec as a fallback for connected-account or connector upload/download actions. "
         "Apps that appear only in unassociated skill-pack docs are not account access; apps in reference_paths attached to an active provider context may use skill_pack_read and connector_request to check the provider before claiming access. "
         "Do not use connector gateways as a generic web-search fallback for ordinary chat. "
-        "Use skill_pack reference only when an allowed connector or specialized capability needs its installed docs. "
+        "Use skill_pack reference when a listed skill of the person fits the request, or when an allowed connector or specialized capability needs its installed docs. "
         "When assistant_no_tool_draft is present, use it only as recovery evidence that the previous draft failed "
         "to produce a grounded tool-backed result; classify the user's current request from the schema and registered "
         "runtime capabilities, then validate against available tools. Do not treat assistant_no_tool_draft as a new "
@@ -6271,6 +6299,16 @@ def _plain_no_tool_fast_path_allowed(evidence: TurnToolEvidence) -> bool:
     )
 
 
+def _has_listed_skills(registry: object) -> bool:
+    try:
+        from nullion.skill_library import enabled_pack_ids, owner_uses, usable_skills
+
+        return bool(usable_skills(enabled_pack_ids(), owner=owner_uses(registry)))
+    except Exception:
+        logger.debug("Skill list lookup failed", exc_info=True)
+        return False
+
+
 def _plain_direct_safe_read_tool_names(registry: object) -> tuple[str, ...]:
     try:
         specs = tuple(registry.list_specs())
@@ -6280,6 +6318,8 @@ def _plain_direct_safe_read_tool_names(registry: object) -> tuple[str, ...]:
     for spec in specs:
         name = str(getattr(spec, "name", "") or "")
         if name not in _PLAIN_DIRECT_SAFE_READ_TOOLS:
+            continue
+        if name == "skill_pack_read" and not _has_listed_skills(registry):
             continue
         if getattr(spec, "side_effect_class", None) != ToolSideEffectClass.READ:
             continue

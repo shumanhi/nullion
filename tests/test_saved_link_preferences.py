@@ -107,7 +107,9 @@ def test_a_planned_field_for_a_saved_link_keeps_the_site(planned, links, expecte
     assert (field.get("link_site") == "clips.com" and field.get("link_word") == "trailer") is expected
     assert planned == before
     from nullion.agent_turn.link_lookup import lookup_fields
-    assert bool(lookup_fields({"list": {**first["list"], "required": True}})) is expected
+    # A saved wish can still name the site by its own label, once a page shows an address of it.
+    wished = bool(field.get("lookup_preference")) and field["link_authority"] == "publisher"
+    assert bool(lookup_fields({"list": {**first["list"], "required": True}})) is (expected or wished)
     # A resend can neither drop nor change the site.
     bare = {key: value for key, value in planned.items() if key not in SITE}
     for resent in (planned, bare, {**bare, "site": "evil.test", "word": "trailer"}):

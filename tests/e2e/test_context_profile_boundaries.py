@@ -21,7 +21,7 @@ def test_real_web_preserves_fast_chat_and_recovers_truncated_first_response(tmp_
     monkeypatch.setenv('HOME',str(tmp_path))
     monkeypatch.setenv('NULLION_HOME',str(tmp_path/'home'))
     monkeypatch.setenv('NULLION_ENV_FILE',str(tmp_path/'missing.env'))
-    for key in ('NULLION_TASK_DECOMPOSITION_ENABLED','NULLION_MULTI_AGENT_ENABLED','NULLION_SKILL_LEARNING_ENABLED','NULLION_MEMORY_ENABLED'):
+    for key in ('NULLION_TASK_DECOMPOSITION_ENABLED','NULLION_MULTI_AGENT_ENABLED','NULLION_MEMORY_ENABLED'):
         monkeypatch.setenv(key,'0')
     monkeypatch.setenv('NULLION_WEB_INTERACTIVE_FAST_MAX_TOKENS','768')
     chat_store._store=None

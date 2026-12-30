@@ -388,7 +388,7 @@ def test_telegram_proposal_callback_explains_auto_created_skill(tmp_path):
         suggested_steps=("List calendar events.",),
     )
     record = runtime.store_builder_proposal(proposal, proposal_id="prop-builder", actor="builder_reflector")
-    runtime.accept_stored_builder_skill_proposal_result(record.proposal_id, actor="builder_auto")
+    runtime.accept_stored_builder_skill_proposal_result(record.proposal_id, actor="operator")
 
     acknowledgement, reply = telegram_app._execute_decision_action(
         SimpleNamespace(runtime=runtime),
@@ -428,7 +428,7 @@ def test_telegram_proposal_callback_explains_reused_skill(tmp_path):
         steps=["List calendar events."],
         actor="operator",
     )
-    runtime.accept_stored_builder_skill_proposal_result(record.proposal_id, actor="builder_auto")
+    runtime.accept_stored_builder_skill_proposal_result(record.proposal_id, actor="operator")
 
     acknowledgement, reply = telegram_app._execute_decision_action(
         SimpleNamespace(runtime=runtime),

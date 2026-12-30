@@ -1061,6 +1061,90 @@ def test_agent_turn_graph_emits_foreground_ack_when_model_selects_tool() -> None
     ]
 
 
+@pytest.mark.parametrize("answers, expected, calls", [
+    (["Done."], "Done.", 3),
+    (["Done.", "You have no events today."], "You have no events today.", 3),
+    (["You have no events today."], "You have no events today.", 2),
+])
+def test_short_answer_after_finished_work_is_asked_once_more_and_never_shown_as_blocked(answers, expected, calls) -> None:
+    class Client:
+        calls = 0
+
+        def create(self, **kwargs):
+            if (reply := workflow_provider_reply(kwargs, completion=True)) is not None:
+                return reply
+            self.calls += 1
+            if self.calls == 1:
+                return {"stop_reason": "tool_use", "content": [
+                    {"type": "tool_use", "id": "tool-1", "name": "calendar_search", "input": {"query": "today"}}]}
+            text = answers[min(self.calls - 2, len(answers) - 1)]
+            return {"stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}
+
+    registry = _registry_with_tool("calendar_search", lambda invocation: ToolResult(
+        invocation.invocation_id, invocation.tool_name, "completed", {"events": [], "count": 0, "verified": True}))
+    client = Client()
+    result = AgentOrchestrator(model_client=client).run_turn(
+        conversation_id="telegram:123", principal_id="telegram_chat", user_message="neutral request text",
+        conversation_history=[], tool_registry=registry, policy_store=None, approval_store=None)
+
+    assert result.final_text == expected
+    assert result.raw_tool_payload_blocked is False
+    assert client.calls == calls
+
+
+@pytest.mark.parametrize("steps, stands", [
+    ([("file_write", "completed")], True),
+    ([("request_tool_scope", "completed"), ("file_write", "completed")], True),
+    ([("browser_extract_text", "completed"), ("file_write", "completed")], True),
+    ([("calendar_create", "failed"), ("calendar_search", "completed")], False),
+    ([("calendar_search", "completed"), ("calendar_create", "denied")], False),
+    ([("calendar_search", "completed"), ("calendar_create", "running")], False),
+    ([("request_tool_scope", "completed")], False),
+    ([("calendar_search", "completed"), ("browser_extract_text", "completed")], False),
+    ([], False),
+])
+def test_short_answer_stands_only_when_all_of_the_work_is_done(steps, stands) -> None:
+    from nullion.agent_turn.receipts import _short_answer_stands
+
+    results = [ToolResult(str(index), name, status, {"count": 1}) for index, (name, status) in enumerate(steps)]
+    assert _short_answer_stands(results) is stands
+
+
+@pytest.mark.parametrize("steps", [
+    [("calendar_create", "failed"), ("calendar_search", "completed")],
+    [("calendar_search", "completed"), ("calendar_create", "denied")],
+    [("calendar_search", "completed"), ("browser_extract_text", "completed")],
+])
+def test_short_answer_after_unfinished_work_is_never_the_final_answer(steps) -> None:
+    outcomes = dict(steps)
+
+    class Client:
+        calls = 0
+
+        def create(self, **kwargs):
+            if (reply := workflow_provider_reply(kwargs, completion=True)) is not None:
+                return reply
+            self.calls += 1
+            if self.calls <= len(steps):
+                return {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": f"tool-{self.calls}",
+                    "name": steps[self.calls - 1][0], "input": {}}]}
+            return {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Done."}]}
+
+    registry = ToolRegistry()
+    for name in outcomes:
+        registry.register(ToolSpec(name=name, description=name, risk_level=ToolRiskLevel.LOW,
+            side_effect_class=ToolSideEffectClass.READ, requires_approval=False, timeout_seconds=5),
+            lambda invocation: ToolResult(invocation.invocation_id, invocation.tool_name,
+                outcomes[invocation.tool_name], {"count": 1},
+                None if outcomes[invocation.tool_name] == "completed" else "not possible"))
+    result = AgentOrchestrator(model_client=Client()).run_turn(
+        conversation_id="telegram:123", principal_id="telegram_chat", user_message="neutral request text",
+        conversation_history=[], tool_registry=registry, policy_store=None, approval_store=None)
+
+    assert len(result.tool_results) == len(steps)
+    assert (result.final_text or "").strip().rstrip(".").lower() != "done"
+
+
 def test_agent_turn_graph_skips_foreground_ack_for_no_tool_turn() -> None:
     class Client:
         def create(self, **kwargs):
@@ -3058,7 +3142,6 @@ def test_partial_multi_session_terminal_revalidation_remains_unfulfilled() -> No
         "runtime_store": None,
         "tool_result_callback": None,
         "iterations": 6,
-        "browser_terminal_revalidation_attempt_keys": [],
         "completion_review_unresolved_requirements": [],
         "artifacts": [],
     }
@@ -3120,7 +3203,6 @@ def test_scheduler_contract_missing_after_terminal_refresh_remains_unfulfilled()
         "runtime_store": None,
         "tool_result_callback": None,
         "iterations": 4,
-        "browser_terminal_revalidation_attempt_keys": [],
         "completion_review_unresolved_requirements": [],
         "artifacts": [],
     }
@@ -3195,7 +3277,6 @@ def test_terminal_refresh_never_promotes_missing_required_non_browser_action() -
         "runtime_store": None,
         "tool_result_callback": None,
         "iterations": 4,
-        "browser_terminal_revalidation_attempt_keys": [],
         "completion_review_unresolved_requirements": [],
         "artifacts": [],
     }
@@ -3248,7 +3329,6 @@ def test_failed_terminal_browser_revalidation_stays_unfulfilled_across_finalize_
         "runtime_store": None,
         "tool_result_callback": None,
         "iterations": 4,
-        "browser_terminal_revalidation_attempt_keys": [],
         "completion_review_unresolved_requirements": [],
         "artifacts": [],
     }
@@ -3357,7 +3437,6 @@ def test_completed_unverified_terminal_detail_cannot_borrow_another_session_succ
         "runtime_store": None,
         "tool_result_callback": None,
         "iterations": 5,
-        "browser_terminal_revalidation_attempt_keys": [],
         "completion_review_unresolved_requirements": [],
         "artifacts": [],
     }
@@ -3432,50 +3511,8 @@ def test_unbound_typed_browser_detail_is_unfulfilled_without_prose_routing() -> 
     assert update["result"].response_fulfilled is True
 
 
-def test_unbound_session_is_not_masked_by_another_verified_binding_in_either_order() -> None:
-    from nullion.response_sanitizer import browser_tool_evidence_is_unfulfilled
-
-    other_detail = _terminal_browser_detail_output(selector="body")
-    other_detail["session_id"] = "second-product-session"
-    other_detail["page"] = {
-        "url": "https://shop.example.test/products/second",
-        "title": "Second product",
-    }
-    other_detail["record"] = {
-        "title": "Second product",
-        "url": "https://shop.example.test/products/second",
-        "price": "$25.00",
-    }
-    results = [
-        ToolResult(
-            "verified-first-detail",
-            "browser_extract_detail",
-            "completed",
-            _terminal_browser_detail_output(selector="body"),
-        ),
-        ToolResult(
-            "verified-first-assertion",
-            "browser_assert_page_state",
-            "completed",
-            _terminal_browser_assertion_output(selector="body"),
-        ),
-        ToolResult(
-            "unbound-second-detail",
-            "browser_extract_detail",
-            "completed",
-            other_detail,
-        ),
-    ]
-
-    assert browser_tool_evidence_is_unfulfilled(results) is True
-
-    earlier_unbound_session = [results[2], results[0], results[1]]
-    assert browser_tool_evidence_is_unfulfilled(earlier_unbound_session) is True
-
-
 def test_agent_completion_does_not_globally_supersede_an_unbound_physical_session() -> None:
     from nullion.agent_turn.completion import _complete_agent_turn
-    from nullion.response_sanitizer import browser_tool_evidence_is_unfulfilled
 
     product_a_url = "https://shop.example.test/products/a"
     product_b_url = "https://shop.example.test/products/b"
@@ -3538,8 +3575,6 @@ def test_agent_completion_does_not_globally_supersede_an_unbound_physical_sessio
 
     # Product B's verification cannot validate or erase Product A's evidence
     # because it came from a different physical browser session.
-    assert browser_tool_evidence_is_unfulfilled(tool_results) is True
-
     update = _complete_agent_turn(  # type: ignore[arg-type]
         {
             "tool_results": tool_results,
@@ -3558,7 +3593,6 @@ def test_agent_completion_does_not_globally_supersede_an_unbound_physical_sessio
 
 def test_agent_completion_does_not_globally_supersede_unbound_extract_items() -> None:
     from nullion.agent_turn.completion import _complete_agent_turn
-    from nullion.response_sanitizer import browser_tool_evidence_is_unfulfilled
 
     product_a_url = "https://shop.example.test/products/a"
     product_b_url = "https://shop.example.test/products/b"
@@ -3618,8 +3652,6 @@ def test_agent_completion_does_not_globally_supersede_unbound_extract_items() ->
         ToolResult("product-b-detail", "browser_extract_detail", "completed", product_b_detail),
         ToolResult("product-b-assertion", "browser_assert_page_state", "completed", product_b_assertion),
     ]
-
-    assert browser_tool_evidence_is_unfulfilled(tool_results) is True
 
     update = _complete_agent_turn(  # type: ignore[arg-type]
         {

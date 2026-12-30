@@ -71,6 +71,7 @@ def test_a_failed_results_page_is_opened_once_more_and_never_after_personal_deta
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
     from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
     from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END, UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
+    from tests.e2e.sent_request_answers import judged
 
     visits, calls = [], []
 
@@ -115,6 +116,8 @@ def test_a_failed_results_page_is_opened_once_more_and_never_after_personal_deta
         model = "failed-site-fixture"
 
         def create(self, *, messages, tools, **_):
+            if tools[0]["name"] == "judge_sent_requests":
+                return judged(messages, "looks_up")
             if kind == "no_decision":
                 return {"content": [{"type": "text", "text": "このサイトは開けません"}]}
             context = messages[-1]["content"]

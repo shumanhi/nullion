@@ -1,5 +1,6 @@
 """Saved link preferences are looked up beside the writer and attached only when the page matches."""
 from datetime import date
+import json
 import threading
 import time
 from types import SimpleNamespace
@@ -416,9 +417,87 @@ def test_a_slow_search_for_one_pick_leaves_the_others_their_links(monkeypatch):
     assert found["Ray Gunn"] is None and found["In a Holidaze"] and found["The Man with the Bag"]
 
 
-def test_a_pick_from_no_named_service_has_nothing_to_compare(monkeypatch):
+@pytest.mark.parametrize("label,quote,links,expected", [
+    ("Clips recipe video", "Add a Clips recipe video to every dish.", ["https://example.org/a", "https://www.clips.com/c/1"], ("clips.com", "video", "recipe")),
+    ("Handbuch Manualdepot", "Bei Geräten immer das Handbuch von Manualdepot.", ["https://de.manualdepot.net/x"], ("manualdepot.net", "Handbuch", None)),
+    ("Opening Hours page", "Always link the opening hours page.", ["https://clips.com/1"], None),
+    ("Clips video", "Add a video.", ["https://clips.com/1"], None),  # The user did not name that site.
+    ("Clips", "Add Clips.", ["https://clips.com/1"], None),
+])
+def test_an_address_that_was_seen_settles_which_site_a_wish_names(label, quote, links, expected):
+    from nullion.research_item_review import link_target_on
+
+    found = link_target_on({"label": label, "lookup_request_excerpt": quote}, links)
+    assert (found and (found["link_site"], found["link_word"], found.get("link_qualifier"))) == expected
+
+
+@pytest.mark.parametrize("seen", [True, False])
+@pytest.mark.parametrize("name,title,expected", [
+    ("Linsensuppe", "Linsensuppe | Video", ("https://clips.com/0", True)),
+    ("Linsensuppe", "Linsensuppe | Video (1998)", (None, False)),
+    ("Bohrer X200", "Bohrer X200 Pro | Video", (None, False)),
+    ("Bohrer X200", "Bohrer X200 | Video (2026)", ("https://clips.com/0", False)),
+])
+def test_a_wish_without_an_address_is_looked_up_on_the_site_it_names(monkeypatch, seen, name, title, expected):
+    wish = {**FIELD, "label": "Clips Video", "lookup_request_excerpt": "Immer ein Clips Video dazu."}
+    del wish["link_site"], wish["link_word"]
+    monkeypatch.setitem(globals(), "FIELD", wish)
+    if seen:
+        monkeypatch.setattr(link_lookup, "_seen_addresses", lambda results: ("https://clips.com/about",))
+    items, registry, _ = lookup(monkeypatch, {name: title}, [name], dated=False)
+    field = items[0].presentation.fields[1]
+    assert (field.value, field.named_alike) == expected
+    if seen:
+        assert "site%3Aclips.com" in registry.reads[0][0]
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_an_ordinary_word_that_is_also_a_site_takes_no_right_link_away(monkeypatch, found):
+    """"Menu" can be a word or a site. The writer's own links stay until a page there fits one of the items."""
+    from nullion.agent_turn.discovery import _preferred_item_details
+
+    wish = {**FIELD, "label": "Menu Karte", "lookup_request_excerpt": "Immer die Menu Karte dazu."}
+    del wish["link_site"], wish["link_word"]
+    monkeypatch.setitem(globals(), "FIELD", wish)
+    monkeypatch.setattr(link_lookup, "_seen_addresses", lambda results: ("https://menu.com/about",))
+    own, settled, attach = "https://haus-nord.test/karte", [], PreferredLinks.attach
+    monkeypatch.setattr(PreferredLinks, "attach", lambda self, items: (attach(self, items), settled.append(self.settled))[0])
+    page = "https://menu.com/0"
+    invoke = Registry.invoke
+
+    def elsewhere(self, invocation):
+        result = invoke(self, invocation)
+        return ToolResult(result.invocation_id, result.tool_name, result.status, json.loads(
+            json.dumps(result.output).replace("https://clips.com/", "https://menu.com/")))
+
+    monkeypatch.setattr(Registry, "invoke", elsewhere)
+    items, *_ = lookup(monkeypatch, {"Haus Nord": "Haus Nord | Karte (2026)" if found else "Etwas anderes"}, ["Haus Nord"],
+                       dated=False, known=own)
+    assert items[0].presentation.fields[1].value == (page if found else own)
+    empty, *_ = lookup(monkeypatch, {"Haus Nord": "Etwas anderes"}, ["Haus Nord"], dated=False)
+    # Without a page that fits, nothing is settled, so the normal search still looks for the link.
+    plan = {"allow_alternative_items": False, "fields": [WINDOW, wish]}
+    assert not settled[-1]
+    assert [field["id"] for _, field in _preferred_item_details(
+        [SimpleNamespace(eligible=True, outcome_id="list", identity=empty[0].identity, presentation=empty[0].presentation,
+                         field_status=lambda plan: SimpleNamespace(missing_fields=(wish,)))],
+        {"list": {"required": True, "status": "pending", "itemized": plan}}, (), looked_up=settled[-1])] == ["clip"]
+
+
+def test_names_are_looked_up_while_the_list_is_written():
+    names = []
+    reader = link_lookup.WrittenNames("form", names.append)
+    text = json.dumps({"headline": "Zwei", "items": [{"name": 'Tür "7"', "facts": [{"text": "a"}]}, {"name": "光の庭", "facts": []}]})
+    for piece in (text[at:at + 5] for at in range(0, len(text), 5)):
+        reader.feed("form", piece)
+        reader.feed("other", piece)
+    assert names == ['Tür "7"', "光の庭"]
+
+
+def test_a_title_that_says_more_than_the_name_needs_something_to_compare(monkeypatch):
+    # One names a service and one a year. Neither is known of this pick.
     found, registry = picks(monkeypatch, ["In a Holidaze"], services=[])
-    assert found == {"In a Holidaze": None} and registry.reads == []
+    assert found == {"In a Holidaze": None} and registry.reads
 
 
 @pytest.mark.parametrize("title", ["光の庭 | 予告編 (20...", "光の庭 | 予告編 | 2026…"])

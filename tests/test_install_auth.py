@@ -44,8 +44,8 @@ def test_installer_initializes_secure_storage_after_editable_install() -> None:
     assert install_pos < verify_fn_pos < compiled_check_pos < builder_import_pos < web_import_pos
     assert verify_fn_pos < repair_fn_pos < mac_refresh_pos < repair_pos
     assert web_import_pos < playwright_pos < installed_pos < storage_pos
-    assert '--force-reinstall --only-binary=:all: "pydantic>=2,<3" "pydantic-core>=2,<3"' in install_sh
-    assert '"playwright>=1.46" "playwright-stealth>=2.0.3"' in install_sh
+    assert '--force-reinstall --no-deps --only-binary=:all:' in install_sh
+    assert "playwright>=" not in install_sh
 
 
 def test_installer_launchd_kickstart_warning_is_success_when_agent_is_running() -> None:

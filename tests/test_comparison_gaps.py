@@ -1,4 +1,6 @@
 """A comparison keeps a product whose page writes ® or ™, and names what is missing."""
+from dataclasses import replace
+
 import pytest
 
 from nullion.evidence_alignment import requested_names, title_key, title_span
@@ -77,6 +79,25 @@ def test_a_list_says_how_many_items_lack_a_requested_detail(open_list, known):
                    read(*(page(f'{name}\n20 cm\n9 kg', url=f'https://topf.example/{n}', title=name) for n, name in enumerate(names, 1))))
     _, details, partial = reviewed_gaps(found)
     assert (details, partial) == ((('重さ',), ()) if not known else ((), (('重さ', 1, 2),) if known == 1 else ()))
+
+
+def test_an_item_that_was_only_named_says_so_and_its_link_is_called_what_it_is():
+    from nullion.research_item_review import reviewed_gaps
+
+    shop, own = 'https://topf.example/alle', 'https://topf.example/blau'
+    outcomes = plan(SIZE, WEIGHT)
+    found = answer(outcomes, [item('Topf Rot', links=[{'link': 'P1'}]),
+                              item('Topf Blau', ('size', '20 cm', 'P2', '20 cm'), ('weight', '9 kg', 'P2', '9 kg'))],
+                   read(page('Topf Rot\nTopf Blau', url=shop, title='Alle 鍋 im Laden'),
+                        page('Topf Blau\n20 cm\n9 kg', url=own, title='Topf Blau')))
+    # Whether a bare name is shown at all is decided elsewhere. If it is, nothing about it is left unsaid.
+    shown = [replace(row, unverified_discovery_lead=False) for row in found]
+    links, details, partial = reviewed_gaps(shown)
+    assert (links, details, partial) == ((), (), (('Größe', 1, 2), ('重さ', 1, 2)))
+    text = render_research_items(tuple(row.presentation for row in shown), partial_gaps=partial,
+                                 page_titles={shop: 'Alle 鍋 im Laden', own: 'Topf Blau'})
+    assert f'[Alle 鍋 im Laden · topf.example]({shop})' in text and f'[topf.example]({own})' in text
+    assert 'Größe (missing for Topf Rot)' in text and '重さ (missing for Topf Rot)' in text
 
 
 @pytest.mark.parametrize('general', [True, False])
@@ -175,3 +196,16 @@ def test_a_judgment_is_named_as_open_only_when_no_item_has_it(written):
                                      for n, name in enumerate(names, 1)],
                    read(*(page(f'{name}\n20 cm\nLeicht', url=f'https://topf.example/{n}', title=name) for n, name in enumerate(names, 1))))
     assert len(found) == 2 and reviewed_gaps(found) == ((), () if written else ('イベント',), ())
+
+
+@pytest.mark.parametrize('title, linked', [('Musée Lumora – site officiel', True), ('Lumora & Brimworth', False), ('Autre musée', False)])
+def test_a_page_with_the_short_name_of_what_the_user_named_is_its_page(title, linked):
+    subjects = [{'name': 'the Lumora', 'evidence_name': 'Lumora'}, {'name': 'the Brimworth', 'evidence_name': 'Brimworth'}]
+    site = {'id': 'site', 'kind': 'source_link', 'label': 'Site', 'required': True}
+    outcomes = plan(SIZE, site, requested_subjects=subjects, minimum=2)
+    outcomes['list']['itemized'].pop('allow_alternative_items')
+    entries = [item('Musée Lumora', ('size', '20 cm', 'P1', '20 cm'), links=[{'link': 'P1', 'field': 'site'}]), item('Brimworth')]
+    found, = answer(outcomes, entries, read(page('Lumora\n20 cm', url='https://page.example/', title=title)))
+    assert (found.presentation.fields[1].value == 'https://page.example/') is linked
+    # The other one was handed in with its short name. It is named once.
+    assert subjects_without_items(outcomes, [found], [{'outcome': 'list', **entries[1]}]) == (('the Brimworth', ('Größe', 'Site')),)

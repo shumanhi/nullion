@@ -202,7 +202,7 @@ def test_live_web_archived_history_recall_from_fresh_conversation(live_web):
     _submit(live_web, f'For our synthetic {topic} parcel, the reference is {code}. '
             'Earlier status was shipped. Acknowledge only; no external lookup or durable preference.')
     page.locator("#composer-archive-btn").click()
-    page.get_by_role("button", name="Archive", exact=True).click()
+    page.locator("#confirm-ok").click()
     from playwright.sync_api import expect
     expect(page.locator("#messages")).not_to_contain_text(code)
     new_conversation = page.evaluate("localStorage.getItem('nullion_conv_id')")

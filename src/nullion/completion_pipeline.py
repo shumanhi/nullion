@@ -311,30 +311,6 @@ def _legacy_terminal_reason(result, request, *, pending_tool_names=()):
     return None
 
 
-def recovery_closed(result, request=None, *, pending_tool_names=()):
-    """One terminal-state decision for adapter recovery and history fallback.
-
-    A changed request, draft, receipt, file selection or file version invalidates
-    a checkpoint. Never silently fall back to its stale terminal flags.
-    """
-    checkpoint = _checkpoint(result)
-    if checkpoint is not None:
-        request = checkpoint.request if request is None else request
-        if published_completion(result, request) is None:
-            return False
-        if checkpoint.reason in {'answer_finalized', 'assisted_answer_finalized', 'producer_finalized'}:
-            completed = {result_value(row, 'tool_name') for row in
-                (result_value(result, 'tool_results', ()) or ())
-                if result_value(row, 'status') == 'completed'}
-            if any(name not in completed for name in pending_tool_names):
-                return False
-        return True
-    if result_value(result, 'completion_checkpoint') is not None:
-        # A malformed producer decision must not be reconstructed from stale flags.
-        return False
-    return _legacy_terminal_reason(result, request or '', pending_tool_names=pending_tool_names) is not None
-
-
 def publish_completion(result, request, *, reason=None, pending_tool_names=(),
         conversation_id='', principal_id=''):
     """Publish only a producer terminal decision; never certify fulfillment."""

@@ -38,7 +38,7 @@ There is no dedicated `/track` or `/live` slash command. The agent tools are
 ## Limits and lifetime
 
 - Default interval: 15 seconds. Supported intervals: 5 seconds–6 hours, independently of the chosen tracking lifetime. One-, five-, fifteen-, thirty- and sixty-minute checks are supported. A finite monitoring window remains a live tracker at slower intervals; use a cron for an ongoing recurring schedule.
-- Lifetime: any positive finite duration, or an exact future end time with a time zone. An end is mandatory; there is no product lifetime maximum. Relative durations start when the setup is accepted, while absolute clock deadlines stay fixed. Trackers never become indefinite schedules. Timing and alert conditions can be amended with `update_live_tracker` while keeping the same tracker and source. A filter-only change preserves the deadline, cadence and previous source snapshot; it does not restart or extend the window.
+- Lifetime: any positive finite duration, or an exact future end time with a time zone. An end is mandatory; there is no product lifetime maximum. Relative durations start when the setup is accepted, while absolute clock deadlines stay fixed. Trackers never become indefinite schedules. Timing and alert conditions can be amended with `update_live_tracker` while keeping the same tracker and source. A filter-only change preserves the deadline, cadence and previous source snapshot; it does not restart or extend the window. It is checked at once, after the chat has confirmed it.
 - By default, a matching update sends an alert and tracking continues until the
   deadline. No per-alert Continue choice is required. Snapshot conditions compare
   with the immediately previous successful observation, including changes back
@@ -47,6 +47,21 @@ There is no dedicated `/track` or `/live` slash command. The agent tools are
 - An explicitly requested one-shot tracker uses `stop_after_match=true`. It stops
   after the first match and retains its optional continuation choices. Existing
   saved one-shot trackers keep that policy until explicitly amended.
+- If you ask for it, a match can also put something in the cart: "When it's back,
+  add two to my cart and tell me". You can say that at setup or later about a
+  running tracker. The alert goes out first. Then Nullion tries once and sends a
+  second message with the result. It never presses a button that buys or reserves,
+  and it never tries again, also not after a restart. The cart is in the browser on
+  the computer that runs Nullion. If a visible browser is used there, the shop's page
+  is left open, so you can go to the cart. Nullion shows the message of yours that
+  this comes from. After a try, only a new request of yours starts another one.
+  Stopping the tracker also ends a try that is running. One try runs at a time: if
+  another one takes longer than five minutes, you get only the alert and a note.
+  Only the admin's trackers can do this, because it is the admin's browser. If the site asks programs to stay away from the page, Nullion says so
+  and waits for your yes first. A site that asks for a sign-in, a queue or a human
+  check ends the try.
+- The answer to a new or changed tracker shows its status once. If the assistant
+  already gave the interval and the end time in its own words, the fixed line is left out.
 - No-match checks stay silent. By default, expiry sends one closure notice;
   `notify_on_expiry=false` suppresses that notice.
 - A one-shot tracker is not started when its condition is already met. The assistant
@@ -118,7 +133,8 @@ and a message over a connection that the page keeps open (WebSocket).
 
 Where the app runs (Web, Telegram, Slack and Discord), the sources of a prepared
 tracker are read once in new tabs before it is saved, the way its checks will read
-them. If that read fails, no tracker is created and the assistant says so. The
+them. This read does not count toward the request's research allowance, because the
+checks have none either. If it fails, no tracker is created and the assistant says so. The
 trial proves that the read can be repeated. It does not compare the two results.
 
 An older version cannot replay such presses. After going back to one, a tracker
@@ -140,11 +156,11 @@ agent gateways, or artifact/screenshot generators.
 
 ## Manage in the Web UI
 
-Open **Settings → Crons → Live trackers**. The dashboard also shows trackers.
+Open **Trackers** in the menu.
 You can inspect the deadline, state, last check, check count, specific failure
 reason and next retry, then Stop or
-Resume eligible trackers. The separate **How many live checks can run in
-parallel?** setting supports 1–16 workers and defaults to 4. Changing it does not
+Resume eligible trackers. The separate **Tracker checks** limit under
+**Settings → How it works** supports 1–16 workers and defaults to 4. Changing it does not
 change recurring-job concurrency.
 
 To stop through chat, name the tracker or reply to its confirmation. If several
@@ -209,7 +225,8 @@ scheduler. Its Doctor monitoring is separate from live-tracker error handling.
 Doctor sends one notice when an alert-only job can't finish a check, already at
 the first failure, because such a job is silent when all is well. Other jobs get
 a notice after three failed runs in a row. When the job works again, Doctor says so.
-Under Crons, configure Doctor monitoring and the streak threshold. Without your own
+Under **Scheduled**, open **Details** of a job and choose **Tell me when it fails** to
+configure Doctor monitoring and the streak threshold. Without your own
 threshold, a streak of checks without a match counts as long after 12.
 Doctor distinguishes successfully completed no-match checks from failed checks.
 Successful no-match streak notices require an explicit opt-in for that job.
@@ -273,7 +290,12 @@ For changes to existing values or page text, a semantic matcher can select
 observation as well as the current one. A complete first observation establishes
 the baseline without alerting. Chat setup seeds this snapshot only after its
 prepared source passes evaluation, and worker restarts retain it. Failed checks
-do not overwrite a valid snapshot. Changing the saved probe invalidates its old
+do not overwrite a valid snapshot. The first check of a new or changed condition
+also receives `first_check_of_condition`: if the condition describes a state,
+such as "on sale", what already meets it is reported once; if it only asks for a
+change, it is not. Later checks report changes only. This first check
+waits until the chat has confirmed the setup or change, three minutes at most,
+because an alert expires after a minute. Changing the saved probe invalidates its old
 comparison binding. The default `records` mode retains collection-identity
 behavior, and structured `changed` conditions remain available without a model.
 

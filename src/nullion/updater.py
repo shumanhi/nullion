@@ -821,6 +821,11 @@ def run_post_update_migrations(
         log.warning("Runtime migration skipped; existing runtime data was left unchanged.")
         log.debug("Runtime migration skipped: %s", exc, exc_info=True)
 
+    from nullion import app_launcher
+
+    if (icon := app_launcher.install(resolved_install_dir)) is not None:
+        details["app_icon"] = str(icon)
+
     if not prepared and (warning := _browser_download_warning(browser_download, browser_deadline)):
         details["warnings"].append(warning)
         log.warning("%s", warning)

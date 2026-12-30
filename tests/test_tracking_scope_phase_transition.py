@@ -194,6 +194,63 @@ def test_a_detail_given_before_the_question_is_kept_with_every_choice(arguments,
     assert all(row[name] == arguments[name] for row in result.output['choice_settings'])
 
 
+class _Events:
+    def __init__(self, *rows):
+        self.rows = [{'event_type': 'conversation.chat_turn', **row} for row in rows]
+
+    def list_recent_conversation_events_after_reset(self, _chat, *, event_type, limit):
+        return [row for row in self.rows if row['event_type'] == event_type][-limit:]
+
+    def add_conversation_event(self, row):
+        self.rows.append(row)
+
+
+def _pick(store, turn_id, parent, message='1', offered=True):
+    from types import SimpleNamespace
+    from nullion.turn_dispatch_choices import continue_once
+
+    return continue_once(store, 'web:選択', SimpleNamespace(turn_id=turn_id, parent_turn_id=parent), message, offered=offered)
+
+
+def test_the_same_continue_starts_a_request_only_once():
+    store = _Events({'turn_id': 'question', 'numbered_choices': ['続ける', '終わる'], 'user_message': 'q'})
+    assert _pick(store, 'other', 'question', '3', offered=False) is None
+    assert _pick(store, 'first', 'question') is None
+    assert _pick(store, 'first', 'question') is None, 'The same turn may come through again'
+    assert _pick(store, 'second', 'question', '１') == {}, 'The first one is still at work'
+    done = {'event_type': 'conversation.chat_turn', 'turn_id': 'first', 'parent_turn_id': 'question', 'assistant_reply': '済み',
+            'response_fulfilled': True}
+    store.add_conversation_event(done)
+    # As a reply to the old menu, right after the continued request, and right after this very answer.
+    assert _pick(store, 'third', 'question') == done
+    assert _pick(store, 'fourth', 'first', offered=False) == done
+    store.add_conversation_event({**done, 'turn_id': 'fourth', 'assistant_reply': 'もう済み'})
+    assert _pick(store, 'fifth', None, offered=False) == done
+    assert _pick(store, 'sixth', 'first', '2', offered=False) is None and _pick(store, 'seventh', 'first', 'はい', offered=False) is None
+
+
+@pytest.mark.parametrize('reply', [
+    {'assistant_reply': 'どちら？\n\n1. 甲\n2. 乙'}, {'assistant_reply': '残り', 'numbered_choices': ['続ける', '終わる']},
+    {'assistant_reply': '何人？', 'response_fulfilled': False}, {'assistant_reply': '何人？', 'needs_input': True}])
+def test_a_menu_of_the_continued_request_keeps_its_numbers(reply):
+    store = _Events({'turn_id': 'question', 'numbered_choices': ['続ける', '終わる'], 'user_message': 'q'})
+    assert _pick(store, 'first', 'question') is None
+    store.add_conversation_event({'event_type': 'conversation.chat_turn', 'turn_id': 'first', 'parent_turn_id': 'question',
+                                  'response_fulfilled': True, **reply})
+    assert _pick(store, 'answer', 'first', offered=False) is None and _pick(store, 'answer', None, offered=False) is None
+    if 'numbered_choices' in reply:
+        assert _pick(store, 'answer', 'first') is None
+
+
+def test_two_picks_at_the_same_moment_start_one_request():
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = _Events({'turn_id': 'question', 'numbered_choices': ['続ける', '終わる'], 'user_message': 'q'})
+    with ThreadPoolExecutor(8) as pool:
+        found = list(pool.map(lambda number: _pick(store, f'turn-{number}', 'question'), range(8)))
+    assert found.count(None) == 1
+
+
 @given(parent=st.sampled_from([None, 'question', 'picked', 'other']), message=st.sampled_from(['1', '１', '2', 'はい', '']),
        newer=st.booleans(), state=st.sampled_from([(None, False), ('card', False), ('card', True)]))
 def test_only_the_same_pick_shows_its_open_card_again(parent, message, newer, state):

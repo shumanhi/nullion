@@ -3,6 +3,7 @@ import re
 from urllib.parse import urlsplit
 
 import pytest
+from unittest.mock import patch
 from hypothesis import given, settings, strategies as st
 
 from nullion.request_outcomes import _citations_close_list_rows
@@ -79,12 +80,25 @@ def test_a_page_keeps_the_sites_name_when_the_item_shows_no_other_link_to_it():
     assert "Opens at 10." in text and f"\n[venue.test]({page})" in text and text.count(f"]({listing})") == 1
 
 
-def test_a_page_that_was_not_opened_does_not_replace_the_proof():
+def test_an_unopened_page_of_the_item_is_the_one_link_of_its_site():
     day, own = "https://other.test/today", "https://other.test/e/1"
     text = render_research_items((
         ResearchItem("展示一", OWN, (fact("Price", "$20", day),), "", listed_url=own),
         ResearchItem("展示二", "https://third.test/a", (fact("Price", "Free", "https://third.test/a"),), "")))
-    assert {url for _, url in LINK.findall(text.split("**展示二**")[0])} == {OWN, own, day}
+    assert {url for _, url in LINK.findall(text.split("**展示二**")[0])} == {OWN, own}
+
+
+@pytest.mark.parametrize("label", ["Address", "住所", "Dirección"])
+def test_a_listed_place_is_never_linked_to_another_place_or_to_a_search(monkeypatch, label):
+    """A directory's page of one place gave the address of another, and two places stood only on a results page."""
+    monkeypatch.setenv("NULLION_BROWSER_SEARCH_ENGINES", "https://search.test/find?q={searchTerms}")
+    search, own, neighbour = "https://search.test/find?q=x", "https://guide.test/two", "https://guide.test/one"
+    text = render_research_items((
+        ResearchItem("展示二", search, (fact(label, "2 Main", neighbour),), "", listed_url=own),
+        *(ResearchItem(name, search, (fact(label, value, search),), "") for name, value in (("展示三", "3 Main"), ("展示四", "4 Main")))),
+        page_titles={neighbour: "展示一"})
+    assert [url for _, url in LINK.findall(text)] == [own]
+    assert text.count("Only seen in search results") == 2 and all(value in text for value in ("2 Main", "3 Main", "4 Main"))
 
 
 def test_an_event_of_a_list_links_each_site_once():
@@ -120,15 +134,18 @@ def test_the_links_of_an_item_stand_on_its_last_line_and_every_site_behind_it_st
                                          statement=None if kind == "value" else f"v{at}{n}")
                        for n, (url, kind) in enumerate(facts))
         items.append(ResearchItem(f"展示{at}", source, fields, "", listed_url=listed, listed_url_opened=opened))
-    text = render_research_items(tuple(items))
+    with patch.dict("os.environ", {"NULLION_BROWSER_SEARCH_ENGINES": "https://search.brave.com/search?q={searchTerms}"}):
+        text = render_research_items(tuple(items))
     # Two kinds of link can be left out: the list that led to an item's own page on the same site, and in a list of
     # several items a further page of a site that the item already links. An open detail always keeps its page.
     lists = {source for source, listed, _ in rows if listed and listed != source and urlsplit(listed).hostname == urlsplit(source).hostname}
     linked = {url for _, url in LINK.findall(text)}
+    # A results page is no link to an item.
+    assert PAGES[-1] not in linked
     needed = {url for source, listed, facts in rows for url in (source, listed, *(
-        url for url, kind in facts if len(rows) == 1 or kind == "open")) if url} - lists
+        url for url, kind in facts if len(rows) == 1 or kind == "open")) if url} - lists - {PAGES[-1]}
     assert linked >= needed
-    assert {urlsplit(url).hostname for url in linked} >= {urlsplit(url).hostname for *_, facts in rows for url, _ in facts}
+    assert {urlsplit(url).hostname for url in linked} >= {urlsplit(url).hostname for *_, facts in rows for url, _ in facts} - {"search.brave.com"}
     for block in re.split(r"\n(?=\*\*展示)", text):
         # Below the last item stands what holds for the whole list, such as a link or a mark that all items share.
         block = block.split("\n\n")[0]

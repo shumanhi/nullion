@@ -59,6 +59,11 @@ def test_the_line_stands_below_the_answer_and_above_tokens_and_files():
     # A run without named goals says it once, in general words.
     unnamed = {**state, 'offer_continuation': SimpleNamespace(open_parts=())}
     assert _with_unchecked_parts(unnamed, text) == text and _with_unchecked_parts(unnamed, 'Eins.').count('remain incomplete') == 1
+    # No limit reached: only the general sentence gives way to the names. A report that already says it stays as it is.
+    ended = {**state, 'offer_continuation': None, 'result': {**state['result'], 'response_fulfilled': False, 'response_presentation': {
+        'request_outcomes': {'outcomes': [{'description': OPEN[0], 'required': True, 'status': 'pending'}]}}}}
+    assert _with_unchecked_parts(ended, text) == _with_unchecked_parts(state, text)
+    assert _with_unchecked_parts(ended, 'Eins. Zwei fehlt.') == 'Eins. Zwei fehlt.'
     # No limit reached, or a failure notice: the text stays as it is.
     for other in ({**state, 'offer_continuation': None},
                   {**state, 'result': {'cron_failure_notice': True}}):

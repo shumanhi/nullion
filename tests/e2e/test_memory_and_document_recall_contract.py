@@ -313,7 +313,7 @@ def test_web_polling_recovers_attachment_without_exposing_internal_directives(tm
             page.on('request',lambda request: recovery_requests.append(request.url) if '/api/chat/history/' in request.url and 'turn_ids=' in request.url else None)
             page.route_web_socket('**/ws/chat',intercept)
             page.reload()
-            expect(page.get_by_text('Connected',exact=True)).to_be_visible(timeout=10000)
+            expect(page.locator('#status-dot')).to_have_class('connected',timeout=10000)
             page.locator('#user-input').fill('Retrieve the saved Cedar trip document.')
             page.locator('#send-btn').click()
             bubble=page.locator('.msg.bot .bubble').last

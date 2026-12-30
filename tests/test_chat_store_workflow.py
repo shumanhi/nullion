@@ -106,7 +106,7 @@ def test_chat_store_lists_channels_dates_and_archives(chat_store: ChatStore, mon
     assert chat_store.archive_conversation("telegram:123") is False
     assert chat_store.list_conversations("archived", channel="telegram:123")[0]["id"] == "telegram:123"
 
-    assert chat_store.delete_conversations_for_channel_date("slack:abc", day) == 1
+    assert chat_store.delete_messages(lambda moment: moment.date().isoformat() == day, channel="slack:abc") == (1, ["slack:abc"])
     assert chat_store.get_conversation("slack:abc") is None
     assert chat_store.clear_conversation("telegram:123") is True
     assert chat_store.load_messages("telegram:123") == []

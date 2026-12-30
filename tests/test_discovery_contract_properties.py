@@ -47,28 +47,6 @@ def test_browser_only_survives_amendments_without_hiding_the_native_reader(text,
         assert "web_search" not in validated.required_tool_names
 
 
-@settings(deadline=None)
-@given(st.sampled_from(['browser_run_task', 'browser_read_pages']),
-       st.sampled_from(['before', 'actual', 'failed', 'other', 'stale', 'blocked', 'redirect', 'reused']))
-def test_skill_usage_is_observed_after_selection_only(tool, mode):
-    from nullion.skill_usage import BrowserSkillUsage
-
-    start = 'https://artist.test/schedule'
-    url = start + '/other' if mode in {'other', 'redirect'} else start
-    skill = {'skill_id': 's', 'title': '予約', 'start_url': start}
-    selection = ToolResult('s', 'request_tool_scope', 'completed', {'learned_browser_skill': skill})
-    read = ToolResult('page', tool, 'failed' if mode == 'failed' else 'completed', {
-        'result_kind': 'browser_page_collection', 'terminal_user_action_required': mode == 'blocked',
-        'pages': [{'status': 'completed', 'page_url': url, 'requested_url': url if mode == 'other' else start,
-                   'read_kind': 'text', 'reused_from': 'old' if mode == 'reused' else None}],
-        'documents': [{'url': url, 'text': '展示'}]},
-        response_requirements={'_retained_observation': True} if mode == 'stale' else None)
-    observed = BrowserSkillUsage([read, selection] if mode == 'before' else [selection, read])
-    assert observed.used == ({'s': '予約'} if mode in {'actual', 'redirect'} else {})
-    if observed.used:
-        assert not observed.observe(read)
-
-
 @settings(deadline=None, max_examples=12)
 @given(st.sampled_from(['دليل', '資料', 'Événements']), st.booleans(), st.booleans())
 def test_billing_failure_is_request_local_and_builtin_queries_report_provenance(text, alternate_owner, cancelled):
@@ -188,67 +166,6 @@ def test_supplied_source_boundaries_are_enforced_before_dispatch(tool, extra, fo
                 "execution_kind": "adaptive_interaction" if following else "read"}
     permitted = extra == url and not (following and tool in {"browser_run_task", "browser_read_pages"})
     assert _within_supplied_sources(ToolInvocation("i", tool, "u", args), evidence) is permitted
-
-
-@settings(deadline=None)
-@given(st.sampled_from(["live", "blocked", "_retained_observation", "_native_reused_observation"]),
-       st.booleans())
-def test_skill_learning_and_live_status_use_the_same_delegated_receipt(mode, document):
-    from nullion.skill_usage import BrowserSkillUsage
-    from nullion.builder_reflector import browser_skill_evidence
-
-    source = "https://booking.example.test/service/42"
-    selected = ToolResult("s", "request_tool_scope", "completed", {"learned_browser_skill": {
-        "skill_id": "slot", "title": "予約", "start_url": source}})
-    payload = {"result_kind": "source_observations", "goal_status": "blocked" if mode == "blocked" else "done"}
-    if document:
-        payload["captured_documents"] = [{"record_kind": "captured_page_document", "source_url": source,
-                                         "main_document_text": "確認済みの記録", "visible_text_verified": True}]
-    else:
-        payload["observations"] = [{"source_url": source, "value": "予約"}]
-    row = ToolResult("r", "browser_run_task", "completed", payload, response_requirements={mode: True})
-    observed = BrowserSkillUsage([selected, row])
-    assert bool(observed.used) == (mode == "live")
-    assert browser_skill_evidence([row]).reusable == bool(observed.used)
-
-
-@settings(deadline=None, max_examples=8)
-@given(st.sampled_from(["old", "current", "removed", "reassigned"]), st.booleans())
-def test_skill_scope_rebinds_to_live_records_after_json_resume(mode, enabled):
-    import json
-    from datetime import UTC, datetime
-    from types import SimpleNamespace
-    from nullion.turn_context_policy import ScopedTurnToolRegistry, TurnToolScopeDecision, TurnToolEvidence
-    from nullion.skills import SkillRecord, BrowserSkillSource
-    from nullion.memory import memory_owner_for_workspace
-    from nullion.research_budget import capture_research_scope, restore_research_scope
-    from tests.test_turn_context_policy_tool_scope import _registry, _spec
-
-    registry = _registry()
-    registry.register(_spec("browser_read_pages", ("web",)), lambda _: None)
-    from nullion.skills import SiteStep
-
-    skill = SkillRecord("learnt", "予約", "確認", "検索", ["never copy saved instructions"],
-        created_at=datetime.now(UTC), browser_source=BrowserSkillSource(memory_owner_for_workspace("a"),
-                                                                       "https://example.test/one",
-                                                                       steps=(SiteStep("button", "日付", "click"),)))
-    scoped = ScopedTurnToolRegistry(registry, evidence=TurnToolEvidence(browser_skills=(skill,)),
-        tool_scope_decision=TurnToolScopeDecision())
-    saved = json.loads(json.dumps(capture_research_scope(scoped)))
-    assert saved["scope_evidence"]["browser_skills"] == ["learnt"]
-    if mode == "old":
-        saved["scope_evidence"]["browser_skills"] = [{"skill_id": "learnt", "title": "stale"}]
-    skill.title = "現在"
-    store = SimpleNamespace(skills={"learnt": skill} if mode != "removed" else {})
-    with patch("nullion.connections.workspace_id_for_principal", return_value="b" if mode == "reassigned" else "a"), \
-            patch.dict("os.environ", {"NULLION_SKILL_LEARNING_ENABLED": "1" if enabled else "0"}):
-        restored = restore_research_scope(registry, saved, store=store, principal_id="web:owner")
-        restored.list_tool_definitions()
-    underlying = restored._delegate
-    while not isinstance(underlying, ScopedTurnToolRegistry):
-        underlying = underlying._delegate
-    assert underlying._evidence.browser_skills == ((skill,) if mode in {"old", "current"} and enabled else ())
-
 
 
 @given(st.sampled_from(["https://a.test/items", "https://d.test/x"]), st.booleans(), st.booleans())
@@ -1271,38 +1188,6 @@ def test_partial_query_keeps_planned_ownership_of_usable_reads(count, partial):
     assert updates.get("public_read_batch") == ("details", ("detail",))
 
 
-@given(st.lists(st.sampled_from(["request_tool_scope", "web_search", "browser_read_pages",
-                                 "inspect_retained_evidence"]), max_size=10),
-       st.sampled_from(["browser_run_task", "browser_click_id", "calendar_list", "file_read"]))
-def test_builder_distinguishes_lookup_from_learnable_workflow(names, other):
-    from nullion.builder_reflector import public_lookup_only
-
-    assert public_lookup_only(names) == ("web_search" in names or "browser_read_pages" in names)
-    assert not public_lookup_only([*names, other])
-
-
-@settings(deadline=None, max_examples=6)
-@given(st.integers(1, 6), st.sampled_from(["web_search", "browser_read_pages"]))
-def test_public_lookups_do_not_trigger_learning_on_an_unrelated_turn(repetitions, reader):
-    from types import SimpleNamespace
-    from nullion import chat_operator as op
-
-    # Each turn has a way through a website that could be learned, so only the kind of turn decides.
-    with (patch.object(op, "browser_skill_evidence", return_value=SimpleNamespace(reusable=True)),
-          patch.object(op, "_feature_enabled", return_value=True),
-          patch("nullion.builder_memory.manage_turn_memory") as memory,
-          patch("nullion.builder_capabilities.propose_missing_dependencies_from_tool_results"),
-          patch.object(op, "reflect_on_turn") as reflect):
-        reflect.return_value.should_propose = False
-        for names in [["request_tool_scope", reader]] * repetitions + [["browser_run_task"]]:
-            op._try_builder_reflection(None, SimpleNamespace(model_client=object()), user_message="資料",
-                assistant_reply="結果", tool_names=names, tool_error_count=0, outcome=op.TurnOutcome.SUCCESS,
-                conversation_id="web:test", memory_owner="owner", tool_results=[])
-        assert memory.call_count == repetitions + 1
-        reflect.assert_called_once()
-        assert list(reflect.call_args.kwargs["turn_signal"].tool_names) == ["browser_run_task"]
-
-
 @settings(deadline=None, max_examples=45)
 @given(st.sampled_from(["Café", "海辺", "معرض", "Dokumentarfilm"]), st.sampled_from(["q", "search", "t"]),
        st.sampled_from(["fresh", "mixed", "retained"]), st.sampled_from(["supplied_only", None]),
@@ -1998,24 +1883,15 @@ def test_search_api_keeps_partial_queries_under_native_control(subject, full, de
 @given(st.sampled_from(["資料", "مسرح", "Teatro"]), st.booleans())
 def test_linked_partial_completion_stays_bound_to_exact_request(subject, change):
     from types import SimpleNamespace
-    from nullion.chat_operator import _run_chat_turn_common_retries
-    from nullion.completion_pipeline import publish_completion, recovery_closed
+    from nullion.completion_pipeline import publish_completion, published_completion
     from nullion.request_lineage import execution_request
-    from nullion.tools import ToolRegistry
-    from nullion.turn_context_policy import TurnToolEvidence
 
     context = {"selected_request_context": {"parent_turn_id": "p", "original_request": subject,
                "turns": [{"user": subject, "assistant": "https://source.test"}]}}
     result = SimpleNamespace(final_text="◯", tool_results=[ToolResult("a", "browser_read_pages", "completed", {})],
                              artifacts=[], response_fulfilled=False, suspended_for_approval=False)
     publish_completion(result, execution_request(context, "?"), reason="producer_finalized")
-    if change:
-        assert not recovery_closed(result, execution_request(context, "??"))
-    with patch("nullion.chat_operator._plain_no_tool_common_retries_may_bypass", side_effect=AssertionError):
-        retry = _run_chat_turn_common_retries(initial_result=result, base_history=[], active_tool_registry=ToolRegistry(),
-            model_client=object(), user_message="?", evidence=TurnToolEvidence(), run_turn=None,
-            request_context=context)
-        assert retry.result is result
+    assert bool(published_completion(result, execution_request(context, "??" if change else "?"))) is not change
 
 
 @given(st.sampled_from(["資料", "مسرح", "Teatro"]), st.booleans(), st.booleans())
@@ -2302,6 +2178,35 @@ def test_links_below_a_result_wait_for_every_other_result(topic, addressed, limi
         read = _itemized_search_result_read(state, row, None, workflow, page_limit=limit)
     expected = [first, second, other, sale, about] if addressed else [url for url, _ in links]
     assert [p["url"] for p in read["input"]["pages"]] == expected[:limit]
+
+
+@pytest.mark.parametrize("above, below, expected", [
+    # Trailers above the pages for a question about dates.
+    (("02:55\nVideos\n上映", "00:30\nVideos\nTráiler", "1:02:07\nVideos\nأ"), ("上映日", "Fechas"), [0, 3, 4, 1, 2]),
+    # Whoever wants a video finds little else, and everything keeps the engine's order.
+    (("02:55\nVideos\n修理", "04:10\nVideos\nReparar"), (), [0, 1]),
+    # A start time beside words is no running time.
+    (("19:30 Konzert", "20:00 Lesung"), ("Theater",), [0, 1, 2])])
+def test_of_a_row_of_videos_only_the_first_goes_before_the_pages(above, below, expected):
+    from types import SimpleNamespace
+    from nullion.agent_turn.destinations import _itemized_search_result_read
+    from nullion.research_budget import research_context
+    from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass
+
+    tools = ToolRegistry()
+    tools.register(ToolSpec("browser_read_pages", "Read", ToolRiskLevel.LOW, ToolSideEffectClass.READ,
+        False, 3, capability_tags=("web",), independent_batch=("pages", "independent_pages")), lambda _: None)
+    page, urls = "https://engine.test/search?q=x", [f"https://site{n}.test/a" for n in range(len(above) + len(below))]
+    row = ToolResult("s", "browser_read_pages", "completed", {"result_kind": "browser_page_collection",
+        "pages": [{"page_url": page, "requested_url": page, "status": "completed", "read_kind": "text"}],
+        "documents": [{"url": page, "publisher_collection": True, "document_title": "x", "links": [
+            {"text": text, "url": url, "listing_content_link": True} for url, text in zip(urls, (*above, *below), strict=True)]}]})
+    workflow = SimpleNamespace(outcomes={"x": {"kind": "fact", "required": True, "status": "pending", "description": "x"}})
+    state = {"tool_registry": tools, "tool_results": [row], "user_message": "x"}
+    with patch.dict("os.environ", NULLION_BROWSER_SEARCH_ENGINES="https://engine.test/search?q={searchTerms}"), research_context() as budget:
+        budget.activate()
+        read = _itemized_search_result_read(state, row, None, workflow, page_limit=5)
+    assert [p["url"] for p in read["input"]["pages"]] == [urls[at] for at in expected]
 
 
 @pytest.mark.parametrize("topic", ["帽子", "sombrero"])
@@ -2784,9 +2689,8 @@ def test_public_plan_pages_preserves_acronym_name_spans(case, in_label):
         assert "northern" not in configured_search_term(in_only[0]).split()
 
 
-def test_passage_index_preserves_provenance_metadata_and_tantivy_mmr():
-    import builtins
-    from nullion.research_ranking import PassageIndex, diverse_passage_indices
+def test_passage_index_preserves_provenance_metadata():
+    from nullion.research_ranking import PassageIndex
 
     texts = ["音楽 festival downtown", "مهرجان théâtre café", "other unrelated entry"]
     meta = [
@@ -2803,18 +2707,6 @@ def test_passage_index_preserves_provenance_metadata_and_tantivy_mmr():
         pass
     else:
         raise AssertionError("Expected metadata length validation error")
-
-    real_import = builtins.__import__
-
-    def block_bm25s(name, *args, **kwargs):
-        if name == "bm25s" or name.startswith("bm25s."):
-            raise AssertionError("bm25s must not be imported by diverse_passage_indices")
-        return real_import(name, *args, **kwargs)
-
-    with patch.object(builtins, "__import__", side_effect=block_bm25s):
-        picked = list(diverse_passage_indices(texts, "音楽 café", 2))
-    assert len(picked) == 2 and set(picked) == {0, 1}
-    assert list(diverse_passage_indices(texts, "", 2)) == [0, 1]
 
 
 def test_ranked_passages_prefers_subject_match_over_broad_focus():
@@ -2851,3 +2743,21 @@ def test_a_missing_query_keeps_the_subject_when_the_plan_spells_it_differently(r
         assert pages
     else:
         assert (parse_qs(urlsplit(pages[0]).query)["q"][0] if pages else "") == expected
+
+
+@pytest.mark.parametrize("saved_skills", [["learnt"], [{"skill_id": "learnt", "title": "予約"}], []])
+def test_a_pause_saved_with_learned_website_skills_still_goes_on(saved_skills):
+    import json
+    from nullion.turn_context_policy import ScopedTurnToolRegistry, TurnToolScopeDecision, TurnToolEvidence
+    from nullion.research_budget import capture_research_scope, restore_research_scope
+    from tests.test_turn_context_policy_tool_scope import _registry
+
+    registry = _registry()
+    evidence = TurnToolEvidence(submitted_user_message="展示")
+    scoped = ScopedTurnToolRegistry(registry, evidence=evidence, tool_scope_decision=TurnToolScopeDecision())
+    saved = json.loads(json.dumps(capture_research_scope(scoped)))
+    saved["scope_evidence"]["browser_skills"] = saved_skills
+    underlying = restore_research_scope(registry, saved)
+    while not isinstance(underlying, ScopedTurnToolRegistry):
+        underlying = underlying._delegate
+    assert underlying._evidence == evidence

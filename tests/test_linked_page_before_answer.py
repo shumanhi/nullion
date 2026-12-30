@@ -49,7 +49,7 @@ def _written(draft, asks, **page):
 def test_the_writer_asks_for_what_is_missing_only_before_it_writes(draft, asks, urls, query):
     evidence, form = _written(draft, asks)
     assert (evidence.open_first, evidence.search_first) == (urls, query)
-    assert form['required'][:len(asks)] == [{'link': 'open_first', 'search': 'search_first'}[ask] for ask in asks]
+    assert form['required'][:len(asks) + 2 * bool(asks)] == [*(['pages_answer', 'asked_words'] if asks else ()), *({'link': 'open_first', 'search': 'search_first'}[ask] for ask in asks)]
     assert not evidence.site_first and _written({'find_on_site_first': ' Preis  Linie 7 '}, ('site',))[0].site_first == 'Preis Linie 7'
     assert not any(_written({'find_on_site_first': nothing}, ('site',))[0].asks_first for nothing in ('', ' ', True, None, ['Preis']))
 

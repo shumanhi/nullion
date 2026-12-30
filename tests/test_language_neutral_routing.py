@@ -1,4 +1,3 @@
-import asyncio
 from datetime import UTC, datetime
 import json
 from pathlib import Path
@@ -27,9 +26,8 @@ from nullion.runtime import (
     store_builder_proposal,
 )
 from nullion.runtime_store import RuntimeStore
-from nullion.skills import SKILL_WRITE_DELETE_CONSENT_STEP
 from nullion.task_planner import TaskPlanner
-from nullion.telegram_app import _is_telegram_message_not_modified_error, _stop_telegram_status_typing_for_group
+from nullion.telegram_app import _is_telegram_message_not_modified_error
 from nullion.turn_context_policy import TurnToolScopeDecision
 
 
@@ -110,7 +108,7 @@ def test_prompt_words_do_not_route_to_learned_skills():
     assert recommend_skills(store, "what is the weather tonight?") == []
 
 
-def test_auto_learned_skill_duplicate_identity_ignores_captured_prompt_text():
+def test_saved_skill_duplicate_identity_ignores_captured_prompt_text():
     store = RuntimeStore()
     first = create_skill_result(
         store,
@@ -119,7 +117,7 @@ def test_auto_learned_skill_duplicate_identity_ignores_captured_prompt_text():
         trigger="Use when the user wants to manually run a specific cron job by name or purpose.",
         steps=["List crons", "Run the selected cron"],
         tags=["cron"],
-        actor="builder_auto",
+        actor="operator",
     )
     second = create_skill_result(
         store,
@@ -128,7 +126,7 @@ def test_auto_learned_skill_duplicate_identity_ignores_captured_prompt_text():
         trigger="Use when the user wants to manually trigger a scheduled cron job by name or description.",
         steps=["List available cron jobs", "Run the identified cron"],
         tags=["scheduled-jobs"],
-        actor="builder_auto",
+        actor="operator",
     )
 
     assert first.created is True
@@ -136,7 +134,6 @@ def test_auto_learned_skill_duplicate_identity_ignores_captured_prompt_text():
     assert second.merged_duplicate is True
     assert len(store.skills) == 1
     assert second.skill.skill_id == first.skill.skill_id
-    assert SKILL_WRITE_DELETE_CONSENT_STEP in first.skill.steps
 
 
 def test_builder_duplicate_skill_is_merged_for_runtime_actor_too():
@@ -182,7 +179,7 @@ def test_auto_duplicate_builder_proposal_is_not_stored_for_reacceptance():
         suggested_tags=("cron",),
     )
     record = store_builder_proposal(store, first, actor="builder_reflector")
-    accepted = accept_stored_builder_skill_proposal_result(store, record.proposal_id, actor="builder_auto")
+    accepted = accept_stored_builder_skill_proposal_result(store, record.proposal_id, actor="operator")
     duplicate = BuilderProposal(
         decision_type=BuilderDecisionType.SKILL_PROPOSAL,
         title="Trigger named cron",
@@ -682,19 +679,3 @@ def test_telegram_message_not_modified_bad_request_is_idempotent():
 
     assert _is_telegram_message_not_modified_error(BadRequest("Message is not modified"))
     assert not _is_telegram_message_not_modified_error(BadRequest("can't parse entities"))
-
-
-def test_telegram_final_group_delivery_stops_status_typing_keepalive():
-    async def run_check() -> bool:
-        async def keepalive() -> None:
-            while True:
-                await asyncio.sleep(10)
-
-        task = asyncio.create_task(keepalive())
-        typing_tasks = {("123", "group-a"): task}
-
-        await _stop_telegram_status_typing_for_group(typing_tasks, chat_id="123", group_id="group-a")
-
-        return task.cancelled() and typing_tasks == {}
-
-    assert asyncio.run(run_check())

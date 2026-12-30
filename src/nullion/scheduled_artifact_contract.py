@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Annotated, Literal, get_args
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, model_validator
 
 DeliveryRole = Literal["file", "embedded_html", "linked_html", "source_image", "derived_image"]
-ROLES = get_args(DeliveryRole)
 IMAGE_ROLES = frozenset({"source_image", "derived_image"})
 STANDALONE_HTML_VARIANTS = frozenset({"embedded", "self_contained"})
 DERIVED_IMAGE_TOOLS = frozenset({"image_render", "image_generate", "image_edit"})

@@ -16,7 +16,6 @@ from nullion.chat_response_contract import (
     build_tool_execution_facts_from_tool_results,
     is_canonical_deferred_runtime_offer_reply,
     render_chat_response_for_telegram,
-    text_mentions_approval_claim,
 )
 from nullion.live_information import LiveInformationResolution
 from nullion.tools import ToolResult
@@ -305,7 +304,6 @@ def test_execution_state_narration_reports_latest_tool_and_live_information_path
 
 
 def test_ungrounded_drafts_are_rewritten_and_canonical_replies_detected() -> None:
-    assert text_mentions_approval_claim("This requires approval before I can run it") is False
     reply = _render("执行工具", claims=(DraftOperationalClaim.TOOL_ATTEMPTED,))
     assert "haven't actually run that tool path" in reply
     assert is_canonical_deferred_runtime_offer_reply(reply)

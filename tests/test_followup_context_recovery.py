@@ -83,6 +83,5 @@ def test_common_retries_do_not_reclassify_unchanged_scheduler_state(monkeypatch,
 def test_partial_turn_does_not_reenter_last_mile_attachment_validation(monkeypatch):
     reason = "The flight search service refused the connection. No updated PDF was produced."
     monkeypatch.setattr(chat_operator, "_last_mile_artifact_fulfillment_reply", lambda *args, **kwargs: pytest.fail("Terminal failure must keep its reason"))
-    monkeypatch.setattr(chat_operator, "_pop_learned_skills_notification", lambda *args, **kwargs: None)
     assert chat_operator._append_runtime_nudges(SimpleNamespace(), prompt="修正", reply=reason,
         conversation_id="telegram:123", outcome=chat_operator.TurnOutcome.PARTIAL) == reason

@@ -188,7 +188,7 @@ def _proposal(name, detail):
                            "skill", name, "Repeat the procedure", (detail,), ("skill",))
 
 
-def test_learning_is_atomic_when_audit_storage_fails(tmp_path, monkeypatch):
+def test_saving_a_skill_is_atomic_when_audit_storage_fails(tmp_path, monkeypatch):
     from nullion import runtime_persistence as db
 
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
@@ -202,24 +202,27 @@ def test_learning_is_atomic_when_audit_storage_fails(tmp_path, monkeypatch):
 
     monkeypatch.setattr(db, "_write_runtime_event_rows", broken)
     with pytest.raises(sqlite3.OperationalError):
-        runtime.learn_builder_skill(_proposal("資料整理", "資料を読む"))
+        runtime.accept_builder_skill_proposal_result(_proposal("資料整理", "資料を読む"), actor="operator")
     for store in (runtime.store, everything_saved(runtime.checkpoint_path)):
-        assert not store.builder_proposals and not store.skills
-        assert not any(x.event_type.startswith("builder.") for x in store.events)
+        assert not store.skills
+        assert not any(x.event_type.startswith("skill.") for x in store.events)
 
 
 def test_newer_workflow_signals_survive_a_stale_full_checkpoint(tmp_path):
     from nullion.runtime_persistence import load_runtime_store
 
     runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
-    first = runtime.learn_builder_skill(_proposal("資料整理", "資料を読む")).skill
+    first = runtime.accept_builder_skill_proposal_result(
+        _proposal("資料整理", "資料を読む"), actor="operator").skill
     stale = bootstrap_persistent_runtime(runtime.checkpoint_path)
-    runtime.promote_skill_replacement(
-        first.skill_id, replacement_summary=first.summary, replacement_trigger=first.trigger,
-        replacement_steps=first.steps, failed_workflow_summary="旧", successful_workflow_summary="新")
+    before = len(first.workflow_signals)
+    assert runtime.accept_builder_skill_proposal_result(
+        _proposal("資料整理", "資料を読む"), actor="operator").skill.skill_id == first.skill_id
+    newest = len(runtime.store.skills[first.skill_id].workflow_signals)
+    assert newest > before
     stale.checkpoint(force=True)
     restored = everything_saved(runtime.checkpoint_path)
-    assert any("新" in signal.summary for signal in restored.skills[first.skill_id].workflow_signals)
+    assert len(restored.skills[first.skill_id].workflow_signals) == newest
 
 
 def test_request_tool_receipts_are_isolated_by_execution_and_store(tmp_path):

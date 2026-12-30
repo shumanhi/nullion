@@ -12,7 +12,7 @@ import json
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import lru_cache, wraps
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -464,6 +464,11 @@ class PresentUserChoices(BaseModel):
     options: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]] = (
         Field(min_length=2, max_length=8)
     )
+    asks_for: Literal["choice", "permission", "personal_detail"] = Field(
+        default="choice",
+        description="personal_detail when you lack a fact from the user's own life that may already be saved, such as when, "
+                    "where, who or which one. permission for consent to an action. choice for everything else.",
+    )
 
     def user_message(self) -> UserMessage:
         from nullion.workflow_reasoning import option_label
@@ -630,7 +635,7 @@ def structured_user_message(value: dict, *, diagnostics=None, preferences=None) 
 _ROLE_ICONS = {'email':'✉️', 'calendar':'📅', 'update':'🔔', 'report':'📊', 'research':'🔎',
                'success':'✅', 'warning':'⚠️', 'error':'❌', 'scheduled':'⏰', 'doctor':'🩺',
                'question':'❓', 'reply':'💬', 'update_available':'🚀', 'update_check':'🔍',
-               'update_wait':'⏳', 'update_install':'📦', 'up_to_date':'✨'}
+               'update_wait':'⏳', 'update_install':'📦', 'up_to_date':'✨', 'tip':'💡'}
 _IMPORTANT_ROLES = frozenset({'success', 'warning', 'error'})
 _ROLE_ICON_PREFIXES = tuple(icon + ' ' for icon in _ROLE_ICONS.values())
 

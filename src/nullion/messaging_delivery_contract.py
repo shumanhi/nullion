@@ -34,22 +34,6 @@ def foreground_reply_should_be_suppressed(tool_results: Iterable[object]) -> boo
     return False
 
 
-def apply_deferred_cron_dispatch_to_payload(
-    payload: dict[str, object],
-    dispatch: object | None,
-) -> dict[str, object]:
-    """Attach a deferred cron status card to a platform payload when available."""
-    if isinstance(dispatch, DeferredCronDispatch):
-        payload["mini_agent_dispatch"] = True
-        payload["task_group_id"] = dispatch.task_group_id
-        payload["planner_status_text"] = dispatch.planner_status_text
-        if dispatch.planner_card is not None:
-            payload["planner_card"] = dispatch.planner_card
-        payload["progress_status_text"] = dispatch.planner_status_text
-        payload["planner_status_owned_by_background"] = True
-    return payload
-
-
 def deferred_cron_dispatch_from_event(event: dict[str, object] | None) -> DeferredCronDispatch | None:
     """Return the foreground-owned status dispatch for a deferred cron turn."""
     if not isinstance(event, dict) or not isinstance(event.get("tool_results"), list):

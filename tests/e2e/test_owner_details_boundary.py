@@ -177,30 +177,46 @@ def test_weather_uses_saved_address_only_for_owner(world, principal, decision, a
 
 @pytest.mark.parametrize("chat,allowed", [("2222", True), ("3333", False), ("8888", False), ("slack:UOWNER", False)])
 def test_resumed_approval_follows_the_same_rule(world, monkeypatch, chat, allowed):
+    """Going on after an approval opens the owner's history and memory only in the owner's own chat."""
     from datetime import UTC, datetime
     from nullion import chat_operator
+    from nullion.agent_orchestrator import TurnResult
+    from nullion.approvals import create_approval_request
     from nullion.suspended_turns import SuspendedTurn
+    from nullion.tools import ToolInvocation
 
     captured = {}
 
     class Orchestrator:
         model_client = None
 
-        def run_turn(self, **kwargs):
+        def resume_turn(self, **kwargs):
             captured.update(kwargs)
-            raise RuntimeError("stop after capture")
+            return TurnResult("turn", "Done.", response_fulfilled=True)
 
-    turn = SuspendedTurn(approval_id="a", conversation_id=f"telegram:{chat}", chat_id=chat, message="hi",
+    # The tools find the owner's chat in the saved settings, as in every other request.
+    monkeypatch.setenv("NULLION_TELEGRAM_OPERATOR_CHAT_ID", "2222")
+    world.runtime.active_tool_registry = world.registry
+    world.runtime.checkpoint()
+    approval = create_approval_request("telegram_chat", "use_tool", "file_read", context={"tool_name": "file_read"})
+    turn = SuspendedTurn(approval_id=approval.approval_id, conversation_id=f"telegram:{chat}", chat_id=chat, message="hi",
                          request_id=None, message_id=None, created_at=datetime.now(UTC),
                          messages_snapshot=[{"role": "user", "content": [{"type": "text", "text": "hi"}]}])
     monkeypatch.setattr(chat_operator, "_resume_principal_for_suspended_turn", lambda *_: "telegram_chat")
-    try:
-        chat_operator._resume_turn_from_snapshot(
-            world.runtime, suspended_turn=turn, model_client=None, agent_orchestrator=Orchestrator(), settings=world.settings)
-    except RuntimeError:
-        pass
+    chat_operator._resume_turn_from_snapshot(
+        world.runtime, suspended_turn=turn, approval=approval, agent_orchestrator=Orchestrator(), settings=world.settings)
     assert captured
-    assert (PROFILE["address"] in json.dumps(captured, default=str)) is allowed
+    registry = captured["tool_registry"]
+    names = {spec.name for spec in registry.list_specs()}
+    if "memory_search" in names:
+        found = registry.invoke(ToolInvocation("t", "memory_search", "telegram_chat", {"query": "favourite_item"}))
+        assert (FACT in str(found.output)) is allowed
+    else:
+        assert not allowed
+    if not allowed:
+        # The store holds everyone's facts, but the model only gets the messages and the tools.
+        given = {name: value for name, value in captured.items() if name not in {"policy_store", "approval_store"}}
+        assert not any(detail in json.dumps(given, default=str) for detail in PERSONAL)
 
 
 def test_platform_reports_whether_other_people_can_read():

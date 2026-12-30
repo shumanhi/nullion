@@ -65,9 +65,9 @@ def _tab_methods(tab, documents, unowned):
 
 
 class TaskTabs:
-    def __init__(self, policy, evidence, acted):
-        """`acted` says whether the task has done anything on a page yet."""
-        self.policy, self.evidence, self.acted = policy, evidence, acted
+    def __init__(self, policy, evidence, acted, sent):
+        """`acted` says whether the task has done anything on a page yet, and `sent` judges what its presses send."""
+        self.policy, self.evidence, self.acted, self.sent = policy, evidence, acted, sent
         self.context = self.lease = None
         # The tab that the task works in.
         self.page = None
@@ -85,6 +85,9 @@ class TaskTabs:
         await self._prepare(page)
 
     async def _route_request(self, route):
+        if not await self.sent.may_leave(route.request):
+            await route.abort("aborted")  # The page stays as it is, also when this would have opened another one.
+            return
         if route.request.method not in {"GET", "HEAD"}:
             if route.request.is_navigation_request():
                 # Advertising scripts also send forms, into hidden frames. That does not submit the
@@ -128,6 +131,7 @@ class TaskTabs:
         page.on("response", lambda response: self._note_page_code(page, response))
         page.on("download", lambda download: asyncio.create_task(download.cancel()))
         page.on("popup", lambda opened: self.preparing.append(asyncio.create_task(self._prepare_opened(opened))))
+        page.on("framenavigated", self.sent.opened_document)
         await page.route("**/*", self._route_request)
 
     async def _record(self, page):

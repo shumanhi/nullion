@@ -17,7 +17,10 @@ import threading
 logger = logging.getLogger(__name__)
 
 ANSWER_PREVIEW_KIND = "answer_preview"
+# A shorter beginning saves no time, and it can be the lead-in to a tool call.
+SHORT_REPLY_CHARS = 200
 _BLANK_LINE = re.compile(r"\n[ \t]*\n")
+_CODE_FENCE = re.compile(r"^[ \t]*(?:```|~~~)", re.MULTILINE)
 _ONLY_A_HEADING = re.compile(r"\s*(?:#{1,6}\s.*|[^\w*]*\*\*[^\n]*\*\*[ :：]*)\s*")
 
 
@@ -89,13 +92,15 @@ class FormText:
 
 
 def finished_paragraphs(text, *, whole):
-    """The text up to its last finished paragraph. A heading waits for what stands below it."""
+    """The text up to its last finished paragraph. A heading waits for what stands below it, a code block for its end."""
     if not whole:
         ends = [match.start() for match in _BLANK_LINE.finditer(text)]
         text = text[:ends[-1]] if ends else ""
     blocks = _BLANK_LINE.split(text.strip())
     while blocks and _ONLY_A_HEADING.fullmatch(blocks[-1]):
         blocks.pop()
+    while blocks and len(_CODE_FENCE.findall("\n\n".join(blocks))) % 2:
+        blocks.pop()  # An open code block would turn everything after it into code.
     return "\n\n".join(block for block in blocks if block.strip())
 
 
@@ -134,16 +139,20 @@ class EarlyAnswer:
             whole = "answer" in fields.closed
             if not (whole or "n" in delta or "\n" in delta):
                 return  # Only a line break can finish a paragraph. It is written as \n in the form.
-            text = finished_paragraphs(fields.text("answer"), whole=whole)
-            if len(text) > self._read:
-                self._read = len(text)
-                words = self.preview(text, fields.text("headline") if "headline" in fields.closed else "")
-                if not words or not self._clean(words):
-                    self.stopped = "needs the whole answer"
-                elif words != self.shown and self._show(words):
-                    self.shown = words
+            self._take(finished_paragraphs(fields.text("answer"), whole=whole),
+                       fields.text("headline") if "headline" in fields.closed else "")
             if whole and not self.stopped:
                 self.stopped = "complete"
+
+    def _take(self, text, headline=""):
+        if len(text) <= self._read:
+            return
+        self._read = len(text)
+        words = self.preview(text, headline)
+        if not words or not self._clean(words):
+            self.stopped = "needs the whole answer"
+        elif words != self.shown and self._show(words):
+            self.shown = words
 
     @property
     def closed(self):
@@ -155,6 +164,57 @@ class EarlyAnswer:
         with self._lock:
             self._closed = True
             self.stopped = self.stopped or "closed"
+
+
+class EarlyReply(EarlyAnswer):
+    """Follows a first step that may answer in plain words. A tool call in the same step ends the display."""
+
+    def __init__(self, *, clean, show):
+        super().__init__(None, clean=clean, show=show, preview=lambda text, headline: text)
+        self._text = ""
+
+    def start(self):
+        super().start()
+        with self._lock:
+            self._text = ""
+
+    def feed(self, name, delta):
+        with self._lock:
+            if self.stopped or self._fields is None:
+                return
+            if name is not None:
+                self.stopped = "a tool follows"
+                return
+            self._text += delta
+            if "\n" not in delta:
+                return
+            text = finished_paragraphs(self._text, whole=False)
+            if len(text) >= SHORT_REPLY_CHARS:
+                self._take(text)
+
+
+class ReadTogether:
+    """Several readers of one step. Each gets every piece, and none can disturb another."""
+
+    def __init__(self, *readers):
+        self._readers = readers
+
+    def start(self):
+        self._each("start")
+
+    def feed(self, name, delta):
+        self._each("feed", name, delta)
+
+    @property
+    def closed(self):
+        return all(reader.closed for reader in self._readers)
+
+    def _each(self, event, *values):
+        for reader in self._readers:
+            try:
+                getattr(reader, event)(*values)
+            except Exception:
+                logger.debug("Could not follow this step", exc_info=True)
 
 
 def _needs_no_cleaning(text, turn):
@@ -169,15 +229,41 @@ def _needs_no_cleaning(text, turn):
 
 def early_answer(turn, provider, form_name):
     """The reader for this writing step."""
+    return EarlyAnswer(form_name, **_display(turn, provider, turn.budget))
+
+
+def early_reply(turn, provider, budget):
+    """The reader for a first step that may answer in plain words."""
+    def show(text):
+        budget.reply_shown = display["show"](text)
+        return budget.reply_shown
+
+    display = _display(turn, provider, budget)
+    return EarlyReply(clean=display["clean"], show=show)
+
+
+def take_back_reply(provider, budget):
+    """Remove the shown beginning of a reply, because it was not the answer. Without one this does nothing."""
+    if budget is not None and budget.reply_shown:
+        budget.reply_shown = False
+        if provider.progress is not None:
+            provider.progress(_preview(""))
+
+
+def _preview(text):
+    """What the chats get. Without any text they take back what they have shown."""
+    return {"id": "answer-preview", "label": "Answer", "status_kind": ANSWER_PREVIEW_KIND, "status": "running", "text": text}
+
+
+def _display(turn, provider, budget):
     from nullion.agent_turn.state import _agent_turn_was_cancelled
 
     def show(text):
         if _agent_turn_was_cancelled(turn.state):
             return False
         # Set before anything is on the screen: a second writing step of this request shows nothing.
-        turn.budget.answer_shown = True
-        provider.progress({"id": "answer-preview", "label": "Answer", "status_kind": ANSWER_PREVIEW_KIND,
-                           "status": "running", "text": text})
+        budget.answer_shown = True
+        provider.progress(_preview(text))
         return True
 
-    return EarlyAnswer(form_name, clean=lambda text: _needs_no_cleaning(text, turn), show=show)
+    return {"clean": lambda text: _needs_no_cleaning(text, turn), "show": show}

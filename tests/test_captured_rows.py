@@ -1,6 +1,8 @@
 """Only marks from the page decide which item a place belongs to."""
 import random
 
+import pytest
+
 from nullion.captured_rows import ANOTHER, BLOCK, CARD, LIST_ROW, PART, TABLE_ROW, THIS, UNCLEAR, owner, page_marks, same_item
 
 
@@ -85,6 +87,49 @@ def test_a_page_about_one_thing_owns_what_leads_nowhere_else():
     assert ask("A9 / B7\n色\n¥900\n鉢", "A9", "¥900", both) is None and ask("A9 / B7\n色\n¥900\n鉢", "A9 / B7", "¥900", both) == THIS
     # Without the links of the page, nothing would show where another item starts.
     assert ask(text, "カップ", "在庫あり", page(text, marks, subject=("カップ", "\n色"))) is None
+
+
+def details_page(rows, links):
+    """A page about カップ with a list of rows. ``links`` has the words of each link and its address."""
+    text = "カップ\n説明\n" + "\n".join(rows) + "\n終わり"
+    section = text[text.index("説明"):text.index("\n終わり")]
+
+    def place(words):
+        return [text.index(words), text.index(words) + len(words)]
+    return text, page_marks(text, {
+        "marks": [[*place(section), 1, BLOCK], *([*place(row), 2, LIST_ROW] for row in rows)],
+        "words": [[*place(row.split("\n")[0]), 1] for row in rows], "subject": [*place("カップ"), *place("\n説明\n")],
+        "links": [[*place(words), at, 0] for at, words in enumerate(links)],
+        "addresses": [[words, "https://a.example" + path, place(words)] for words, path in links.items()]})
+
+
+def test_a_detail_with_a_link_is_still_a_detail_of_this_item():
+    """An event page links its day to a calendar and its promoter to a profile. The price beside them has no link."""
+    rows = ["日付\n12月31日\n23:00", "主催\nゼロ", "料金\n¥4000", "年齢\n21"]
+    text, marked = details_page(rows, {"12月31日": "/days/2026/12", "ゼロ": "/hosts/7"})
+    for field in ("12月31日", "23:00", "ゼロ", "¥4000", "21", "説明"):
+        assert ask(text, "カップ", field, marked) == THIS, field
+
+
+@pytest.mark.parametrize("links", [
+    {"買う甲": "/buy/1", "買う丙": "/buy/3"},  # Two on sale, two sold out.
+    {"皿": "/goods/1", "椀": "/goods/3"},  # The same, linked by name.
+    {"皿": "/goods/1", "椀": "/sale/goods/3"},  # A linked label is a name, wherever it leads.
+    {"買う甲": "/buy/1"},  # Only one is left.
+    {"買う甲": "/buy/1", "買う丙": "/sale/buy/3", "¥700": "/x"},  # Most rows lead somewhere.
+])
+def test_a_list_of_other_items_with_some_sold_out_is_no_list_of_details(links):
+    text, marked = details_page(["皿\n¥1200\n買う甲", "鉢\n¥900", "椀\n¥800\n買う丙", "瓶\n¥700"], links)
+    for field in ("¥1200", "¥900", "¥800", "¥700"):
+        assert ask(text, "カップ", field, marked) is None, field
+
+
+@pytest.mark.parametrize("kind", [CARD, LIST_ROW])
+def test_a_linked_name_or_button_beside_a_price_leads_elsewhere(kind):
+    text = "カップ\n色\n皿\n在庫あり\n¥900\n見る"
+    for link in ("皿", "見る"):
+        marked = page(text, [("皿\n在庫あり\n¥900\n見る", 1, BLOCK), (link, 2, kind)], subject=("カップ", "\n色\n"), links=[(link, 1)])
+        assert ask(text, "カップ", "¥900", marked) is None, link
 
 
 def test_a_card_beside_its_like_with_any_link_is_another_item():
@@ -214,3 +259,16 @@ def test_a_citation_of_the_whole_card_names_the_same_item_as_its_title():
     assert not same_item(plain, [title, mention], [at(second)])
     # A longer citation with a second title names two items, and without the look of the title nothing is known.
     assert not same_item(look("Mill", "Loft"), [title], [both]) and not same_item(look(), [title], [card])
+
+
+def test_the_text_of_a_box_after_the_page_belongs_to_no_row_of_it():
+    """The box can hold what looks like the next line of the page's last entry. The marks end with the page itself."""
+    from nullion.captured_rows import next_row, row_of
+
+    text = SHOP + '\n\n[Box inside this page "Menu", from https://shop.example/menu]\nSpoon\n$3'
+    price = text.index("$3"), text.index("$3") + 2
+    for kind in (LIST_ROW, TABLE_ROW, CARD, BLOCK):
+        rows = page(text, [(row, 1, kind) for row in ROWS])
+        assert row_of(rows, price) is None and next_row(rows, price) is None
+        assert ask(text, "Plate", "$12", rows) == THIS and ask(text, "Plate", "$3", rows) != THIS
+        assert next_row(rows, (text.index("Plate"), text.index("Plate") + 5)) is None

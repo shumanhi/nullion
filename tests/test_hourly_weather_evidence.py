@@ -72,7 +72,6 @@ def test_quote_collections_keep_native_values_and_row_order(count, wide, partial
 def test_elapsed_window_includes_final_interval_once(minutes, shift, stamp, zone):
     from datetime import UTC
     from zoneinfo import ZoneInfo
-    from nullion.chat_operator import _filter_direct_safe_read_arguments
     from nullion.time_coverage import TimeWindow
 
     start = datetime.fromisoformat(stamp) + timedelta(minutes=shift)
@@ -84,8 +83,6 @@ def test_elapsed_window_includes_final_interval_once(minutes, shift, stamp, zone
         queries.append(parse_qs(urlsplit(url).query))
         return {"hourly": {"time": ["20:00"], "precipitation_probability": [0]}}
 
-    for name in ("calendar_list", "weather_forecast"):
-        assert _filter_direct_safe_read_arguments(name, args)["duration_minutes"] == minutes
     handler = _build_weather_forecast_handler(network)
     result = handler(ToolInvocation("時", "weather_forecast", "web:time", args, flow_context=context))
     assert result.status == "completed", result.error

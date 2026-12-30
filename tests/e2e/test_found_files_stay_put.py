@@ -26,6 +26,8 @@ def _world(tmp_path, monkeypatch, conversation, scenario, style, files, evidence
     from tests.workflow_provider_protocol import workflow_provider_reply
 
     runtime = isolate(tmp_path, monkeypatch)
+    # The real folder name. By it, delivery knows whose file it is.
+    monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT', str(tmp_path / 'workspaces'))
     root = artifact_root_for_principal(conversation)
     archive = root / 'alt'
     archive.mkdir(parents=True, exist_ok=True)
@@ -93,12 +95,13 @@ def _send(runtime, registry, model, prompt, conversation, platform):
         with TestClient(create_app(runtime, orchestrator, registry)) as client:
             data = client.post('/api/chat', json={'text': prompt, 'conversation_id': conversation}).json()
             return data['text'], {row['name']: client.get(row['url']).content for row in data['artifacts']}
+    chat_id = conversation.partition(':')[2] if platform == 'telegram' else '90210'
     from nullion.config import NullionSettings, TelegramSettings
     from nullion.messaging_adapters import prepare_reply_for_platform_delivery
     from nullion.messaging_turn_graph import PlatformChatRequest, run_platform_chat_request
 
     response = run_platform_chat_request(runtime, PlatformChatRequest(
-        text=prompt, conversation_id=conversation, platform=platform, chat_id='90210',
+        text=prompt, conversation_id=conversation, platform=platform, chat_id=chat_id,
         settings=NullionSettings(telegram=TelegramSettings(bot_token='123456:abcdefghijklmnopqrstuvwxyz',
                                                           operator_chat_id='90210', chat_enabled=True)),
         agent_orchestrator=orchestrator, allow_mini_agents=False, append_activity_trace=False))
@@ -113,7 +116,7 @@ def _send(runtime, registry, model, prompt, conversation, platform):
     texts, uploads = [], {}
 
     class Message:
-        chat = SimpleNamespace(id=90210)
+        chat = SimpleNamespace(id=int(chat_id))
         message_id = 1
 
         async def reply_text(self, value, **options):
@@ -159,6 +162,44 @@ def test_only_the_new_file_goes_out(tmp_path, monkeypatch, platform, conversatio
     visible, sent = _send(runtime, registry, model, MAKE[language], conversation, platform)
     assert set(sent) == {new.name}, visible
     assert b'Summe' in sent[new.name], 'The old file with the same name was sent'
+
+
+@pytest.fixture
+def member(tmp_path, monkeypatch):
+    import json
+
+    from nullion import users
+
+    people = tmp_path / 'people.json'
+    people.write_text(json.dumps({'multi_user_enabled': True, 'users': [
+        {'user_id': 'member_ana', 'display_name': 'Ana', 'role': 'member', 'workspace_id': 'workspace_ana',
+         'telegram_chat_id': '70707'}]}))
+    monkeypatch.setattr(users, '_USERS_PATH', people)
+    monkeypatch.setenv('NULLION_TELEGRAM_OPERATOR_CHAT_ID', '90210')
+    return 'telegram:70707'
+
+
+@pytest.mark.parametrize('language', ['de', 'ja'])
+def test_a_member_gets_the_file_that_was_made_for_them(tmp_path, monkeypatch, member, language):
+    runtime, registry, model, new = _world(tmp_path, monkeypatch, member, 'make', 'media', [OLD], None)
+    assert 'workspace_ana' in str(new)
+    visible, sent = _send(runtime, registry, model, MAKE[language], member, 'telegram')
+    assert set(sent) == {new.name}, visible
+    assert b'Summe' in sent[new.name]
+
+
+def test_a_member_never_gets_a_file_of_the_admin(tmp_path, monkeypatch, member):
+    from nullion import chat_operator
+    from nullion.artifacts import artifact_root_for_principal
+
+    runtime, registry, model, _ = _world(tmp_path, monkeypatch, member, 'make', 'media', [OLD], None)
+    private = artifact_root_for_principal('telegram:90210') / 'privat.csv'
+    private.parent.mkdir(parents=True, exist_ok=True)
+    private.write_text('Jahr,Betrag\n2025,99\n')
+    assert 'workspace_admin' in str(private)
+    monkeypatch.setattr(chat_operator, 'handle_chat_operator_message', lambda *args, **extra: f'Hier.\n\nMEDIA:{private}')
+    visible, sent = _send(runtime, registry, model, MAKE['de'], member, 'telegram')
+    assert sent == {} and '99' not in visible
 
 
 @pytest.mark.parametrize('platform, conversation', PLACES)

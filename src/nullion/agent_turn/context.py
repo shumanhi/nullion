@@ -1098,6 +1098,7 @@ def _project_tool_output_for_repair(tool_name: str, output: object) -> object:
                 "execution_audit",
                 "source_record_binding",
                 "press_left_to_person",
+                "cart_left_unchanged",
             )
             if key in output
         }

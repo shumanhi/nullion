@@ -281,6 +281,19 @@ def _public_read_request(state: Mapping[str, Any]) -> str:
     return _completion_review_original_request(state, include_references=False)
 
 
+def _words_of_the_person(state: Mapping[str, Any]) -> str:
+    """What the person asked for in their own words. A plan and an earlier answer are no part of it.
+
+    Neither is a saved wish: it can be about another kind of thing, and nothing here could tell. It still shapes the plan and the answer.
+    """
+    context = state.get("tool_flow_context")
+    context = context if isinstance(context, Mapping) else {}
+    said = context.get("person_words")
+    # The message of the turn can hold the whole earlier answer beside a picked number, so the chat keeps the bare words.
+    said = said if isinstance(said, str) and said.strip() else str(state.get("user_message") or "")
+    return _public_read_request({**state, "user_message": said})
+
+
 def _attempted_tool_names(tool_results: Iterable[ToolResult] | None) -> set[str]:
     return {
         str(getattr(result, "tool_name", "") or "")

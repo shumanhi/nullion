@@ -218,7 +218,7 @@ async def test_shared_delivery_revocation_is_not_an_upload_failure_or_retry(phas
 
 @pytest.mark.asyncio
 async def test_discord_draft_is_withdrawn_when_revised():
-    from nullion.discord_app import _DiscordTextDeltaStreamer
+    from nullion.discord_app import _discord_answer_preview
     gate, calls = TurnPublicationGate(), []
     class Draft:
         async def edit(self, **kwargs):
@@ -229,10 +229,13 @@ async def test_discord_draft_is_withdrawn_when_revised():
         async def send(self, text):
             calls.append('send')
             return Draft()
-    streamer = _DiscordTextDeltaStreamer(loop=asyncio.get_running_loop(), channel=Channel(), publication_gate=gate)
-    assert await streamer._send_or_edit('draft')
+    preview = _discord_answer_preview(loop=asyncio.get_running_loop(), send=Channel().send, publication_gate=gate)
+    preview.show('draft')
+    while not calls:
+        await asyncio.sleep(0)
     gate.revoke()
-    assert not await streamer.finish('obsolete')
+    assert not await preview.finish('obsolete')
+    await preview.discard()
     assert calls == ['send', 'delete']
 
 

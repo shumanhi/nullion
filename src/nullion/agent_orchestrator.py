@@ -403,13 +403,11 @@ class AgentOrchestrator(AgentDispatcher):
         # current catalog. Later steps retain the original mission scope.
         step_scope = suspended_research_scope(suspended_turn.pending_tool_calls)
         step_registry = (
-            restore_research_scope(tool_registry, step_scope, store=runtime_store, principal_id=principal_id)
+            restore_research_scope(tool_registry, step_scope)
             if step_scope is not None and step_scope != saved["tool_scope"]
             else None
         )
-        tool_registry = restore_research_scope(
-            tool_registry, saved["tool_scope"], store=runtime_store, principal_id=principal_id
-        )
+        tool_registry = restore_research_scope(tool_registry, saved["tool_scope"])
         result = self.run_mission(
             mission=mission,
             conversation_id=conversation_id,
@@ -596,7 +594,6 @@ class AgentOrchestrator(AgentDispatcher):
             "post_tool_delivery_nudged": False,
             "artifact_tool_delivery_nudged": False,
             "raw_tool_payload_nudge_count": 0,
-            "browser_terminal_revalidation_attempt_keys": [],
             "repeated_failure_limit": _repeated_tool_failure_limit(),
             "failure_fingerprints": {},
             "tool_recovery_scopes_attempted": [],
@@ -919,9 +916,7 @@ def _resume_research_scope(state, resume_flow, previous_result, suspended_tool_c
             if saved_scope is None:
                 tool_registry = ensure_research_scope(tool_registry)
             else:
-                tool_registry = restore_research_scope(
-                    tool_registry, saved_scope, store=runtime_store, principal_id=principal_id
-                )
+                tool_registry = restore_research_scope(tool_registry, saved_scope)
 
     from nullion.public_search_batch import restore_provider_status
 
@@ -965,6 +960,7 @@ def _step_user_message(step: MissionStep) -> str:
 def _invoke_turn(initial_state: _AgentTurnGraphState, *, restore: Callable[[], None] | None = None) -> TurnResult:
     """Run exactly one graph and release the turn-owned resources on every exit."""
     from nullion.code_mode import finish_request
+    from nullion.research_budget import current_budget
     from nullion.producer_completion import without_quality_review
     from nullion.workflow_recovery import end_progress
 
@@ -986,6 +982,9 @@ def _invoke_turn(initial_state: _AgentTurnGraphState, *, restore: Callable[[], N
         try:
             finish_request(final)
         finally:
+            # A search that nobody took must not open a tab after its scope is cleaned up.
+            if (budget := current_budget()) is not None and budget.early_read is not None:
+                budget.early_read.close()
             _finish_scoped_tools(final, initial_state["tool_registry"], initial_state["cleanup_scope"])
 
 

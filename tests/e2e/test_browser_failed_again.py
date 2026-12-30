@@ -16,6 +16,7 @@ def test_a_known_failure_after_another_filter_is_opened_again_without_a_decision
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
     from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
     from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END, UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
+    from tests.e2e.sent_request_answers import judged
 
     visits, seen = [], []
     sent, following = kind == "background", "/cart?add-to-cart=1" if kind == "basket" else "/list?f=1"
@@ -50,6 +51,8 @@ def test_a_known_failure_after_another_filter_is_opened_again_without_a_decision
         model = "fails-again-fixture"
 
         def create(self, *, messages, tools, **_):
+            if tools[0]["name"] == "judge_sent_requests":
+                return judged(messages, "looks_up")
             blocks = [json.loads(m["content"].split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, 1)[1].rsplit(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END, 1)[0])
                       for m in messages if isinstance(m["content"], str) and UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START in m["content"]]
             view = next(row for row in reversed(blocks) if isinstance(row, dict))

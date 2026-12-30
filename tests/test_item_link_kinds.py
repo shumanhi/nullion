@@ -66,7 +66,8 @@ def attach(monkeypatch, outcome, name, about, pages):
     links = PreferredLinks(turn, {"selected_tool_names": ["browser_read_pages"]}).start()
     if links is not None:
         links.attach(items)
-    return [field.value for field in items[0].presentation.fields if field.kind == "source_link"], registry.reads
+    return [(field.value, "marked") if field.named_alike else field.value
+            for field in items[0].presentation.fields if field.kind == "source_link"], registry.reads
 
 
 KINDS = [
@@ -85,9 +86,10 @@ def test_the_same_step_finds_any_kind_of_page(monkeypatch, request_text, excerpt
     right = f"https://{site}/a"
     found, reads = attach(monkeypatch, outcome, name, about, {right: (title, "")})
     assert found == [right] and len(reads) == 2
-    # The same page elsewhere, a namesake without the item's detail, and a page about several items.
-    for url, other in ((f"https://other.example.org/{site}", title), (right, f"{name} | {word}"),
-                       (right, f"{title} and 12 others")):
+    # A title with only the name can belong to a namesake, so the link gets a mark.
+    assert attach(monkeypatch, outcome, name, about, {right: (f"{name} | {word}", about)})[0] == [(right, "marked")]
+    # The same page elsewhere, and a page about several items.
+    for url, other in ((f"https://other.example.org/{site}", title), (right, f"{title} and 12 others")):
         assert attach(monkeypatch, outcome, name, about, {url: (other, about)})[0] == [None]
 
 

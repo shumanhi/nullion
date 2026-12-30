@@ -22,8 +22,6 @@ def test_model_client_small_helpers_cover_jwt_reasoning_and_tool_parsing(monkeyp
     token = _jwt({"sub": "user", "exp": 100, "https://api.openai.com/auth": {"chatgpt_account_id": "acct"}})
     monkeypatch.setattr(model_clients._time, "time", lambda: 200) if hasattr(model_clients, "_time") else None
 
-    assert model_clients._extract_jwt_claim(token, "sub") == "user"
-    assert model_clients._extract_jwt_claim("bad", "sub") is None
     assert model_clients._extract_chatgpt_account_id(token) == "acct"
     assert model_clients._jwt_is_expired(_jwt({"exp": 1}), leeway_seconds=0) is True
     assert model_clients._jwt_is_expired("bad") is False

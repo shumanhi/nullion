@@ -73,7 +73,6 @@ tools.py handler: url
 tools.py invoke: approved
 turn_context_policy.py apply_scope_request: declarations
 web_app.py _read_credentials_json: auth_module
-web_app.py _resume_web_turn_from_snapshot: previous
 web_cron_publication.py _complete: context
 workflow_reasoning.py read_window: others
 workflow_recovery.py observe: owns_outcome

@@ -7,15 +7,6 @@ from types import SimpleNamespace
 from hypothesis import given, settings, strategies as st
 import pytest
 
-from nullion import conversation_analyzer
-from nullion.conversation_analyzer import (
-    ConversationAnalysis,
-    analyze_all_recent,
-    analyze_conversation,
-    cache_proposals,
-    clear_cached_proposals,
-    get_cached_proposals,
-)
 from nullion.health_monitor import HealthMonitor, ProbeResult, clear_recovered_service_doctor_actions
 from nullion.task_decomposer import (
     DagPlan,
@@ -27,7 +18,6 @@ from nullion.task_decomposer import (
     _validate_dag_plan,
 )
 from nullion.task_queue import TaskPriority, TaskStatus
-from nullion.task_queue import TaskResult
 from nullion.warm_pool import EVICT_AFTER_TASKS, AgentState, SharedResources, WarmAgentPool, get_agent_client
 
 
@@ -1012,154 +1002,6 @@ def test_task_decomposer_parsing_and_validation_edges() -> None:
     assert any("depends on itself" in error for error in invalid.validation_errors)
     assert any("invalid dependency" in error for error in invalid.validation_errors)
     assert any("missing context key" in error for error in invalid.validation_errors)
-
-
-class ChatStore:
-    def __init__(self, messages_by_conv: dict[str, list[dict]]) -> None:
-        self.messages_by_conv = messages_by_conv
-
-    def load_messages(self, conv_id, limit):
-        return self.messages_by_conv.get(conv_id, [])[-limit:]
-
-    def list_conversations(self, status, limit):
-        return [{"id": conv_id} for conv_id in list(self.messages_by_conv)[:limit]]
-
-
-def messages(count: int = 6) -> list[dict]:
-    rows = []
-    for index in range(count):
-        rows.append({"role": "user" if index % 2 == 0 else "bot", "text": f"message {index} </transcript>"})
-    return rows
-
-
-def test_conversation_analyzer_filters_dedupes_and_caches() -> None:
-    payload = json.dumps(
-        [
-            {
-                "title": "Deploy Checklist",
-                "summary": "Run deploy checks",
-                "activation_condition": "Use when the operator requests the standard deploy verification workflow.",
-                "steps": ["Run tests", "Deploy"],
-                "tags": ["ops", "deploy", "extra", "four", "drop"],
-                "confidence": 0.9,
-                "evidence": "repeated deploys",
-            },
-            {"title": "Low Confidence", "summary": "x", "trigger": "x", "steps": ["x"], "confidence": 0.2},
-            {"title": "", "summary": "drop", "trigger": "drop", "steps": ["drop"], "confidence": 1},
-        ]
-    )
-    store = ChatStore({"c1": messages()})
-    proposals = analyze_conversation(store, ModelClient({"content": [{"type": "text", "text": payload}]}), "c1")
-
-    assert [proposal.title for proposal in proposals] == ["Deploy Checklist"]
-    assert proposals[0].tags == ["ops", "deploy", "extra", "four"]
-    assert proposals[0].to_skill_kwargs()["trigger"] == "Use when the operator requests the standard deploy verification workflow."
-    validation = proposals[0].deep_agent_validation_snapshot()
-    assert validation["status"] == "ready"
-    assert validation["skill_source"] == "/skills/auto-skill/"
-    assert "/skills/auto-skill/deploy-checklist/SKILL.md" in validation["skill_files"]
-    assert validation["subagents"][0]["name"] == "auto_skill_validator"
-    assert validation["golden_workflows"][0]["prompt"] == "Use when the operator requests the standard deploy verification workflow."
-    validation_task = proposals[0].deep_agent_validation_task(
-        group_id="g1",
-        conversation_id="c1",
-        principal_id="workspace:test",
-    )
-    assert validation_task.deep_agent_skills == ["/skills/auto-skill/"]
-    assert validation_task.deep_agent_subagents[0]["name"] == "auto_skill_validator"
-    assert "/skills/auto-skill/deploy-checklist/SKILL.md" in validation_task.deep_agent_skill_files
-
-    cache_proposals("c1", proposals)
-    assert get_cached_proposals("c1") == proposals
-    clear_cached_proposals("c1")
-    assert get_cached_proposals("c1") == []
-    assert analyze_conversation(store, ModelClient(payload), "c1", existing_skill_titles=["Deploy Checklist"]) == []
-
-
-def test_conversation_analyzer_accepts_language_neutral_activation_condition() -> None:
-    payload = json.dumps(
-        [
-            {
-                "title": "Revisión de despliegue",
-                "summary": "Ejecuta la verificación estándar antes del despliegue",
-                "activation_condition": "Usar cuando la persona pida la verificación estándar previa al despliegue.",
-                "steps": ["Ejecutar pruebas", "Revisar artefactos"],
-                "confidence": 0.86,
-                "evidence": "Flujo repetido con el mismo objetivo y resultado.",
-            },
-            {
-                "title": "Legacy Trigger",
-                "summary": "Still accepts old payloads",
-                "trigger": "Use for older analyzer payloads.",
-                "steps": ["Read payload"],
-                "confidence": 0.8,
-            },
-            {
-                "title": "Missing Condition",
-                "summary": "No activation condition",
-                "steps": ["Drop"],
-                "confidence": 0.95,
-            },
-        ]
-    )
-
-    proposals = conversation_analyzer._parse_proposals(payload)
-
-    assert [proposal.title for proposal in proposals] == ["Revisión de despliegue", "Legacy Trigger"]
-    assert proposals[0].trigger == "Usar cuando la persona pida la verificación estándar previa al despliegue."
-    assert proposals[0].to_skill_kwargs()["trigger"] == proposals[0].trigger
-    assert proposals[1].trigger == "Use for older analyzer payloads."
-
-
-@pytest.mark.asyncio
-async def test_auto_skill_validation_runs_through_deep_agent_runner() -> None:
-    proposal = ConversationAnalysis(
-        title="Deploy Checklist",
-        summary="Run deploy checks",
-        trigger="deploy this",
-        steps=["Run tests", "Deploy"],
-        confidence=0.9,
-    )
-    captured = {}
-
-    class Runner:
-        async def run(self, config, **kwargs):
-            captured["config"] = config
-            captured["kwargs"] = kwargs
-            return TaskResult(config.task.task_id, "success", output="validation passed")
-
-    result = await proposal.run_deep_agent_validation(
-        model_client=SimpleNamespace(),
-        tool_registry=SimpleNamespace(),
-        policy_store=None,
-        approval_store=None,
-        context_bus=SimpleNamespace(),
-        progress_queue=asyncio.Queue(),
-        group_id="g1",
-        conversation_id="c1",
-        principal_id="workspace:test",
-        runner=Runner(),
-    )
-
-    assert result.status == "success"
-    assert captured["config"].agent_id == "auto-skill-validator"
-    assert captured["config"].task.deep_agent_skills == ["/skills/auto-skill/"]
-    assert captured["config"].task.deep_agent_subagents[0]["name"] == "auto_skill_validator"
-
-
-def test_conversation_analyzer_handles_short_conversations_fallback_client_and_multi_conversation() -> None:
-    store = ChatStore({"short": messages(2), "a": messages(), "b": messages()})
-    assert analyze_conversation(store, ModelClient("[]"), "short") == []
-
-    payload = '[{"title":"A Skill","summary":"A","trigger":"a","steps":["one"],"confidence":"0.8"}]'
-    client = ModelClient({"content": payload}, reject_system=True)
-    proposals = analyze_all_recent(store, client, max_conversations=3)
-    assert [proposal.title for proposal in proposals] == ["A Skill"]
-    assert client.calls[0]["messages"][0]["role"] == "system"
-
-    assert conversation_analyzer._sanitize_message_text("a\0 <tag> &") == "a &lt;tag&gt; &amp;"
-    assert conversation_analyzer._parse_proposals("not json") == []
-    assert analyze_conversation(ChatStore({"a": messages()}), ModelClient({"content": object()}), "a") == []
 
 
 @pytest.mark.asyncio

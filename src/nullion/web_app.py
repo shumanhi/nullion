@@ -16,6 +16,7 @@ from nullion.connections import env_key_from_reference as _connection_env_key_fr
 from nullion.runtime_home import which_local_tool as _which_local_tool
 from nullion.runtime_home import feature_enabled as _feature_enabled
 from nullion.sqlite_connections import sqlite_connection
+from nullion.web_theme import THEME_BOOTSTRAP, theme_css
 from nullion.credential_store import (
     openai_key_error, resolved_model_provider, stored_provider_base_url, stored_provider_value,
     require_readable_credentials,
@@ -35,6 +36,7 @@ from datetime import UTC, datetime, timedelta
 from functools import lru_cache, partial
 import html as html_lib
 import inspect
+import hashlib
 import json
 import logging
 import math
@@ -73,7 +75,6 @@ from nullion.agent_turn_limits import (
     is_older_scheduled_card,
     is_scheduled_limit_request,
     limit_extension_mode_for_multiplier,
-    max_iterations_from_resume_token,
     multiplier_for_limit_extension_mode,
 )
 from nullion.conversation_runtime import (
@@ -97,7 +98,7 @@ from nullion.latency_phases import (
     PhaseActivityTracker,
     TurnLatencyRecorder,
 )
-from nullion import runtime_cache
+from nullion import runtime_cache, skill_library
 from nullion.version import version_tag
 from nullion.builder import builder_proposal_acceptance_benefit
 from nullion.artifacts import (
@@ -195,7 +196,6 @@ from nullion.messaging_adapters import (
     prepare_reply_for_platform_delivery,
 )
 from nullion.messaging_delivery_contract import (
-    apply_deferred_cron_dispatch_to_payload,
     deferred_cron_dispatch_from_tool_results,
 )
 from nullion.runtime_persistence import CheckpointFileSignature, RuntimeStoreBusy, runtime_checkpoint_file_signature
@@ -250,14 +250,14 @@ from nullion.run_activity import (
     format_tool_activity_detail,
     format_tool_results_activity_detail,
 )
-from nullion.artifact_workflow_graph import run_pre_chat_artifact_workflow
-from nullion.screenshot_delivery import ScreenshotDeliveryResult
 from nullion.skill_pack_catalog import (
     builtin_nullion_skill_pack_ids,
     list_available_skill_packs,
     list_skill_pack_auth_providers,
 )
 from nullion.skill_pack_installer import (
+    derive_pack_id_from_source,
+    get_installed_skill_pack,
     install_skill_pack,
     list_installed_skill_packs,
     normalize_pack_id,
@@ -532,6 +532,13 @@ def _split_model_entries(raw: object) -> list[str]:
 def _primary_model_entry(raw: object) -> str:
     entries = _split_model_entries(raw)
     return entries[0] if entries else ""
+
+
+def _put_running_model_first(provider_models: dict[str, str], provider: object, running: str) -> None:
+    """The page shows the model that really answers, and saves it again with every other setting."""
+    if provider and running:
+        saved = _split_model_entries(provider_models.get(str(provider), ""))
+        provider_models[str(provider)] = ", ".join([running, *(name for name in saved if name != running)])
 
 
 def _model_provider_and_codex_token_for_config(
@@ -952,250 +959,171 @@ _HTML = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Nulliøn</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230b0b0d'/%3E%3Ccircle cx='32' cy='32' r='24' fill='%237c6aff'/%3E%3Ctext x='32' y='43' text-anchor='middle' font-family='Arial,sans-serif' font-size='31' font-weight='850' fill='white'%3E%C3%98%3C/text%3E%3Cpath d='M43.5 17.5 50 11' stroke='%23a78bfa' stroke-width='5' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230b0b0d'/%3E%3Ccircle cx='32' cy='32' r='24' fill='%231f4fd8'/%3E%3Ctext x='32' y='43' text-anchor='middle' font-family='Arial,sans-serif' font-size='31' font-weight='850' fill='white'%3E%C3%98%3C/text%3E%3Cpath d='M43.5 17.5 50 11' stroke='%238caeff' stroke-width='5' stroke-linecap='round'/%3E%3C/svg%3E">
+{{NULLION_THEME}}
 <style>
   :root {
-    --bg: #0b0b0d;
-    --surface: #131318;
-    --surface2: #1c1c24;
-    --surface3: #24242d;
-    --border: #2a2a35;
-    --border-soft: #202028;
-    --accent: #7c6aff;
-    --accent2: #a78bfa;
-    --accent-soft: rgba(124, 106, 255, 0.16);
-    --text: #f0eff6;
-    --muted: #9a99aa;
-    --faint: #6f6e7d;
-    --green: #34d399;
-    --yellow: #fbbf24;
-    --red: #f87171;
-    --select-chevron: url("data:image/svg+xml,%3Csvg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23a7a4b8' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-    --blue: #60a5fa;
-    --radius: 8px;
-    --shadow-sm: 0 8px 22px rgba(0,0,0,0.22);
-    --shadow-md: 0 16px 40px rgba(0,0,0,0.32);
-    --inset-highlight: inset 0 1px 0 rgba(255,255,255,0.045);
+    --select-chevron: url("data:image/svg+xml,%3Csvg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%237b879d' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    --accent2: var(--accent-text);
+    --inset-highlight: 0 0 transparent;
     --text-secondary: var(--muted);
     --bg-tertiary: var(--surface2);
     --success: var(--green);
     --danger: var(--red);
   }
-  /* ── Nullion icon system ──────────────────────────────────────────────────── */
-  .ni { width:20px; height:20px; display:inline-block; vertical-align:middle; flex-shrink:0;
-        overflow:visible; fill:none; stroke-linecap:round; stroke-linejoin:round;
-        filter: drop-shadow(0 4px 9px rgba(0,0,0,0.28)); }
-  .ni-sm { width:18px; height:18px; }
-  .ni-md { width:28px; height:28px; }
-  .ni-lg { width:34px; height:34px; }
+  /* ── Icons: one line style, in the color of the text around them ── */
+  .ni { width: 20px; height: 20px; display: inline-block; vertical-align: middle; flex-shrink: 0;
+        fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
   .ni-green { color: var(--green); }
-  .ni-red   { color: var(--red); }
-  .ni-yellow{ color: var(--yellow); }
-  .ni-blue  { color: var(--blue); }
-  .ni-accent{ color: var(--accent); }
-  /* control-icon override: replaces emoji span in .control-top */
-  .control-icon .ni,
-  .decision-icon .ni,
-  .connector-icon .ni { width:24px; height:24px; }
-  .header-icon-btn .ni,
-  #settings-btn .ni,
-  .composer-icon-btn .ni,
-  #attach-btn .ni { width:30px; height:30px; }
-  #browser-btn .ni,
-  #workspace-folder-btn .ni { width:26px; height:26px; }
-  #allhistory-btn .ni,
-  #history-btn .ni { width:30px; height:30px; }
-  .composer-icon-btn .ni,
-  #attach-btn .ni { width:24px; height:24px; }
-  .control-tab .ni { width:24px; height:24px; }
+  .ni-red { color: var(--red); }
+  .ni-yellow { color: var(--yellow); }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { height: 100%; }
   body {
-    background:
-      linear-gradient(180deg, #101015 0%, #0b0b0d 34%, #09090b 100%);
-    color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-    height: 100vh; display: flex; flex-direction: column;
-    /* Pin the page to the viewport so the chat panel's internal scroll
-       doesn't bubble up to the window. Without overflow:hidden here,
-       any child whose layout briefly exceeded the viewport (e.g. the
-       composer when the textarea grows, or a long mission title) made
-       <body> itself scrollable, letting the user drag the entire UI
-       past the top of the window into a black void. */
+    background: var(--bg); color: var(--text); font-family: var(--font);
+    height: 100vh; height: 100dvh;
+    /* Only the lists inside scroll. Without this, a child that is briefly taller
+       than the window lets the person drag the whole page out of view. */
     overflow: hidden;
-    font-size: 14px; letter-spacing: 0;
+    font-size: var(--text-base); -webkit-font-smoothing: antialiased;
   }
+  :focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
 
-  /* ── Header ── */
-  header {
-    display: flex; align-items: center; gap: 10px;
-    padding: 8px 15px; border-bottom: 1px solid var(--border);
-    background: linear-gradient(180deg, #1a1a21 0%, #121218 100%);
-    box-shadow: var(--inset-highlight), 0 10px 28px rgba(0,0,0,0.22);
-    flex-shrink: 0; min-height: 56px;
+  /* ── Frame: menu, chat, side panel ── */
+  main { display: flex; height: 100%; }
+  #sidebar {
+    width: 236px; flex: none; display: flex; flex-direction: column; gap: 1px;
+    padding: 14px 10px; overflow-y: auto;
+    background: var(--sidebar); border-right: 1px solid var(--border);
   }
-  header h1 { font-size: 21px; font-weight: 750; letter-spacing: 0.04em; }
-  header h1 span { color: var(--accent2); }
-  .version-tag {
-    display: inline-flex; align-items: center; height: 22px;
-    padding: 0 8px; border: 1px solid rgba(167,139,250,0.34);
-    border-radius: 999px; background: rgba(124,106,255,0.12);
-    color: #d9d2ff; font-size: 11px; font-weight: 700;
-    line-height: 1; letter-spacing: 0.03em; white-space: nowrap;
+  .brand { display: flex; align-items: center; gap: 10px; padding: 2px 8px 14px; }
+  .brand h1 { font-size: var(--text-lg); font-weight: 700; }
+  .brand h1 span { color: var(--accent-text); }
+  .brand-mark { width: 34px; height: 34px; flex: none; border-radius: 50%; object-fit: cover; }
+  .version-tag { margin-left: auto; color: var(--muted); font-size: var(--text-xs); white-space: nowrap; }
+  .nav-gap { flex: none; height: 14px; }
+  .nav-new {
+    display: flex; flex: none; align-items: center; justify-content: center; gap: 8px; min-height: 40px; margin-bottom: 12px; border: 0;
+    border-radius: var(--radius); background: var(--accent); color: var(--on-accent); font: inherit; font-size: var(--text-md); font-weight: 600; cursor: pointer;
   }
-  .brand-mark {
-    width: 48px; height: 48px; flex: 0 0 auto; display: block;
-    border-radius: 50%; object-fit: cover;
+  .nav-new:hover { opacity: 0.9; }
+  .nav-item {
+    display: flex; align-items: center; gap: 10px; width: 100%; min-height: 36px; padding: 6px 10px;
+    border: 0; border-radius: var(--radius); background: none; color: var(--muted);
+    font: inherit; font-size: var(--text-md); text-align: left; cursor: pointer;
   }
-  .header-subtitle { color: var(--muted); font-size: 12px; margin-left: 2px; }
-  .header-right { margin-left: auto; min-width: 0; display: flex; align-items: center; gap: 8px; }
-  .header-right > * { flex-shrink: 0; }
+  .nav-item:hover:not(:disabled) { background: var(--surface3); color: var(--text); }
+  .nav-item:disabled { opacity: .5; cursor: not-allowed; }
+  .nav-item[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+  .nav-item[aria-pressed="true"] .ni { color: var(--accent-text); }
+  .nav-item .badge { margin-left: auto; background: none; border: 0; padding: 0 2px; color: inherit; font-size: var(--text-sm); }
+  .nav-item .badge.yellow {
+    min-width: 20px; padding: 0 6px; background: var(--accent); color: var(--on-accent); font-weight: 600; text-align: center;
+  }
+  .nav-space { flex: 1; min-height: 12px; }
+  #health-dot, #status-dot { width: 8px; height: 8px; margin: 0 6px; border-radius: 50%; background: var(--faint); flex: none; }
+  #health-dot, #status-dot.connected { background: var(--green); }
+  #update-btn {
+    justify-content: center; margin-bottom: 4px; background: var(--accent); color: var(--on-accent); font-weight: 600;
+  }
+  #update-btn:hover { background: var(--accent); color: var(--on-accent); opacity: .9; }
+
+  #topbar {
+    display: flex; align-items: center; gap: 6px; min-height: 56px; padding: 8px 16px; flex: none;
+    border-bottom: 1px solid var(--border);
+  }
+  #topbar > * { flex-shrink: 0; }
+  .topbar-space { flex: 1; }
+  .icon-btn {
+    width: 36px; height: 36px; flex: none; display: inline-grid; place-items: center;
+    border: 0; border-radius: var(--radius); background: none; color: var(--muted); cursor: pointer; list-style: none;
+  }
+  .icon-btn:hover { background: var(--surface2); color: var(--text); }
   /* The names of the provider and the model give way first, so that every button stays on screen. */
-  .header-right > .model-switcher { flex-shrink: 1; min-width: 0; }
-  #status-dot {
-    width: 8px; height: 8px; border-radius: 50%;
-    background: var(--muted); transition: background 0.3s;
-  }
-  #status-dot.connected { background: var(--green); }
-  #status-label { font-size: 12px; color: var(--muted); }
-  .status-pill, .mode-pill {
-    height: 30px; display: inline-flex; align-items: center; gap: 8px;
-    padding: 0 10px; border: 1px solid var(--border);
-    background: var(--surface2); border-radius: 999px;
-    color: var(--muted); font-size: 12px; white-space: nowrap;
-  }
-  .model-switcher {
-    padding: 0 8px;
-    gap: 6px;
-  }
+  #topbar > .model-switcher { flex-shrink: 1; }
+  .model-switcher { display: flex; min-width: 0; }
   .model-switcher select {
-    appearance: none;
-    -webkit-appearance: none;
-    max-width: 190px;
-    min-width: 0;
-    text-overflow: ellipsis;
-    height: 24px;
-    border: none;
-    outline: none;
-    background-color: transparent;
-    background-image: var(--select-chevron);
-    background-repeat: no-repeat;
-    background-position: right 2px center;
-    background-size: 13px 13px;
-    color: var(--muted);
-    padding-right: 18px;
-    font: inherit;
-    font-weight: 700;
-    cursor: pointer;
+    appearance: none; -webkit-appearance: none; min-width: 0; max-width: 220px; height: 36px; padding: 0 26px 0 10px;
+    border: 0; border-radius: var(--radius); background: var(--select-chevron) no-repeat right 8px center / 13px;
+    color: var(--muted); font: inherit; font-size: var(--text-md); text-overflow: ellipsis; cursor: pointer;
   }
-  .model-switcher select.model-select {
-    max-width: 260px;
-    color: var(--text);
-  }
-  .model-switcher select option {
-    background: var(--surface2);
-    color: var(--text);
-  }
-  .header-icon-btn, #settings-btn {
-    background: var(--surface2); border: 1px solid var(--border); color: var(--muted);
-    border-radius: 8px; width: 40px; height: 40px; cursor: pointer;
-    display: flex; align-items: center; justify-content: center; font-size: 16px;
-    box-shadow: var(--inset-highlight); transition: border-color 0.15s, color 0.15s, transform 0.15s;
-  }
-  .header-icon-btn:hover, #settings-btn:hover { border-color: var(--accent2); color: var(--text); transform: translateY(-1px); }
-  .header-icon-btn:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
-  .header-icon-btn.active { border-color: rgba(52,211,153,0.42); color: var(--green); background: rgba(52,211,153,0.08); }
-  #settings-btn {
-    width: auto;
-    height: 40px;
-    gap: 7px;
-    padding: 0 11px 0 10px;
-    border-radius: 10px;
-    font-size: 12px;
-    font-weight: 700;
-    color: #d9d4ff;
-    border-color: rgba(124,106,255,0.34);
-    background: linear-gradient(180deg, rgba(124,106,255,0.18), rgba(124,106,255,0.08));
-    box-shadow: 0 10px 24px rgba(124,106,255,0.16), var(--inset-highlight);
-  }
-  #settings-btn .settings-icon { font-size: 16px; line-height: 1; }
-  #settings-btn:hover {
-    border-color: rgba(124,106,255,0.68);
-    color: #fff;
-    background: linear-gradient(180deg, rgba(124,106,255,0.32), rgba(124,106,255,0.14));
-    transform: translateY(-1px);
-  }
-  #allhistory-btn {
-    background: var(--surface2); border: 1px solid var(--border); color: var(--muted);
-    border-radius: 8px; width: 34px; height: 34px; cursor: pointer;
-    display: flex; align-items: center; justify-content: center;
-    transition: border-color 0.15s, color 0.15s, transform 0.15s;
-  }
-  #browser-btn,
-  #workspace-folder-btn {
-    width: 34px;
-    height: 34px;
-    font-size: 18px;
-    line-height: 1;
-  }
-  #allhistory-btn:hover { border-color: var(--accent2); color: var(--text); transform: translateY(-1px); }
+  .model-switcher .model-select { color: var(--text); }
+  .model-switcher select:hover:not(:disabled) { background-color: var(--surface2); }
+  .model-switcher select option { background: var(--surface); color: var(--text); }
+  .status-pill { display: flex; align-items: center; color: var(--muted); font-size: var(--text-sm); white-space: nowrap; }
+  .status-pill.quiet { display: none; }  /* Connected is the normal case and needs no words. */
+  .status-pill + #attention-chip { margin-left: 8px; }
 
-  /* ── Unified history panel ───────────────────────────────────────────────── */
+  /* A small menu below a button of the top bar */
+  .pop { position: relative; }
+  .pop > summary::-webkit-details-marker { display: none; }
+  .pop-menu {
+    position: absolute; right: 0; top: calc(100% + 6px); z-index: 60; width: 260px; padding: 6px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); box-shadow: var(--shadow-md);
+  }
+  .pop-label { padding: 8px 10px 4px; color: var(--muted); font-size: var(--text-sm); font-weight: 600; }
+  .pop-item {
+    position: relative; display: flex; align-items: center; gap: 10px; width: 100%; min-height: 40px; padding: 6px 10px;
+    border: 0; border-radius: var(--radius); background: none; color: var(--text);
+    font: inherit; font-size: var(--text-md); text-align: left; cursor: pointer;
+  }
+  .pop-item:hover, .pop-item:focus-within { background: var(--surface2); }
+  .pop-item input { position: absolute; opacity: 0; pointer-events: none; }
+  .pop-item.danger { color: var(--red); }
+  .runtime-toggle-light { margin-left: auto; width: 34px; height: 20px; border-radius: 10px; background: var(--accent); position: relative; }
+  .runtime-toggle-light::after {
+    content: ''; position: absolute; top: 3px; right: 3px; width: 14px; height: 14px; border-radius: 50%; background: var(--on-accent);
+  }
+  .pop-item.off .runtime-toggle-light { background: var(--border-strong); }
+  .pop-item.off .runtime-toggle-light::after { right: auto; left: 3px; background: var(--knob); }
+  #attention-chip { gap: 5px; }
+  #menu-btn, #menu-scrim { display: none; }
+  #menu-btn { position: relative; }
+  #menu-btn.has-update::after {
+    content: ''; position: absolute; top: 9px; right: 8px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
+  }
+  .nav-item .badge:empty { display: none; }
+
+  /* ── History by day: channels, calendar, what was said ── */
   #allhist-overlay {
-    position: fixed; inset: 0; background: rgba(0,0,0,.55);
-    display: flex; align-items: stretch; z-index: 300;
+    display: grid; grid-template-columns: 190px 280px minmax(0, 1fr); height: max(480px, calc(100dvh - 230px));
+    border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); overflow: hidden;
   }
-  #allhist-panel {
-    display: flex; flex-direction: row; width: 100%; max-width: 1100px;
-    margin: auto; background: var(--surface); border-radius: 14px;
-    overflow: hidden; max-height: 90vh;
-  }
-  /* Left rail — channel list */
-  #allhist-channels {
-    width: 210px; min-width: 180px; background: var(--surface2);
-    border-right: 1px solid var(--border); overflow-y: auto;
-    display: flex; flex-direction: column;
-  }
-  #allhist-channels h3 {
-    font-size: 11px; font-weight: 700; letter-spacing: .06em;
-    text-transform: uppercase; color: var(--muted);
-    padding: 16px 14px 8px; margin: 0;
-  }
+  #allhist-channels { overflow-y: auto; padding-bottom: 8px; border-right: 1px solid var(--border); }
+  #allhist-channels h3 { padding: 16px 16px 8px; color: var(--muted); font-size: var(--text-md); font-weight: 600; }
+  #allhist-channels .empty { padding: 0 16px; }
   .ahchan-item {
     appearance: none; -webkit-appearance: none; box-sizing: border-box;
     display: block; width: calc(100% - 12px); background: transparent; border: 0;
     text-align: left; font-family: inherit;
-    padding: 10px 14px; cursor: pointer; border-radius: 7px; margin: 1px 6px;
-    font-size: 13px; color: var(--text); transition: background .12s;
+    padding: 10px 14px; cursor: pointer; border-radius: var(--radius-sm); margin: 1px 6px;
+    font-size: var(--text-md); color: var(--text); transition: background .12s;
   }
   .ahchan-item:hover { background: var(--surface); }
-  .ahchan-item.active { background: rgba(99,102,241,.18); color: var(--accent2); }
+  .ahchan-item.active { background: rgb(var(--accent-rgb) / .18); color: var(--accent2); }
   .ahchan-item .ahchan-name { font-weight: 600; }
-  .ahchan-item .ahchan-meta { font-size: 11px; color: var(--muted); margin-top: 1px; }
+  .ahchan-item .ahchan-meta { font-size: var(--text-xs); color: var(--muted); margin-top: 1px; }
 
   /* Center — calendar */
-  #allhist-calendar-col {
-    width: 280px; min-width: 260px; border-right: 1px solid var(--border);
-    display: flex; flex-direction: column; overflow: hidden;
-  }
+  #allhist-calendar-col { min-width: 0; overflow-y: auto; border-right: 1px solid var(--border); }
   #allhist-cal-header {
     display: flex; align-items: center; justify-content: space-between;
     padding: 14px 16px 8px; border-bottom: 1px solid var(--border);
   }
-  #allhist-cal-header h3 { margin: 0; font-size: 14px; font-weight: 600; }
+  #allhist-cal-header h3 { margin: 0; font-size: var(--text-base); font-weight: 600; }
   .ahcal-nav { background: none; border: 1px solid var(--border); color: var(--text);
-    border-radius: 6px; width: 28px; height: 28px; cursor: pointer; font-size: 14px; }
+    border-radius: var(--radius-sm); width: 28px; height: 28px; cursor: pointer; font-size: var(--text-base); }
   .ahcal-nav:hover { background: var(--surface2); }
   #allhist-cal-grid { padding: 10px 12px 14px; flex: 1; }
   .ahcal-weekdays {
     display: grid; grid-template-columns: repeat(7, 1fr);
-    font-size: 10px; font-weight: 700; color: var(--muted);
-    text-align: center; margin-bottom: 4px; text-transform: uppercase;
+    font-size: var(--text-xs); font-weight: 600; color: var(--muted);
+    text-align: center; margin-bottom: 4px;
   }
   .ahcal-days { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; }
   .ahcal-day {
     aspect-ratio: 1; display: flex; align-items: center; justify-content: center;
-    font-size: 12px; border-radius: 50%; cursor: default; position: relative;
+    font-size: var(--text-sm); border-radius: 50%; cursor: default; position: relative;
     color: var(--muted); transition: background .1s;
   }
   .ahcal-day.has-data { color: var(--text); cursor: pointer; font-weight: 600; }
@@ -1204,8 +1132,8 @@ _HTML = r"""<!DOCTYPE html>
     width: 4px; height: 4px; border-radius: 50%; background: var(--accent2);
   }
   .ahcal-day.has-data:hover { background: var(--surface2); }
-  .ahcal-day.selected { background: var(--accent2) !important; color: #fff !important; }
-  .ahcal-day.selected::after { background: #fff; }
+  .ahcal-day.selected { background: var(--accent2) !important; color: var(--on-accent) !important; }
+  .ahcal-day.selected::after { background: var(--on-accent); }
   .ahcal-day.today { border: 1px solid var(--accent2); color: var(--accent2); }
   .ahcal-day.other-month { opacity: .3; cursor: default; }
 
@@ -1217,10 +1145,8 @@ _HTML = r"""<!DOCTYPE html>
     padding: 14px 18px 10px; border-bottom: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between;
   }
-  #allhist-right-header h3 { margin: 0; font-size: 14px; font-weight: 600; }
-  #allhist-close { background: none; border: none; color: var(--muted);
-    font-size: 20px; cursor: pointer; padding: 0 4px; line-height: 1; }
-  #allhist-close:hover { color: var(--text); }
+  #allhist-right-header h3 { margin: 0; font-size: var(--text-base); font-weight: 600; }
+  #allhist-conv-list:empty { display: none; }
   #allhist-conv-list { overflow-y: auto; border-bottom: 1px solid var(--border); max-height: 180px; }
   .ahconv-row {
     appearance: none; -webkit-appearance: none; box-sizing: border-box;
@@ -1231,19 +1157,19 @@ _HTML = r"""<!DOCTYPE html>
   }
   .ahconv-row:last-child { border-bottom: none; }
   .ahconv-row:hover, .ahconv-row.active { background: var(--surface2); }
-  .ahconv-title { font-size: 13px; font-weight: 600; color: var(--text); }
-  .ahconv-meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .ahconv-title { font-size: var(--text-md); font-weight: 600; color: var(--text); }
+  .ahconv-meta { font-size: var(--text-xs); color: var(--muted); margin-top: 2px; }
   .ahdate-actions {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
     padding: 10px 18px; border-bottom: 1px solid var(--border);
-    color: var(--muted); font-size: 12px;
+    color: var(--muted); font-size: var(--text-sm);
   }
   .ahdate-delete {
-    border: 1px solid rgba(248,113,113,0.4); background: rgba(248,113,113,0.08);
-    color: var(--red); border-radius: 7px; padding: 5px 9px;
-    font: inherit; font-size: 11px; cursor: pointer;
+    border: 1px solid rgb(var(--red-rgb) / 0.4); background: rgb(var(--red-rgb) / 0.08);
+    color: var(--red); border-radius: var(--radius-sm); padding: 5px 9px;
+    font: inherit; font-size: var(--text-xs); cursor: pointer;
   }
-  .ahdate-delete:hover { border-color: var(--red); color: #fecaca; }
+  .ahdate-delete:hover { border-color: var(--red); color: var(--red); }
   .ahdate-delete:disabled { opacity: .55; cursor: default; }
   #allhist-messages {
     flex: 1; overflow-y: auto; padding: 14px 18px; display: flex; flex-direction: column; gap: 10px;
@@ -1252,92 +1178,46 @@ _HTML = r"""<!DOCTYPE html>
   .ahm-bubble.user { align-self: flex-end; }
   .ahm-bubble.bot { align-self: flex-start; }
   .ahm-bubble .ahm-role {
-    font-size: 10px; font-weight: 700; text-transform: uppercase;
-    letter-spacing: .05em; color: var(--muted); margin-bottom: 3px;
+    font-size: var(--text-xs); font-weight: 600;
+    color: var(--muted); margin-bottom: 3px;
   }
   .ahm-bubble .ahm-text {
-    background: var(--surface2); border-radius: 10px; padding: 9px 13px;
-    font-size: 13px; line-height: 1.5; white-space: pre-wrap; word-break: break-word;
+    background: var(--surface2); border-radius: var(--radius-lg); padding: 9px 13px;
+    font-size: var(--text-md); line-height: 1.5; white-space: pre-wrap; word-break: break-word;
   }
-  .ahm-text strong { color: var(--text); font-weight: 800; }
+  .ahm-text strong { color: var(--text); font-weight: 600; }
   .ahm-text code {
-    padding: 1px 5px; border-radius: 5px;
-    background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.07);
-    color: #f4f4fb; font: 0.92em/1.35 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    padding: 1px 5px; border-radius: var(--radius-sm);
+    background: rgb(var(--ink-rgb) / 0.07); border: 1px solid var(--border);
+    color: var(--text); font: 0.92em/1.35 var(--mono);
   }
   .ahm-text pre {
     margin: 8px 0 0; padding: 9px 10px; overflow: auto;
-    border-radius: 8px; background: #08080d; border: 1px solid var(--border); white-space: pre;
+    border-radius: var(--radius); background: var(--code-bg); border: 1px solid var(--border); white-space: pre;
   }
-  .ahm-text pre code { padding: 0; border: 0; background: transparent; color: #e8e8f2; font-size: 12px; }
-  .ahm-bubble.user .ahm-text { background: rgba(99,102,241,.15); }
-  #allhist-empty { color: var(--muted); font-size: 13px; padding: 24px 18px; text-align: center; }
+  .ahm-text pre code { padding: 0; border: 0; background: transparent; color: var(--text); font-size: var(--text-sm); }
+  .ahm-bubble.user .ahm-text { background: rgb(var(--accent-rgb) / .15); }
+  #allhist-empty { color: var(--muted); font-size: var(--text-md); padding: 24px 18px; text-align: center; }
 
-  @media (max-width: 760px) {
-    #allhist-overlay { align-items: stretch; }
-    #allhist-panel {
-      flex-direction: column; width: 100%; max-width: none; max-height: 100vh;
-      margin: 0; border-radius: 0;
-    }
-    #allhist-channels {
-      width: 100%; min-width: 0; max-height: 150px;
-      border-right: 0; border-bottom: 1px solid var(--border);
-    }
-    #allhist-calendar-col {
-      width: 100%; min-width: 0; max-height: 250px;
-      border-right: 0; border-bottom: 1px solid var(--border);
-    }
-    #allhist-right {
-      width: 100%; min-width: 0; min-height: 320px; flex: 1 1 auto;
-    }
-    #allhist-conv-list { max-height: 140px; }
+  @media (max-width: 1000px) {
+    #allhist-overlay { display: block; height: auto; overflow: visible; }
+    #allhist-channels, #allhist-calendar-col { border-right: 0; border-bottom: 1px solid var(--border); }
+    #allhist-channels { max-height: 180px; }
+    #allhist-right { min-height: 320px; }
+    #allhist-conv-list { max-height: 220px; }
   }
 
-  #history-btn {
-    background: var(--surface2); border: 1px solid var(--border); color: var(--muted);
-    border-radius: 8px; width: 34px; height: 34px; cursor: pointer;
-    display: flex; align-items: center; justify-content: center; font-size: 15px;
-    transition: border-color 0.15s, color 0.15s, transform 0.15s;
-  }
-  #history-btn:hover { border-color: var(--accent2); color: var(--text); transform: translateY(-1px); }
-  /* History modal rows */
-  .hist-row {
-    display: flex; align-items: flex-start; gap: 12px;
-    padding: 12px 0; border-bottom: 1px solid var(--border);
-  }
-  .hist-row:last-child { border-bottom: none; }
-  .hist-info { flex: 1; min-width: 0; cursor: pointer; }
-  .hist-title { font-size: 13px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .hist-meta { font-size: 11px; color: var(--muted); margin-top: 3px; }
-  .hist-info:hover .hist-title { color: var(--accent); }
-  .hist-del { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 15px; padding: 2px 6px; border-radius: 4px; flex-shrink: 0; }
-  .hist-del:hover { color: #ef4444; }
   /* Restored history separator */
-  .history-restored-sep { text-align: center; font-size: 11px; color: var(--muted); padding: 6px 0 2px; border-top: 1px dashed var(--border); margin: 4px 0; }
-  .pref-section-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 14px; }
+  .history-restored-sep { text-align: center; font-size: var(--text-xs); color: var(--muted); padding: 6px 0 2px; border-top: 1px dashed var(--border); margin: 4px 0; }
   #tab-preferences .form-group, #tab-security .form-group, #tab-builder .form-group, #tab-doctor .form-group { margin-bottom: 16px; }
   #tab-preferences .pref-chips, #tab-security .pref-chips, #tab-builder .pref-chips, #tab-doctor .pref-chips { gap: 8px; }
-  #tab-preferences .pref-chip, #tab-security .pref-chip, #tab-builder .pref-chip, #tab-doctor .pref-chip { padding: 6px 16px; font-size: 13px; }
-  .pref-hero {
-    border: 1px solid rgba(124,106,255,0.28);
-    background: linear-gradient(135deg, rgba(124,106,255,0.14), rgba(52,211,153,0.06));
-    border-radius: 10px; padding: 14px 16px; margin-bottom: 16px;
-    box-shadow: var(--inset-highlight);
-  }
-  .pref-hero-title { color: var(--text); font-size: 15px; font-weight: 750; margin-bottom: 5px; }
-  .pref-hero-copy { color: var(--muted); font-size: 12px; line-height: 1.45; max-width: 780px; }
-  #settings-overlay .modal {
-    width: min(1180px, calc(100vw - 32px));
-    max-width: calc(100vw - 32px);
-  }
-  #settings-overlay .modal-body { padding: 18px 24px 76px; }
-  .pref-layout { display: grid; grid-template-columns: minmax(620px, 1fr) minmax(250px, 0.36fr); gap: 16px; align-items: start; }
+  #tab-preferences .pref-chip, #tab-security .pref-chip, #tab-builder .pref-chip, #tab-doctor .pref-chip { padding: 6px 16px; font-size: var(--text-md); }
+  /* Two columns only where numbers stand on the right. */
   #tab-preferences .pref-hero, #tab-preferences .pref-layout {
     max-width: 980px;
     margin-left: auto;
     margin-right: auto;
   }
-  #tab-preferences .pref-layout { grid-template-columns: 1fr; }
   #tab-preferences .response-style-card .pref-two-col {
     max-width: 760px;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1346,49 +1226,10 @@ _HTML = r"""<!DOCTYPE html>
   #tab-preferences .response-style-card > .form-group {
     max-width: 360px;
   }
-  #tab-setup .setup-hero,
-  #tab-setup .setup-layout {
-    max-width: 1040px;
-    margin-left: auto;
-    margin-right: auto;
-  }
-  #tab-setup .setup-hero {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 16px;
-    align-items: center;
-    padding: 18px 20px;
-    border: 1px solid rgba(124,106,255,0.28);
-    background:
-      linear-gradient(135deg, rgba(124,106,255,0.14), rgba(52,211,153,0.07)),
-      #171720;
-    border-radius: 10px;
-    margin-bottom: 16px;
-    box-shadow: var(--inset-highlight);
-  }
-  .setup-hero-title { color: var(--text); font-size: 15px; font-weight: 750; margin-bottom: 5px; }
-  .setup-hero-copy { color: var(--muted); font-size: 12px; line-height: 1.45; max-width: 680px; }
-  .setup-save-note {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    border: 1px solid rgba(52,211,153,0.22);
-    border-radius: 999px;
-    padding: 7px 10px;
-    background: rgba(52,211,153,0.07);
-    color: var(--green);
-    font-size: 11px;
-    font-weight: 750;
-    white-space: nowrap;
-  }
-  .setup-layout {
-    display: block;
-  }
-  .setup-main { display: grid; gap: 12px; min-width: 0; }
   .setup-card {
-    border: 1px solid rgba(255,255,255,0.055);
-    background: linear-gradient(180deg, #181820, #121218);
-    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    border-radius: var(--radius-lg);
     padding: 14px 16px;
     box-shadow: var(--inset-highlight);
   }
@@ -1399,21 +1240,9 @@ _HTML = r"""<!DOCTYPE html>
     gap: 12px;
     margin-bottom: 12px;
   }
-  .setup-card-title { color: var(--text); font-size: 14px; font-weight: 750; }
-  .setup-card-copy { color: var(--muted); font-size: 11px; line-height: 1.4; margin-top: 3px; max-width: 620px; }
-  .setup-card-kicker {
-    border: 1px solid rgba(124,106,255,0.28);
-    background: rgba(124,106,255,0.1);
-    color: var(--accent2);
-    border-radius: 999px;
-    padding: 3px 8px;
-    font-size: 10px;
-    font-weight: 750;
-    white-space: nowrap;
-  }
+  .setup-card-copy { color: var(--muted); font-size: var(--text-xs); line-height: 1.4; margin-top: 3px; max-width: 620px; }
   .setup-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 14px; }
   .setup-grid .form-group { margin-bottom: 0; min-width: 0; }
-  .setup-wide { grid-column: 1 / -1; }
   .setup-provider-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(220px, 0.42fr);
@@ -1421,22 +1250,22 @@ _HTML = r"""<!DOCTYPE html>
     align-items: stretch;
   }
   .setup-muted-panel {
-    border: 1px solid rgba(255,255,255,0.055);
-    border-radius: 9px;
-    background: rgba(255,255,255,0.025);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: rgb(var(--ink-rgb) / 0.025);
     padding: 11px 12px;
     color: var(--muted);
-    font-size: 11px;
+    font-size: var(--text-xs);
     line-height: 1.4;
   }
-  .setup-muted-panel strong { color: var(--text); display: block; font-size: 12px; margin-bottom: 3px; }
+  .setup-muted-panel strong { color: var(--text); display: block; font-size: var(--text-sm); margin-bottom: 3px; }
   .setup-conditional-panel[hidden],
   .setup-provider-field[hidden] { display: none !important; }
   .setup-conditional-panel {
     margin-top: 12px;
-    border: 1px solid rgba(255,255,255,0.055);
-    border-radius: 9px;
-    background: rgba(255,255,255,0.025);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: rgb(var(--ink-rgb) / 0.025);
     padding: 12px;
   }
   .setup-media-grid {
@@ -1458,12 +1287,12 @@ _HTML = r"""<!DOCTYPE html>
   .setup-conditional-panel input {
     min-height: 40px;
     border: 1px solid var(--border);
-    border-radius: 8px;
-    background: #15151c;
+    border-radius: var(--radius);
+    background: var(--surface2);
     color: var(--text);
     padding: 8px 12px;
     font: inherit;
-    font-size: 12px;
+    font-size: var(--text-sm);
     line-height: 1.25;
     box-shadow: var(--inset-highlight);
     outline: none;
@@ -1472,7 +1301,7 @@ _HTML = r"""<!DOCTYPE html>
   .setup-media-grid select:focus,
   .setup-provider-row select:focus,
   .setup-conditional-panel input:focus {
-    border-color: rgba(124,106,255,0.62);
+    border-color: rgb(var(--accent-rgb) / 0.62);
   }
   .setup-conditional-panel input::placeholder {
     color: var(--faint);
@@ -1484,23 +1313,23 @@ _HTML = r"""<!DOCTYPE html>
     align-items: center;
     align-self: end;
     color: var(--muted);
-    font-size: 11px;
+    font-size: var(--text-xs);
     line-height: 1.35;
   }
-  .setup-media-status strong { color: var(--green); font-weight: 750; }
+  .setup-media-status strong { color: var(--green); font-weight: 600; }
   .setup-media-grid .setup-provider-field { grid-column: 2; }
   .setup-media-block {
     display: grid;
     gap: 10px;
     padding: 12px 0;
-    border-top: 1px solid rgba(255,255,255,0.045);
+    border-top: 1px solid var(--border);
   }
   .setup-media-block:first-child { padding-top: 0; border-top: none; }
   .setup-media-block:last-child { padding-bottom: 0; }
   .setup-details {
-    border: 1px solid rgba(255,255,255,0.055);
-    background: linear-gradient(180deg, rgba(32,32,40,0.74), rgba(18,18,24,0.84));
-    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    border-radius: var(--radius-lg);
     box-shadow: var(--inset-highlight);
     overflow: hidden;
   }
@@ -1514,13 +1343,13 @@ _HTML = r"""<!DOCTYPE html>
     gap: 14px;
   }
   .setup-details summary::-webkit-details-marker { display: none; }
-  .setup-details-title { color: var(--text); font-size: 14px; font-weight: 750; }
-  .setup-details-copy { color: var(--muted); font-size: 11px; line-height: 1.4; margin-top: 3px; }
+  .setup-details-title { color: var(--text); font-size: var(--text-base); font-weight: 600; }
+  .setup-details-copy { color: var(--muted); font-size: var(--text-xs); line-height: 1.4; margin-top: 3px; }
   .setup-details-icon {
     width: 24px;
     height: 24px;
     border: 1px solid var(--border);
-    border-radius: 7px;
+    border-radius: var(--radius-sm);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -1529,39 +1358,6 @@ _HTML = r"""<!DOCTYPE html>
   }
   .setup-details[open] .setup-details-icon { transform: rotate(180deg); color: var(--text); }
   .setup-details-body { padding: 0 16px 16px; }
-  #tab-security .pref-hero,
-  #tab-security .pref-layout,
-  #tab-builder .pref-hero,
-  #tab-builder .pref-layout,
-  #tab-execution .pref-hero,
-  #tab-execution .pref-layout,
-  #tab-doctor .pref-hero,
-  #tab-doctor .pref-layout {
-    max-width: 1040px;
-    margin-left: auto;
-    margin-right: auto;
-  }
-  #tab-security .pref-layout,
-  #tab-builder .pref-layout,
-  #tab-execution .pref-layout,
-  #tab-doctor .pref-layout {
-    grid-template-columns: 1fr;
-    gap: 14px;
-  }
-  #tab-security .pref-hero,
-  #tab-builder .pref-hero,
-  #tab-execution .pref-hero,
-  #tab-doctor .pref-hero {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 16px;
-    align-items: center;
-    padding: 18px 20px;
-    background:
-      linear-gradient(135deg, rgba(124,106,255,0.18), rgba(52,211,153,0.07)),
-      #171720;
-    border-color: rgba(124,106,255,0.34);
-  }
   .security-hero-pills {
     display: flex;
     flex-wrap: wrap;
@@ -1573,49 +1369,15 @@ _HTML = r"""<!DOCTYPE html>
     align-items: center;
     gap: 7px;
     padding: 7px 10px;
-    border: 1px solid rgba(255,255,255,0.075);
-    border-radius: 999px;
-    background: rgba(255,255,255,0.035);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-full);
+    background: rgb(var(--ink-rgb) / 0.035);
     color: var(--muted);
-    font-size: 11px;
-    font-weight: 700;
+    font-size: var(--text-xs);
+    font-weight: 600;
     white-space: nowrap;
   }
-  .security-hero-pill strong { color: var(--text); font-weight: 800; }
-  .security-hero-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 999px;
-    background: var(--green);
-    box-shadow: 0 0 12px rgba(52,211,153,0.5);
-  }
-  .security-policy-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
-    align-items: start;
-  }
-  .security-policy-stack {
-    display: grid;
-    grid-template-rows: auto auto;
-    gap: 12px;
-    align-content: start;
-  }
-  .security-wide {
-    grid-column: 1 / -1;
-  }
-  .settings-feature-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(300px, 0.45fr);
-    gap: 12px;
-    align-items: start;
-  }
-  #tab-execution .settings-feature-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  #tab-execution .execution-scope-card {
-    grid-column: 1 / -1;
-  }
+  .security-hero-pill strong { color: var(--text); font-weight: 600; }
   .settings-stat-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1623,24 +1385,24 @@ _HTML = r"""<!DOCTYPE html>
   }
   .settings-stat {
     min-height: 76px;
-    border: 1px solid rgba(255,255,255,0.055);
-    border-radius: 10px;
-    background: rgba(255,255,255,0.025);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: rgb(var(--ink-rgb) / 0.025);
     padding: 12px;
   }
-  .settings-stat.good { border-color: rgba(52,211,153,0.35); background: rgba(52,211,153,0.07); }
-  .settings-stat.warn { border-color: rgba(250,204,21,0.38); background: rgba(250,204,21,0.08); }
-  .settings-stat.caution { border-color: rgba(251,146,60,0.42); background: rgba(251,146,60,0.08); }
-  .settings-stat.danger { border-color: rgba(248,113,113,0.46); background: rgba(248,113,113,0.08); }
+  .settings-stat.good { border-color: rgb(var(--green-rgb) / 0.35); background: rgb(var(--green-rgb) / 0.07); }
+  .settings-stat.warn { border-color: rgb(var(--yellow-rgb) / 0.38); background: rgb(var(--yellow-rgb) / 0.08); }
+  .settings-stat.caution { border-color: rgb(var(--yellow-rgb) / 0.42); background: rgb(var(--yellow-rgb) / 0.08); }
+  .settings-stat.danger { border-color: rgb(var(--red-rgb) / 0.46); background: rgb(var(--red-rgb) / 0.08); }
   .settings-stat-value {
     color: var(--text);
     font-size: 24px;
-    font-weight: 800;
+    font-weight: 600;
     line-height: 1;
   }
   .settings-stat-label {
     color: var(--muted);
-    font-size: 11px;
+    font-size: var(--text-xs);
     line-height: 1.35;
     margin-top: 6px;
   }
@@ -1656,12 +1418,12 @@ _HTML = r"""<!DOCTYPE html>
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    border: 1px solid rgba(255,255,255,0.055);
-    border-radius: 9px;
-    background: rgba(255,255,255,0.025);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: rgb(var(--ink-rgb) / 0.025);
     padding: 10px 12px;
     color: var(--muted);
-    font-size: 11px;
+    font-size: var(--text-xs);
     line-height: 1.35;
   }
   .settings-command code {
@@ -1670,11 +1432,11 @@ _HTML = r"""<!DOCTYPE html>
     flex: 0 0 auto;
     margin-left: auto;
     padding: 4px 8px;
-    border: 1px solid rgba(124,106,255,0.18);
-    border-radius: 7px;
-    background: rgba(124,106,255,0.1);
+    border: 1px solid rgb(var(--accent-rgb) / 0.18);
+    border-radius: var(--radius-sm);
+    background: rgb(var(--accent-rgb) / 0.1);
     color: var(--accent2);
-    font-size: 11px;
+    font-size: var(--text-xs);
     white-space: nowrap;
   }
   .doctor-storage-alert {
@@ -1684,27 +1446,27 @@ _HTML = r"""<!DOCTYPE html>
     justify-content: space-between;
     margin: 12px 0;
     padding: 10px 12px;
-    border: 1px solid rgba(250,204,21,0.28);
-    border-radius: 9px;
-    background: rgba(250,204,21,0.07);
+    border: 1px solid rgb(var(--yellow-rgb) / 0.28);
+    border-radius: var(--radius);
+    background: rgb(var(--yellow-rgb) / 0.07);
     color: var(--muted);
-    font-size: 11px;
+    font-size: var(--text-xs);
     line-height: 1.35;
   }
   .doctor-storage-alert.active { display: flex; }
   .doctor-storage-alert-actions { display: inline-flex; gap: 8px; flex: 0 0 auto; }
   .data-retention-card {
     margin-top: 12px;
-    display: grid;
+    display: grid; grid-template-columns: minmax(0, 1fr);
     gap: 10px;
     padding: 12px;
-    border: 1px solid rgba(255,255,255,0.055);
-    border-radius: 10px;
-    background: rgba(255,255,255,0.022);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: rgb(var(--ink-rgb) / 0.022);
   }
   .data-type-grid {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 118px), 1fr));
     gap: 8px;
   }
   .data-type-pill {
@@ -1713,19 +1475,19 @@ _HTML = r"""<!DOCTYPE html>
     align-items: center;
     gap: 8px;
     padding: 8px 10px;
-    border: 1px solid rgba(255,255,255,0.06);
-    border-radius: 8px;
-    background: rgba(255,255,255,0.025);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: rgb(var(--ink-rgb) / 0.025);
     color: var(--muted);
-    font-size: 11px;
+    font-size: var(--text-xs);
     line-height: 1.25;
     cursor: pointer;
     user-select: none;
     transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease;
   }
   .data-type-pill.selected {
-    border-color: rgba(167,139,250,0.36);
-    background: rgba(124,106,255,0.12);
+    border-color: rgb(var(--accent-rgb) / 0.36);
+    background: rgb(var(--accent-rgb) / 0.12);
     color: var(--text);
   }
   .data-type-pill input { flex: 0 0 auto; accent-color: var(--accent2); }
@@ -1734,61 +1496,20 @@ _HTML = r"""<!DOCTYPE html>
     min-width: 0;
     height: 40px;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: var(--radius);
     background: var(--surface2);
     color: var(--text);
     padding: 0 12px;
     font: inherit;
-    font-size: 12px;
+    font-size: var(--text-sm);
     outline: none;
   }
   .retention-controls input:focus {
-    border-color: rgba(167,139,250,0.5);
-    box-shadow: 0 0 0 3px rgba(124,106,255,0.14);
+    border-color: rgb(var(--accent-rgb) / 0.5);
+    box-shadow: 0 0 0 3px rgb(var(--accent-rgb) / 0.14);
   }
   .retention-controls input[hidden] { display: none; }
   .doctor-action-row { display:flex; gap:8px; flex-wrap:wrap; margin-bottom: 16px; }
-  #tab-security .security-autonomy-card .pref-card-head {
-    margin-bottom: 10px;
-  }
-  #tab-security .security-autonomy-card .pref-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    min-height: 52px;
-    padding: 12px 0;
-  }
-  #tab-security .security-autonomy-card select {
-    width: 160px;
-  }
-  #tab-security .sentinel-card {
-    padding: 16px;
-  }
-  #tab-security .sentinel-card > .pref-card-head {
-    margin-bottom: 14px;
-  }
-  #tab-security .sentinel-stack {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
-    align-items: start;
-  }
-  #tab-security .sentinel-policy-card {
-    display: grid;
-    grid-template-rows: auto auto;
-    align-content: start;
-    padding: 16px;
-    border-radius: 12px;
-    background:
-      radial-gradient(circle at top right, rgba(124,106,255,0.08), transparent 34%),
-      linear-gradient(180deg, rgba(32,32,40,0.82), rgba(18,18,24,0.9));
-    border-color: rgba(255,255,255,0.075);
-  }
-  #tab-security .sentinel-policy-head {
-    min-height: 50px;
-    margin-bottom: 14px;
-  }
-  #tab-security .sentinel-policy-card.network-policy {
-    min-height: 0;
-  }
   #tab-security .network-session-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(210px, 0.45fr);
@@ -1796,20 +1517,11 @@ _HTML = r"""<!DOCTYPE html>
     align-items: center;
     margin-top: 14px;
     padding-top: 13px;
-    border-top: 1px solid rgba(255,255,255,0.055);
+    border-top: 1px solid var(--border);
   }
   #tab-security .network-session-row select {
     width: 100%;
     min-width: 0;
-  }
-  #tab-security .domain-management-card {
-    grid-column: 1 / -1;
-    padding: 16px;
-    border-radius: 12px;
-    background:
-      radial-gradient(circle at top left, rgba(52,211,153,0.06), transparent 34%),
-      linear-gradient(180deg, rgba(32,32,40,0.76), rgba(18,18,24,0.9));
-    border-color: rgba(255,255,255,0.075);
   }
   .domain-management-head {
     display: flex;
@@ -1820,42 +1532,21 @@ _HTML = r"""<!DOCTYPE html>
   }
   .domain-management-title {
     color: var(--text);
-    font-size: 13px;
-    font-weight: 800;
+    font-size: var(--text-md);
+    font-weight: 600;
   }
   .domain-management-note {
     color: var(--muted);
-    font-size: 11px;
+    font-size: var(--text-xs);
     line-height: 1.35;
     margin-top: 3px;
   }
-  .domain-management-kicker {
-    border: 1px solid rgba(52,211,153,0.22);
-    border-radius: 999px;
-    padding: 4px 9px;
-    color: var(--green);
-    background: rgba(52,211,153,0.07);
-    font-size: 10px;
-    font-weight: 800;
-    white-space: nowrap;
-  }
-  #tab-security .form-hint {
-    grid-column: 1 / -1;
-    margin-top: 0;
-    padding: 11px 13px;
-    border: 1px solid rgba(255,255,255,0.055);
-    border-radius: 9px;
-    background: rgba(255,255,255,0.025);
-  }
   .pref-card {
-    border: 1px solid rgba(255,255,255,0.055);
-    background: linear-gradient(180deg, #181820, #121218);
-    border-radius: 10px; padding: 14px 16px; box-shadow: var(--inset-highlight);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    border-radius: var(--radius-lg); padding: 14px 16px; box-shadow: var(--inset-highlight);
   }
-  .pref-card + .pref-card { margin-top: 12px; }
-  .pref-card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
-  .pref-card-title { color: var(--text); font-size: 14px; font-weight: 750; }
-  .pref-card-note { color: var(--faint); font-size: 11px; white-space: nowrap; }
+  .pref-card-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
   .pref-two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 14px; }
   .pref-three-col { display: grid; grid-template-columns: 1fr 1fr .7fr; gap: 10px; }
   .locale-card .pref-card-head {
@@ -1877,40 +1568,57 @@ _HTML = r"""<!DOCTYPE html>
   }
   .pref-row {
     display: flex; align-items: center; justify-content: space-between; gap: 14px;
-    padding: 10px 0; border-top: 1px solid rgba(255,255,255,0.045);
+    padding: 10px 0; border-top: 1px solid var(--border);
   }
+  .pref-row[hidden] { display: none; }
+  /* A button keeps its width and moves below the text when there is no room beside it. */
+  .pref-row > .card-btn { flex: none; }
+  .pref-row:has(> .card-btn) { flex-wrap: wrap; }
+  .pref-row:has(> .card-btn) > :first-child { flex: 1 1 170px; }
   .pref-row:first-child { border-top: none; padding-top: 0; }
   .pref-row:last-child { padding-bottom: 0; }
-  .pref-row-title { font-size: 13px; font-weight: 650; color: var(--text); }
-  .pref-row-desc { font-size: 11px; color: var(--muted); line-height: 1.35; margin-top: 2px; }
+  .pref-row-title { font-size: var(--text-md); font-weight: 600; color: var(--text); }
+  .pref-row-desc { font-size: var(--text-xs); color: var(--muted); line-height: 1.35; margin-top: 2px; }
+  /* Skills: one list, and one screen at a time for adding, looking inside and changing. */
+  .skills-view { display: grid; gap: 14px; font-size: var(--text-md); }
+  .skills-view > * { min-width: 0; }
+  .skills-view h4 { margin: 14px 0 -4px; color: var(--muted); font-size: var(--text-md); font-weight: 600; }
+  .skills-view > .skill-main { justify-self: start; }
+  .skills-view p { margin: 0; color: var(--muted); font-size: var(--text-sm); line-height: 1.45; overflow-wrap: anywhere; }
+  .skills-view p.problem { color: var(--yellow); }
+  .skill-main, .skill-plain { border-radius: var(--radius); min-height: 36px; padding: 6px 14px; font: 600 var(--text-md) var(--font); cursor: pointer; }
+  .skill-main { background: var(--accent); color: var(--on-accent); border: 1px solid var(--accent); }
+  .skill-plain { background: var(--surface2); color: var(--text); border: 1px solid var(--border); font-weight: 500; }
+  .skill-main:disabled, .skill-plain:disabled { opacity: 0.55; cursor: default; }
+  .skill-quiet { justify-self: start; padding: 4px 0; border: 0; background: none; color: var(--accent-text); font: 500 var(--text-sm) var(--font); text-align: left; cursor: pointer; }
+  .skill-quiet:hover { text-decoration: underline; }
+  .skill-main:focus-visible, .skill-plain:focus-visible, .skill-quiet:focus-visible, .skill-way:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .skill-box { overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
+  .skill-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; align-items: center; padding: 13px 14px; }
+  .skill-row + .skill-row { border-top: 1px solid var(--border); }
+  summary.skill-row { cursor: pointer; list-style: none; }
+  summary.skill-row::-webkit-details-marker { display: none; }
+  .skill-row b { overflow-wrap: anywhere; font-weight: 600; }
+  .skill-row p, .skill-row .skill-acts { grid-column: 1 / -1; }
+  .skill-acts { display: flex; flex-wrap: wrap; gap: 2px 16px; }
+  details[open] > .skill-closed, details[open] > summary .skill-closed { display: none; }
+  .skill-way { display: grid; gap: 3px; width: 100%; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+  .skill-way b { font-weight: 600; }
+  .skill-way[aria-expanded="true"] { border-color: var(--accent); background: var(--accent-soft); }
+  .skill-form { display: grid; gap: 14px; }
+  .skill-form label { display: grid; gap: 6px; font-size: var(--text-sm); font-weight: 600; }
+  .skill-form input, .skill-form textarea { width: 100%; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--surface); color: var(--text); font: 400 var(--text-md)/1.45 var(--font); }
+  .skill-form textarea { min-height: 132px; resize: vertical; }
+  .skill-note { padding: 12px 14px; border-radius: var(--radius-lg); background: rgb(var(--yellow-rgb) / 0.1); font-size: var(--text-sm); line-height: 1.45; overflow-wrap: anywhere; }
+  .skill-note.good { background: rgb(var(--green-rgb) / 0.1); }
+  .skill-note.bad { background: rgb(var(--red-rgb) / 0.1); }
+  .skill-duo { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .skill-text { max-height: 46vh; margin: 0; padding: 12px 14px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--code-bg); color: var(--text); font: 400 var(--text-sm)/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+
   .skill-pack-list { display: grid; gap: 10px; }
-  .skill-pack-option {
-    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px;
-    align-items: center; padding: 12px; border: 1px solid rgba(255,255,255,0.07);
-    border-radius: 10px; background: rgba(255,255,255,0.025);
-  }
-  .skill-pack-choice {
-    display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px;
-    align-items: start; min-width: 0; margin: 0;
-  }
-  .skill-pack-option input { margin-top: 2px; accent-color: var(--accent2); }
-  .skill-pack-main { min-width: 0; display: grid; gap: 5px; }
-  .skill-pack-action { display: flex; justify-content: flex-end; align-items: center; min-height: 32px; }
-  .skill-pack-action .mini-btn { min-width: 92px; white-space: nowrap; }
-  .skill-pack-title { color: var(--text); font-size: 13px; font-weight: 750; }
-  .skill-pack-summary { color: var(--muted); font-size: 11px; line-height: 1.35; }
-  .skill-pack-foot {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 7px;
-    color: var(--faint); font-size: 10px; line-height: 1.3;
-  }
-  .skill-pack-foot code {
-    color: var(--accent2); background: rgba(124,106,255,0.1);
-    border: 1px solid rgba(124,106,255,0.18); border-radius: 999px;
-    padding: 3px 7px; font-size: 10px;
-  }
   .skill-pack-empty {
-    border: 1px dashed rgba(255,255,255,0.08); border-radius: 10px;
-    padding: 12px; color: var(--muted); font-size: 11px; line-height: 1.4;
+    border: 1px dashed var(--border); border-radius: var(--radius-lg);
+    padding: 12px; color: var(--muted); font-size: var(--text-xs); line-height: 1.4;
   }
   .capability-dependency-option {
     display: grid;
@@ -1918,26 +1626,26 @@ _HTML = r"""<!DOCTYPE html>
     gap: 16px;
     align-items: center;
     padding: 12px;
-    border: 1px solid rgba(255,255,255,0.07);
-    border-radius: 10px;
-    background: rgba(255,255,255,0.025);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: rgb(var(--ink-rgb) / 0.025);
   }
   .capability-dependency-main { min-width: 0; display: grid; gap: 6px; }
-  .capability-dependency-title { color: var(--text); font-size: 13px; font-weight: 750; }
-  .capability-dependency-summary { color: var(--muted); font-size: 11px; line-height: 1.35; }
+  .capability-dependency-title { color: var(--text); font-size: var(--text-md); font-weight: 600; }
+  .capability-dependency-summary { color: var(--muted); font-size: var(--text-xs); line-height: 1.35; }
   .capability-dependency-foot {
     display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
-    color: var(--faint); font-size: 10px; line-height: 1.3;
+    color: var(--faint); font-size: var(--text-xs); line-height: 1.3;
   }
   .capability-dependency-foot code {
-    color: var(--accent2); background: rgba(124,106,255,0.1);
-    border: 1px solid rgba(124,106,255,0.18); border-radius: 999px;
-    padding: 3px 7px; font-size: 10px;
+    color: var(--accent2); background: rgb(var(--accent-rgb) / 0.1);
+    border: 1px solid rgb(var(--accent-rgb) / 0.18); border-radius: var(--radius-full);
+    padding: 3px 7px; font-size: var(--text-xs);
   }
   .capability-dependency-foot a {
-    color: #9cc8ff;
+    color: var(--accent-text);
     text-decoration: none;
-    border-bottom: 1px solid rgba(156,200,255,0.35);
+    border-bottom: 1px solid rgb(var(--accent-rgb) / 0.35);
   }
   .capability-dependency-foot a:hover,
   .capability-dependency-foot a:focus-visible {
@@ -1960,13 +1668,13 @@ _HTML = r"""<!DOCTYPE html>
     gap: 10px;
     margin-top: 14px;
     padding-top: 14px;
-    border-top: 1px solid rgba(255,255,255,0.07);
+    border-top: 1px solid var(--border);
   }
   .capability-custom-request label {
     margin: 0;
     color: var(--muted);
-    font-size: 12px;
-    font-weight: 760;
+    font-size: var(--text-sm);
+    font-weight: 600;
   }
   .capability-custom-primary {
     display: grid;
@@ -1983,10 +1691,10 @@ _HTML = r"""<!DOCTYPE html>
     background: var(--surface2);
     border: 1px solid var(--border);
     color: var(--text);
-    border-radius: 8px;
+    border-radius: var(--radius);
     padding: 8px 12px;
     font: inherit;
-    font-size: 12px;
+    font-size: var(--text-sm);
     outline: none;
     box-shadow: var(--inset-highlight);
   }
@@ -1994,7 +1702,7 @@ _HTML = r"""<!DOCTYPE html>
   .capability-custom-primary select:focus,
   .capability-custom-advanced input:focus,
   .capability-custom-advanced textarea:focus {
-    border-color: rgba(124,106,255,0.62);
+    border-color: rgb(var(--accent-rgb) / 0.62);
   }
   .capability-custom-advanced textarea {
     min-height: 96px;
@@ -2008,16 +1716,16 @@ _HTML = r"""<!DOCTYPE html>
     white-space: nowrap;
   }
   .capability-custom-advanced {
-    border: 1px solid rgba(255,255,255,0.07);
-    border-radius: 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
     padding: 10px 12px;
-    background: rgba(255,255,255,0.018);
+    background: rgb(var(--ink-rgb) / 0.018);
   }
   .capability-custom-advanced summary {
     cursor: pointer;
     color: var(--muted);
-    font-size: 11px;
-    font-weight: 700;
+    font-size: var(--text-xs);
+    font-weight: 600;
   }
   .capability-custom-advanced[open] summary { margin-bottom: 10px; }
   .capability-custom-advanced-grid {
@@ -2031,79 +1739,65 @@ _HTML = r"""<!DOCTYPE html>
   @media (max-width: 720px) {
     .capability-dependency-option { grid-template-columns: 1fr; gap: 10px; }
     .capability-dependency-action { justify-content: flex-start; min-height: 0; }
-    .skill-pack-option { grid-template-columns: 1fr; }
-    .skill-pack-action { justify-content: flex-start; min-height: 0; }
     .capability-custom-primary,
     .capability-custom-advanced-grid { grid-template-columns: 1fr; }
   }
-  .inline-fields {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-  }
   @media (max-width: 720px) {
-    .inline-fields { grid-template-columns: 1fr; }
   }
   .settings-tab select {
     min-height: 40px;
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: var(--radius);
     background-color: var(--surface2);
     color: var(--text);
     padding: 8px 36px 8px 12px;
     font: inherit;
-    font-size: 12px;
+    font-size: var(--text-sm);
     line-height: 1.25;
     box-shadow: var(--inset-highlight);
   }
   .settings-tab select:focus {
     outline: none;
-    border-color: rgba(124,106,255,0.62);
+    border-color: rgb(var(--accent-rgb) / 0.62);
   }
-  .sentinel-stack { display: grid; gap: 10px; }
   .sentinel-policy-card {
-    border: 1px solid rgba(255,255,255,0.055);
-    background: linear-gradient(180deg, rgba(32,32,40,0.74), rgba(18,18,24,0.84));
-    border-radius: 8px; padding: 11px 12px; box-shadow: var(--inset-highlight);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    border-radius: var(--radius); padding: 11px 12px; box-shadow: var(--inset-highlight);
   }
   .sentinel-policy-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
-  .sentinel-policy-title { color: var(--text); font-size: 13px; font-weight: 750; }
-  .sentinel-policy-note { color: var(--muted); font-size: 11px; line-height: 1.35; margin-top: 3px; }
-  .sentinel-policy-kicker {
-    border: 1px solid rgba(124,106,255,0.28); background: rgba(124,106,255,0.1);
-    color: var(--accent2); border-radius: 999px; padding: 3px 8px;
-    font-size: 10px; font-weight: 750; white-space: nowrap;
-  }
-  .sentinel-mode-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .sentinel-policy-title { color: var(--text); font-size: var(--text-md); font-weight: 600; }
+  .sentinel-policy-note { color: var(--muted); font-size: var(--text-xs); line-height: 1.35; margin-top: 3px; }
+  .pref-chips.sentinel-mode-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
   .sentinel-mode-grid .pref-chip {
-    width: 100%; min-height: 38px; border-radius: 8px; padding: 7px 9px;
+    width: 100%; min-height: 38px; border-radius: var(--radius); padding: 7px 9px;
     display: inline-flex; align-items: center; justify-content: center; text-align: center;
   }
   .domain-policy-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
   .domain-policy-list {
-    border: 1px solid rgba(255,255,255,0.06); border-radius: 10px;
-    background: rgba(12,12,16,0.42); padding: 10px; min-width: 0;
+    border: 1px solid var(--border); border-radius: var(--radius-lg);
+    background: var(--surface2); padding: 10px; min-width: 0;
     display: grid; grid-template-rows: auto auto auto minmax(118px, 1fr); gap: 8px;
   }
-  .domain-policy-list.allow { border-color: rgba(52,211,153,0.18); }
-  .domain-policy-list.block { border-color: rgba(248,113,113,0.2); }
-  .domain-policy-label { color: var(--text); font-size: 11px; font-weight: 750; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-  .domain-policy-count { color: var(--faint); font-size: 10px; font-weight: 700; }
+  .domain-policy-list.allow { border-color: rgb(var(--green-rgb) / 0.18); }
+  .domain-policy-list.block { border-color: rgb(var(--red-rgb) / 0.2); }
+  .domain-policy-label { color: var(--text); font-size: var(--text-xs); font-weight: 600; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .domain-policy-count { color: var(--faint); font-size: var(--text-xs); font-weight: 600; }
   .domain-policy-search,
   .domain-add-form { display: grid; grid-template-columns: minmax(0, 1fr) 34px; gap: 6px; }
   .domain-policy-search { grid-template-columns: 1fr; }
   .domain-search-input,
   .domain-add-input {
-    min-width: 0; height: 32px; border-radius: 7px; border: 1px solid var(--border);
-    background: rgba(255,255,255,0.035); color: var(--text); padding: 0 9px; font-size: 12px;
+    min-width: 0; height: 32px; border-radius: var(--radius-sm); border: 1px solid var(--border);
+    background: rgb(var(--ink-rgb) / 0.035); color: var(--text); padding: 0 9px; font-size: var(--text-sm);
   }
   .domain-search-input:focus,
-  .domain-add-input:focus { outline: none; border-color: rgba(124,106,255,0.55); }
+  .domain-add-input:focus { outline: none; border-color: rgb(var(--accent-rgb) / 0.55); }
   .domain-add-btn, .domain-remove-btn {
     border: 1px solid var(--border); background: var(--surface2); color: var(--muted);
     cursor: pointer; transition: border-color 0.15s, color 0.15s, transform 0.15s;
   }
-  .domain-add-btn { width: 34px; height: 32px; border-radius: 7px; font-size: 17px; line-height: 1; }
+  .domain-add-btn { width: 34px; height: 32px; border-radius: var(--radius-sm); font-size: var(--text-lg); line-height: 1; }
   .domain-add-btn:hover, .domain-remove-btn:hover { border-color: var(--accent2); color: var(--text); transform: translateY(-1px); }
   .domain-chip-list {
     display: flex;
@@ -2115,8 +1809,8 @@ _HTML = r"""<!DOCTYPE html>
     padding-right: 4px;
   }
   .domain-chip {
-    border: 1px solid var(--border); border-left-width: 3px; background: rgba(255,255,255,0.035); color: var(--text);
-    border-radius: 7px; padding: 8px 9px; font-size: 11px; line-height: 1.25; max-width: 100%;
+    border: 1px solid var(--border); border-left-width: 3px; background: rgb(var(--ink-rgb) / 0.035); color: var(--text);
+    border-radius: var(--radius-sm); padding: 8px 9px; font-size: var(--text-xs); line-height: 1.25; max-width: 100%;
     min-height: 36px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     display: grid; grid-template-columns: minmax(0, 1fr) auto 20px; align-items: center; gap: 8px; min-width: 0;
@@ -2124,29 +1818,28 @@ _HTML = r"""<!DOCTYPE html>
   }
   .domain-chip-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .domain-chip-scope {
-    border: 1px solid var(--border); border-radius: 999px; padding: 2px 6px;
-    color: var(--muted); background: rgba(255,255,255,0.035);
-    font-size: 9px; font-weight: 800; line-height: 1; text-transform: uppercase;
+    border: 1px solid var(--border); border-radius: var(--radius-full); padding: 2px 6px;
+    color: var(--muted); background: rgb(var(--ink-rgb) / 0.035);
+    font-size: var(--text-xs); font-weight: 600; line-height: 1;
   }
-  .domain-chip.allow { border-color: rgba(255,255,255,0.08); border-left-color: rgba(52,211,153,0.82); }
-  .domain-chip.block { border-color: rgba(255,255,255,0.08); border-left-color: rgba(248,113,113,0.82); }
+  .domain-chip.allow { border-color: var(--border); border-left-color: rgb(var(--green-rgb) / 0.82); }
+  .domain-chip.block { border-color: var(--border); border-left-color: rgb(var(--red-rgb) / 0.82); }
   .domain-remove-btn {
-    width: 20px; height: 20px; border-radius: 7px; padding: 0;
-    display: inline-flex; align-items: center; justify-content: center; font-size: 13px; line-height: 1;
-    flex: 0 0 auto; background: rgba(255,255,255,0.035); opacity: 0.78;
+    width: 20px; height: 20px; border-radius: var(--radius-sm); padding: 0;
+    display: inline-flex; align-items: center; justify-content: center; font-size: var(--text-md); line-height: 1;
+    flex: 0 0 auto; background: rgb(var(--ink-rgb) / 0.035); opacity: 0.78;
   }
   .domain-list-footer { display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto; }
-  .domain-list-count { color: var(--faint); font-size: 10px; text-align: center; }
+  .domain-list-count { color: var(--faint); font-size: var(--text-xs); text-align: center; }
   .domain-load-more-btn {
-    border: 1px solid rgba(124,106,255,0.3); background: rgba(124,106,255,0.08);
-    color: var(--accent2); border-radius: 7px; padding: 6px 8px;
-    font: inherit; font-size: 11px; font-weight: 750; cursor: pointer;
+    border: 1px solid rgb(var(--accent-rgb) / 0.3); background: rgb(var(--accent-rgb) / 0.08);
+    color: var(--accent2); border-radius: var(--radius-sm); padding: 6px 8px;
+    font: inherit; font-size: var(--text-xs); font-weight: 600; cursor: pointer;
   }
   .domain-load-more-btn:hover { border-color: var(--accent2); color: var(--text); }
-  .domain-empty { color: var(--faint); font-size: 11px; line-height: 1.35; }
+  .domain-empty { color: var(--faint); font-size: var(--text-xs); line-height: 1.35; }
   @media (max-width: 980px) {
     .pref-layout, .pref-two-col, .pref-three-col, .domain-policy-grid,
-    #tab-security .sentinel-stack,
     .security-policy-grid,
     #tab-security .pref-hero,
     #tab-builder .pref-hero,
@@ -2159,53 +1852,30 @@ _HTML = r"""<!DOCTYPE html>
     .setup-media-grid,
     .cron-form-grid,
     .settings-feature-grid,
-    .settings-stat-grid { grid-template-columns: 1fr; }
+    .settings-stat-grid { grid-template-columns: minmax(0, 1fr); }
     .security-hero-pills { justify-content: flex-start; }
-    .setup-save-note { justify-self: start; }
   }
   .pref-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-  .pref-chip { background: var(--surface2); border: 1px solid var(--border); color: var(--muted); border-radius: 20px; padding: 5px 13px; font-size: 13px; cursor: pointer; transition: all 0.15s; }
+  .pref-chip { background: var(--surface2); border: 1px solid var(--border); color: var(--muted); border-radius: 20px; padding: 5px 13px; font-size: var(--text-md); cursor: pointer; transition: all 0.15s; }
   .pref-chip:hover { border-color: var(--accent2); color: var(--text); }
-  .pref-chip.active { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 500; }
-  #tab-security .sentinel-mode-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-  #tab-security .sentinel-mode-grid .pref-chip { border-radius: 8px; min-height: 38px; padding: 7px 9px; }
-  #attach-btn,
-  .composer-icon-btn {
-    width: 40px; height: 40px; border-radius: var(--radius);
-    display: inline-flex; align-items: center; justify-content: center;
-    background: linear-gradient(180deg, #23232b, #1d1d25);
-    border: 1px solid var(--border); color: var(--muted);
-    cursor: pointer; font-size: 17px; line-height: 1; user-select: none; flex-shrink: 0;
-    box-shadow: var(--inset-highlight);
-    transition: border-color 0.15s, color 0.15s, transform 0.15s;
-  }
-  #attach-btn:hover,
-  .composer-icon-btn:hover { border-color: var(--accent2); color: var(--text); transform: translateY(-1px); }
-  #composer-archive-btn:hover { border-color: #f59e0b; color: #f59e0b; }
-  #composer-clear-btn:hover { border-color: #ef4444; color: #ef4444; }
-  .attach-chip { background: var(--surface2); border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; font-size: 12px; color: var(--text); display: flex; align-items: center; gap: 5px; }
-  .attach-chip button { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 12px; line-height: 1; padding: 0; }
+  .pref-chip.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 500; }
+  .attach-chip { background: var(--surface2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 3px 8px; font-size: var(--text-sm); color: var(--text); display: flex; align-items: center; gap: 5px; }
+  .attach-chip button { background: none; border: none; color: var(--muted); cursor: pointer; font-size: var(--text-sm); line-height: 1; padding: 0; }
   .attach-chip button:hover { color: var(--red); }
   .toggle-switch { position: relative; display: inline-block; width: 42px; height: 24px; flex-shrink: 0; }
   .toggle-switch input { opacity: 0; width: 0; height: 0; }
-  .toggle-slider { position: absolute; cursor: pointer; inset: 0; background: var(--border); border-radius: 24px; transition: 0.2s; }
-  .toggle-slider:before { content: ''; position: absolute; height: 18px; width: 18px; left: 3px; bottom: 3px; background: #fff; border-radius: 50%; transition: 0.2s; }
+  .toggle-slider { position: absolute; cursor: pointer; inset: 0; background: var(--border-strong); border-radius: 24px; transition: 0.2s; }
+  .toggle-slider:before { content: ''; position: absolute; height: 18px; width: 18px; left: 3px; bottom: 3px; background: var(--knob); border-radius: 50%; transition: 0.2s; }
   .toggle-switch input:checked + .toggle-slider { background: var(--accent); }
-  .toggle-switch input:checked + .toggle-slider:before { transform: translateX(18px); }
-  #update-btn {
-    background: var(--accent); border: none; color: #fff;
-    border-radius: 8px; padding: 0 12px; height: 30px; cursor: pointer;
-    font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 5px;
-    transition: opacity 0.15s;
-  }
-  #update-btn:hover { opacity: 0.85; }
+  .toggle-switch input:checked + .toggle-slider:before { transform: translateX(18px); background: var(--on-accent); }
+  .toggle-switch input:focus-visible + .toggle-slider, .cron-toggle input:focus-visible + .cron-slider { outline: 2px solid var(--accent); outline-offset: 2px; }
   #tooltip-layer {
     position: fixed; left: 0; top: 0; z-index: 500;
-    max-width: min(240px, 70vw); padding: 6px 8px; border-radius: 7px;
-    background: rgba(18,18,24,0.98); border: 1px solid rgba(255,255,255,0.12);
-    color: var(--text); font-size: 11px; font-weight: 650; line-height: 1.35;
+    max-width: min(240px, 70vw); padding: 6px 8px; border-radius: var(--radius-sm);
+    background: var(--surface); border: 1px solid var(--border);
+    color: var(--text); font-size: var(--text-xs); font-weight: 600; line-height: 1.35;
     text-align: center; white-space: normal;
-    box-shadow: 0 12px 30px rgba(0,0,0,0.38), var(--inset-highlight);
+    box-shadow: 0 12px 30px rgb(var(--shadow-rgb) / 0.38), var(--inset-highlight);
     opacity: 0; pointer-events: none; transform: translateY(4px);
     transition: opacity .12s ease, transform .12s ease;
   }
@@ -2214,171 +1884,49 @@ _HTML = r"""<!DOCTYPE html>
     #tooltip-layer { display: none; }
   }
 
-  main { flex: 1; display: flex; overflow: hidden; }
-
   /* ── Chat panel ── */
   #chat-panel {
-    flex: 1.2; display: flex; flex-direction: column;
-    border-right: 1px solid var(--border); min-width: 0;
-    background: rgba(11,11,13,0.72);
-    position: relative; isolation: isolate;
+    flex: 1; display: flex; flex-direction: column; min-width: 0;
+    background: var(--bg); position: relative; isolation: isolate;
   }
-  #mission-strip {
-    display: grid; grid-template-columns: minmax(220px, 1fr) auto; align-items: center;
-    gap: 14px; padding: 14px 18px; border-bottom: 1px solid var(--border);
-    background: linear-gradient(180deg, rgba(19,19,24,0.96), rgba(14,14,18,0.96));
-    box-shadow: var(--inset-highlight);
+  #attention-chip {
+    display: inline-flex; align-items: center; min-height: 36px; padding: 0 12px;
+    border: 0; border-radius: var(--radius-full); background: rgb(var(--yellow-rgb) / 0.14); color: var(--yellow);
+    font: inherit; font-size: var(--text-md); font-weight: 600; cursor: pointer; white-space: nowrap;
   }
-  .mission-kicker {
-    color: var(--faint); font-size: 11px; font-weight: 700;
-    text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 6px;
-  }
-  #mission-title { font-size: 14px; font-weight: 500; color: var(--text); }
-  #mission-subtitle {
-    margin-top: 3px; color: var(--muted); font-size: 12px; line-height: 1.35;
-    max-width: 680px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }
-  .mission-actions {
-    display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end;
-    align-content: center; max-width: 620px;
-  }
-  .runtime-toggle-group,
-  .runtime-status-group {
-    display: inline-flex; align-items: center; gap: 2px; padding: 3px;
-    border: 1px solid rgba(255,255,255,0.075); border-radius: 9px;
-    background: rgba(255,255,255,0.032); box-shadow: var(--inset-highlight);
-  }
-  .runtime-toggle {
-    position: relative; height: 28px; padding: 0 9px;
-    display: inline-flex; align-items: center; gap: 6px; border-radius: 6px;
-    color: var(--green); font-size: 12px; font-weight: 650; line-height: 1;
-    cursor: pointer; user-select: none;
-    border: 0; background: transparent; appearance: none; font-family: inherit;
-    transition: background 0.15s, color 0.15s, transform 0.15s;
-  }
-  .runtime-toggle:hover,
-  .runtime-status-button:hover { background: rgba(255,255,255,0.06); color: var(--text); }
-  .runtime-toggle:focus-within,
-  .runtime-status-button:focus-visible { outline: 2px solid rgba(124,106,255,0.35); outline-offset: 2px; }
-  .runtime-toggle.off { color: var(--muted); }
-  .runtime-toggle input { position: absolute; opacity: 0; pointer-events: none; }
-  .runtime-toggle-light {
-    width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto;
-    background: currentColor; box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 12%, transparent);
-  }
-  .runtime-toggle.off .runtime-toggle-light { opacity: 0.46; box-shadow: none; }
-  .runtime-status-group { gap: 3px; }
-  .runtime-status-button {
-    height: 28px; padding: 0 9px; border: 0; border-radius: 6px;
-    display: inline-flex; align-items: center; gap: 7px;
-    background: transparent; color: var(--muted); font: inherit; font-size: 12px;
-    font-weight: 650; line-height: 1; cursor: pointer; white-space: nowrap;
-    transition: background 0.15s, color 0.15s;
-  }
-  .runtime-status-button .chip-dot {
-    width: 6px; height: 6px; box-shadow: none; opacity: 0.7;
-  }
-  .runtime-status-button .chip-count {
-    min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
-    background: rgba(255,255,255,0.075); color: var(--text); font-size: 11px; font-weight: 800;
-  }
-  .runtime-status-button.purple { color: var(--muted); }
-  .runtime-status-button.yellow {
-    color: var(--yellow); background: rgba(251,191,36,0.075);
-  }
-  .chip {
-    display: inline-flex; align-items: center; gap: 7px;
-    height: 28px; padding: 0 10px; border-radius: 8px;
-    border: 1px solid rgba(255,255,255,0.075);
-    background: rgba(255,255,255,0.035);
-    color: var(--muted); font-size: 12px; font-weight: 650; line-height: 1;
-    white-space: nowrap; box-shadow: var(--inset-highlight);
-  }
-  .chip.clickable { cursor: pointer; }
-  .chip.clickable:hover { border-color: currentColor; color: var(--text); }
-  .chip strong { color: var(--text); font-weight: 600; }
-  .chip-dot {
-    width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto;
-    background: currentColor; box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 14%, transparent);
-  }
-  .chip-count {
-    min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
-    display: inline-flex; align-items: center; justify-content: center;
-    background: rgba(255,255,255,0.07); color: var(--text); font-size: 11px; font-weight: 800;
-  }
-  .chip.green { border-color: rgba(52,211,153,0.18); color: var(--green); background: rgba(52,211,153,0.055); }
-  .chip.yellow { border-color: rgba(251,191,36,0.24); color: var(--yellow); background: rgba(251,191,36,0.075); }
-  .chip.purple { border-color: rgba(167,139,250,0.2); color: var(--accent2); background: rgba(124,106,255,0.08); }
-  .trace-toggle-chip {
-    height: 30px; padding: 0 8px 0 10px; cursor: pointer;
-    border-color: rgba(52,211,153,0.2); color: var(--green); background: rgba(52,211,153,0.055);
-    transition: border-color 0.15s, color 0.15s, background 0.15s, transform 0.15s;
-  }
-  .trace-toggle-chip:hover { border-color: rgba(52,211,153,0.34); transform: translateY(-1px); }
-  .trace-toggle-chip:focus-within { outline: 2px solid rgba(124,106,255,0.35); outline-offset: 2px; }
-  .trace-toggle-chip.off { border-color: rgba(255,255,255,0.075); color: var(--muted); background: rgba(255,255,255,0.035); }
-  .trace-toggle-chip.off:hover { border-color: rgba(167,139,250,0.24); color: var(--text); }
-  .trace-toggle-chip .toggle-switch { width: 30px; height: 16px; }
-  .trace-toggle-chip .toggle-slider { border-radius: 999px; background: rgba(255,255,255,0.12); }
-  .trace-toggle-chip .toggle-slider:before { width: 12px; height: 12px; left: 2px; bottom: 2px; box-shadow: 0 1px 4px rgba(0,0,0,0.28); }
-  .trace-toggle-chip .toggle-switch input:checked + .toggle-slider { background: var(--green); }
-  .trace-toggle-chip .toggle-switch input:checked + .toggle-slider:before { transform: translateX(14px); }
-  @media (max-width: 980px) {
-    #mission-strip { grid-template-columns: 1fr; align-items: start; }
-    .mission-actions { justify-content: flex-start; max-width: 100%; }
-    #mission-subtitle { white-space: normal; }
-  }
-  @media (max-width: 560px) {
-    .runtime-toggle-group,
-    .runtime-status-group { width: 100%; justify-content: space-between; }
-    .runtime-toggle,
-    .runtime-status-button { flex: 1; justify-content: center; min-width: 0; }
-    .runtime-status-button span:last-child,
-    .runtime-toggle span:last-child { overflow: hidden; text-overflow: ellipsis; }
-  }
+  #attention-chip:not(.yellow) { display: none; }
   #messages {
-    flex: 1; overflow-y: auto; padding: 18px;
-    display: flex; flex-direction: column; gap: 12px;
-    background:
-      linear-gradient(90deg, rgba(124,106,255,0.05) 0 1px, transparent 1px 100%) 34px 0/1px 100% no-repeat,
-      linear-gradient(180deg, rgba(255,255,255,0.018), transparent 130px),
-      var(--bg);
+    flex: 1; overflow-y: auto; padding: 24px 28px;
+    display: flex; flex-direction: column; gap: 18px;
   }
-  .msg { display: flex; gap: 10px; max-width: 100%; }
-  .msg.user { flex-direction: row-reverse; }
-  .bubble {
-    padding: 10px 13px; border-radius: var(--radius);
-    line-height: 1.5; max-width: 75%; white-space: pre-wrap; word-break: break-word;
-    box-shadow: var(--shadow-sm), var(--inset-highlight);
-  }
-  .message-time {
-    display: block;
-    margin-top: 7px;
-    font-size: 10px;
-    line-height: 1;
-    letter-spacing: 0;
-    text-align: right;
-    user-select: none;
-  }
-  .msg.user .message-time { color: rgba(255,255,255,0.66); }
-  .msg.bot .message-time { color: var(--faint); }
+  #messages > *, #input-wrap > * { width: 100%; max-width: 760px; margin-left: auto; margin-right: auto; }
+  .msg { flex: none; }
+  .msg.user { display: flex; justify-content: flex-end; }
+  .msg.user .avatar { display: none; }
+  /* The robot and its name stand above an answer, once per run of answers. */
+  .msg.bot { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 8px 10px; align-items: center; }
+  .msg.bot::before { content: 'Nullion'; grid-area: 1 / 2; color: var(--text); font-size: var(--text-md); font-weight: 600; }
+  .msg.bot .avatar { grid-area: 1 / 1; }
+  .msg.bot .bubble { grid-column: 1 / -1; }
+  .msg.bot + .msg.bot::before, .msg.bot + .msg.bot .avatar { display: none; }
+  .bubble { line-height: 1.5; max-width: 100%; white-space: pre-wrap; word-break: break-word; }
+  .message-time { display: block; margin-top: 8px; color: var(--muted); font-size: var(--text-xs); line-height: 1; user-select: none; }
+  .msg.user .message-time { text-align: right; }
   .msg.user .bubble {
-    background: linear-gradient(180deg, #8978ff, #6f5cf0);
-    color: #fff; border-bottom-right-radius: 3px;
+    max-width: 82%; padding: 10px 15px; background: var(--user-message);
+    border-radius: var(--radius-bubble); border-bottom-right-radius: 5px;
   }
-  .msg.bot .bubble {
-    background: linear-gradient(180deg, #202028, #191920);
-    border: 1px solid rgba(255,255,255,0.055); border-bottom-left-radius: 3px;
+  /* An answer sits on the page. What runs, waits or asks sits in a card. */
+  .msg.bot .bubble:is(.task-status-bubble, .approval-bubble, .has-run-activity, .thinking) {
+    padding: 12px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
   }
   .msg.bot .bubble.task-status-bubble {
-    min-width: min(360px, 100%);
-    max-width: min(560px, 75%);
+    justify-self: start; min-width: min(360px, 100%); max-width: min(560px, 100%);
     white-space: normal;
   }
   .task-status-card {
     display: flex; flex-direction: column; gap: 6px;
-    font: 12px/1.35 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-    letter-spacing: 0;
+    font: var(--text-sm)/1.4 var(--font);
   }
   .task-status-card.active .task-status-title-icon,
   .task-status-row.running .task-status-icon {
@@ -2396,26 +1944,26 @@ _HTML = r"""<!DOCTYPE html>
   }
   .task-status-planner {
     display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-    color: var(--muted); font-size: 11px; font-weight: 700; text-transform: uppercase;
+    color: var(--muted); font-size: var(--text-xs); font-weight: 600;
     font-family: inherit;
-    padding-bottom: 7px; border-bottom: 1px solid rgba(255,255,255,0.075);
+    padding-bottom: 7px; border-bottom: 1px solid var(--border);
   }
   .task-status-planner-label {
-    color: var(--text); font-weight: 700;
+    color: var(--text); font-weight: 600;
   }
   .task-status-subject {
     display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px; align-items: start;
-    color: var(--muted); font-size: 11px; font-weight: 600; line-height: 1.35;
+    color: var(--muted); font-size: var(--text-xs); font-weight: 600; line-height: 1.35;
   }
   .task-status-subject-label {
-    color: var(--faint); text-transform: uppercase; font-size: 10px; letter-spacing: 0;
+    color: var(--faint); font-size: var(--text-xs);
   }
   .task-status-title {
     display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 8px; align-items: start;
-    color: var(--text); font-size: 12px; font-weight: 600; line-height: 1.35;
+    color: var(--text); font-size: var(--text-sm); font-weight: 600; line-height: 1.35;
   }
   .task-status-title-icon {
-    color: var(--green); font-size: 12px; font-weight: 700; line-height: 1;
+    color: var(--green); font-size: var(--text-sm); font-weight: 600; line-height: 1;
     display: inline-flex; align-items: center; justify-content: center;
     width: 14px; height: 14px; margin-top: 1px;
   }
@@ -2425,7 +1973,7 @@ _HTML = r"""<!DOCTYPE html>
   .task-status-row {
     display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 8px; align-items: start;
     margin-left: 18px;
-    color: var(--muted); font-size: 11px; line-height: 1.35;
+    color: var(--muted); font-size: var(--text-xs); line-height: 1.35;
   }
   .task-status-label {
     min-width: 0; color: var(--muted); overflow-wrap: anywhere;
@@ -2436,118 +1984,108 @@ _HTML = r"""<!DOCTYPE html>
   .task-status-icon {
     width: 12px; height: 12px;
     display: inline-flex; align-items: center; justify-content: center;
-    box-sizing: border-box; font-size: 11px; font-weight: 600; line-height: 1;
+    box-sizing: border-box; font-size: var(--text-xs); font-weight: 600; line-height: 1;
     margin-top: 1px;
-    border: 0; color: #a9a8b8;
+    border: 0; color: var(--muted);
   }
   .task-status-row.running .task-status-icon {
-    color: #a9a8b8;
+    color: var(--muted);
   }
   .task-status-row.complete .task-status-icon {
-    color: #a9a8b8;
+    color: var(--muted);
   }
   .task-status-row.failed .task-status-icon,
   .task-status-row.cancelled .task-status-icon {
-    color: #a9a8b8;
+    color: var(--muted);
   }
   .task-status-row.blocked .task-status-icon,
   .task-status-row.waiting .task-status-icon {
-    color: #a9a8b8;
+    color: var(--muted);
   }
-  .timeline-event {
-    margin-left: 46px; color: var(--faint); font-size: 12px;
-    display: flex; align-items: center; gap: 8px;
-  }
-  .timeline-event::before {
-    content: ""; width: 7px; height: 7px; border-radius: 50%;
-    background: var(--accent2); box-shadow: 0 0 0 4px rgba(124,106,255,0.12);
-  }
-  .bubble strong { color: var(--text); font-weight: 800; }
+  .bubble strong { color: var(--text); font-weight: 600; }
   .bubble em { color: var(--text); font-style: italic; }
   .bubble a:not(.artifact-link), .ahm-text a {
-    color: #93c5fd; text-decoration: underline; text-underline-offset: 2px;
+    color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px;
     overflow-wrap: anywhere;
   }
-  .bubble a:not(.artifact-link):visited, .ahm-text a:visited { color: #c4b5fd; }
+  .bubble a:not(.artifact-link):visited, .ahm-text a:visited { color: var(--accent-visited); }
   .msg.bot .bubble { white-space: normal; }
   .bubble ul, .bubble ol {
-    margin: 4px 0 4px 18px; padding: 0;
-    display: grid; gap: 3px;
+    margin: 6px 0 12px 20px; padding: 0;
+    display: grid; gap: 6px;
   }
+  .bubble br:has(+ :is(ul, ol, .message-heading, .message-table-wrap, .message-quote)) { display: none; }
   .bubble li { padding-left: 2px; }
+  /* The numbered options below an answer, while they can be picked */
+  .bubble .choice-list { margin: 10px 0 4px; list-style: none; max-width: 560px; }
+  .bubble .choice-list > li {
+    position: relative; min-height: 44px; margin: 0; padding: 10px 14px 10px 46px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
+  }
+  .choice-number {
+    float: left; min-width: 22px; height: 22px; margin-left: -34px; padding: 0 4px; border: 0; border-radius: var(--radius-sm);
+    background: var(--accent-soft); color: var(--accent-text); font: 600 var(--text-sm)/22px var(--font); text-align: center; cursor: pointer;
+  }
+  /* The button reaches over its whole row, and a link in the row stays above it. */
+  .choice-number::after { content: ''; position: absolute; inset: 0; }
+  .choice-list a { position: relative; z-index: 1; }
+  .bubble .choice-list > li:hover { background: var(--accent-soft); border-color: var(--accent-text); }
+  .choice-number:focus-visible { outline: none; }
+  .bubble .choice-list > li:has(.choice-number:focus-visible) { outline: 2px solid var(--accent-text); outline-offset: 2px; }
   .bubble li.message-list-depth-2 { margin-left: 18px; }
   .bubble li.message-list-depth-3 { margin-left: 36px; }
   .message-quote {
     margin: 8px 0 10px; padding: 8px 12px;
-    border-left: 3px solid rgba(96,165,250,0.62);
+    border-left: 3px solid rgb(var(--accent-rgb) / 0.62);
     border-radius: 0 8px 8px 0;
-    background: rgba(96,165,250,0.08);
+    background: rgb(var(--accent-rgb) / 0.08);
     color: var(--text);
     white-space: normal;
   }
-  .builder-notice {
-    margin-top: 13px;
-    padding-top: 9px;
-    border-top: 1px solid rgba(255,255,255,0.075);
-    color: var(--muted);
-    font-size: 11px;
-    line-height: 1.35;
-    white-space: normal;
-  }
-  .builder-notice-head {
-    display: flex; align-items: center; gap: 6px;
-    color: var(--faint); font-weight: 800; text-transform: uppercase;
-    letter-spacing: 0; margin-bottom: 5px;
-  }
-  .builder-notice-icon {
-    width: 15px; height: 15px; display: inline-flex; flex: 0 0 auto;
-  }
-  .builder-notice-icon .ni {
-    width: 15px; height: 15px; display: block;
-  }
-  .builder-notice-list {
-    display: grid; gap: 3px;
-  }
-  .builder-notice-item {
-    color: var(--muted); overflow-wrap: anywhere;
-  }
   .message-table-wrap {
     max-width: 100%; overflow-x: auto; margin: 8px 0 10px;
-    border: 1px solid rgba(255,255,255,0.08); border-radius: 8px;
-    background: rgba(255,255,255,0.025);
+    border: 1px solid var(--border); border-radius: var(--radius);
+    background: rgb(var(--ink-rgb) / 0.025);
   }
   /* A table that still is too wide shows that it scrolls, also where the system hides scroll bars. */
   .message-table-wrap::-webkit-scrollbar { height: 9px; }
-  .message-table-wrap::-webkit-scrollbar-track { background: rgba(255,255,255,0.05); }
-  .message-table-wrap::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.32); border-radius: 5px; }
+  .message-table-wrap::-webkit-scrollbar-track { background: rgb(var(--ink-rgb) / 0.05); }
+  .message-table-wrap::-webkit-scrollbar-thumb { background: rgb(var(--ink-rgb) / 0.32); border-radius: var(--radius-sm); }
   .message-table {
     width: 100%; border-collapse: collapse;
-    font-size: 12px; line-height: 1.35; white-space: normal;
+    font-size: var(--text-sm); line-height: 1.35; white-space: normal;
   }
   .message-table th,
   .message-table td {
     padding: 7px 9px; text-align: left; vertical-align: top;
-    border-bottom: 1px solid rgba(255,255,255,0.06);
+    border-bottom: 1px solid var(--border);
     /* Columns shrink to their longest word, never into it. */
     overflow-wrap: normal; word-break: normal;
   }
   .message-table th {
-    color: var(--text); font-weight: 800; background: rgba(255,255,255,0.04);
+    color: var(--text); font-weight: 600; background: rgb(var(--ink-rgb) / 0.04);
   }
   .message-table tr:last-child td { border-bottom: 0; }
+  @media (max-width: 768px) {
+    /* A long address or word breaks at this width, not after every few letters and not into the next column. */
+    .message-table :is(th, td) { max-width: 16em; }
+    .message-table :is(th, td, a) { overflow-wrap: break-word; word-break: normal; }
+    /* With so many columns it scrolls on a phone anyway, so no text is squeezed into a narrow, tall column. */
+    .message-table:has(th:nth-child(5)) { width: max-content; min-width: 100%; }
+  }
   .bubble code {
-    padding: 1px 5px; border-radius: 5px;
-    background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.07);
-    color: #f4f4fb; font: 0.92em/1.35 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    padding: 1px 5px; border-radius: var(--radius-sm);
+    background: rgb(var(--ink-rgb) / 0.07); border: 1px solid var(--border);
+    color: var(--text); font: 0.92em/1.35 var(--mono);
   }
   .bubble pre {
     margin: 10px 0 0; padding: 10px 12px; overflow: auto;
-    border-radius: 8px; background: #08080d; border: 1px solid var(--border);
-    white-space: pre; box-shadow: inset 0 1px 0 rgba(255,255,255,0.03);
+    border-radius: var(--radius); background: var(--code-bg); border: 1px solid var(--border);
+    white-space: pre; box-shadow: inset 0 1px 0 rgb(var(--ink-rgb) / 0.03);
   }
   .bubble pre code {
     padding: 0; border: 0; background: transparent;
-    color: #e8e8f2; font-size: 12px;
+    color: var(--text); font-size: var(--text-sm);
   }
   .artifact-list {
     display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; white-space: normal;
@@ -2555,23 +2093,23 @@ _HTML = r"""<!DOCTYPE html>
   .artifact-list.image-artifacts { display: grid; grid-template-columns: minmax(220px, 360px); }
   .artifact-link {
     display: inline-flex; align-items: center; gap: 7px;
-    min-height: 34px; padding: 7px 10px; border-radius: 8px;
-    border: 1px solid rgba(52,211,153,0.34);
-    color: var(--green); background: rgba(52,211,153,0.08);
-    font-weight: 650; text-decoration: none;
+    min-height: 34px; padding: 7px 10px; border-radius: var(--radius);
+    border: 1px solid rgb(var(--green-rgb) / 0.34);
+    color: var(--green); background: rgb(var(--green-rgb) / 0.08);
+    font-weight: 600; text-decoration: none;
   }
   .artifact-link::before { content: ""; display:inline-block; width:12px; height:12px; margin-right:5px; vertical-align:middle; background: currentColor; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M13 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V9z'/%3E%3Cpolyline points='13 2 13 9 20 9'/%3E%3C/svg%3E") no-repeat center/contain; -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M13 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V9z'/%3E%3Cpolyline points='13 2 13 9 20 9'/%3E%3C/svg%3E") no-repeat center/contain; }
-  .artifact-link:hover { border-color: rgba(52,211,153,0.7); background: rgba(52,211,153,0.12); }
-  .artifact-link.downloaded { border-color: rgba(96,165,250,0.58); color: var(--blue); background: rgba(96,165,250,0.1); }
-  .artifact-link.download-error { border-color: rgba(248,113,113,0.58); color: var(--red); background: rgba(248,113,113,0.1); }
+  .artifact-link:hover { border-color: rgb(var(--green-rgb) / 0.7); background: rgb(var(--green-rgb) / 0.12); }
+  .artifact-link.downloaded { border-color: rgb(var(--accent-rgb) / 0.58); color: var(--blue); background: rgb(var(--accent-rgb) / 0.1); }
+  .artifact-link.download-error { border-color: rgb(var(--red-rgb) / 0.58); color: var(--red); background: rgb(var(--red-rgb) / 0.1); }
   .image-artifact-card {
-    border: 1px solid rgba(96,165,250,0.34); border-radius: 10px; overflow: hidden;
-    background: linear-gradient(180deg, rgba(24,24,32,0.98), rgba(13,13,17,0.98));
+    border: 1px solid rgb(var(--accent-rgb) / 0.34); border-radius: var(--radius-lg); overflow: hidden;
+    background: var(--surface);
     box-shadow: var(--shadow-sm), var(--inset-highlight);
   }
   .image-artifact-card.missing {
-    border-color: rgba(148,163,184,0.32);
-    background: rgba(24,24,32,0.72);
+    border-color: rgb(var(--ink-rgb) / 0.32);
+    background: var(--surface);
   }
   .image-artifact-preview {
     display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: contain;
@@ -2580,35 +2118,35 @@ _HTML = r"""<!DOCTYPE html>
   .image-artifact-missing-preview {
     display: grid; place-items: center; width: 100%; aspect-ratio: 16 / 10;
     background:
-      linear-gradient(135deg, rgba(148,163,184,0.08) 25%, transparent 25% 50%, rgba(148,163,184,0.08) 50% 75%, transparent 75%),
-      rgba(15,15,20,0.92);
+      linear-gradient(135deg, rgb(var(--ink-rgb) / 0.08) 25%, transparent 25% 50%, rgb(var(--ink-rgb) / 0.08) 50% 75%, transparent 75%),
+      var(--surface);
     background-size: 18px 18px;
-    color: var(--muted); font-size: 12px; font-weight: 750;
+    color: var(--muted); font-size: var(--text-sm); font-weight: 600;
   }
   .image-artifact-card.missing .image-artifact-name { color: var(--muted); }
   .image-artifact-meta {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 9px 10px; border-top: 1px solid rgba(255,255,255,0.06);
+    padding: 9px 10px; border-top: 1px solid var(--border);
   }
   .image-artifact-name {
-    min-width: 0; color: var(--text); font-size: 12px; font-weight: 650;
+    min-width: 0; color: var(--text); font-size: var(--text-sm); font-weight: 600;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .image-artifact-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
   .image-artifact-btn {
     border: 1px solid var(--border); background: var(--surface2); color: var(--muted);
-    border-radius: 7px; min-height: 30px; padding: 0 9px; font-size: 12px; font-weight: 650;
+    border-radius: var(--radius-sm); min-height: 30px; padding: 0 9px; font-size: var(--text-sm); font-weight: 600;
     cursor: pointer;
   }
   .image-artifact-btn:hover { border-color: var(--accent2); color: var(--text); }
-  .image-artifact-btn.downloaded { border-color: rgba(96,165,250,0.58); color: var(--blue); background: rgba(96,165,250,0.1); }
-  .image-artifact-btn.download-error { border-color: rgba(248,113,113,0.58); color: var(--red); background: rgba(248,113,113,0.1); }
+  .image-artifact-btn.downloaded { border-color: rgb(var(--accent-rgb) / 0.58); color: var(--blue); background: rgb(var(--accent-rgb) / 0.1); }
+  .image-artifact-btn.download-error { border-color: rgb(var(--red-rgb) / 0.58); color: var(--red); background: rgb(var(--red-rgb) / 0.1); }
   #image-preview-overlay { z-index: 80; }
   #image-preview-modal {
     width: min(94vw, 1100px); max-height: 92vh; display: flex; flex-direction: column;
   }
   #image-preview-modal .modal-header {
-    min-height: 58px; padding: 0 18px; border-bottom: 1px solid rgba(255,255,255,0.055);
+    min-height: 58px; padding: 0 18px; border-bottom: 1px solid var(--border);
     align-items: center;
   }
   #image-preview-title {
@@ -2624,11 +2162,11 @@ _HTML = r"""<!DOCTYPE html>
   }
   #image-preview-frame {
     flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
-    padding: 14px; background: #050507;
+    padding: 14px; background: var(--code-bg);
   }
   #image-preview-img {
     display: block; max-width: 100%; max-height: calc(92vh - 112px);
-    border-radius: 8px; object-fit: contain; box-shadow: 0 18px 48px rgba(0,0,0,0.4);
+    border-radius: var(--radius); object-fit: contain; box-shadow: 0 18px 48px rgb(var(--shadow-rgb) / 0.4);
   }
   #logs-body {
     padding: 0; display: flex; flex-direction: column; min-height: 420px;
@@ -2641,26 +2179,25 @@ _HTML = r"""<!DOCTYPE html>
   }
   .logs-toolbar select {
     background: var(--surface2); border: 1px solid var(--border); color: var(--text);
-    border-radius: 8px; height: 32px; padding: 0 10px; outline: none;
+    border-radius: var(--radius); height: 32px; padding: 0 10px; outline: none;
   }
   .logs-toolbar-actions { display: flex; align-items: center; gap: 8px; }
   .logs-meta {
     padding: 8px 16px;
     border-bottom: 1px solid var(--border);
     color: var(--muted);
-    font-size: 11px;
+    font-size: var(--text-xs);
   }
   #logs-output {
     flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 14px 16px;
-    background: #07070a; color: #d7d7e1; font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    background: var(--code-bg); color: var(--text); font: var(--text-sm)/1.55 var(--mono);
     white-space: pre-wrap; word-break: break-word;
   }
-  .logs-empty { color: var(--muted); padding: 24px 16px; }
   .msg.bot .bubble.thinking { color: var(--muted); font-style: italic; }
   .msg.bot .bubble.status-bubble.request-progress-bubble {
-    font-size: 12px; line-height: 1.4; font-style: normal; padding: 8px 12px;
+    font-size: var(--text-sm); line-height: 1.4; font-style: normal; padding: 8px 12px;
   }
-  .msg.bot .bubble .answer-preview-status { margin-top: 8px; color: var(--muted); font-size: 12px; }
+  .msg.bot .bubble .answer-preview-status { margin-top: 8px; color: var(--muted); font-size: var(--text-xs); }
   .msg.bot .bubble.typing-bubble {
     display: inline-flex; align-items: center; gap: 9px;
     min-width: 108px; color: var(--muted); font-style: normal;
@@ -2675,7 +2212,7 @@ _HTML = r"""<!DOCTYPE html>
   .typing-bubble.has-run-activity .typing-indicator {
     align-self: flex-start;
   }
-  .typing-label { color: var(--muted); font-weight: 650; }
+  .typing-label { color: var(--muted); font-weight: 600; }
   .typing-dots { display: inline-flex; align-items: center; gap: 4px; }
   .typing-dot {
     width: 6px; height: 6px; border-radius: 50%;
@@ -2692,27 +2229,25 @@ _HTML = r"""<!DOCTYPE html>
     .typing-dot { animation: none; opacity: 0.75; }
   }
   .msg.bot .bubble.approval-bubble {
-    width: min(520px, 100%); max-width: 520px; padding: 0;
-    background: linear-gradient(180deg, rgba(33,33,42,0.98), rgba(20,20,27,0.98));
-    border-color: rgba(124,106,255,0.34); overflow: hidden; white-space: normal;
-    box-shadow: 0 16px 36px rgba(0,0,0,0.32), 0 0 0 1px rgba(124,106,255,0.08), var(--inset-highlight);
+    width: 100%; padding: 0; overflow: hidden; white-space: normal; box-shadow: var(--shadow-sm);
   }
-  .approval-card { display: grid; gap: 12px; padding: 13px; }
+  .approval-card { display: grid; gap: 14px; padding: 16px; }
+  .approval-bubble > .message-time { margin: -4px 16px 14px; }
   .approval-head { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
   .approval-glyph {
-    width: 28px; height: 28px; border-radius: 8px; flex: 0 0 auto;
+    width: 28px; height: 28px; border-radius: var(--radius); flex: 0 0 auto;
     display: inline-flex; align-items: center; justify-content: center;
-    background: rgba(124,106,255,0.12); border: 1px solid rgba(124,106,255,0.26);
+    background: rgb(var(--accent-rgb) / 0.12); border: 1px solid rgb(var(--accent-rgb) / 0.26);
     color: var(--accent2);
   }
   .approval-glyph .ni { width: 15px; height: 15px; }
-  .approval-title { font-size: 15px; font-weight: 750; line-height: 1.25; }
-  .approval-copy { color: var(--muted); font-size: 13px; line-height: 1.45; }
+  .approval-title { font-size: var(--text-base); font-weight: 600; line-height: 1.25; }
+  .approval-copy { color: var(--muted); font-size: var(--text-md); line-height: 1.45; }
   .approval-detail {
-    padding: 10px 12px; border-radius: 7px; background: rgba(11,11,13,0.55);
-    border: 1px solid var(--border); color: var(--text); font-size: 12px;
+    padding: 10px 12px; border-radius: var(--radius-sm); background: var(--surface2);
+    border: 1px solid var(--border); color: var(--text); font-size: var(--text-sm);
     line-height: 1.45; word-break: break-word; white-space: pre-wrap;
-    box-shadow: inset 0 1px 0 rgba(255,255,255,0.035);
+    box-shadow: inset 0 1px 0 rgb(var(--ink-rgb) / 0.035);
   }
   .approval-detail.email-review {
     white-space: pre-wrap;
@@ -2720,19 +2255,19 @@ _HTML = r"""<!DOCTYPE html>
   }
   .approval-trigger {
     display: flex; align-items: center; gap: 7px; min-width: 0;
-    color: var(--muted); font-size: 11px; line-height: 1.35;
+    color: var(--muted); font-size: var(--text-xs); line-height: 1.35;
   }
-  .approval-trigger strong { color: var(--text); font-weight: 700; overflow-wrap: anywhere; }
+  .approval-trigger strong { color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
   .approval-trigger .ni { width: 13px; height: 13px; color: var(--accent2); flex: 0 0 auto; }
   .approval-url-card {
     display: grid; gap: 7px; white-space: normal;
   }
   .approval-url-meta {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    color: var(--muted); font-size: 11px; font-weight: 750; text-transform: uppercase;
+    color: var(--muted); font-size: var(--text-xs); font-weight: 600;
   }
   .approval-url-host {
-    color: var(--text); text-transform: none; font-size: 12px;
+    color: var(--text); text-transform: none; font-size: var(--text-sm);
     min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .approval-url-value {
@@ -2740,19 +2275,18 @@ _HTML = r"""<!DOCTYPE html>
   }
   .target-code-block {
     display: grid; gap: 5px; min-width: 0;
-    border: 1px solid rgba(255,255,255,0.075);
-    background: rgba(7,7,10,0.55);
-    border-radius: 7px; padding: 8px 9px;
-    box-shadow: inset 0 1px 0 rgba(255,255,255,0.035);
+    border: 1px solid var(--border);
+    background: var(--surface2);
+    border-radius: var(--radius-sm); padding: 8px 9px;
+    box-shadow: inset 0 1px 0 rgb(var(--ink-rgb) / 0.035);
   }
   .target-code-label {
-    color: var(--muted); font-size: 10px; font-weight: 800; line-height: 1;
-    text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--muted); font-size: var(--text-xs); font-weight: 600; line-height: 1;
   }
   .target-code-value {
     display: block; color: var(--text);
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 11px; line-height: 1.45; white-space: pre-wrap;
+    font-size: var(--text-xs); line-height: 1.45; white-space: pre-wrap;
     overflow-wrap: anywhere; word-break: break-word;
   }
   .approval-url-card .target-code-block { margin: 0; }
@@ -2767,13 +2301,13 @@ _HTML = r"""<!DOCTYPE html>
   .approval-session-note {
     flex: 1 0 100%; display: grid; grid-template-columns: max-content minmax(0, 1fr);
     gap: 8px; align-items: center; min-width: 0; color: var(--muted);
-    font-size: 12px; font-weight: 700;
+    font-size: var(--text-sm); font-weight: 600;
   }
   .approval-actions.web-scope .approval-session-note { grid-column: 1 / -1; }
-  .approval-session-note strong { color: var(--text); font-weight: 750; }
+  .approval-session-note strong { color: var(--text); font-weight: 600; }
   .approval-actions .card-btn {
-    flex: 1 1 160px;
-    min-width: 0;
+    flex: 0 1 auto;
+    min-width: 110px;
     width: auto;
     white-space: normal;
     line-height: 1.25;
@@ -2786,16 +2320,16 @@ _HTML = r"""<!DOCTYPE html>
     flex: 1 1 auto;
   }
   .approval-state {
-    display: none; color: var(--muted); font-size: 12px; line-height: 1.4; white-space: pre-wrap;
+    display: none; color: var(--muted); font-size: var(--text-sm); line-height: 1.4; white-space: pre-wrap;
   }
   .approval-state.visible { display: block; }
   .approval-state.ok { color: var(--green); }
   .approval-state.error { color: var(--red); }
   .msg.bot .bubble.approval-bubble.approval-resolved {
     width: fit-content; max-width: min(420px, 100%);
-    border-color: rgba(52,211,153,0.26);
-    background: linear-gradient(180deg, rgba(24,36,33,0.96), rgba(18,24,24,0.96));
-    box-shadow: 0 10px 26px rgba(0,0,0,0.28), var(--inset-highlight);
+    border-color: rgb(var(--green-rgb) / 0.26);
+    background: var(--surface);
+    box-shadow: 0 10px 26px rgb(var(--shadow-rgb) / 0.28), var(--inset-highlight);
   }
   .approval-bubble.approval-resolved .approval-card {
     display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; padding: 9px 11px;
@@ -2803,508 +2337,208 @@ _HTML = r"""<!DOCTYPE html>
   .approval-bubble.approval-resolved .approval-copy,
   .approval-bubble.approval-resolved .approval-detail,
   .approval-bubble.approval-resolved .approval-trigger,
-  .approval-bubble.approval-resolved .permission-expiry,
   .approval-bubble.approval-resolved .approval-actions {
     display: none;
   }
   .approval-bubble.approval-resolved .approval-head { align-items: center; gap: 9px; flex: 0 0 auto; }
   .approval-bubble.approval-resolved .approval-glyph {
-    width: 24px; height: 24px; border-radius: 7px;
-    background: rgba(52,211,153,0.1); border-color: rgba(52,211,153,0.26);
+    width: 24px; height: 24px; border-radius: var(--radius-sm);
+    background: rgb(var(--green-rgb) / 0.1); border-color: rgb(var(--green-rgb) / 0.26);
     color: var(--green);
   }
-  .approval-bubble.approval-resolved .approval-title { font-size: 12px; white-space: nowrap; }
+  .approval-bubble.approval-resolved .approval-title { font-size: var(--text-sm); white-space: nowrap; }
   .approval-bubble.approval-resolved .approval-state.visible {
     flex: 1 1 220px; min-width: min(220px, 100%);
-    font-size: 12px; white-space: normal; overflow-wrap: anywhere;
+    font-size: var(--text-sm); white-space: normal; overflow-wrap: anywhere;
   }
   .msg.bot .bubble.approval-bubble.approval-rejected {
-    border-color: rgba(248,113,113,0.28);
-    background: linear-gradient(180deg, rgba(40,24,27,0.96), rgba(24,18,20,0.96));
+    border-color: rgb(var(--red-rgb) / 0.28);
+    background: var(--surface);
   }
   .approval-bubble.approval-rejected .approval-glyph {
-    background: rgba(248,113,113,0.1); border-color: rgba(248,113,113,0.28);
+    background: rgb(var(--red-rgb) / 0.1); border-color: rgb(var(--red-rgb) / 0.28);
     color: var(--red);
   }
-  .approval-resolved .approval-actions,
-  .approval-resolved .card-actions { opacity: 0.52; }
-  .avatar {
-    width: 38px; height: 38px; border-radius: 50%;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 15px; font-weight: 800; line-height: 1; flex-shrink: 0;
-    background: linear-gradient(180deg, #252532, #17171f); color: var(--accent2); border: 1px solid var(--border);
-    box-shadow: var(--shadow-sm), var(--inset-highlight);
-  }
+  .approval-resolved .approval-actions { opacity: 0.52; }
+  .avatar { width: 26px; height: 26px; border-radius: 50%; }
   .avatar.logo-avatar {
-    background: transparent url('/assets/nullion-assistant-avatar.svg?v=9') center / contain no-repeat;
+    background: transparent url('/assets/nullion-assistant-avatar.svg?v=10') center / contain no-repeat;
     border: 0; box-shadow: none; color: transparent;
   }
-  .msg.user .avatar { background: linear-gradient(180deg, #8978ff, #6f5cf0); color: #fff; border-color: transparent; }
 
+  #input-wrap { position: relative; flex: none; padding: 8px 28px 18px; }
   #input-row {
-    padding: 12px 16px; border-top: 1px solid var(--border);
-    display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto auto; gap: 9px; align-items: center;
-    background: linear-gradient(180deg, #17171d, #121218);
-    box-shadow: 0 -14px 30px rgba(0,0,0,0.26), var(--inset-highlight);
+    display: flex; align-items: flex-end; gap: 4px; padding: 5px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
   }
-  #input-wrap { position: relative; }
-  #input-wrap.drag-over #input-row {
-    border-top-color: var(--accent2);
-    box-shadow: 0 -14px 30px rgba(0,0,0,0.26), 0 0 0 1px rgba(167,139,250,0.34), var(--inset-highlight);
-  }
+  #input-row:focus-within { border-color: var(--accent-text); }
+  #input-wrap.drag-over #input-row { border-color: var(--accent-text); box-shadow: 0 0 0 3px rgb(var(--accent-rgb) / 0.2); }
   #drop-overlay {
-    position: fixed; z-index: 240;
-    display: none; align-items: center; justify-content: center;
-    border: 1px dashed rgba(167,139,250,0.82); border-radius: 10px;
-    background: rgba(18,18,24,0.88); color: var(--text);
-    font-size: 13px; font-weight: 800; letter-spacing: 0;
-    pointer-events: none;
-    box-shadow: 0 18px 38px rgba(0,0,0,0.34), inset 0 1px 0 rgba(255,255,255,0.06);
+    position: fixed; z-index: 240; display: none; align-items: center; justify-content: center;
+    border: 1px dashed var(--accent-text); border-radius: var(--radius-lg);
+    background: var(--surface); color: var(--text); font-size: var(--text-md); font-weight: 600; pointer-events: none;
   }
   #chat-panel.drag-over #drop-overlay { display: flex; }
   #user-input {
-    flex: 1; background: linear-gradient(180deg, #23232b, #1d1d25); border: 1px solid var(--border);
-    color: var(--text); border-radius: var(--radius);
-    padding: 10px 14px; font-size: 14px; resize: none; outline: none;
-    font-family: inherit; line-height: 1.4; max-height: 120px; min-height: 40px;
+    flex: 1; min-width: 0; min-height: 40px; max-height: 160px; padding: 9px 6px; resize: none; outline: none;
+    background: none; border: 0; color: var(--text); font: inherit; font-size: max(16px, var(--text-base)); line-height: 1.4;
   }
-  #user-input:focus { border-color: var(--accent); }
+  #user-input::placeholder { color: var(--muted); }
   #slash-suggestions {
-    display: none; position: absolute; bottom: calc(100% + 6px); left: 0; right: 0;
-    background: var(--surface2); border: 1px solid var(--border);
-    border-radius: var(--radius); overflow: hidden;
-    box-shadow: 0 -4px 20px rgba(0,0,0,0.4); z-index: 200;
-    max-height: 260px; overflow-y: auto;
+    display: none; position: absolute; bottom: calc(100% + 2px); left: 28px; right: 28px; width: auto; z-index: 200;
+    max-height: 260px; overflow-y: auto; background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius-lg); box-shadow: var(--shadow-md);
   }
   #slash-suggestions.open { display: block; }
-  .slash-item {
-    display: flex; align-items: baseline; gap: 10px;
-    padding: 9px 14px; cursor: pointer; font-size: 13px;
-    border-bottom: 1px solid var(--border);
-  }
-  .slash-item:last-child { border-bottom: none; }
-  .slash-item:hover, .slash-item.active { background: var(--accent); color: #fff; }
-  .slash-item:hover .slash-desc, .slash-item.active .slash-desc { color: rgba(255,255,255,0.75); }
-  .slash-cmd { font-weight: 700; white-space: nowrap; min-width: 120px; }
-  .slash-desc { color: var(--muted); font-size: 12px; }
+  .slash-item { display: flex; align-items: baseline; gap: 10px; padding: 10px 14px; cursor: pointer; font-size: var(--text-md); }
+  .slash-item:hover, .slash-item.active { background: var(--accent-soft); }
+  .slash-cmd { font-weight: 600; white-space: nowrap; min-width: 120px; }
+  .slash-desc { color: var(--muted); font-size: var(--text-sm); }
+  #attach-btn { width: 40px; height: 40px; flex: none; display: grid; place-items: center; border-radius: var(--radius); color: var(--muted); cursor: pointer; }
+  #attach-btn:hover { background: var(--surface2); color: var(--text); }
+  #attach-btn .ni { width: 19px; height: 19px; }
   #send-btn {
-    background: linear-gradient(180deg, #8b7cff, #7563f4); color: #fff; border: 1px solid rgba(255,255,255,0.08);
-    border-radius: var(--radius); padding: 10px 18px;
-    cursor: pointer; font-size: 14px; font-weight: 600;
-    transition: opacity 0.15s, transform 0.15s; white-space: nowrap;
-    box-shadow: 0 12px 26px rgba(124,106,255,0.25), var(--inset-highlight);
+    width: 40px; height: 40px; flex: none; display: grid; place-items: center; cursor: pointer;
+    border: 0; border-radius: var(--radius); background: var(--accent); color: var(--on-accent);
   }
-  #send-btn:hover { opacity: 0.92; transform: translateY(-1px); }
-  #send-btn:disabled { opacity: 0.4; cursor: default; }
+  #send-btn:hover { opacity: .9; }
+  #send-btn:disabled { opacity: .4; cursor: default; }
   #composer-mode {
-    background: var(--surface2); border: 1px solid var(--border);
-    color: var(--text); border-radius: var(--radius); height: 40px;
-    padding: 0 10px; font: inherit; font-size: 12px; outline: none;
+    appearance: none; -webkit-appearance: none; height: 40px; padding: 0 24px 0 10px; border: 0; border-radius: var(--radius); outline-offset: -2px;
+    background: var(--select-chevron) no-repeat right 6px center / 13px; color: var(--muted); font: inherit; font-size: var(--text-md); cursor: pointer;
   }
+  #composer-mode option { background: var(--surface); color: var(--text); }
 
-  /* ── Dashboard panel ── */
-  #dash-panel {
-    width: 380px; flex-shrink: 0; display: flex; flex-direction: column;
-    overflow-y: auto;
-    background: linear-gradient(180deg, #121218, #0d0d11);
-    box-shadow: inset 1px 0 0 rgba(255,255,255,0.025);
+  /* ── Pages: everything beside the chat opens like this, with the same head and the same distances ── */
+  .page {
+    position: fixed; inset: 0 0 0 236px; z-index: 60; display: flex; flex-direction: column;
+    overflow-y: auto; overscroll-behavior: contain; background: var(--bg);
   }
-  .dash-section { border-bottom: 1px solid var(--border); padding: 14px 16px; }
-  .dash-section.memory-section { padding: 14px 20px 18px; }
-  .memory-section #memory-list { padding: 2px 4px 6px; }
-  .dash-section h3 {
-    font-size: 11px; font-weight: 700; text-transform: uppercase;
-    letter-spacing: 0.08em; color: var(--muted); margin-bottom: 10px;
-    display: flex; align-items: center; gap: 6px;
+  .page, .modal-body { scrollbar-gutter: stable; }
+  .page-settings { scrollbar-gutter: auto; }
+  .page:focus { outline: none; }
+  .page-in { width: 100%; max-width: 808px; margin: 0 auto; padding: 24px 24px 64px; }
+  #history-overlay:has(#allhistory-btn.active) .page-in { max-width: 1200px; }
+  .page-top { display: flex; align-items: center; justify-content: space-between; min-height: 36px; margin-bottom: 8px; }
+  .page-menu { display: none; }
+  .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 24px; }
+  .page-head h2 { font-size: 26px; font-weight: 700; line-height: 1.2; }
+  .page-head p { margin-top: 6px; color: var(--muted); font-size: var(--text-base); line-height: 1.45; }
+  .page-head > [data-view]:not(.shown), .dash-section { display: none; }
+  .dash-section.shown { display: block; }
+  .page [hidden] { display: none !important; }
+
+  /* Lists: rows in one box. Cards only for what asks a question. */
+  .list-group { margin-top: 28px; }
+  .list-group:first-child { margin-top: 0; }
+  .list-group h3 { display: flex; gap: 8px; margin-bottom: 10px; color: var(--muted); font-size: var(--text-md); font-weight: 600; }
+  .list-group h3 .badge { padding: 0; border: 0; background: none; color: inherit; font-size: inherit; font-weight: 400; }
+  .rows { border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
+  .rows:empty { display: none; }
+  .cards { display: grid; gap: 12px; }
+  .row { display: flex; align-items: center; gap: 12px; min-height: 60px; padding: 14px 12px 14px 16px; }
+  .row + .row { border-top: 1px solid var(--border); }
+  .row-text { flex: 1; min-width: 0; }
+  .row-title { color: var(--text); font-size: var(--text-base); font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
+  .row-line { margin-top: 3px; color: var(--muted); font-size: var(--text-sm); line-height: 1.45; overflow-wrap: anywhere; }
+  .row-line strong { color: var(--text); font-weight: 600; }
+  .row-actions { display: flex; flex: none; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; max-width: 50%; }
+  .row .target-code-block { margin-top: 10px; }
+  .state-ok .row-title::before, .state-warn .row-title::before {
+    content: ''; display: inline-block; width: 8px; height: 8px; margin: 0 8px 2px 0; border-radius: 50%; background: var(--green);
   }
-  .dash-section h3 .dash-note {
-    margin-left: auto; color: var(--faint); font-size: 9px; font-weight: 800;
-    letter-spacing: 0.08em; white-space: nowrap;
+  .state-warn .row-title::before { background: var(--yellow); }
+  .row-more { margin-top: 8px; color: var(--muted); font-size: var(--text-sm); line-height: 1.5; }
+  .row-more summary { width: fit-content; color: var(--accent-text); cursor: pointer; }
+  .row-more > :not(summary) { margin-top: 8px; }
+  .row-more p { overflow-wrap: anywhere; }
+  .row:has(.row-more[open]) { align-items: flex-start; }
+  .cron-doctor-settings > :not(summary) { display: block; margin-top: 8px; }
+  .cron-doctor-settings input[type=checkbox] { margin-right: 6px; vertical-align: -2px; }
+  .quiet-danger:hover { color: var(--red); }
+  .page-search {
+    display: flex; align-items: center; gap: 10px; min-height: 44px; margin-bottom: 24px; padding: 0 14px;
+    border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--surface); color: var(--muted);
   }
+  .page-search:focus-within { border-color: var(--accent-text); }
+  .page-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; color: var(--text); font: inherit; font-size: var(--text-base); }
+  .page-tabs { display: flex; gap: 2px; width: fit-content; max-width: 100%; margin-bottom: 20px; padding: 3px; overflow-x: auto; border-radius: var(--radius); background: var(--surface2); }
+  .page-tabs button {
+    flex: none; min-height: 36px; padding: 4px 14px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--muted);
+    font: inherit; font-size: var(--text-md); cursor: pointer; white-space: nowrap;
+  }
+  .page-tabs button:hover { color: var(--text); }
+  .page-tabs button.active { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: var(--shadow-sm); }
+  .page-tabs .badge { padding: 0; border: 0; background: none; color: var(--muted); font-size: inherit; font-weight: 400; }
+  #health-summary { margin-bottom: 28px; }
+  .limit-field { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: var(--text-sm); }
   .badge {
     background: var(--surface2); border: 1px solid var(--border);
-    border-radius: 99px; padding: 1px 7px; font-size: 10px; color: var(--text);
+    border-radius: var(--radius-full); padding: 1px 7px; font-size: var(--text-xs); color: var(--text);
   }
-  .badge.green { background: #0d3325; border-color: #1a5c43; color: var(--green); }
-  .badge.yellow { background: #2d2208; border-color: #5c4115; color: var(--yellow); }
-  .badge.red { background: #2d0d0d; border-color: #5c1f1f; color: var(--red); }
+  .badge.green { background: rgb(var(--green-rgb) / 0.12); border-color: rgb(var(--green-rgb) / 0.4); color: var(--green); }
+  .badge.yellow { background: rgb(var(--yellow-rgb) / 0.14); border-color: rgb(var(--yellow-rgb) / 0.4); color: var(--yellow); }
+  .badge.red { background: rgb(var(--red-rgb) / 0.12); border-color: rgb(var(--red-rgb) / 0.4); color: var(--red); }
 
-  .card {
-    background: linear-gradient(180deg, #202028, #181820); border: 1px solid rgba(255,255,255,0.055);
-    border-radius: var(--radius); padding: 10px 11px; margin-bottom: 8px;
-    font-size: 13px; box-shadow: var(--shadow-sm), var(--inset-highlight);
-  }
   .card:last-child { margin-bottom: 0; }
-  .card-eyebrow {
-    color: var(--yellow); font-size: 10px; font-weight: 800;
-    letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 5px;
-  }
   .card .card-title { font-weight: 600; margin-bottom: 4px; }
-  .card .card-meta { color: var(--muted); font-size: 12px; }
-  .card .card-actions { display: flex; gap: 6px; margin-top: 8px; }
   .task-elapsed {
-    color: var(--text); font-weight: 650; white-space: nowrap;
-  }
-  .task-card {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: start;
-    gap: 10px 12px;
-  }
-  .task-card-main { min-width: 0; }
-  .task-actions {
-    display: flex;
-    justify-content: flex-end;
-    align-items: flex-start;
+    color: var(--text); font-weight: 600; white-space: nowrap;
   }
   .approval-panel-card .approval-card { padding: 0; }
-  .approval-panel-card .approval-copy { font-size: 12px; }
-  .approval-panel-card .approval-detail { font-size: 12px; }
-  .approval-panel-card .approval-actions {
-    grid-template-columns: 1fr;
-    gap: 8px;
-  }
-  .approval-panel-card .approval-actions .card-btn {
-    width: 100%;
-  }
-  .approval-panel-card .approval-actions > .card-btn.reject {
-    grid-column: auto;
-    grid-row: auto;
-  }
+  .approval-panel-card .control-time { margin: 2px 0 4px; }
+  .approval-panel-card .approval-actions { display: flex; flex-wrap: wrap; gap: 8px; }
   .decision-toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .decision-toolbar { margin-bottom: 12px; }
   .decision-filter {
-    border: 1px solid var(--border); background: linear-gradient(180deg, #19191f, #121218);
-    color: var(--muted); border-radius: 999px; padding: 4px 8px;
-    font: inherit; font-size: 11px; cursor: pointer; box-shadow: var(--inset-highlight);
+    border: 1px solid var(--border); background: var(--surface);
+    color: var(--muted); border-radius: var(--radius-full); padding: 4px 8px;
+    font: inherit; font-size: var(--text-xs); cursor: pointer; box-shadow: var(--inset-highlight);
   }
   .decision-filter:hover { border-color: var(--accent2); color: var(--text); }
-  .decision-filter.active { border-color: rgba(124,106,255,0.65); color: var(--text); background: var(--accent-soft); }
-  .decision-list { display: flex; flex-direction: column; gap: 8px; }
-  .decision-item {
-    border: 1px solid rgba(255,255,255,0.055);
-    background: linear-gradient(180deg, #202028, #181820);
-    border-radius: var(--radius); padding: 10px 11px;
-    box-shadow: var(--shadow-sm), var(--inset-highlight);
+  .decision-filter.active { border-color: rgb(var(--accent-rgb) / 0.65); color: var(--text); background: var(--accent-soft); }
+  .decision-status { flex: none; font-size: var(--text-sm); font-weight: 600; white-space: nowrap; }
+  .decision-status.approved { color: var(--green); }
+  .decision-status.denied { color: var(--red); }
+  .control-time { margin-top: 3px; color: var(--muted); font-size: var(--text-sm); line-height: 1.45; }
+  .view-all-btn { width: 100%; margin-top: 12px; }
+  .attention-body .approval-panel-card { margin: 0; }
+  .memory-edit { display: grid; gap: 12px; width: 100%; }
+  .memory-edit label { display: grid; gap: 6px; color: var(--muted); font-size: var(--text-sm); }
+  .memory-edit textarea, .memory-edit input {
+    width: 100%; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius);
+    background: var(--surface); color: var(--text); font: inherit; font-size: var(--text-base);
   }
-  .decision-top {
-    display: grid; grid-template-columns: 24px minmax(0, 1fr) max-content;
-    align-items: center; gap: 8px; min-width: 0;
-  }
-  .decision-icon { width: 24px; height: 24px; border-radius: 7px; display: inline-flex; align-items: center; justify-content: center; background: rgba(124,106,255,0.12); flex-shrink: 0; }
-  .decision-title {
-    min-width: 0; font-size: 12px; font-weight: 650; line-height: 1.25;
-    color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .decision-status {
-    font-size: 10px; font-weight: 750; line-height: 1; text-transform: uppercase;
-    letter-spacing: 0.06em; white-space: nowrap; border-radius: 999px;
-    padding: 4px 8px; border: 1px solid var(--border);
-  }
-  .decision-status.approved { color: var(--green); border-color: rgba(52,211,153,0.38); background: rgba(52,211,153,0.08); }
-  .decision-status.denied { color: var(--red); border-color: rgba(248,113,113,0.38); background: rgba(248,113,113,0.08); }
-  .decision-detail { color: var(--muted); font-size: 11px; line-height: 1.4; margin: 7px 0 0 32px; word-break: break-word; }
-  .decision-code-block,
-  .control-code-block { margin: 8px 0 0 32px; }
-  .decision-meta,
-  .control-time { color: var(--faint); font-size: 10px; line-height: 1.35; margin: 7px 0 0 32px; }
-  .view-all-row {
-    display: flex; justify-content: center; margin-top: 9px;
-  }
-  .view-all-btn {
-    border: 1px solid rgba(124,106,255,0.3); background: rgba(124,106,255,0.08);
-    color: var(--accent2); border-radius: 8px; padding: 7px 10px;
-    font: inherit; font-size: 12px; font-weight: 700; cursor: pointer;
-    width: 100%;
-  }
-  .view-all-btn:hover { border-color: var(--accent2); color: var(--text); }
-  .full-list-modal { max-width: 680px; }
-  .full-list-body {
-    padding: 14px 18px 18px; max-height: min(70vh, 760px); overflow-y: auto;
-  }
-  .full-list-body .control-list,
-  .full-list-body .decision-list,
-  .full-list-body .activity-list { gap: 8px; }
-  .full-list-footer {
-    position: sticky; bottom: -18px; padding: 10px 0 0;
-    background: linear-gradient(180deg, rgba(16,16,21,0), rgba(16,16,21,0.96) 34%, rgba(16,16,21,0.96));
-  }
-  .full-list-count {
-    margin: 0 0 8px; text-align: center; color: var(--faint); font-size: 11px;
-  }
-  .full-list-modal.memory-modal { max-width: 780px; width: min(780px, 96vw); }
-  .full-list-modal.memory-modal .full-list-body { padding-top: 12px; }
-  .attention-modal { max-width: 720px; width: min(720px, 94vw); }
-  .attention-body { padding: 14px 18px 18px; max-height: min(70vh, 760px); overflow-y: auto; }
-  .attention-summary {
-    display: flex; align-items: center; justify-content: space-between; gap: 14px;
-    padding: 10px 12px; margin-bottom: 12px; border: 1px solid var(--border); border-radius: 8px;
-    background: rgba(255,255,255,0.025); color: var(--muted); font-size: 13px; font-weight: 760;
-  }
-  .attention-summary strong { color: var(--text); font-size: 20px; }
-  .attention-section { margin-top: 14px; }
-  .attention-section-head {
-    display: flex; align-items: center; gap: 8px; margin-bottom: 8px;
-    color: var(--muted); font-size: 11px; font-weight: 900; text-transform: uppercase; letter-spacing: 1.6px;
-  }
-  .attention-section-head .badge { transform: translateY(-1px); }
-  .memory-map { display: grid; gap: 12px; }
-  .memory-map-topbar {
-    display: flex; align-items: center; justify-content: space-between;
-    gap: 12px; max-width: 100%;
-  }
-  .memory-map-toolbar { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
-  .memory-map-actions { display: flex; align-items: center; gap: 10px; margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
-  .memory-map-tab {
-    border: 1px solid rgba(124,106,255,0.26); background: rgba(124,106,255,0.07);
-    color: var(--muted); border-radius: 999px; padding: 5px 9px;
-    font-size: 10px; font-weight: 800; line-height: 1; text-transform: uppercase;
-  }
-  .memory-map-tab strong { color: var(--text); font-weight: 850; }
-  .memory-map-legend {
-    display: inline-grid; grid-template-columns: auto minmax(116px, 148px) auto;
-    align-items: center; column-gap: 8px; max-width: 100%; margin-left: auto;
-    color: var(--faint); font-size: 9px; font-weight: 850; text-transform: uppercase;
-    letter-spacing: 0.08em;
-  }
-  .memory-legend-label { white-space: nowrap; }
-  .memory-legend-gradient {
-    width: 100%; height: 9px; border-radius: 999px;
-    border: 1px solid rgba(255,255,255,0.18);
-    background: linear-gradient(90deg, #20202a, #777485, #ebe7f6);
-    box-shadow: var(--inset-highlight);
-  }
-  @media (max-width: 560px) {
-    .memory-map-topbar { align-items: flex-start; flex-direction: column; }
-    .memory-map-legend {
-      grid-template-columns: auto minmax(82px, 1fr) auto;
-      width: 100%; margin-left: 0; font-size: 8.5px;
-    }
-  }
-  .memory-brain {
-    position: relative;
-    border: 1px solid rgba(124,106,255,0.28);
-    background:
-      radial-gradient(circle at 72% 32%, rgba(124,106,255,0.16), transparent 34%),
-      radial-gradient(circle at 24% 55%, rgba(52,211,153,0.11), transparent 36%),
-      linear-gradient(180deg, rgba(19,18,28,0.94), rgba(8,8,14,0.98));
-    border-radius: 11px; min-height: 420px; padding: 0; overflow: hidden;
-    box-shadow: var(--shadow-sm), var(--inset-highlight);
-  }
-  .memory-brain-canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-  .memory-brain-regions { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
-  .memory-brain-region {
-    position: absolute; transform: translate(-50%, -50%);
-    padding: 4px 8px; border-radius: 999px;
-    border: 1px solid rgba(255,255,255,0.08); background: rgba(10,10,16,0.38);
-    color: rgba(244,241,255,0.48); font-size: 9px; font-weight: 900;
-    line-height: 1; text-transform: uppercase; letter-spacing: 0.09em;
-    box-shadow: var(--inset-highlight);
-  }
-  .memory-brain-region.long { left: 72%; top: 18%; border-color: rgba(124,106,255,0.2); }
-  .memory-brain-region.mid { left: 22%; top: 26%; border-color: rgba(52,211,153,0.18); }
-  .memory-brain-region.short { left: 55%; top: 68%; border-color: rgba(245,158,11,0.2); }
-  .memory-brain-cluster {
-    position: absolute; inset: 0; z-index: 2; pointer-events: none;
-  }
-  .memory-brain-node {
-    position: absolute; transform: translate(-50%, -50%);
-    display: inline-flex; align-items: center; gap: 8px; max-width: min(100%, 230px);
-    min-height: 30px; border-radius: 999px; border: 1px solid rgba(141,120,255,0.35);
-    background: rgba(141,120,255,0.13); color: var(--text);
-    padding: 6px 6px 6px 12px; box-shadow: 0 10px 22px rgba(0,0,0,0.3), var(--inset-highlight);
-    pointer-events: auto;
-  }
-  .memory-brain-node.soft { color: rgba(244,241,255,0.7); }
-  .memory-brain-copy { min-width: 0; flex: 1 1 auto; display: inline-flex; }
-  .memory-brain-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 850; line-height: 1.1; }
-  .memory-brain-meta { display: none; }
-  .memory-node-delete {
-    border: 0; background: rgba(255,255,255,0.07); color: var(--muted);
-    border-radius: 999px; width: 26px; height: 26px; display: inline-flex;
-    align-items: center; justify-content: center; cursor: pointer; font: inherit;
-    font-size: 17px; font-weight: 850; line-height: 1; padding: 0; flex-shrink: 0;
-    margin: -3px -3px -3px 0; position: relative; z-index: 3; pointer-events: auto;
-  }
-  .memory-rows { margin-top: 14px; }
-  .memory-row-value { color: var(--text); font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
-  .memory-row .control-meta, .memory-row .control-actions { margin-left: 0; }
-  .memory-edit { display: flex; flex-direction: column; gap: 8px; }
-  .memory-edit label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 11px; }
-  .memory-edit textarea, .memory-edit input { width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; }
-  .memory-node-delete:hover { color: var(--text); background: rgba(248,113,113,0.2); }
-  .control-center-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-bottom: 10px; }
-  .control-tab {
-    border: 1px solid var(--border); background: linear-gradient(180deg, #19191f, #121218);
-    color: var(--muted); border-radius: 8px; padding: 3px 4px;
-    font: inherit; font-size: 11px; cursor: pointer; box-shadow: var(--inset-highlight);
-    display: flex; align-items: center; justify-content: center; gap: 5px; min-width: 0; min-height: 40px;
-  }
-  .control-tab:hover { border-color: var(--accent2); color: var(--text); }
-  .control-tab.active { border-color: rgba(124,106,255,0.65); color: var(--text); background: var(--accent-soft); }
-  .control-tab-icon { font-size: 16px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; }
-  .control-tab .badge { padding: 0 5px; font-size: 9px; }
   .control-pane { display: none; }
   .control-pane.active { display: block; }
-  .control-list { display: flex; flex-direction: column; gap: 8px; }
-  .control-card {
-    border: 1px solid rgba(255,255,255,0.055);
-    background: linear-gradient(180deg, #202028, #181820);
-    border-radius: var(--radius); padding: 10px 11px;
-    box-shadow: var(--shadow-sm), var(--inset-highlight);
+  .control-card, .card { padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
+  .control-top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .control-title { color: var(--text); font-size: var(--text-base); font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
+  .control-meta, .doctor-note { margin-top: 8px; color: var(--muted); font-size: var(--text-md); line-height: 1.45; overflow-wrap: anywhere; }
+  .doctor-note:first-child { color: var(--text); }
+  .control-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+  /* One size of button everywhere. Filled is the main thing to do. */
+  .mini-btn, .card-btn, .btn-sm, .view-all-btn {
+    min-height: 36px; min-width: 0; padding: 6px 14px; border: 1px solid var(--border); border-radius: var(--radius);
+    background: var(--surface); color: var(--text); font: inherit; font-size: var(--text-md); font-weight: 600; cursor: pointer;
   }
-  .control-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .control-icon { width: 24px; height: 24px; border-radius: 7px; display: inline-flex; align-items: center; justify-content: center; background: rgba(52,211,153,0.1); flex-shrink: 0; }
-  .control-title { color: var(--text); font-weight: 650; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .control-meta { color: var(--muted); font-size: 11px; line-height: 1.4; margin: 7px 0 0 32px; word-break: break-word; }
-  .memory-preview {
-    position: relative; min-height: 222px; margin: 2px 0 10px;
-    border: 1px solid rgba(124,106,255,0.16);
-    background:
-      radial-gradient(circle at 72% 34%, rgba(124,106,255,0.12), transparent 30%),
-      radial-gradient(circle at 24% 58%, rgba(52,211,153,0.08), transparent 32%),
-      linear-gradient(180deg, rgba(24,23,34,0.6), rgba(16,16,22,0.78));
-    border-radius: 8px; overflow: hidden; box-shadow: var(--inset-highlight);
-  }
-  .memory-preview-canvas,
-  .memory-preview-label-layer { position: absolute; inset: 0; width: 100%; height: 100%; }
-  .memory-preview-label-layer { pointer-events: none; z-index: 2; }
-  .memory-preview-regions { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
-  .memory-preview-region {
-    position: absolute; transform: translate(-50%, -50%);
-    color: rgba(244,241,255,0.38); font-size: 8.5px; font-weight: 900;
-    line-height: 1; text-transform: uppercase; letter-spacing: 0.11em;
-    text-shadow: 0 6px 18px rgba(0,0,0,0.42);
-  }
-  .memory-preview-region.long { left: 72%; top: 16%; }
-  .memory-preview-region.mid { left: 24%; top: 18%; }
-  .memory-preview-region.short { left: 55%; top: 60%; }
-  .memory-preview-callout {
-    position: absolute; transform: translate(-50%, -50%);
-    max-width: 136px; padding: 4px 8px; border-radius: 999px;
-    border: 1px solid rgba(141,120,255,0.35);
-    background: rgba(141,120,255,0.13); color: var(--text);
-    font-size: 10px; font-weight: 680; line-height: 1.1;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    box-shadow: 0 10px 22px rgba(0,0,0,0.3), var(--inset-highlight);
-    pointer-events: auto;
-  }
-  .memory-preview-callout.soft { color: rgba(244,241,255,0.72); opacity: 0.82; }
-  .memory-preview-legend {
-    position: absolute; left: 13px; right: 13px; bottom: 10px; z-index: 3;
-    display: grid; grid-template-columns: auto minmax(70px, 1fr) auto;
-    align-items: center; gap: 8px; color: var(--faint);
-    font-size: 8.5px; font-weight: 850; text-transform: uppercase;
-    letter-spacing: 0.08em; pointer-events: none;
-  }
-  .memory-preview-gradient {
-    height: 7px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.18);
-    background: linear-gradient(90deg, #20202a, #777485, #ebe7f6);
-    box-shadow: var(--inset-highlight);
-  }
-  .memory-chip-list { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; padding: 4px 4px 6px; }
-  .memory-chip-list.full { gap: 10px; }
-  .memory-chip {
-    display: inline-flex; align-items: center; gap: 7px; max-width: min(100%, 260px);
-    border: 1px solid rgba(141,120,255,0.35); background: rgba(141,120,255,0.13);
-    color: var(--text); border-radius: 999px; padding: 5px 5px 5px 10px;
-    font-size: 10.5px; font-weight: 720; line-height: 1.1; min-height: 26px;
-  }
-  .memory-chip.full { max-width: 100%; border-color: rgba(141,120,255,0.35); background: rgba(141,120,255,0.13); }
-  .memory-chip-kind {
-    flex-shrink: 0; color: var(--muted); font-size: 8.5px; font-weight: 850;
-    text-transform: uppercase; padding-right: 1px;
-  }
-  .memory-chip-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .memory-chip-value { color: var(--muted); font-weight: 650; }
-  .memory-chip-x {
-    border: 0; background: rgba(255,255,255,0.06); color: var(--muted);
-    border-radius: 999px; width: 17px; height: 17px; display: inline-flex;
-    align-items: center; justify-content: center; cursor: pointer; font: inherit;
-    line-height: 1; padding: 0; flex-shrink: 0;
-  }
-  .memory-chip-x:hover { color: var(--text); background: rgba(248,113,113,0.18); }
-  .doctor-body { margin: 8px 0 0 32px; display: grid; gap: 7px; }
-  .doctor-note { color: var(--muted); font-size: 11px; line-height: 1.4; word-break: break-word; }
-  .doctor-note strong { display: block; color: var(--text); font-size: 10px; letter-spacing: 0; text-transform: uppercase; margin-bottom: 2px; }
-  .doctor-body .control-meta,
-  .doctor-body .control-time { margin: 0; }
-  .control-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 9px 0 0 32px; }
-  .mini-btn {
-    border: 1px solid var(--border); background: #15151c; color: var(--muted);
-    border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 11px; cursor: pointer;
-  }
-  .mini-btn:hover { color: var(--text); border-color: var(--accent2); }
-  .mini-btn:disabled { opacity: 0.5; cursor: default; border-color: var(--border); }
-  .mini-btn.danger { color: var(--red); border-color: rgba(248,113,113,0.42); }
-  .mini-btn.good { color: var(--green); border-color: rgba(52,211,153,0.42); }
-  .card-btn {
-    background: linear-gradient(180deg, #19191f, #121218); border: 1px solid var(--border);
-    color: var(--text); border-radius: 6px; padding: 5px 12px;
-    font-size: 12px; cursor: pointer; transition: border-color 0.15s, opacity 0.15s;
-    font-family: inherit; box-shadow: var(--inset-highlight);
-    min-height: 34px; white-space: nowrap; min-width: 0;
-    overflow-wrap: anywhere;
-  }
-  .card-btn:hover { border-color: var(--accent2); }
-  .card-btn.approve { border-color: var(--green); color: var(--green); }
-  .card-btn.reject { border-color: var(--red); color: var(--red); }
-  .card-btn.primary {
-    background: linear-gradient(180deg, #8b7cff, #7563f4); border-color: rgba(255,255,255,0.08); color: #fff; font-weight: 600;
-    box-shadow: 0 10px 22px rgba(124,106,255,0.2), var(--inset-highlight);
-  }
-  .card-btn.secondary {
-    border-color: rgba(52,211,153,0.42); color: var(--green);
-    background: linear-gradient(180deg, rgba(52,211,153,0.12), rgba(52,211,153,0.05));
-  }
-  .card-btn.primary:hover { opacity: 0.85; }
-  .card-btn:disabled { opacity: 0.45; cursor: default; }
-  .update-actions {
-    display: flex; gap: 10px; justify-content: center; align-items: center;
-    flex-wrap: wrap;
-  }
-  .update-actions .card-btn {
-    min-height: 38px; padding: 7px 16px; font-size: 13px;
-  }
-  .update-actions .card-btn.primary {
-    min-width: 150px;
-  }
-  .update-modal {
-    width: min(92vw, 460px);
-    max-width: 460px;
-    overflow: hidden;
-    background: linear-gradient(180deg, #17171d, #111116);
-    border-color: rgba(255,255,255,0.09);
-  }
-  .update-modal .modal-header {
-    padding: 16px 18px 10px;
-    border-bottom: none;
-  }
-  .update-title {
-    display: flex; align-items: center; gap: 10px;
-    font-size: 14px; font-weight: 750; color: var(--text);
-  }
-  .update-title-icon {
-    width: 28px; height: 28px; border-radius: 8px;
-    display: inline-flex; align-items: center; justify-content: center;
-    background: rgba(124,106,255,0.12);
-    color: #c9c2ff; border: 1px solid rgba(124,106,255,0.22);
-    box-shadow: var(--inset-highlight);
-    font-size: 13px;
-  }
-  .update-body {
-    padding: 8px 18px 18px;
-  }
+  .card-btn { overflow-wrap: anywhere; }
+  :is(.page-head, .pref-row, .row-actions) > button { flex: none; white-space: nowrap; }
+  .mini-btn:hover, .card-btn:hover, .btn-sm:hover, .view-all-btn:hover { border-color: var(--accent-text); }
+  .mini-btn:disabled, .card-btn:disabled, .btn-sm:disabled { opacity: 0.5; cursor: default; }
+  .mini-btn.primary, .mini-btn.good, .card-btn.primary, .btn-sm:not(.btn-ghost) { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+  .mini-btn.danger, .card-btn.reject { color: var(--red); }
   .update-intro {
     display: grid; grid-template-columns: 34px minmax(0, 1fr);
     gap: 12px; align-items: start; margin-bottom: 14px;
   }
   .update-intro-icon,
   .update-status-icon {
-    width: 34px; height: 34px; border-radius: 9px;
+    width: 34px; height: 34px; border-radius: var(--radius);
     display: inline-flex; align-items: center; justify-content: center;
     flex-shrink: 0; font-size: 18px;
-    background: rgba(52,211,153,0.1);
-    border: 1px solid rgba(52,211,153,0.22);
+    background: rgb(var(--green-rgb) / 0.1);
+    border: 1px solid rgb(var(--green-rgb) / 0.22);
     color: var(--green);
     box-shadow: var(--inset-highlight);
   }
@@ -3312,14 +2546,14 @@ _HTML = r"""<!DOCTYPE html>
   .update-result h3 {
     margin: 0 0 4px;
     color: var(--text);
-    font-size: 16px;
+    font-size: var(--text-lg);
     line-height: 1.2;
   }
   .update-intro p,
   .update-result p {
     margin: 0;
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--text-sm);
     line-height: 1.45;
   }
   .update-checklist {
@@ -3330,24 +2564,24 @@ _HTML = r"""<!DOCTYPE html>
     display: grid; grid-template-columns: 22px minmax(0, 1fr);
     gap: 9px; align-items: center;
     padding: 9px 10px;
-    border: 1px solid rgba(255,255,255,0.06);
-    border-radius: 9px;
-    background: rgba(255,255,255,0.025);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: rgb(var(--ink-rgb) / 0.025);
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--text-sm);
   }
   .update-check span:first-child {
-    width: 22px; height: 22px; border-radius: 7px;
+    width: 22px; height: 22px; border-radius: var(--radius-sm);
     display: inline-flex; align-items: center; justify-content: center;
-    background: rgba(139,124,255,0.12);
-    color: #afa6ff; font-size: 12px;
+    background: rgb(var(--accent-rgb) / 0.12);
+    color: var(--accent-text); font-size: var(--text-sm);
   }
   .update-run-log {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 12px;
-    background: #0b0b10;
-    border: 1px solid rgba(255,255,255,0.07);
-    border-radius: 12px;
+    font-size: var(--text-sm);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
     padding: 12px;
     max-height: 300px;
     overflow-y: auto;
@@ -3357,38 +2591,38 @@ _HTML = r"""<!DOCTYPE html>
     display: grid; grid-template-columns: 34px minmax(0, 1fr);
     gap: 12px; align-items: start;
     padding: 12px;
-    border: 1px solid rgba(255,255,255,0.06);
+    border: 1px solid var(--border);
     border-left: 3px solid var(--green);
-    border-radius: 10px;
-    background: rgba(255,255,255,0.026);
+    border-radius: var(--radius-lg);
+    background: rgb(var(--ink-rgb) / 0.026);
   }
   .update-result.error {
-    border-color: rgba(255,255,255,0.06);
+    border-color: var(--border);
     border-left-color: var(--red);
-    background: rgba(248,113,113,0.045);
+    background: rgb(var(--red-rgb) / 0.045);
   }
   .update-result.warning {
-    border-color: rgba(255,255,255,0.06);
-    border-left-color: #facc15;
-    background: rgba(250,204,21,0.045);
+    border-color: var(--border);
+    border-left-color: var(--yellow);
+    background: rgb(var(--yellow-rgb) / 0.045);
   }
-  .update-result.error .update-status-icon { color: var(--red); border-color: rgba(248,113,113,0.24); background: rgba(248,113,113,0.08); }
-  .update-result.warning .update-status-icon { color: #facc15; border-color: rgba(250,204,21,0.24); background: rgba(250,204,21,0.08); }
+  .update-result.error .update-status-icon { color: var(--red); border-color: rgb(var(--red-rgb) / 0.24); background: rgb(var(--red-rgb) / 0.08); }
+  .update-result.warning .update-status-icon { color: var(--yellow); border-color: rgb(var(--yellow-rgb) / 0.24); background: rgb(var(--yellow-rgb) / 0.08); }
   .update-version-row {
     display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
     margin: 10px 0 0;
     color: var(--muted);
-    font-size: 11px;
+    font-size: var(--text-xs);
   }
   .update-version-pill {
     display: inline-flex; align-items: center;
     padding: 3px 7px;
-    border-radius: 999px;
-    border: 1px solid rgba(255,255,255,0.08);
-    background: rgba(255,255,255,0.04);
+    border-radius: var(--radius-full);
+    border: 1px solid var(--border);
+    background: rgb(var(--ink-rgb) / 0.04);
     color: var(--text);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 12px;
+    font-size: var(--text-sm);
   }
   .update-done-actions {
     display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap;
@@ -3400,24 +2634,14 @@ _HTML = r"""<!DOCTYPE html>
     justify-content: center;
     min-height: 36px;
     padding: 7px 14px;
-    font-size: 13px;
+    font-size: var(--text-md);
     line-height: 1;
-    border-radius: 8px;
+    border-radius: var(--radius);
   }
   .update-done-actions .card-btn.primary {
     min-width: 132px;
-    box-shadow: 0 10px 24px rgba(124,106,255,0.18), var(--inset-highlight);
+    box-shadow: none;
   }
-  .permission-expiry {
-    display: inline-flex; align-items: center; gap: 8px; margin: 0;
-    color: var(--muted); font-size: 11px;
-  }
-  .permission-expiry select {
-    background: #15151c; color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 5px 8px; font: inherit; font-size: 11px;
-    min-height: 34px; width: 118px;
-  }
-  .permission-expiry.compact { margin: 0; }
   @media (max-width: 720px) {
     .approval-actions,
     .approval-actions.web-scope,
@@ -3427,24 +2651,13 @@ _HTML = r"""<!DOCTYPE html>
       grid-column: auto;
       grid-row: auto;
     }
-    .approval-actions .card-btn { width: 100%; }
+    .approval-actions .card-btn { flex: 1 1 40%; }
   }
-  .empty { color: var(--muted); font-size: 12px; line-height: 1.45; }
-  .empty strong { display: block; color: var(--text); font-size: 13px; margin-bottom: 3px; font-weight: 600; }
-  .metric-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-  .metric {
-    border: 1px solid rgba(255,255,255,0.055); background: linear-gradient(180deg, #202028, #181820);
-    border-radius: var(--radius); padding: 10px;
-    box-shadow: var(--shadow-sm), var(--inset-highlight);
-  }
-  .metric-value { font-size: 20px; font-weight: 750; line-height: 1; }
-  .metric-label { color: var(--muted); font-size: 11px; margin-top: 6px; }
-  .activity-list { display: flex; flex-direction: column; gap: 8px; }
-  .activity-item { display: grid; grid-template-columns: 8px 1fr; gap: 9px; color: var(--muted); font-size: 12px; line-height: 1.4; }
-  .activity-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent2); margin-top: 4px; }
+  .empty { padding: 4px 0; color: var(--muted); font-size: var(--text-base); line-height: 1.5; }
+  .empty strong { display: block; margin-bottom: 4px; color: var(--text); font-weight: 600; }
   .activity-item strong { color: var(--text); font-weight: 600; }
   .run-activity {
-    margin-top: 9px; border-top: 1px solid rgba(255,255,255,0.075);
+    margin-top: 9px; border-top: 1px solid var(--border);
     padding-top: 9px; display: flex; flex-direction: column; gap: 6px;
     white-space: normal; font-style: normal;
   }
@@ -3454,12 +2667,12 @@ _HTML = r"""<!DOCTYPE html>
   .run-activity[hidden] { display: none; }
   .run-activity-head {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    color: var(--muted); font-size: 11px; font-weight: 700; text-transform: uppercase;
+    color: var(--muted); font-size: var(--text-xs); font-weight: 600;
   }
   .run-activity-body { display: flex; flex-direction: column; gap: 3px; }
   .run-activity-step {
     display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 8px; align-items: start;
-    color: var(--muted); font-size: 12px; line-height: 1.35;
+    color: var(--muted); font-size: var(--text-sm); line-height: 1.35;
   }
   .run-activity-step.child {
     margin-left: 18px;
@@ -3467,7 +2680,7 @@ _HTML = r"""<!DOCTYPE html>
   }
   .run-activity-icon {
     width: 14px; height: 14px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
-    border: 0; color: var(--muted); font-size: 12px; line-height: 1;
+    border: 0; color: var(--muted); font-size: var(--text-sm); line-height: 1;
     margin-top: 1px;
   }
   .run-activity-icon .ni { width:12px; height:12px; }
@@ -3476,7 +2689,7 @@ _HTML = r"""<!DOCTYPE html>
   .run-activity-step.failed .run-activity-icon,
   .run-activity-step.blocked .run-activity-icon { color: var(--red); }
   .run-activity-label { color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
-  .run-activity-detail { color: var(--muted); font-size: 11px; margin-top: 1px; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .run-activity-detail { color: var(--muted); font-size: var(--text-xs); margin-top: 1px; overflow-wrap: anywhere; white-space: pre-wrap; }
   .run-activity-step.has-subparts .run-activity-detail { line-height: 1.45; }
   .thinking-block {
     margin-top: 10px;
@@ -3485,67 +2698,71 @@ _HTML = r"""<!DOCTYPE html>
   }
   .thinking-block-body {
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--text-sm);
     line-height: 1.45;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
 
-  #health-bar { display: flex; align-items: center; gap: 8px; font-size: 13px; }
-  #health-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
-
   /* ── Settings modal ── */
   .modal-overlay {
-    position: fixed; inset: 0;
-    background: rgba(0,0,0,0.65); backdrop-filter: blur(4px);
-    display: flex; align-items: center; justify-content: center;
-    z-index: 100;
+    position: fixed; inset: 0; background: var(--scrim);
+    display: flex; align-items: center; justify-content: center; z-index: 100;
   }
   .modal {
-    background: var(--surface); border: 1px solid var(--border);
-    border-radius: 14px; width: 860px; max-width: 96vw;
-    max-height: 92vh; display: flex; flex-direction: column;
-    box-shadow: 0 24px 60px rgba(0,0,0,0.5);
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-bubble);
+    width: 860px; max-width: 96vw; max-height: 92vh; display: flex; flex-direction: column; box-shadow: var(--shadow-lg); overflow: hidden;
   }
   .modal-header {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 18px 20px 0; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: space-between; min-height: 60px;
+    padding: 10px 12px 10px 20px; flex-shrink: 0; border-bottom: 1px solid var(--border);
   }
-  .modal-header h2 { font-size: 16px; font-weight: 700; }
+  .modal-header h2 { font-size: var(--text-xl); font-weight: 600; }
   .modal-close {
-    background: none; border: none; color: var(--muted);
-    cursor: pointer; font-size: 18px; padding: 4px; line-height: 1;
-    transition: color 0.15s;
+    min-width: 36px; height: 36px; border: 0; border-radius: var(--radius); background: none; color: var(--muted);
+    font: inherit; font-size: 18px; line-height: 1; cursor: pointer;
   }
-  .modal-close:hover { color: var(--text); }
+  .page-back { display: flex; align-items: center; gap: 4px; margin-left: -8px; padding: 0 10px 0 6px; font-size: var(--text-md); }
+  .segmented { display: flex; flex: none; padding: 3px; border-radius: var(--radius); background: var(--surface2); border: 1px solid var(--border); }
+  .segmented button {
+    min-height: 32px; padding: 4px 14px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--muted);
+    font: inherit; font-size: var(--text-md); cursor: pointer;
+  }
+  .segmented button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+  .modal-close:hover { background: var(--surface2); color: var(--text); }
 
-  /* Settings tabs */
+  /* Settings: the list of parts on the left, the part on the right */
+  .page-settings { overflow: hidden; }
+  .page-settings .page-top { margin: 0; padding: 24px 24px 0; }
+  .page-settings .page-head { margin: 8px 24px 16px; }
+  #settings-overlay .settings-body { flex: 1; min-height: 0; display: flex; border-top: 1px solid var(--border); }
   .settings-nav {
-    display: flex; gap: 2px; padding: 14px 20px 0; flex-shrink: 0; flex-wrap: wrap;
+    width: 200px; flex: none; display: flex; flex-direction: column; gap: 1px; padding: 12px 10px; overflow-y: auto; border-right: 1px solid var(--border);
   }
+  .snav-label { padding: 12px 10px 4px; color: var(--muted); font-size: var(--text-xs); font-weight: 600; }
+  .snav-label:first-child { padding-top: 0; }
   .snav-btn {
-    background: none; border: none; color: var(--muted);
-    font-family: inherit; font-size: 13px; padding: 6px 12px;
-    cursor: pointer; border-radius: 7px; transition: background 0.15s, color 0.15s;
+    flex: none; min-height: 36px; padding: 6px 12px; border: 0; border-radius: var(--radius); background: none; color: var(--muted);
+    font: inherit; font-size: var(--text-md); text-align: left; white-space: nowrap; cursor: pointer;
   }
   .snav-btn:hover { background: var(--surface2); color: var(--text); }
-  .snav-btn.active { background: var(--surface2); color: var(--text); font-weight: 600; }
+  .snav-btn.active { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
   .users-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, .75fr); gap: 14px; align-items: start; }
   .user-card {
-    border: 1px solid rgba(255,255,255,0.055);
-    background: linear-gradient(180deg, #202028, #181820);
+    border: 1px solid var(--border);
+    background: var(--surface);
     border-radius: var(--radius); padding: 11px 12px; margin-bottom: 8px;
     box-shadow: var(--shadow-sm), var(--inset-highlight);
   }
   .user-card:last-child { margin-bottom: 0; }
   .user-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .user-name { color: var(--text); font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .user-name { color: var(--text); font-size: var(--text-md); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .user-role {
-    margin-left: auto; border: 1px solid var(--border); border-radius: 999px;
-    color: var(--muted); font-size: 10px; font-weight: 750; padding: 2px 7px; text-transform: uppercase;
+    margin-left: auto; border: 1px solid var(--border); border-radius: var(--radius-full);
+    color: var(--muted); font-size: var(--text-xs); font-weight: 600; padding: 2px 7px;
   }
-  .user-role.admin { color: var(--accent2); border-color: rgba(124,106,255,0.38); background: rgba(124,106,255,0.08); }
-  .user-meta { color: var(--muted); font-size: 11px; line-height: 1.4; margin-top: 7px; word-break: break-word; }
+  .user-role.admin { color: var(--accent2); border-color: rgb(var(--accent-rgb) / 0.38); background: rgb(var(--accent-rgb) / 0.08); }
+  .user-meta { color: var(--muted); font-size: var(--text-xs); line-height: 1.4; margin-top: 7px; word-break: break-word; }
   .user-edit-grid {
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px; margin-top: 10px;
@@ -3554,207 +2771,148 @@ _HTML = r"""<!DOCTYPE html>
   .user-field.is-hidden { display: none; }
   .user-field.full { grid-column: 1 / -1; }
   .user-field label {
-    display: block; color: var(--muted); font-size: 10px; font-weight: 750;
-    text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 5px;
+    display: block; color: var(--muted); font-size: var(--text-xs); font-weight: 600;
+    margin-bottom: 5px;
   }
   .user-field input, .user-field select {
-    width: 100%; height: 34px; background: rgba(10,10,14,0.42); color: var(--text);
-    border: 1px solid rgba(255,255,255,0.09); border-radius: 8px;
-    padding: 0 9px; font: inherit; font-size: 12px; outline: none;
+    width: 100%; height: 34px; background: var(--surface2); color: var(--text);
+    border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 0 9px; font: inherit; font-size: var(--text-sm); outline: none;
   }
   .user-field input:focus, .user-field select:focus {
-    border-color: rgba(124,106,255,0.58); box-shadow: 0 0 0 3px rgba(124,106,255,0.12);
+    border-color: rgb(var(--accent-rgb) / 0.58); box-shadow: 0 0 0 3px rgb(var(--accent-rgb) / 0.12);
   }
   .user-note-editor {
     margin-top: 10px;
   }
   .user-note-editor label {
-    display: block; color: var(--muted); font-size: 10px; font-weight: 750;
-    text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 5px;
+    display: block; color: var(--muted); font-size: var(--text-xs); font-weight: 600;
+    margin-bottom: 5px;
   }
   .user-note-editor textarea {
     width: 100%; min-height: 62px; resize: vertical;
-    background: rgba(10,10,14,0.42); color: var(--text);
-    border: 1px solid rgba(255,255,255,0.09); border-radius: 8px;
-    padding: 8px 9px; font: inherit; font-size: 12px; line-height: 1.45;
+    background: var(--surface2); color: var(--text);
+    border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 8px 9px; font: inherit; font-size: var(--text-sm); line-height: 1.45;
     outline: none;
   }
-  .user-note-editor textarea:focus { border-color: rgba(124,106,255,0.58); box-shadow: 0 0 0 3px rgba(124,106,255,0.12); }
-  .user-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; }
+  .user-note-editor textarea:focus { border-color: rgb(var(--accent-rgb) / 0.58); box-shadow: 0 0 0 3px rgb(var(--accent-rgb) / 0.12); }
+  .user-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; }
+  .user-actions > .form-hint { min-width: 0; overflow-wrap: anywhere; }
   .user-action-buttons { display: flex; align-items: center; gap: 9px; margin-left: auto; }
   .connection-add-grid {
-    border-top: 1px solid rgba(255,255,255,0.06);
+    border-top: 1px solid var(--border);
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px; padding-top: 12px; align-items: start;
   }
   .connection-add-grid .form-group { margin-bottom: 0; min-width: 0; }
   .connection-add-grid .connection-action { display: flex; justify-content: flex-end; align-items: center; gap: 9px; grid-column: 1 / -1; }
   .connection-add-grid .connection-action .btn-sm { min-width: 140px; }
-  .connection-card { border: 1px solid rgba(255,255,255,0.055); background: rgba(255,255,255,0.035); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 8px; }
+  .connection-card { border: 1px solid var(--border); background: rgb(var(--ink-rgb) / 0.035); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 8px; }
   .connection-card:last-child { margin-bottom: 0; }
-  .connection-summary { margin-top: 10px; color: var(--muted); font-size: 12px; line-height: 1.45; }
-  .connection-test-feedback { color: var(--muted); font-size: 12px; line-height: 1.45; }
+  .connection-summary { margin-top: 10px; overflow-wrap: anywhere; color: var(--muted); font-size: var(--text-sm); line-height: 1.45; }
+  .connection-test-feedback { color: var(--muted); font-size: var(--text-sm); line-height: 1.45; }
   .connection-test-feedback.ok { color: var(--green); }
   .connection-test-feedback.err { color: var(--red); }
-  .connection-permission-select { max-width: 180px; min-height: 34px; padding: 6px 28px 6px 10px; font-size: 12px; }
+  .connection-permission-select { max-width: 180px; min-height: 34px; padding: 6px 28px 6px 10px; font-size: var(--text-sm); }
   .connection-setup {
-    margin-top: 10px; color: var(--muted); font-size: 12px; line-height: 1.45;
-    border: 1px solid rgba(255,255,255,0.055); border-radius: 8px;
-    background: rgba(10,10,14,0.26); padding: 8px 10px;
+    margin-top: 10px; color: var(--muted); font-size: var(--text-sm); line-height: 1.45;
+    border: 1px solid var(--border); border-radius: var(--radius);
+    background: var(--surface2); padding: 8px 10px;
   }
-  .connection-setup summary { color: var(--text); cursor: pointer; font-weight: 750; }
+  .connection-setup summary { color: var(--text); cursor: pointer; font-weight: 600; }
   .connection-setup ol { margin: 8px 0 0 18px; padding: 0; }
   .connection-setup li { margin: 4px 0; }
   .connection-remove-btn {
-    height: 30px; padding: 0 10px; border-radius: 8px;
-    border: 1px solid rgba(248,113,113,0.28);
-    background: rgba(248,113,113,0.08); color: var(--red);
-    font: inherit; font-size: 12px; font-weight: 700; cursor: pointer;
+    height: 30px; padding: 0 10px; border-radius: var(--radius);
+    border: 1px solid rgb(var(--red-rgb) / 0.28);
+    background: rgb(var(--red-rgb) / 0.08); color: var(--red);
+    font: inherit; font-size: var(--text-sm); font-weight: 600; cursor: pointer;
     transition: border-color 0.15s, background 0.15s, color 0.15s, transform 0.15s;
   }
-  .connection-remove-btn:hover { border-color: rgba(248,113,113,0.52); background: rgba(248,113,113,0.13); color: #fecaca; transform: translateY(-1px); }
+  .connection-remove-btn:hover { border-color: rgb(var(--red-rgb) / 0.52); background: rgb(var(--red-rgb) / 0.13); color: var(--red); transform: translateY(-1px); }
   .connection-secondary-btn {
-    height: 30px; padding: 0 10px; border-radius: 8px;
-    border: 1px solid rgba(255,255,255,0.12);
-    background: rgba(255,255,255,0.045); color: var(--text);
-    font: inherit; font-size: 12px; font-weight: 700; cursor: pointer;
+    height: 30px; padding: 0 10px; border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: rgb(var(--ink-rgb) / 0.045); color: var(--text);
+    font: inherit; font-size: var(--text-sm); font-weight: 600; cursor: pointer;
     transition: border-color 0.15s, background 0.15s, color 0.15s, transform 0.15s;
   }
-  .connection-secondary-btn:hover { border-color: rgba(124,106,255,0.46); background: rgba(124,106,255,0.10); transform: translateY(-1px); }
+  .connection-secondary-btn:hover { border-color: rgb(var(--accent-rgb) / 0.46); background: rgb(var(--accent-rgb) / 0.10); transform: translateY(-1px); }
   .member-remove-btn {
-    height: 30px; padding: 0 10px; border-radius: 8px;
-    border: 1px solid rgba(248,113,113,0.28);
-    background: rgba(248,113,113,0.08); color: var(--red);
-    font: inherit; font-size: 12px; font-weight: 700; cursor: pointer;
+    height: 30px; padding: 0 10px; border-radius: var(--radius);
+    border: 1px solid rgb(var(--red-rgb) / 0.28);
+    background: rgb(var(--red-rgb) / 0.08); color: var(--red);
+    font: inherit; font-size: var(--text-sm); font-weight: 600; cursor: pointer;
     transition: border-color 0.15s, background 0.15s, color 0.15s, transform 0.15s;
   }
-  .member-remove-btn:hover { border-color: rgba(248,113,113,0.52); background: rgba(248,113,113,0.13); color: #fecaca; transform: translateY(-1px); }
+  .member-remove-btn:hover { border-color: rgb(var(--red-rgb) / 0.52); background: rgb(var(--red-rgb) / 0.13); color: var(--red); transform: translateY(-1px); }
   .user-add-card {
-    border: 1px solid rgba(52,211,153,0.16); border-radius: 10px;
-    background: linear-gradient(180deg, rgba(24,24,32,0.98), rgba(13,13,17,0.98));
+    border: 1px solid rgb(var(--green-rgb) / 0.16); border-radius: var(--radius-lg);
+    background: var(--surface);
     padding: 14px 15px; box-shadow: var(--shadow-sm), var(--inset-highlight);
   }
   @media (max-width: 900px) {
-    .users-layout { grid-template-columns: 1fr; }
-    .user-edit-grid { grid-template-columns: 1fr; }
-    .connection-add-grid { grid-template-columns: 1fr; }
-    .connection-add-grid .connection-action { justify-content: stretch; }
+    .users-layout, .user-edit-grid { grid-template-columns: minmax(0, 1fr); }
+    .connection-add-grid { grid-template-columns: minmax(0, 1fr); }
+    .connection-add-grid .connection-action { justify-content: stretch; flex-wrap: wrap; }
     .connection-add-grid .connection-action .btn-sm { width: 100%; }
   }
 
-  /* ── Cron styles ── */
-  .btn-sm {
-    background: var(--accent); color: #fff; border: none;
-    border-radius: var(--radius); padding: 6px 14px;
-    font: inherit; font-size: 12px; font-weight: 600;
-    cursor: pointer; transition: opacity 0.15s;
-  }
-  .btn-sm:hover { opacity: 0.85; }
-  .btn-ghost { background: var(--surface2); color: var(--text); }
-  .btn-ghost:hover { opacity: 0.8; }
-  .cron-row {
-    display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 14px;
-    padding: 13px 14px; border: 1px solid rgba(255,255,255,0.055);
-    border-radius: var(--radius); background: linear-gradient(180deg, #1f1f27, #17171e);
-    box-shadow: var(--shadow-sm), var(--inset-highlight);
-  }
-  .cron-info { flex: 1; min-width: 0; }
-  .cron-name { font-size: 15px; font-weight: 750; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .cron-meta { font-size: 12px; color: var(--muted); margin-top: 4px; line-height: 1.35; }
-  .cron-task { color: var(--text); opacity: 0.78; }
+  /* ── Scheduled jobs ── */
   .cron-toggle {
     position: relative; width: 42px; height: 24px; flex-shrink: 0;
   }
   .cron-toggle input { opacity: 0; width: 0; height: 0; }
   .cron-slider {
-    position: absolute; inset: 0; background: var(--border);
-    border-radius: 99px; cursor: pointer; transition: background 0.2s;
+    position: absolute; inset: 0; background: var(--border-strong);
+    border-radius: var(--radius-full); cursor: pointer; transition: background 0.2s;
   }
   .cron-slider::before {
     content: ''; position: absolute; width: 18px; height: 18px;
-    left: 3px; top: 3px; background: #fff; border-radius: 50%;
+    left: 3px; top: 3px; background: var(--knob); border-radius: 50%;
     transition: transform 0.2s;
   }
   .cron-toggle input:checked + .cron-slider { background: var(--accent); }
-  .cron-toggle input:checked + .cron-slider::before { transform: translateX(18px); }
-  .cron-del {
-    width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center;
-    background: transparent; border: 1px solid transparent; color: var(--muted); cursor: pointer;
-    font-size: 18px; padding: 0; border-radius: 7px; transition: color 0.15s, border-color 0.15s, background 0.15s;
+  .cron-toggle input:checked + .cron-slider::before { transform: translateX(18px); background: var(--on-accent); }
+  .cron-workspace-filter { display: flex; align-items: center; gap: 10px; margin-bottom: 24px; color: var(--muted); font-size: var(--text-md); }
+  .form-group input.small-number, .small-number {
+    width: 72px; height: 34px; padding: 0 10px; background: var(--surface2); border: 1px solid var(--border);
+    border-radius: var(--radius); color: var(--text); font: inherit; font-size: var(--text-md);
   }
-  .cron-del:hover { color: #ef4444; border-color: rgba(248,113,113,0.38); background: rgba(248,113,113,0.08); }
-  .cron-toolbar {
-    display: flex; align-items: flex-start; justify-content: space-between; gap: 18px;
-    padding: 0 0 14px; margin-bottom: 14px;
-    border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
-  }
-  .cron-toolbar-actions {
-    display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end;
-  }
-  .cron-workspace-filter {
-    display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; font-weight: 650;
-  }
-  .cron-workspace-filter select {
-    width: min(260px, 34vw);
-    background: var(--surface2); border: 1px solid var(--border); color: var(--text);
-    border-radius: 8px; padding: 6px 10px; font: inherit; font-size: 12px; outline: none;
-  }
-  .cron-heading { font-size: 16px; font-weight: 750; color: var(--text); margin-bottom: 4px; }
-  .cron-subcopy { color: var(--muted); font-size: 13px; line-height: 1.4; max-width: 620px; }
-  .cron-form-panel {
-    display: none; background: linear-gradient(180deg, #202028, #181820);
-    border: 1px solid rgba(255,255,255,0.07); border-radius: var(--radius);
-    padding: 16px; margin-bottom: 16px; box-shadow: var(--shadow-sm), var(--inset-highlight);
-  }
-  .cron-form-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 0.34fr); gap: 12px; }
+  .cron-form-panel { display: none; margin-bottom: 28px; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
+  .cron-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 16px; }
   .cron-form-grid .form-group { min-width: 0; }
-  .cron-list { display: grid; gap: 10px; }
-  /* dash panel cron mini-row */
-  .cron-dash-row {
-    display: flex; align-items: center; gap: 8px;
-    padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 12px;
-  }
-  .cron-dash-row:last-child { border-bottom: none; }
-  .cron-dash-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
-  .cron-dash-dot.on { background: #22c55e; }
-  .cron-dash-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
-  .cron-dash-next { color: var(--muted); white-space: nowrap; font-size: 11px; }
+  .modal-body { flex: 1; min-width: 0; overflow-y: auto; padding: 24px 28px 40px; }
+  .modal-body > .settings-tab { max-width: 880px; }
 
-  .modal-body { flex: 1; overflow-y: auto; padding: 20px 28px; }
-
+  /* Settings: one column of cards, and above them what this part is for. */
+  .pref-hero, .setup-hero { margin-bottom: 20px; }
+  .pref-hero-title, .setup-hero-title { color: var(--text); font-size: var(--text-xl); font-weight: 600; }
+  .pref-hero-copy, .setup-hero-copy { margin-top: 4px; color: var(--muted); font-size: var(--text-md); line-height: 1.45; }
+  .pref-layout, .pref-layout > div:not(.pref-card), .settings-feature-grid > div:not(.pref-card), .setup-layout, .setup-main, .security-policy-grid, .security-policy-stack, .settings-feature-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .settings-tab :is(.settings-panel, .pref-card, .setup-card) { margin: 0; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
+  .settings-tab .settings-panel + .settings-panel { margin-top: 16px; }
+  .settings-panel-title, .pref-card-title, .setup-card-title, .sentinel-policy-title, .domain-management-title { color: var(--text); font-size: var(--text-base); font-weight: 600; }
+  .settings-panel-title { margin-bottom: 12px; }
+  .pref-card-note { color: var(--muted); font-size: var(--text-sm); }
   .settings-tab { display: none; }
   .settings-tab.active {
     display: block;
     width: 100%;
     margin: 0;
   }
-  #tab-preferences .pref-hero,
-  #tab-preferences .pref-layout,
-  #tab-setup .setup-hero,
-  #tab-setup .setup-layout,
-  #tab-security .pref-hero,
-  #tab-security .pref-layout,
-  #tab-builder .pref-hero,
-  #tab-builder .pref-layout,
-  #tab-execution .pref-hero,
-  #tab-execution .pref-layout,
-  #tab-doctor .pref-hero,
-  #tab-doctor .pref-layout {
-    max-width: none;
-    margin-left: 0;
-    margin-right: 0;
-  }
 
   /* Form fields */
   .form-group { margin-bottom: 14px; }
   .form-group label {
-    display: block; font-size: 12px; font-weight: 600;
-    color: var(--muted); margin-bottom: 5px; letter-spacing: 0.3px;
+    display: block; font-size: var(--text-sm); font-weight: 600;
+    color: var(--muted); margin-bottom: 5px;
   }
   .form-group input, .form-group select, .form-group textarea {
     width: 100%; background: var(--surface2); border: 1px solid var(--border);
-    color: var(--text); border-radius: 8px; padding: 9px 12px;
-    font-size: 13px; font-family: inherit; outline: none;
+    color: var(--text); border-radius: var(--radius); padding: 9px 12px;
+    font-size: var(--text-md); font-family: inherit; outline: none;
     transition: border-color 0.15s; box-sizing: border-box;
   }
   .form-group select {
@@ -3776,33 +2934,19 @@ _HTML = r"""<!DOCTYPE html>
     padding-right: 40px;
   }
   .settings-tab select:hover {
-    border-color: rgba(167,139,250,0.42);
+    border-color: rgb(var(--accent-rgb) / 0.42);
   }
   .settings-tab select:disabled {
     cursor: not-allowed;
     opacity: 0.62;
   }
   .settings-tab select::-ms-expand { display: none; }
-  .form-hint { font-size: 11px; color: var(--muted); margin-top: 4px; }
-  .form-group label.check-row {
-    display: inline-flex; align-items: center; gap: 8px;
-    margin-bottom: 0; cursor: pointer;
-  }
-  .form-group label.check-row input[type="checkbox"] {
-    width: auto; padding: 0; flex: 0 0 auto;
-  }
-  .connector-toggle-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 14px;
-    padding: 10px 0;
-  }
-  .connector-toggle-row .toggle-copy { min-width: 0; }
-  .connector-toggle-row .toggle-title { color: var(--text); font-weight: 650; font-size: 13px; }
-  .connector-toggle-row .form-hint { margin-top: 3px; }
+  .form-hint { font-size: var(--text-xs); color: var(--muted); margin-top: 4px; }
   .model-test-row {
     display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   }
   #model-test-feedback {
-    min-height: 18px; font-size: 11px; color: var(--muted);
+    min-height: 18px; font-size: var(--text-xs); color: var(--muted);
   }
   #model-test-feedback.ok { color: var(--green); }
   #model-test-feedback.err { color: var(--red); }
@@ -3811,8 +2955,8 @@ _HTML = r"""<!DOCTYPE html>
   }
   .field-label-row label { margin-bottom:0; }
   .field-badge {
-    color:var(--muted); font-size:10px; font-weight:700; letter-spacing:0.04em;
-    text-transform:uppercase; white-space:nowrap;
+    color:var(--muted); font-size:var(--text-xs); font-weight: 600;
+    white-space:nowrap;
   }
   .inline-field-action {
     display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:stretch;
@@ -3826,19 +2970,19 @@ _HTML = r"""<!DOCTYPE html>
   }
   .chat-model-form-grid .card-btn { min-height:40px; white-space:nowrap; align-self:stretch; }
   .chat-model-list { display:grid; gap:8px; margin-top:10px; }
-  .chat-model-item { border-color:rgba(255,255,255,0.08); }
-  .chat-model-item:first-child { border-color:rgba(52,211,153,0.28); background:rgba(52,211,153,0.045); }
+  .chat-model-item { border-color:var(--border); }
+  .chat-model-item:first-child { border-color:rgb(var(--green-rgb) / 0.28); background:rgb(var(--green-rgb) / 0.045); }
   .chat-model-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; justify-content:flex-end; }
   .chat-model-test-btn {
     min-height:30px; padding:0 11px; white-space:nowrap;
   }
   .chat-model-remove-btn {
-    width:30px; height:30px; border-radius:7px; border:1px solid var(--border); background:var(--surface);
+    width:30px; height:30px; border-radius: var(--radius-sm); border:1px solid var(--border); background:var(--surface);
     color:var(--muted); cursor:pointer; display:inline-flex; align-items:center; justify-content:center;
   }
   .chat-model-remove-btn:hover { border-color:var(--red); color:var(--red); }
   .field-feedback {
-    display:block; min-height:18px; margin-top:6px; font-size:11px; color:var(--muted);
+    display:block; min-height:18px; margin-top:6px; font-size:var(--text-xs); color:var(--muted);
   }
   .field-feedback.ok { color:var(--green); }
   .field-feedback.err { color:var(--red); }
@@ -3848,54 +2992,52 @@ _HTML = r"""<!DOCTYPE html>
     padding-top:2px;
   }
   .model-default-copy { min-width:0; }
-  .model-default-title { color:var(--text); font-size:12px; font-weight:750; }
-  .model-default-hint { color:var(--muted); font-size:11px; line-height:1.4; margin-top:2px; }
+  .model-default-title { color:var(--text); font-size:var(--text-sm); font-weight: 600; }
+  .model-default-hint { color:var(--muted); font-size:var(--text-xs); line-height:1.4; margin-top:2px; }
   .model-default-row .card-btn { white-space:nowrap; }
   .oauth-actions { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; }
   .oauth-action-btn {
-    font-size:12px; padding:5px 12px; border-radius:6px; border:1px solid var(--border);
+    font-size:var(--text-sm); padding:5px 12px; border-radius: var(--radius-sm); border:1px solid var(--border);
     background:var(--surface3); color:var(--text); cursor:pointer; transition:background 0.15s;
   }
   .oauth-action-btn:hover { background:var(--surface2); }
   .oauth-action-btn.danger { color:var(--red); border-color:var(--red); }
-  .oauth-action-btn.danger:hover { background:rgba(255,80,80,0.08); }
+  .oauth-action-btn.danger:hover { background:rgb(var(--red-rgb) / 0.08); }
   .oauth-output {
     display:none; margin-top:10px; max-height:180px; overflow:auto;
     white-space:pre-wrap; word-break:break-word; line-height:1.45;
-    background:#0b0b10; border:1px solid rgba(255,255,255,0.08);
-    border-radius:8px; padding:10px 12px; color:var(--muted);
+    background:var(--surface); border:1px solid var(--border);
+    border-radius: var(--radius); padding:10px 12px; color:var(--muted);
     font:11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
-  .oauth-output.ok { border-color:rgba(52,211,153,0.28); color:#bbf7d0; }
-  .oauth-output.err { border-color:rgba(248,113,113,0.34); color:#fecaca; }
+  .oauth-output.ok { border-color:rgb(var(--green-rgb) / 0.28); color:var(--green); }
+  .oauth-output.err { border-color:rgb(var(--red-rgb) / 0.34); color:var(--red); }
   .model-test-results { margin-top:12px; display:flex; flex-direction:column; gap:5px; }
   .model-test-result-row {
-    display:flex; align-items:baseline; gap:8px; font-size:12px;
-    padding:7px 12px; border-radius:7px; background:var(--surface2);
+    display:flex; align-items:baseline; gap:8px; font-size:var(--text-sm);
+    padding:7px 12px; border-radius: var(--radius-sm); background:var(--surface2);
     border-left:3px solid var(--border);
   }
   .model-test-result-row.mtr-ok  { border-left-color:var(--green); }
   .model-test-result-row.mtr-err { border-left-color:var(--red); }
-  .model-test-result-row.mtr-warn { border-left-color:var(--yellow); }
   .mtr-icon  { flex-shrink:0; font-style:normal; width:14px; text-align:center; }
-  .mtr-name  { font-weight:500; font-size:12px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .mtr-status { color:var(--muted); font-size:11px; margin-left:auto; flex-shrink:0; padding-left:6px; white-space:nowrap; }
-  .mtr-err-detail { color:var(--red); font-size:11px; padding-left:22px; margin-top:3px; word-break:break-word; width:100%; }
+  .mtr-name  { font-weight:500; font-size:var(--text-sm); min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .mtr-status { color:var(--muted); font-size:var(--text-xs); margin-left:auto; flex-shrink:0; padding-left:6px; white-space:nowrap; }
+  .mtr-err-detail { color:var(--red); font-size:var(--text-xs); padding-left:22px; margin-top:3px; word-break:break-word; width:100%; }
   .mtr-ok .mtr-status  { color:var(--green); }
   .mtr-err .mtr-status { color:var(--red); }
-  .mtr-warn .mtr-status { color:var(--yellow); }
   .model-provider-body {
-    margin-top:14px; padding-top:14px; border-top:1px solid rgba(255,255,255,0.06);
+    margin-top:14px; padding-top:14px; border-top:1px solid var(--border);
   }
   .model-config-section {
-    margin-top:14px; padding:14px; border:1px solid rgba(255,255,255,0.075);
-    border-radius:10px; background:rgba(0,0,0,0.11);
+    margin-top:14px; padding:14px; border:1px solid var(--border);
+    border-radius: var(--radius-lg); background: var(--surface2);
   }
   .model-section-header {
     display:flex; align-items:flex-start; justify-content:space-between; gap:16px; margin-bottom:14px;
   }
-  .model-section-title { color:var(--text); font-size:14px; font-weight:750; line-height:1.25; }
-  .model-section-copy { color:var(--muted); font-size:12px; line-height:1.4; margin-top:3px; }
+  .model-section-title { color:var(--text); font-size:var(--text-base); font-weight: 600; line-height:1.25; }
+  .model-section-copy { color:var(--muted); font-size:var(--text-sm); line-height:1.4; margin-top:3px; }
   .model-section-toggle { display:flex; align-items:center; gap:10px; flex-shrink:0; margin-top:1px; }
   @media (max-width: 720px) {
     .model-section-header { flex-direction:column; }
@@ -3919,51 +3061,51 @@ _HTML = r"""<!DOCTYPE html>
     .media-model-form-grid { grid-template-columns: 1fr; align-items:stretch; }
   }
   .media-model-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:12px; }
-  #media-model-feedback { min-height:18px; font-size:11px; color:var(--muted); }
+  #media-model-feedback { min-height:18px; font-size:var(--text-xs); color:var(--muted); }
   #media-model-feedback.err { color:var(--red); }
   #media-model-feedback.ok { color:var(--green); }
   .media-model-list { display:grid; gap:8px; margin-top:12px; }
   .media-model-item {
     display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:10px;
-    padding:10px 12px; border:1px solid var(--border); border-radius:8px; background:rgba(0,0,0,0.12);
+    padding:10px 12px; border:1px solid var(--border); border-radius: var(--radius); background: var(--surface2);
   }
   .media-model-title {
-    color:var(--text); font-size:13px; font-weight:750; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+    color:var(--text); font-size:var(--text-md); font-weight: 600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
   }
   .media-model-meta { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
   .media-model-defaults { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
   .media-default-btn {
     border:1px solid var(--border); background:var(--surface); color:var(--muted);
-    border-radius:6px; padding:4px 8px; font:inherit; font-size:11px; cursor:pointer;
+    border-radius: var(--radius-sm); padding:4px 8px; font:inherit; font-size:var(--text-xs); cursor:pointer;
   }
   .media-default-btn:hover { border-color:var(--accent2); color:var(--text); }
-  .media-default-btn.active { border-color:rgba(52,211,153,0.38); color:var(--green); background:rgba(52,211,153,0.08); }
+  .media-default-btn.active { border-color:rgb(var(--green-rgb) / 0.38); color:var(--green); background:rgb(var(--green-rgb) / 0.08); }
   .media-remove-btn {
-    width:28px; height:28px; border-radius:7px; border:1px solid var(--border); background:var(--surface);
+    width:28px; height:28px; border-radius: var(--radius-sm); border:1px solid var(--border); background:var(--surface);
     color:var(--muted); cursor:pointer; display:inline-flex; align-items:center; justify-content:center;
   }
   .media-remove-btn:hover { border-color:var(--red); color:var(--red); }
   .admin-model-strip {
     display:flex; align-items:center; gap:10px; flex-wrap:wrap;
     background:var(--surface2); border:1px solid var(--accent);
-    border-radius:8px; padding:9px 13px; margin-top:10px; font-size:12px;
+    border-radius: var(--radius); padding:9px 13px; margin-top:10px; font-size:var(--text-sm);
   }
   .admin-model-strip .ams-label { color:var(--muted); flex-shrink:0; }
   .admin-model-strip .ams-value { font-weight:600; color:var(--accent); flex:1; min-width:0; word-break:break-all; }
   .admin-model-strip .ams-clear {
-    font-size:11px; padding:3px 9px; border-radius:5px; border:1px solid var(--border);
+    font-size:var(--text-xs); padding:3px 9px; border-radius: var(--radius-sm); border:1px solid var(--border);
     background:transparent; color:var(--muted); cursor:pointer; flex-shrink:0;
   }
   .admin-model-strip .ams-clear:hover { color:var(--red); border-color:var(--red); }
   .model-force-row { display:flex; align-items:center; gap:8px; margin-top:6px; flex-wrap:wrap; }
-  #model-force-feedback { font-size:11px; color:var(--muted); }
+  #model-force-feedback { font-size:var(--text-xs); color:var(--muted); }
   #model-force-feedback.ok { color:var(--green); }
   #model-force-feedback.err { color:var(--red); }
 
   /* Connector cards in settings */
   .connector-card {
-    background: var(--surface2); border: 1px solid var(--border);
-    border-radius: var(--radius); padding: 14px 16px; margin-bottom: 12px;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius-lg); padding: 14px 16px; margin-bottom: 12px;
   }
   .connector-header {
     display: flex; align-items: center; gap: 12px; margin-bottom: 14px;
@@ -3975,52 +3117,36 @@ _HTML = r"""<!DOCTYPE html>
     display: flex; align-items: center; gap: 12px; min-width: 0;
   }
   .connector-icon {
-    width: 36px; height: 36px; border-radius: 9px;
+    width: 36px; height: 36px; border-radius: var(--radius);
     display: flex; align-items: center; justify-content: center;
     font-size: 18px; background: var(--surface); border: 1px solid var(--border);
     flex-shrink: 0;
   }
-  .connector-name { font-weight: 600; font-size: 14px; }
-  .connector-status { font-size: 11px; margin-top: 2px; }
+  .connector-name { font-weight: 600; font-size: var(--text-base); }
+  .connector-status { font-size: var(--text-xs); margin-top: 2px; }
   .connector-status.ok { color: var(--green); }
   .connector-status.live { color: var(--green); }
   .connector-status.warn { color: var(--yellow); }
   .connector-status.missing { color: var(--muted); }
-  .connector-toggle-hint { color: var(--muted); font-size: 11px; margin: -4px 0 14px 48px; }
+  .connector-toggle-hint { color: var(--muted); font-size: var(--text-xs); margin: -4px 0 14px 48px; }
   .service-control-card .connector-header { justify-content: space-between; align-items: flex-start; }
-  .service-control-copy { color: var(--muted); font-size: 12px; line-height: 1.45; margin-top: 3px; }
-  .service-feedback { color: var(--muted); font-size: 11px; min-height: 16px; }
+  .service-control-copy { color: var(--muted); font-size: var(--text-sm); line-height: 1.45; margin-top: 3px; }
+  .service-feedback { color: var(--muted); font-size: var(--text-xs); min-height: 16px; }
   .service-feedback.ok { color: var(--green); }
   .service-feedback.error { color: var(--red); }
   .service-status-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
   .service-status-item {
-    border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
-    background: rgba(0,0,0,0.12); min-width: 0;
+    border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 10px;
+    background: var(--surface2); min-width: 0;
   }
-  .service-status-name { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 750; }
+  .service-status-name { display: flex; align-items: center; gap: 6px; font-size: var(--text-sm); font-weight: 600; }
   .service-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: 0 0 auto; }
-  .service-dot.live { background: var(--green); box-shadow: 0 0 0 3px rgba(52,211,153,0.12); }
-  .service-dot.warn { background: var(--yellow); box-shadow: 0 0 0 3px rgba(251,191,36,0.1); }
+  .service-dot.live { background: var(--green); box-shadow: 0 0 0 3px rgb(var(--green-rgb) / 0.12); }
+  .service-dot.warn { background: var(--yellow); box-shadow: 0 0 0 3px rgb(var(--yellow-rgb) / 0.1); }
   .service-dot.off { background: var(--muted); }
-  .service-status-detail { color: var(--muted); font-size: 11px; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .connector-divider {
-    height: 1px; background: var(--border); margin: 12px -16px;
-  }
+  .service-status-detail { color: var(--muted); font-size: var(--text-xs); margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   /* General tab setting groups */
-  .settings-panel {
-    background: linear-gradient(180deg, rgba(255,255,255,0.035), rgba(255,255,255,0.018));
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 14px 16px;
-    margin-bottom: 12px;
-    box-shadow: var(--inset-highlight);
-  }
-  .settings-panel-title {
-    font-size: 11px; font-weight: 700; text-transform: uppercase;
-    letter-spacing: 0.08em; color: var(--muted);
-    margin-bottom: 10px;
-  }
   .settings-panel .form-group:last-child { margin-bottom: 0; }
   .feat-row {
     display: flex; align-items: center; justify-content: space-between;
@@ -4033,13 +3159,13 @@ _HTML = r"""<!DOCTYPE html>
   }
   .settings-panel > .settings-panel-title + .feat-row { padding-top: 0; }
   .feat-info { flex: 1; min-width: 0; }
-  .feat-name { font-size: 13px; font-weight: 500; color: var(--text); margin-bottom: 2px; }
-  .feat-desc { font-size: 12px; color: var(--muted); line-height: 1.4; }
+  .feat-name { font-size: var(--text-md); font-weight: 500; color: var(--text); margin-bottom: 2px; }
+  .feat-desc { font-size: var(--text-sm); color: var(--muted); line-height: 1.4; }
   .feat-row select,
   .feat-row input[type="text"] {
     background-color: var(--surface2); border: 1px solid var(--border);
-    color: var(--text); border-radius: 7px; padding: 5px 10px;
-    font-size: 12px; font-family: inherit; outline: none; flex-shrink: 0;
+    color: var(--text); border-radius: var(--radius-sm); padding: 5px 10px;
+    font-size: var(--text-sm); font-family: inherit; outline: none; flex-shrink: 0;
     transition: border-color 0.15s, background-color 0.15s;
     min-height: 32px; box-sizing: border-box;
   }
@@ -4052,7 +3178,6 @@ _HTML = r"""<!DOCTYPE html>
   .feat-row input[type="text"]:focus { border-color: var(--accent); }
   #composer-mode,
   .logs-toolbar select,
-  .permission-expiry select,
   .feat-row select {
     appearance: none;
     -webkit-appearance: none;
@@ -4065,19 +3190,17 @@ _HTML = r"""<!DOCTYPE html>
   }
   #composer-mode:hover,
   .logs-toolbar select:hover,
-  .permission-expiry select:hover,
   .feat-row select:hover {
-    border-color: rgba(167,139,250,0.42);
+    border-color: rgb(var(--accent-rgb) / 0.42);
   }
   #composer-mode::-ms-expand,
   .logs-toolbar select::-ms-expand,
-  .permission-expiry select::-ms-expand,
   .feat-row select::-ms-expand { display: none; }
   .feat-row[hidden] { display: none; }
 
   /* Save feedback */
   #save-feedback {
-    font-size: 12px; padding: 4px 0; min-height: 20px;
+    font-size: var(--text-sm); padding: 4px 0; min-height: 20px;
     transition: color 0.3s;
   }
   #save-feedback.ok { color: var(--green); }
@@ -4090,20 +3213,22 @@ _HTML = r"""<!DOCTYPE html>
   }
   .confirm-modal {
     width: 420px; max-width: calc(100vw - 32px);
-    border-radius: 12px;
+    border-radius: var(--radius-lg);
   }
   .confirm-body {
     padding: 20px; display: grid; grid-template-columns: 56px 1fr; gap: 16px;
     align-items: start;
   }
   .confirm-icon {
-    width: 52px; height: 52px; border-radius: 12px;
+    width: 52px; height: 52px; border-radius: var(--radius-lg);
     display: inline-flex; align-items: center; justify-content: center;
-    border: 1px solid rgba(248,113,113,0.24); background: rgba(248,113,113,0.08);
+    border: 1px solid rgb(var(--red-rgb) / 0.24); background: rgb(var(--red-rgb) / 0.08);
   }
   .confirm-icon .ni { width: 42px; height: 42px; }
-  .confirm-copy h2 { font-size: 16px; line-height: 1.25; margin: 0 0 8px; }
-  .confirm-copy p { color: var(--muted); font-size: 13px; line-height: 1.45; margin: 0; }
+  .calm .confirm-icon { border-color: rgb(var(--accent-rgb) / 0.24); background: var(--accent-soft); color: var(--accent-text); }
+  .calm .confirm-icon .ni { width: 26px; height: 26px; }
+  .confirm-copy h2 { font-size: var(--text-lg); line-height: 1.25; margin: 0 0 8px; }
+  .confirm-copy p { color: var(--muted); font-size: var(--text-md); line-height: 1.45; margin: 0; }
   .confirm-actions {
     grid-column: 1 / -1; display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px;
   }
@@ -4115,240 +3240,294 @@ _HTML = r"""<!DOCTYPE html>
   }
 
   @media (max-width: 768px) {
-    #dash-panel { display: none; }
-    #chat-panel { border-right: none; }
-    .header-subtitle, #model-pill { display: none; }
-    #input-row { grid-template-columns: auto auto minmax(0, 1fr) auto; }
-    #user-input { grid-column: 3 / 4; }
-    #attach-btn { grid-column: 4 / 5; }
-    #composer-mode { grid-column: 1 / 4; width: 100%; }
-    #send-btn { grid-column: 4 / 5; grid-row: 2 / 3; height: 42px; align-self: end; }
-  }
-  /* Every button stays on screen in a narrow window. Its name is still in the tooltip and for screen readers. */
-  @media (max-width: 900px) {
-    .status-pill { padding: 0 8px; }
-    .update-version { display: none; }
-    #status-label, #settings-btn span {
-      position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+    #menu-btn { display: inline-grid; }
+    #sidebar {
+      position: fixed; inset: 0 auto 0 0; z-index: 90; width: min(300px, 84vw); visibility: hidden;
+      transform: translateX(-100%); transition: transform .18s ease, visibility .18s;
     }
-    #settings-btn { width: 40px; padding: 0; }
-  }
-  @media (max-width: 600px) {
-    header { gap: 6px; padding: 8px 10px; }
-    .header-right { gap: 5px; }
-    .version-tag { display: none; }
-    .brand-mark { width: 36px; height: 36px; }
+    body.menu-open #sidebar { transform: none; visibility: visible; box-shadow: var(--shadow-lg); }
+    body.menu-open #menu-scrim { display: block; position: fixed; inset: 0; z-index: 80; border: 0; background: var(--scrim); }
+    .nav-item { min-height: 44px; }
+    .icon-btn, #attention-chip, .pop-item { min-height: 44px; }
+    .icon-btn { width: 44px; }
+    #topbar { padding: 6px 8px; gap: 2px; }
+    #header-model-provider { display: none; }
+    .model-switcher select { max-width: 46vw; }
+    .page { left: 0; }
+    .page-in { padding: 10px 16px calc(40px + env(safe-area-inset-bottom)); }
+    .page-menu { display: inline-grid; }
+    .page-back { min-height: 44px; }
+    .page-search, .page-tabs button { min-height: 44px; }
+    .row { padding-right: 8px; }
+    /* Buttons with words go below the text, icons stay beside it. */
+    .row:has(> .row-actions :is(.mini-btn, .btn-sm)) { flex-wrap: wrap; }
+    .row:has(> .row-actions :is(.mini-btn, .btn-sm)) > .row-text { flex-basis: 100%; }
+    .row:has(> .row-actions :is(.mini-btn, .btn-sm)) > .row-actions { max-width: none; }
+    .page-tabs, .settings-nav { scrollbar-width: none; }
+    .page-settings .page-top { padding: 10px 16px 0; }
+    .page-settings .page-head { margin: 0 16px 12px; }
+    .limit-field { flex-wrap: wrap; }
+    #messages { padding: 18px 16px; }
+    #input-wrap { padding: 8px 12px calc(12px + env(safe-area-inset-bottom)); }
+    #slash-suggestions { left: 12px; right: 12px; }
+    .card-btn, .mini-btn, .btn-sm, .view-all-btn { min-height: 44px; }
+    #settings-overlay .settings-body { flex-direction: column; }
+    .settings-nav { width: auto; flex-direction: row; gap: 4px; padding: 10px 12px; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--border); }
+    .snav-btn { min-height: 40px; }
+    .snav-label { display: none; }
+    #settings-overlay .modal-body { padding: 16px 14px 24px; }
+    #settings-overlay .settings-feature-grid, #settings-overlay .pref-layout { grid-template-columns: minmax(0, 1fr); }
+    #settings-overlay :is(.pref-row, .feat-row):has(.segmented, > select, > input[type="text"]), #settings-overlay .pref-row:has(.small-number) { flex-wrap: wrap; }
+    #settings-overlay :is(.pref-row, .feat-row):has(.segmented, > select, > input[type="text"]) > * { flex: 1 1 100%; max-width: 100%; }
+    .segmented button { flex: 1; min-height: 40px; }
   }
   @media (max-width: 480px) {
-    header h1 { display: none; }
-    .header-icon-btn, #settings-btn { width: 34px; height: 34px; }
+    /* The dot stays, and its words are still there for screen readers. */
+    #status-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   }
-  @media (max-width: 360px) {
-    .brand-mark { display: none; }
+  @media (prefers-reduced-motion: reduce) { #sidebar { transition: none; } }
+
+  /* ── In the Nullion window (data-window), which should feel like an app and not like a page ── */
+  #window-offline { display: none; }
+  #window-offline.shown {
+    position: fixed; inset: auto 0 0 236px; z-index: 70; display: flex; align-items: center; justify-content: space-between;
+    gap: 16px; min-height: 84px; padding: 10px 24px; background: var(--surface2); border-top: 1px solid var(--border); font-size: var(--text-md);
   }
-  .bubble .message-heading { font-size: 1em; line-height: inherit; margin: 0.6em 0 0.3em; font-weight: 650; }
+  html[data-window], html[data-window] body { overscroll-behavior: none; }
+  /* Where the computer always shows scroll bars, they are thin and have no track of their own. */
+  html[data-window] * { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+  html[data-window] :is(button, label, summary, select, .badge, #sidebar, #topbar, .page-top, .page-head, .list-group > h3) {
+    -webkit-user-select: none; user-select: none;
+  }
+  html[data-window] :is(#sidebar img, .bubble a) { -webkit-user-drag: none; }
+  html[data-window=mac] :is(button, label, summary, select, .nav-item, .pop-item, .icon-btn) { cursor: default; }
+  /* The window has no title bar of its own on a Mac. Its three buttons stand at the left end of the header. */
+  html[data-window=mac]:not([data-full-screen]) #sidebar { padding-top: 0; }
+  html[data-window=mac]:not([data-full-screen]) .brand { flex: none; height: 52px; margin-bottom: 8px; padding: 0 8px 0 76px; }
+  html[data-window=mac] #topbar { min-height: 52px; padding-block: 6px; }
+  html[data-window=mac]:not([data-full-screen]) .brand-mark { width: 26px; height: 26px; }
+  html[data-window=mac]:not([data-full-screen]) .version-tag { display: none; }  /* It stands in "About Nullion". */
+  @media (max-width: 768px) {
+    /* Without the sidebar, these rows stand below the buttons of the window. Enlarged text gets here in a wide window, too. */
+    html[data-window=mac]:not([data-full-screen]) :is(#topbar, .page-settings .page-top) { padding-left: 84px; }
+    html[data-window=mac]:not([data-full-screen]) .page:not(.page-settings) .page-top { padding-left: 68px; }
+    #window-offline.shown { left: 0; }
+  }
+  .bubble .message-heading { font-size: 1em; line-height: inherit; margin: 1em 0 0.3em; font-weight: 600; }
+  .bubble .message-heading:first-child { margin-top: 0; }
 </style>
-<script src="/assets/d3-force.bundle.min.js"></script>
 </head>
 <body>
 <div id="tooltip-layer" role="presentation" aria-hidden="true"></div>
 
-<header>
-  <img class="brand-mark" src="/assets/nullion-assistant-avatar.svg?v=9" alt="" aria-hidden="true">
-  <h1>Nulli<span>ø</span>n</h1>
-  <span class="version-tag" title="Current Nullion version">{{NULLION_VERSION}}</span>
-  <div class="header-right">
-    <div class="mode-pill model-switcher" id="model-pill">
-      <select id="header-model-provider" aria-label="Model provider" onchange="switchHeaderProvider()">
-        <option value="">Provider</option>
-      </select>
-      <select id="header-model-name" class="model-select" aria-label="Model" onchange="switchHeaderModel()">
-        <option value="">detecting</option>
-      </select>
-    </div>
-    <div class="status-pill"><div id="status-dot"></div><span id="status-label">Connecting…</span></div>
-    <button id="workspace-folder-btn" class="header-icon-btn" title="Open workspace folder" aria-label="Open workspace folder" data-tooltip="Open workspace folder" onclick="openWorkspaceFolder()"><svg class="ni" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true"><path d="M3 7.5A2.5 2.5 0 015.5 5H10l2 2h6.5A2.5 2.5 0 0121 9.5v7A2.5 2.5 0 0118.5 19h-13A2.5 2.5 0 013 16.5z"/></svg></button>
-    <button id="browser-btn" class="header-icon-btn" title="Open agent browser" aria-label="Open agent browser" data-tooltip="Open agent browser" onclick="launchAgentBrowser()">🌐</button>
-    <button id="allhistory-btn" class="header-icon-btn" title="All channels history" aria-label="All channels history" data-tooltip="All channels history" onclick="openAllHistory()" style="font-size:15px">📋</button>
-    <button id="history-btn" class="header-icon-btn" title="Chat history" aria-label="Chat history" data-tooltip="Chat history" onclick="openHistory()">🗂</button>
-    <button id="update-btn" style="display:none" title="Update Nullion" aria-label="Update Nullion" data-tooltip="Update Nullion" onclick="openUpdate()">Update</button>
-    <button id="settings-btn" title="Settings" aria-label="Settings" data-tooltip="Settings" onclick="openSettings()"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="14" y2="17"/><circle cx="18" cy="17" r="2.5"/><line x1="7" y1="4" x2="7" y2="7"/><line x1="14" y1="4" x2="14" y2="7"/></svg><span>Settings</span></button>
-  </div>
-</header>
-
 <main>
+  <nav id="sidebar" aria-label="Menu">
+    <div class="brand">
+      <img class="brand-mark" src="/assets/nullion-assistant-avatar.svg?v=10" alt="" aria-hidden="true">
+      <h1>Nulli<span>ø</span>n</h1>
+      <span class="version-tag" title="Current Nullion version">{{NULLION_VERSION}}</span>
+    </div>
+    <button id="composer-archive-btn" class="nav-new" type="button" title="Keep this chat in History and start a new one" onclick="archiveConversation()"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>New chat</span></button>
+    <button class="nav-item" type="button" data-view="chat" aria-pressed="true" onclick="openPanel(null)"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H11l-4 4v-4H4z"/></svg><span>Chat</span></button>
+    <button id="history-btn" class="nav-item" type="button" data-view="history" aria-pressed="false" onclick="openHistory()"></button>
+    <div class="nav-gap"></div>
+    <button class="nav-item" type="button" data-view="attention" aria-pressed="false" onclick="openPanel('attention')"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 7 2.5 7h-17S6 15 6 9M10 20a2.2 2.2 0 0 0 4 0"/></svg><span>Needs you</span><span class="badge" id="nav-attention-count"></span></button>
+    <button class="nav-item" type="button" data-view="tasks" aria-pressed="false" onclick="openPanel('tasks')"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5 9.5 17 19 7"/></svg><span>Tasks</span><span class="badge" id="nav-task-count"></span></button>
+    <button class="nav-item" type="button" data-view="scheduled" aria-pressed="false" onclick="openPanel('scheduled')"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/></svg><span>Scheduled</span><span class="badge" id="nav-scheduled-count"></span></button>
+    <button class="nav-item" type="button" data-view="trackers" aria-pressed="false" onclick="openPanel('trackers')"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12"/><circle cx="12" cy="12" r="2.8"/></svg><span>Trackers</span><span class="badge" id="nav-tracker-count"></span></button>
+    <div class="nav-gap"></div>
+    <button class="nav-item" type="button" data-view="memory" aria-pressed="false" onclick="openPanel('memory')"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3z"/><path d="M9 9h6"/></svg><span>Memory</span><span class="badge" id="nav-memory-count"></span></button>
+    <button class="nav-item" type="button" data-view="skills" aria-pressed="false" onclick="openPanel('skills')"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 4 2.4 5.2 5.6.7-4.1 3.9 1 5.6-4.9-2.7-4.9 2.7 1-5.6L4 9.9l5.6-.7z"/></svg><span>Skills</span><span class="badge" id="nav-skill-count"></span></button>
+    <button class="nav-item" type="button" data-view="control" aria-pressed="false" onclick="openPanel('control')"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 19 6v5.5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/></svg><span>Permissions</span><span class="badge" id="nav-permission-count"></span></button>
+    <div class="nav-gap"></div>
+    <button id="workspace-folder-btn" class="nav-item" type="button" title="Open workspace folder" aria-label="Open workspace folder" onclick="openWorkspaceFolder()"><svg class="ni" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true"><path d="M3 7.5A2.5 2.5 0 015.5 5H10l2 2h6.5A2.5 2.5 0 0121 9.5v7A2.5 2.5 0 0118.5 19h-13A2.5 2.5 0 013 16.5z"/></svg><span>Files</span></button>
+    <button id="browser-btn" class="nav-item" type="button" title="Open agent browser" aria-label="Open agent browser" onclick="launchAgentBrowser()"></button>
+    <div class="nav-space"></div>
+    <button id="update-btn" class="nav-item" data-view="update" aria-pressed="false" style="display:none" title="Update Nullion" aria-label="Update Nullion" onclick="openUpdate()">Update</button>
+    <button class="nav-item" type="button" data-view="health" aria-pressed="false" onclick="openPanel('health')"><span id="health-dot"></span><span id="health-text">Healthy</span></button>
+    <button id="settings-btn" class="nav-item" type="button" data-view="settings" aria-pressed="false" title="Settings" aria-label="Settings" onclick="openSettings()"></button>
+  </nav>
+  <button id="menu-scrim" type="button" aria-label="Close menu" onclick="toggleMenu(false)"></button>
+
+  <div id="window-offline" role="status"><span>Nullion doesn't answer. If an update is running, it comes back by itself.</span><button class="card-btn primary" type="button" onclick="startNullionFromWindow(this)">Start Nullion</button></div>
   <div id="chat-panel">
-    <section id="mission-strip" aria-label="Runtime controls">
-      <div class="mission-summary">
-        <div class="mission-kicker">Current mission</div>
-        <div id="mission-title">Waiting for your next instruction</div>
-        <div id="mission-subtitle">Idle, connected, and ready.</div>
+    <header id="topbar">
+      <button id="menu-btn" class="icon-btn" type="button" aria-label="Menu" aria-expanded="false" onclick="toggleMenu()"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+      <div class="model-switcher" id="model-pill">
+        <select id="header-model-provider" aria-label="Model provider" onchange="switchHeaderProvider()">
+          <option value="">Provider</option>
+        </select>
+        <select id="header-model-name" class="model-select" aria-label="Model" onchange="switchHeaderModel()">
+          <option value="">detecting</option>
+        </select>
       </div>
-      <div class="mission-actions">
-        <div class="runtime-toggle-group" aria-label="Response visibility">
-          <button id="verbose-mode-btn" class="runtime-toggle off" type="button" title="Verbose mode is Off" aria-label="Verbose mode is Off" data-tooltip="Verbose mode is Off" onclick="cycleVerboseMode()">
-            <span class="runtime-toggle-light" aria-hidden="true"></span>
-            <span id="verbose-mode-label">Verbose: Off</span>
+      <div class="topbar-space"></div>
+      <div class="status-pill" role="status"><div id="status-dot"></div><span id="status-label">Connecting…</span></div>
+      <button id="attention-chip" type="button" title="Open everything that needs attention." onclick="openAttentionItems()"></button>
+      <details class="pop" id="chat-menu">
+        <summary class="icon-btn" aria-label="Chat options"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3"/></svg></summary>
+        <div class="pop-menu">
+          <div class="pop-label">Show in answers</div>
+          <button id="verbose-mode-btn" class="pop-item off" type="button" title="Verbose mode is Off" aria-label="Verbose mode is Off" onclick="cycleVerboseMode()">
+            <span id="verbose-mode-label">Verbose: Off</span><span class="runtime-toggle-light" aria-hidden="true"></span>
           </button>
-          <label id="chat-streaming-btn" class="runtime-toggle" title="Chat streaming is on" aria-label="Chat streaming is on" data-tooltip="Chat streaming is on">
+          <label id="chat-streaming-btn" class="pop-item" title="Chat streaming is on" aria-label="Chat streaming is on">
             <input type="checkbox" id="chat-streaming-toggle" checked onchange="toggleChatStreaming(this.checked)">
-            <span class="runtime-toggle-light" aria-hidden="true"></span>
-            <span id="chat-streaming-label">Stream</span>
+            <span id="chat-streaming-label">Stream</span><span class="runtime-toggle-light" aria-hidden="true"></span>
           </label>
-          <label id="thinking-display-btn" class="runtime-toggle off" title="Thinking display is off" aria-label="Thinking display is off" data-tooltip="Thinking display is off">
+          <label id="thinking-display-btn" class="pop-item off" title="Thinking display is off" aria-label="Thinking display is off">
             <input type="checkbox" id="thinking-display-toggle" onchange="toggleThinkingDisplay(this.checked)">
-            <span class="runtime-toggle-light" aria-hidden="true"></span>
-            <span id="thinking-display-label">Thinking</span>
+            <span id="thinking-display-label">Thinking</span><span class="runtime-toggle-light" aria-hidden="true"></span>
           </label>
+          <div class="pop-label">This chat</div>
+          <button class="pop-item" id="tool-chip" type="button" onclick="usePrompt('/tools')"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg><span>Tools</span></button>
+          <button id="composer-clear-btn" class="pop-item danger" type="button" title="Delete this conversation for good" onclick="clearConversation()"></button>
         </div>
-        <div class="runtime-status-group" aria-label="Runtime status">
-          <button class="runtime-status-button subtle" id="tool-chip" type="button" title="Registered tools available to Nullion right now." onclick="usePrompt('/tools')"><span class="chip-dot"></span><span>Tools</span></button>
-          <button class="runtime-status-button" id="attention-chip" type="button" title="Open the panel with pending approvals or Doctor items." onclick="openAttentionItems()"><span class="chip-count">0</span><span>attention</span></button>
-        </div>
-      </div>
-    </section>
+      </details>
+    </header>
     <div id="messages">
     </div>
     <div id="drop-overlay" aria-hidden="true">Drop file to attach</div>
     <div id="input-wrap">
       <div id="slash-suggestions"></div>
     <div id="input-row">
-      <button id="composer-archive-btn" class="composer-icon-btn" title="Archive this conversation" aria-label="Archive this conversation" data-tooltip="Archive this conversation" data-tooltip-side="bottom" onclick="archiveConversation()"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v12a2 2 0 01-2 2H6a2 2 0 01-2-2V6z"/><path d="M4 6l2-3h12l2 3"/><path d="M9 12h6"/></svg></button>
-      <button id="composer-clear-btn" class="composer-icon-btn" title="Clear this conversation" aria-label="Clear this conversation" data-tooltip="Clear this conversation" data-tooltip-side="bottom" onclick="clearConversation()"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 011-1h4a1 1 0 011 1v2"/></svg></button>
-      <textarea id="user-input" placeholder="Ask Nullion, paste or drag an image, or type / for commands…" rows="1" autofocus></textarea>
       <label id="attach-btn" title="Attach file" aria-label="Attach file" data-tooltip="Attach file" data-tooltip-side="bottom"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/></svg><input type="file" id="file-input" style="display:none" multiple></label>
+      <textarea id="user-input" placeholder="Ask Nullion" rows="1" autofocus></textarea>
       <select id="composer-mode" title="Interaction mode">
         <option value="chat">Chat</option>
         <option value="build">Build</option>
         <option value="diagnose">Diagnose</option>
         <option value="remember">Remember</option>
       </select>
-      <button id="send-btn">Send</button>
-    </div>
+      <button id="send-btn" type="button" title="Send" aria-label="Send"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
     </div><!-- /input-row -->
-    <div id="attachments-bar" style="display:none;padding:4px 12px 4px;gap:6px;flex-wrap:wrap;border-top:1px solid var(--border)"></div>
+    <div id="attachments-bar" style="display:none;padding:6px 0;gap:6px;flex-wrap:wrap"></div>
     </div><!-- /input-wrap -->
   </div>
 
-  <div id="dash-panel">
-    <div class="dash-section memory-section">
-      <h3>Attention</h3>
-      <div class="metric-grid">
-        <div class="metric"><div class="metric-value" id="metric-approvals">0</div><div class="metric-label">Approvals</div></div>
-        <div class="metric"><div class="metric-value" id="metric-active">0</div><div class="metric-label">Active tasks</div></div>
-      </div>
-    </div>
+  <section id="dash-panel" class="page" style="display:none" tabindex="-1" aria-labelledby="dash-title">
+   <div class="page-in">
+    <div class="page-top"><button class="modal-close page-back" type="button" onclick="openPanel(null)"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6 8.5 12l6 6"/></svg>Chat</button>
+      <button class="icon-btn page-menu" type="button" aria-label="Menu" onclick="toggleMenu()"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button></div>
+    <header id="dash-head" class="page-head"><div><h2 id="dash-title"></h2><p id="dash-about"></p></div>
+      <button class="card-btn primary" type="button" data-view="scheduled" onclick="showCronForm()" id="cron-add-btn">New job</button>
+      <button class="card-btn" type="button" data-view="memory" onclick="deleteAllMemory()" id="memory-delete-all">Delete all</button>
+    </header>
 
-    <!-- Health -->
-    <div class="dash-section">
-      <h3>Health</h3>
-      <div id="health-bar">
-        <div id="health-dot"></div>
-        <span id="health-text">Healthy</span>
-      </div>
-    </div>
-
-    <!-- Pending approvals -->
-    <div class="dash-section" id="approvals">
-      <h3>Approvals <span class="badge" id="approval-count">0</span></h3>
-      <div id="approvals-list"><div class="empty">No pending approvals</div></div>
-    </div>
-
-    <!-- Control center -->
-    <div class="dash-section">
-      <h3>Control center</h3>
-      <div class="control-center-tabs" role="tablist" aria-label="Control center">
-        <button class="control-tab active" data-pane="permissions" data-tooltip="Active always-allowed permissions" onclick="showControlPane('permissions')"><span class="control-tab-icon">🛡️</span><span id="permission-count" class="badge">0</span></button>
-        <button class="control-tab" data-pane="decisions" data-tooltip="Approval and rejection history" onclick="showControlPane('decisions')">History <span id="decision-count" class="badge">0</span></button>
-        <button class="control-tab" data-pane="builder" data-tooltip="Builder proposals and learned workflows" onclick="showControlPane('builder')"><span class="control-tab-icon">🛠️</span><span id="builder-count" class="badge">0</span></button>
-        <button class="control-tab" data-pane="doctor" data-tooltip="Doctor health actions and escalations" onclick="showControlPane('doctor')"><span class="control-tab-icon">🩺</span><span id="doctor-count" class="badge">0</span></button>
+    <div class="dash-section" data-view="control">
+      <div class="page-tabs" role="group" aria-label="Permissions">
+        <button class="control-tab active" data-pane="permissions" onclick="showControlPane('permissions')">Always allowed <span id="permission-count" class="badge">0</span></button>
+        <button class="control-tab" data-pane="decisions" onclick="showControlPane('decisions')">Your answers <span id="decision-count" class="badge">0</span></button>
+        <button class="control-tab" data-pane="builder" onclick="showControlPane('builder')">Suggestions <span id="builder-count" class="badge">0</span></button>
       </div>
       <div id="control-pane-permissions" class="control-pane active">
-        <div id="permissions-list" class="control-list"><div class="empty">No active always-allowed permissions</div></div>
+        <div id="permissions-list"><div class="empty">Loading…</div></div>
       </div>
       <div id="control-pane-decisions" class="control-pane">
-        <div class="decision-toolbar" role="group" aria-label="Decision history filters">
-          <button class="decision-filter active" data-filter="managed" onclick="setDecisionFilter('managed')">Managed</button>
+        <div class="decision-toolbar" role="group" aria-label="Which answers">
+          <button class="decision-filter active" data-filter="managed" onclick="setDecisionFilter('managed')">Still in force</button>
           <button class="decision-filter" data-filter="tool" onclick="setDecisionFilter('tool')">Tools</button>
-          <button class="decision-filter" data-filter="domain" onclick="setDecisionFilter('domain')">Domains</button>
-          <button class="decision-filter" data-filter="denied" onclick="setDecisionFilter('denied')">Rejected</button>
-          <button class="decision-filter" data-filter="once" onclick="setDecisionFilter('once')">One-time</button>
+          <button class="decision-filter" data-filter="domain" onclick="setDecisionFilter('domain')">Websites</button>
+          <button class="decision-filter" data-filter="denied" onclick="setDecisionFilter('denied')">Not allowed</button>
+          <button class="decision-filter" data-filter="once" onclick="setDecisionFilter('once')">Allowed once</button>
         </div>
-        <div id="decision-history-list" class="decision-list"><div class="empty">No approved or rejected requests yet</div></div>
+        <div id="decision-history-list"><div class="empty">Loading…</div></div>
       </div>
       <div id="control-pane-builder" class="control-pane">
-        <div id="builder-list" class="control-list"><div class="empty">No Builder proposals yet</div></div>
-      </div>
-      <div id="control-pane-doctor" class="control-pane">
-        <div id="doctor-list" class="control-list"><div class="empty">No Doctor actions or escalations</div></div>
+        <div id="builder-list"><div class="empty">Loading…</div></div>
       </div>
     </div>
 
-    <!-- Active tasks -->
-    <div class="dash-section">
-      <h3>Tasks <span class="badge" id="task-count">0</span></h3>
-      <div id="tasks-list"><div class="empty">No active tasks</div></div>
+    <div class="dash-section" data-view="tasks">
+      <div id="tasks-list"><div class="empty">Loading…</div></div>
     </div>
 
-    <!-- Skills -->
-    <div class="dash-section">
-      <h3>Skills <span class="badge" id="skill-count">0</span></h3>
-      <div id="skills-list"><div class="empty">No skills learned yet</div></div>
+    <div class="dash-section" data-view="skills">
+      <div id="skills-list" class="skills-view"></div>
     </div>
 
-    <!-- Memory -->
-    <div class="dash-section">
-      <h3>Recent Memory <span class="badge" id="memory-count">0</span><span class="dash-note" id="memory-preview-note"></span></h3>
-      <div id="memory-list"><div class="empty">No memory entries</div></div>
+    <div class="dash-section" data-view="memory">
+      <label class="page-search" id="memory-search-box"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg><input id="memory-search" type="search" aria-label="Search your memories" oninput="renderMemoryList()"></label>
+      <div id="memory-list"><div class="empty">Loading…</div></div>
     </div>
 
-    <div class="dash-section">
-      <h3>Live trackers <span class="badge" id="live-tracker-count">0</span>
-        <button class="badge" onclick="openSettings();showTab('crons',document.querySelector('.snav-btn:last-child'))" style="cursor:pointer;margin-left:auto">Manage</button>
-      </h3>
-      <div id="live-trackers-dash"><div class="empty">No live trackers</div></div>
+    <div class="dash-section" data-view="trackers">
+      <div id="live-trackers-dash"><div class="empty">Loading…</div></div>
     </div>
 
-    <!-- Scheduled crons -->
-    <div class="dash-section">
-      <h3>Scheduled <span class="badge" id="cron-count">0</span>
-        <button class="badge" onclick="openSettings();showTab('crons',document.querySelector('.snav-btn:last-child'))" style="cursor:pointer;margin-left:auto;background:none;border:none;color:var(--muted);font-size:11px;padding:0">Manage</button>
-      </h3>
-      <div id="crons-dash-list"><div class="empty">No scheduled tasks</div></div>
-    </div>
-
-    <div class="dash-section">
-      <h3>Recent activity</h3>
-      <div id="activity-list" class="activity-list">
-        <div class="activity-item"><span class="activity-dot"></span><span><strong>Idle</strong><br>Waiting for the next operator instruction.</span></div>
+    <div class="dash-section" data-view="scheduled">
+      <!-- Inline create form -->
+      <div id="cron-form" class="cron-form-panel" oninput="document.getElementById('cron-form-err').style.display='none'">
+        <div class="cron-form-grid">
+          <div class="form-group" style="margin-bottom:12px">
+            <label for="cron-form-name">Name</label>
+            <input type="text" id="cron-form-name" placeholder="Morning weather" style="width:100%">
+          </div>
+          <div class="form-group" style="margin-bottom:12px">
+            <label for="cron-form-schedule">When (as a cron expression)</label>
+            <input type="text" id="cron-form-schedule" placeholder="0 9 * * 1-5" style="width:100%">
+            <div class="form-hint">Examples: <code>0 9 * * *</code> = daily 9 AM &nbsp;·&nbsp; <code>*/30 * * * *</code> = every 30 min &nbsp;·&nbsp; <code>0 8 * * 1</code> = every Monday 8 AM</div>
+          </div>
+          <div class="form-group" style="margin-bottom:12px">
+            <label for="cron-form-delivery">Send the result to</label>
+            <select id="cron-form-delivery" style="width:100%">
+              <option value="web">This web chat</option>
+              <option value="telegram">Telegram</option>
+              <option value="slack">Slack</option>
+              <option value="discord">Discord</option>
+            </select>
+          </div>
+          <div class="form-group" style="margin-bottom:12px">
+            <label for="cron-form-workspace">For</label>
+            <select id="cron-form-workspace" style="width:100%"></select>
+          </div>
+        </div>
+        <div class="form-group" style="margin-bottom:14px">
+          <label for="cron-form-task">What should Nullion do?</label>
+          <textarea id="cron-form-task" rows="2" placeholder="Tell me the weather for today and if I need an umbrella."></textarea>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button class="btn-sm" onclick="submitCronForm()">Save job</button>
+          <button class="btn-sm btn-ghost" onclick="hideCronForm()">Cancel</button>
+        </div>
+        <div id="cron-form-err" style="color:var(--red);font-size:12px;margin-top:8px;display:none"></div>
       </div>
+
+      <label class="cron-workspace-filter" id="cron-workspace-box" hidden><span>For</span>
+        <select id="cron-workspace-filter" onchange="renderCronsTab(_cronsCache)"><option value="">Everyone</option></select>
+      </label>
+      <div id="crons-tab-list"><div class="empty">Loading…</div></div>
     </div>
-  </div>
+
+    <div class="dash-section" data-view="health">
+      <div id="health-summary" role="status"></div>
+      <section class="list-group"><h3>Right now</h3><div id="activity-list"></div></section>
+      <section class="list-group" id="doctor-open"><h3>Doctor <span id="doctor-count" class="badge"></span></h3><div id="doctor-list"></div></section>
+      <section class="list-group" id="doctor-past"><h3>Closed notices</h3><div id="doctor-past-list"></div></section>
+    </div>
+   </div>
+  </section>
 </main>
 
 <!-- ── Settings modal ───────────────────────────────────────────────────── -->
-<div id="update-overlay" class="modal-overlay" style="display:none" onclick="if(event.target===this&&!updateRunning)closeUpdate()">
-  <div class="modal update-modal">
-    <div class="modal-header">
-      <div class="update-title">
-        <span class="update-title-icon">↑</span>
-        <span>Update</span>
-      </div>
-      <button class="modal-close" onclick="closeUpdate()" id="update-close-btn">✕</button>
-    </div>
+<section id="update-overlay" class="page" style="display:none" tabindex="-1" aria-labelledby="update-title">
+  <div class="page-in">
+    <div class="page-top"><button id="update-close-btn" class="modal-close page-back" type="button" onclick="openPanel(null)"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6 8.5 12l6 6"/></svg>Chat</button>
+      <button class="icon-btn page-menu" type="button" aria-label="Menu" onclick="toggleMenu()"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button></div>
+    <header class="page-head"><div><h2 id="update-title">Update</h2><p>Get the newest version of Nullion.</p></div></header>
     <div class="update-body">
       <div id="update-idle">
         <div class="update-intro">
           <div class="update-intro-icon">↻</div>
           <div>
-            <h3>Check for a newer build</h3>
-            <p>Nulliøn will snapshot the current version, install updates, and verify the runtime before restart.</p>
+            <h3>Look for a newer version</h3>
+            <p>Nullion installs it, checks that everything works and then restarts. Your data stays.</p>
           </div>
         </div>
         <div class="update-checklist" aria-label="Update steps">
-          <div class="update-check"><span>1</span><span>Snapshot the current environment</span></div>
-          <div class="update-check"><span>2</span><span>Pull and install the latest code</span></div>
-          <div class="update-check"><span>3</span><span>Run health checks before restart</span></div>
+          <div class="update-check"><span>1</span><span>Save the version you have now</span></div>
+          <div class="update-check"><span>2</span><span>Install the new version</span></div>
+          <div class="update-check"><span>3</span><span>Check that it works, then restart</span></div>
         </div>
         <button class="card-btn primary" onclick="startUpdate()" style="width:100%">Check for updates</button>
       </div>
@@ -4357,7 +3536,7 @@ _HTML = r"""<!DOCTYPE html>
           <div class="update-intro-icon">…</div>
           <div>
             <h3>Updating</h3>
-            <p>Keep this window open while Nulliøn snapshots, installs, and verifies the runtime.</p>
+            <p>Keep this page open until it is done.</p>
           </div>
         </div>
         <div id="update-log" class="update-run-log"></div>
@@ -4382,73 +3561,56 @@ _HTML = r"""<!DOCTYPE html>
       </div>
     </div>
   </div>
-</div>
+</section>
 
-<!-- ── History modal ─────────────────────────────────────────────────────── -->
-<!-- ── Unified all-channels history panel ──────────────────────────────── -->
-<div id="allhist-overlay" style="display:none" onclick="if(event.target===this)closeAllHistory()">
-  <div id="allhist-panel" onclick="event.stopPropagation()">
-    <div id="allhist-channels">
-      <h3>Channels</h3>
-      <div id="allhist-chan-list"><div style="padding:12px 14px;color:var(--muted);font-size:12px">Loading…</div></div>
+<section id="history-overlay" class="page" style="display:none" tabindex="-1" aria-labelledby="history-title">
+  <div class="page-in">
+    <div class="page-top"><button class="modal-close page-back" type="button" onclick="openPanel(null)"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6 8.5 12l6 6"/></svg>Chat</button>
+      <button class="icon-btn page-menu" type="button" aria-label="Menu" onclick="toggleMenu()"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button></div>
+    <header class="page-head"><div><h2 id="history-title">History</h2><p>Chats you put away, and everything said in Telegram, Slack and the other channels.</p></div></header>
+    <div class="page-tabs" role="group" aria-label="History">
+      <button id="savedchats-btn" class="active" type="button" onclick="openHistory()">Saved chats</button>
+      <button id="allhistory-btn" type="button" onclick="openAllHistory()">All channels by day</button>
     </div>
-    <div id="allhist-calendar-col">
-      <div id="allhist-cal-header">
-        <button class="ahcal-nav" onclick="ahCalMove(-1)">‹</button>
-        <h3 id="allhist-cal-month">—</h3>
-        <button class="ahcal-nav" onclick="ahCalMove(+1)">›</button>
+    <div id="history-list"><div class="empty">Loading…</div></div>
+    <div id="allhist-overlay" style="display:none">
+      <div id="allhist-channels">
+        <h3>Channels</h3>
+        <div id="allhist-chan-list"><div class="empty">Loading…</div></div>
       </div>
-      <div id="allhist-cal-grid">
-        <div class="ahcal-weekdays">
-          <span>Su</span><span>Mo</span><span>Tu</span><span>We</span>
-          <span>Th</span><span>Fr</span><span>Sa</span>
+      <div id="allhist-calendar-col">
+        <div id="allhist-cal-header">
+          <button class="ahcal-nav" onclick="ahCalMove(-1)">‹</button>
+          <h3 id="allhist-cal-month">—</h3>
+          <button class="ahcal-nav" onclick="ahCalMove(+1)">›</button>
         </div>
-        <div class="ahcal-days" id="allhist-cal-days"></div>
+        <div id="allhist-cal-grid">
+          <div class="ahcal-weekdays">
+            <span>Su</span><span>Mo</span><span>Tu</span><span>We</span>
+            <span>Th</span><span>Fr</span><span>Sa</span>
+          </div>
+          <div class="ahcal-days" id="allhist-cal-days"></div>
+        </div>
+      </div>
+      <div id="allhist-right">
+        <div id="allhist-right-header">
+          <h3 id="allhist-right-title">Select a channel and date</h3>
+        </div>
+        <div id="allhist-conv-list"></div>
+        <div id="allhist-messages"><div id="allhist-empty">Pick a day on the calendar to see conversations.</div></div>
       </div>
     </div>
-    <div id="allhist-right">
-      <div id="allhist-right-header">
-        <h3 id="allhist-right-title">Select a channel and date</h3>
-        <button id="allhist-close" onclick="closeAllHistory()">✕</button>
-      </div>
-      <div id="allhist-conv-list"></div>
-      <div id="allhist-messages"><div id="allhist-empty">Pick a day on the calendar to see conversations.</div></div>
-    </div>
   </div>
-</div>
+</section>
 
-<div id="history-overlay" class="modal-overlay" style="display:none" onclick="if(event.target===this)closeHistory()">
-  <div class="modal" style="max-width:560px" onclick="event.stopPropagation()">
-    <div class="modal-header">
-      <h2>Chat History</h2>
-      <button class="modal-close" onclick="closeHistory()">✕</button>
-    </div>
-    <div style="padding:16px 20px 20px">
-      <p style="color:var(--muted);font-size:13px;margin-bottom:14px">Archived conversations are kept here. Click one to view, or delete it permanently.</p>
-      <div id="history-list"><div class="empty">No archived conversations.</div></div>
-    </div>
-  </div>
-</div>
-
-<div id="full-list-overlay" class="modal-overlay" style="display:none" onclick="if(event.target===this)closeFullList()">
-  <div class="modal full-list-modal" onclick="event.stopPropagation()">
-    <div class="modal-header">
-      <h2 id="full-list-title">All items</h2>
-      <button class="modal-close" onclick="closeFullList()">✕</button>
-    </div>
-    <div id="full-list-body" class="full-list-body"></div>
-  </div>
-</div>
-
-<div id="attention-overlay" class="modal-overlay" style="display:none" onclick="if(event.target===this)closeAttentionModal()">
-  <div class="modal attention-modal" onclick="event.stopPropagation()">
-    <div class="modal-header">
-      <h2>Attention</h2>
-      <button class="modal-close" onclick="closeAttentionModal()">✕</button>
-    </div>
+<section id="attention-overlay" class="page" style="display:none" tabindex="-1" aria-labelledby="attention-title">
+  <div class="page-in">
+    <div class="page-top"><button class="modal-close page-back" type="button" onclick="openPanel(null)"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6 8.5 12l6 6"/></svg>Chat</button>
+      <button class="icon-btn page-menu" type="button" aria-label="Menu" onclick="toggleMenu()"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button></div>
+    <header class="page-head"><div><h2 id="attention-title">Needs you</h2><p>Answer here or in any chat. What you have answered goes away by itself.</p></div></header>
     <div id="attention-body" class="attention-body"></div>
   </div>
-</div>
+</section>
 
 <div id="image-preview-overlay" class="modal-overlay" style="display:none" onclick="if(event.target===this)closeImagePreview()">
   <div id="image-preview-modal" class="modal" onclick="event.stopPropagation()">
@@ -4465,33 +3627,48 @@ _HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<div id="settings-overlay" class="modal-overlay" style="display:none" onclick="overlayClick(event)">
-  <div class="modal" onclick="event.stopPropagation()">
-    <div class="modal-header">
-      <h2>Settings</h2>
-      <button class="modal-close" onclick="closeSettings()">✕</button>
-    </div>
-
-    <nav class="settings-nav">
-      <button class="snav-btn active" onclick="showTab('general',this)">General</button>
-      <button class="snav-btn" onclick="showTab('messaging',this)">Messaging</button>
-      <button class="snav-btn" onclick="showTab('model',this)">Model</button>
-      <button class="snav-btn" onclick="showTab('setup',this)">Setup</button>
-      <button class="snav-btn" onclick="showTab('profile',this)">Profile</button>
-      <button class="snav-btn" onclick="showTab('preferences',this)">Preferences</button>
-      <button class="snav-btn" onclick="showTab('builder',this)">Builder</button>
-      <button class="snav-btn" onclick="showTab('execution',this)">Execution</button>
-      <button class="snav-btn" onclick="showTab('doctor',this)">Doctor</button>
-      <button class="snav-btn" onclick="showTab('security',this)">Security</button>
-      <button class="snav-btn" onclick="showTab('users',this)">Users</button>
-      <button class="snav-btn" onclick="showTab('crons',this)">Crons</button>
-      <button class="snav-btn" onclick="showTab('logs',this)">Logs</button>
+<section id="settings-overlay" class="page page-settings" style="display:none" tabindex="-1" aria-labelledby="settings-title">
+    <div class="page-top"><button class="modal-close page-back" type="button" onclick="closeSettings()"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6 8.5 12l6 6"/></svg>Chat</button>
+      <button class="icon-btn page-menu" type="button" aria-label="Menu" onclick="toggleMenu()"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button></div>
+    <header class="page-head"><div><h2 id="settings-title">Settings</h2></div></header>
+    <div class="settings-body">
+    <nav class="settings-nav" aria-label="Settings">
+      <div class="snav-label">You</div>
+      <button class="snav-btn active" data-tab="general" onclick="showTab('general',this)">General</button>
+      <button class="snav-btn" data-tab="profile" onclick="showTab('profile',this)">Profile</button>
+      <button class="snav-btn" data-tab="preferences" onclick="showTab('preferences',this)">Preferences</button>
+      <div class="snav-label">Connections</div>
+      <button class="snav-btn" data-tab="model" onclick="showTab('model',this)">Model</button>
+      <button class="snav-btn" data-tab="messaging" onclick="showTab('messaging',this)">Messaging</button>
+      <button class="snav-btn" data-tab="setup" onclick="showTab('setup',this)">Setup</button>
+      <div class="snav-label">Work</div>
+      <button class="snav-btn" data-tab="builder" onclick="showTab('builder',this)">Packages</button>
+      <button class="snav-btn" data-tab="execution" onclick="showTab('execution',this)">How it works</button>
+      <div class="snav-label">Safety</div>
+      <button class="snav-btn" data-tab="security" onclick="showTab('security',this)">Security</button>
+      <button class="snav-btn" data-tab="users" onclick="showTab('users',this)">Users</button>
+      <button class="snav-btn" data-tab="doctor" onclick="showTab('doctor',this)">Doctor</button>
+      <button class="snav-btn" data-tab="logs" onclick="showTab('logs',this)">Logs</button>
     </nav>
 
     <div class="modal-body">
 
       <!-- General tab -->
       <div id="tab-general" class="settings-tab active">
+        <div class="settings-panel">
+          <div class="settings-panel-title">Appearance</div>
+          <div class="feat-row">
+            <div class="feat-info">
+              <div class="feat-name">Light or dark</div>
+              <div class="feat-desc">Automatic follows this device. Saved right away, for this device only.</div>
+            </div>
+            <div class="segmented" id="theme-choice" role="group" aria-label="Light or dark">
+              <button type="button" data-theme-choice="light" onclick="setTheme('light')">Light</button>
+              <button type="button" data-theme-choice="dark" onclick="setTheme('dark')">Dark</button>
+              <button type="button" data-theme-choice="" onclick="setTheme('')">Automatic</button>
+            </div>
+          </div>
+        </div>
         <div class="settings-panel">
           <div class="settings-panel-title">Storage</div>
           <div class="form-group">
@@ -4501,9 +3678,9 @@ _HTML = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- ── Memory & Learning ── -->
+        <!-- ── Memory ── -->
         <div class="settings-panel">
-          <div class="settings-panel-title">Memory &amp; Learning</div>
+          <div class="settings-panel-title">Memory</div>
           <div class="feat-row">
             <div class="feat-info">
               <div class="feat-name">Persistent memory</div>
@@ -4520,19 +3697,19 @@ _HTML = r"""<!DOCTYPE html>
           </div>
           <div class="pref-three-col" style="margin-top:14px">
             <div class="form-group" style="margin-bottom:0">
-              <label>Long-term</label>
+              <label>Preferences</label>
               <input type="number" id="cfg-memory-long-term-limit" min="0" max="200" step="1" placeholder="100">
             </div>
             <div class="form-group" style="margin-bottom:0">
-              <label>Mid-term</label>
+              <label>Setup and projects</label>
               <input type="number" id="cfg-memory-mid-term-limit" min="0" max="200" step="1" placeholder="100">
             </div>
             <div class="form-group" style="margin-bottom:0">
-              <label>Short-term</label>
+              <label>About you</label>
               <input type="number" id="cfg-memory-short-term-limit" min="0" max="200" step="1" placeholder="100">
             </div>
           </div>
-          <div class="form-hint">Maximum saved memories per workspace. Facts you wrote or edited yourself are never cleaned up.</div>
+          <div class="form-hint">Maximum saved memories per workspace in each group. Facts you wrote or edited yourself are never cleaned up.</div>
         </div>
 
         <!-- ── Integrations ── -->
@@ -4657,7 +3834,7 @@ _HTML = r"""<!DOCTYPE html>
         <div class="connector-card">
           <div class="connector-header with-toggle">
             <div class="connector-title-row">
-              <div class="connector-icon"><svg class="ni ni-md" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 12l2 2 4-4"/></svg></div>
+              <div class="connector-icon"><svg class="ni ni-md" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h16M4 15h16M10 3L8 21M16 3l-2 18"/></svg></div>
               <div>
                 <div class="connector-name">Slack</div>
                 <div class="connector-status missing" id="slack-status">Disabled</div>
@@ -4688,7 +3865,7 @@ _HTML = r"""<!DOCTYPE html>
             </div>
             <label class="toggle-switch"><input type="checkbox" id="cfg-discord-enabled"><span class="toggle-slider"></span></label>
           </div>
-          <div class="form-group" style="margin-bottom:0">
+          <div class="form-group">
             <label>Bot Token</label>
             <input type="password" id="cfg-discord-bot-token" placeholder="Discord bot token" autocomplete="off">
             <div class="form-hint">Enable Message Content Intent in the Discord Developer Portal and invite the bot to your server with View Channel, Send Messages and Attach Files permissions.</div>
@@ -4714,7 +3891,6 @@ _HTML = r"""<!DOCTYPE html>
             <div class="pref-card">
               <div class="pref-card-head">
                 <div class="pref-card-title">Voice</div>
-                <div class="pref-card-note">Affects AI replies</div>
               </div>
               <div class="form-group">
                 <label>Persona note <span style="color:var(--muted);font-weight:400;font-size:12px">optional, 280 chars</span></label>
@@ -4745,7 +3921,6 @@ _HTML = r"""<!DOCTYPE html>
             <div class="pref-card response-style-card">
               <div class="pref-card-head">
                 <div class="pref-card-title">Response style</div>
-                <div class="pref-card-note">Affects AI replies</div>
               </div>
               <div class="pref-two-col">
                 <div class="form-group">
@@ -4796,7 +3971,6 @@ _HTML = r"""<!DOCTYPE html>
             <div class="pref-card">
               <div class="pref-card-head">
                 <div class="pref-card-title">Behavior</div>
-                <div class="pref-card-note">Affects AI replies</div>
               </div>
               <div class="pref-row">
                 <div>
@@ -4817,7 +3991,6 @@ _HTML = r"""<!DOCTYPE html>
             <div class="pref-card locale-card">
               <div class="pref-card-head">
                 <div class="pref-card-title">Locale</div>
-                <div class="pref-card-note">Affects dates and times in replies</div>
               </div>
               <div class="pref-three-col locale-grid">
                 <div class="form-group" style="margin-bottom:0">
@@ -4849,71 +4022,29 @@ _HTML = r"""<!DOCTYPE html>
       <div id="tab-builder" class="settings-tab">
         <div class="pref-hero">
           <div>
-            <div class="pref-hero-title">Builder learning</div>
-            <div class="pref-hero-copy">Control how Nullion turns repeated work into reusable skills and manages optional skill packs.</div>
-          </div>
-          <div class="security-hero-pills">
-            <div class="security-hero-pill"><span class="security-hero-dot"></span><strong id="builder-settings-proposals">0</strong> proposals</div>
-            <div class="security-hero-pill"><span class="security-hero-dot"></span><strong id="builder-settings-skills">0</strong> skills</div>
+            <div class="pref-hero-title">Python packages</div>
+            <div class="pref-hero-copy">What Nullion can work with on this computer, such as spreadsheets, PDFs and images.</div>
           </div>
         </div>
 
         <div class="pref-layout">
-          <div class="settings-feature-grid">
+          <div>
             <div>
               <div class="pref-card">
-                <div class="pref-card-head">
-                  <div class="pref-card-title">Learning and planning</div>
-                  <div class="pref-card-note">Builder behavior</div>
-                </div>
                 <div class="pref-row">
                   <div>
-                    <div class="pref-row-title">Skill learning</div>
-                    <div class="pref-row-desc">Remember a way through a website that worked, and offer it for the next question.</div>
+                    <div class="pref-row-title">Looking for skills?</div>
+                    <div class="pref-row-desc">Add, change and switch off your skills under Skills in the menu.</div>
                   </div>
-                  <label class="toggle-switch"><input type="checkbox" id="cfg-skill-learning" checked><span class="toggle-slider"></span></label>
+                  <button class="mini-btn" type="button" onclick="openSkillsFromSettings()">Open Skills</button>
                 </div>
               </div>
 
               <div class="pref-card">
                 <div class="pref-card-head">
-                  <div class="pref-card-title">Skill packs</div>
-                  <div class="pref-card-note">Optional extensions</div>
+                  <div class="pref-card-title">Installed packages</div>
                 </div>
-                <div class="form-hint" style="margin:0 0 10px">Skill packs add reference workflows and product knowledge. They do not connect accounts, grant permissions, or install tools by themselves.</div>
-                <div class="setup-conditional-panel" style="margin-bottom:12px">
-                  <div class="setup-grid">
-                    <div class="form-group setup-wide">
-                      <label>Install skill pack</label>
-                      <input type="text" id="cfg-skill-pack-source" placeholder="Git URL or local OpenClaw skills folder">
-                      <div class="form-hint">Imports folders that contain <code>SKILL.md</code>. Nothing from the pack is executed.</div>
-                    </div>
-                    <div class="form-group">
-                      <label>Pack ID</label>
-                      <input type="text" id="cfg-skill-pack-install-id" placeholder="owner/pack">
-                      <div class="form-hint">Optional. If blank, Nullion derives one from the source.</div>
-                    </div>
-                  </div>
-                  <div class="control-actions" style="margin-top:10px">
-                    <button class="mini-btn good" type="button" onclick="installSkillPackFromSettings()">Install and enable</button>
-                    <span id="skill-pack-install-status" class="form-hint"></span>
-                  </div>
-                </div>
-                <div id="cfg-skill-pack-options" class="skill-pack-list"></div>
-                <div class="form-group" style="margin:12px 0 0">
-                  <label>Custom installed skill pack IDs</label>
-                  <input type="text" id="cfg-custom-skill-packs" placeholder="owner/pack, company/internal-skills">
-                  <div class="form-hint">Comma-separated IDs for packs already installed outside this list. This does not download packs.</div>
-                </div>
-                <input type="hidden" id="cfg-enabled-skill-packs">
-              </div>
-
-              <div class="pref-card">
-                <div class="pref-card-head">
-                  <div class="pref-card-title">Capability dependencies</div>
-                  <div class="pref-card-note">Python packages</div>
-                </div>
-                <div class="form-hint" style="margin:0 0 10px">Core packages are installed with Nullion and kept current by updates. Disable only removes agent access; missing or custom packages create a Builder proposal before install.</div>
+                <div class="form-hint" style="margin:0 0 10px">Core packages are installed with Nullion and kept current by updates. Disable only removes agent access; Nullion asks you before it installs a missing or custom one.</div>
                 <div id="cfg-capability-dependencies" class="skill-pack-list"></div>
                 <div class="capability-custom-request">
                   <label>Request another Python package</label>
@@ -4939,34 +4070,12 @@ _HTML = r"""<!DOCTYPE html>
                     </div>
                     <textarea id="cfg-custom-python-summary" placeholder="usage note, optional" oninput="markCustomCapabilitySummaryEdited()"></textarea>
                   </details>
-                  <div class="form-hint capability-custom-hint">Use the catalog above for common deliverables. Custom requests create a Builder proposal first.</div>
+                  <div class="form-hint capability-custom-hint">Use the catalog above for common deliverables. You are asked before a custom one is installed.</div>
                 </div>
                 <div id="capability-dependency-status" class="form-hint" style="margin-top:10px"></div>
               </div>
             </div>
 
-            <aside class="pref-card">
-              <div class="pref-card-head">
-                <div class="pref-card-title">Builder status</div>
-                <div class="pref-card-note">Live runtime</div>
-              </div>
-              <div class="settings-stat-grid">
-                <div class="settings-stat">
-                  <div class="settings-stat-value" id="builder-settings-open">0</div>
-                  <div class="settings-stat-label">open proposals waiting for review</div>
-                </div>
-                <div class="settings-stat">
-                  <div class="settings-stat-value" id="builder-settings-learned">0</div>
-                  <div class="settings-stat-label">learned workflows available from memory</div>
-                </div>
-              </div>
-              <div class="form-hint" style="margin:12px 0 16px">Builder suggestions also appear in the Control Center. Use these commands when you want to inspect or accept them from chat.</div>
-              <div class="settings-command-list">
-                <div class="settings-command"><span>Review saved workflows</span><code>/skills</code></div>
-                <div class="settings-command"><span>Scan a conversation for reusable steps</span><code>/auto-skill</code></div>
-                <div class="settings-command"><span>Show available skill packs</span><code>/skill-packs</code></div>
-              </div>
-            </aside>
           </div>
         </div>
       </div>
@@ -4975,8 +4084,8 @@ _HTML = r"""<!DOCTYPE html>
       <div id="tab-execution" class="settings-tab">
         <div class="pref-hero">
           <div>
-            <div class="pref-hero-title">Execution orchestration</div>
-            <div class="pref-hero-copy">Control how Nullion plans larger requests, delegates helper work, and bounds long-running execution across chat surfaces.</div>
+            <div class="pref-hero-title">How Nullion works</div>
+            <div class="pref-hero-copy">How it plans larger requests, shares work with helpers and when it stops.</div>
           </div>
         </div>
 
@@ -4984,20 +4093,19 @@ _HTML = r"""<!DOCTYPE html>
           <div class="settings-feature-grid">
             <div class="pref-card">
               <div class="pref-card-head">
-                <div class="pref-card-title">Planning and delegation</div>
-                <div class="pref-card-note">Execution behavior</div>
+                <div class="pref-card-title">Planning</div>
               </div>
               <div class="pref-row">
                 <div>
-                  <div class="pref-row-title">Task decomposition</div>
-                  <div class="pref-row-desc">Break complex requests into smaller steps that can be tracked or delegated.</div>
+                  <div class="pref-row-title">Split larger requests</div>
+                  <div class="pref-row-desc">Nullion works in steps that you can follow.</div>
                 </div>
                 <label class="toggle-switch"><input type="checkbox" id="cfg-task-decomposition" checked><span class="toggle-slider"></span></label>
               </div>
               <div class="pref-row">
                 <div>
-                  <div class="pref-row-title">Multi-agent</div>
-                  <div class="pref-row-desc">Allow specialised helper agents for larger missions when the system supports it.</div>
+                  <div class="pref-row-title">Helpers</div>
+                  <div class="pref-row-desc">Larger requests may be shared between several helpers.</div>
                 </div>
                 <label class="toggle-switch"><input type="checkbox" id="cfg-multi-agent" checked><span class="toggle-slider"></span></label>
               </div>
@@ -5011,9 +4119,24 @@ _HTML = r"""<!DOCTYPE html>
             </div>
 
             <div class="pref-card">
+              <div class="pref-card-head"><div class="pref-card-title">At the same time</div></div>
+              <div class="pref-row">
+                <div><label class="pref-row-title" for="cron-parallel-limit">Scheduled jobs</label>
+                  <div class="pref-row-desc">How many jobs may run together. <span id="cron-capacity-state" role="status"></span></div></div>
+                <div class="limit-field"><span id="cron-parallel-message" role="status"></span><input id="cron-parallel-limit" type="number" min="1" max="32" disabled class="small-number">
+                  <button class="btn-sm btn-ghost" type="button" aria-label="Save how many jobs may run together" onclick="saveCronParallelLimit()">Save</button></div>
+              </div>
+              <div class="pref-row">
+                <div><label class="pref-row-title" for="live-parallel-limit">Tracker checks</label>
+                  <div class="pref-row-desc">How many trackers may check together. A website can still ask for longer breaks.</div></div>
+                <div class="limit-field"><span id="live-parallel-message" role="status"></span><input id="live-parallel-limit" type="number" min="1" max="16" disabled class="small-number">
+                  <button class="btn-sm btn-ghost" type="button" aria-label="Save how many trackers may check together" onclick="saveLiveParallelLimit()">Save</button></div>
+              </div>
+            </div>
+
+            <div class="pref-card">
               <div class="pref-card-head">
-                <div class="pref-card-title">Mini-Agent limits</div>
-                <div class="pref-card-note">Execution guardrails</div>
+                <div class="pref-card-title">Limits for helpers</div>
               </div>
               <div class="form-group">
                 <label>Run timeout</label>
@@ -5044,8 +4167,7 @@ _HTML = r"""<!DOCTYPE html>
 
             <div class="pref-card">
               <div class="pref-card-head">
-                <div class="pref-card-title">Run presentation</div>
-                <div class="pref-card-note">Execution display</div>
+                <div class="pref-card-title">What you see while it works</div>
               </div>
               <div class="pref-row">
                 <div>
@@ -5080,7 +4202,6 @@ _HTML = r"""<!DOCTYPE html>
             <aside class="pref-card execution-scope-card">
               <div class="pref-card-head">
                 <div class="pref-card-title">Scope</div>
-                <div class="pref-card-note">Runtime wide</div>
               </div>
               <div class="form-hint" style="margin:0 0 16px">These controls apply to the orchestration layer before a provider-specific model call is chosen, so they should behave consistently across web, Telegram, Slack, and Discord.</div>
               <div class="settings-command-list">
@@ -5098,8 +4219,8 @@ _HTML = r"""<!DOCTYPE html>
       <div id="tab-doctor" class="settings-tab">
         <div class="pref-hero">
           <div>
-            <div class="pref-hero-title">Doctor diagnostics</div>
-            <div class="pref-hero-copy">Control failure detection, recovery suggestions, and health actions that help users understand what changed.</div>
+            <div class="pref-hero-title">Doctor</div>
+            <div class="pref-hero-copy">Doctor notices when something fails and says how to fix it.</div>
           </div>
           <div class="security-hero-pills">
             <div class="security-hero-pill"><span class="security-hero-dot"></span><strong id="doctor-settings-actions">0</strong> actions</div>
@@ -5113,7 +4234,6 @@ _HTML = r"""<!DOCTYPE html>
               <div class="pref-card">
                 <div class="pref-card-head">
                   <div class="pref-card-title">Recovery behavior</div>
-                  <div class="pref-card-note">Doctor controls</div>
                 </div>
                 <div class="pref-row">
                   <div>
@@ -5125,18 +4245,18 @@ _HTML = r"""<!DOCTYPE html>
                 <div class="pref-row">
                   <div>
                     <div class="pref-row-title">Smart cleanup</div>
-                    <div class="pref-row-desc">Automatically remove invalid Doctor records, merge duplicate Builder learnings, and prune stale recovery/task noise.</div>
+                    <div class="pref-row-desc">Automatically remove invalid Doctor records and old recovery and task leftovers.</div>
                   </div>
                   <label class="toggle-switch"><input type="checkbox" id="cfg-smart-cleanup-enabled" checked><span class="toggle-slider"></span></label>
                 </div>
                 <div class="data-retention-card">
                   <div>
                     <div class="pref-row-title">Stored data retention</div>
-                    <div class="pref-row-desc">Select the stored data families Doctor may clean by age. Invalid Doctor rows and duplicate Builder learnings are always safe cleanup candidates.</div>
+                    <div class="pref-row-desc">Select the stored data families Doctor may clean by age. Old chats are deleted for good, after you confirm the age. Invalid Doctor rows are always safe cleanup candidates.</div>
                   </div>
                   <div class="data-type-grid" id="doctor-data-types">
                     <label class="data-type-pill selected"><input type="checkbox" value="chat" checked onchange="updateDataRetentionTypeCards()">Chat history</label>
-                    <label class="data-type-pill selected"><input type="checkbox" value="builder" checked onchange="updateDataRetentionTypeCards()">Builder learnings</label>
+                    <label class="data-type-pill selected"><input type="checkbox" value="builder" checked onchange="updateDataRetentionTypeCards()">Answered suggestions</label>
                     <label class="data-type-pill selected"><input type="checkbox" value="doctor" checked onchange="updateDataRetentionTypeCards()">Doctor logs</label>
                     <label class="data-type-pill selected"><input type="checkbox" value="tasks" checked onchange="updateDataRetentionTypeCards()">Task runs</label>
                     <label class="data-type-pill selected"><input type="checkbox" value="approvals" checked onchange="updateDataRetentionTypeCards()">Approvals</label>
@@ -5168,7 +4288,6 @@ _HTML = r"""<!DOCTYPE html>
             <aside class="pref-card">
               <div class="pref-card-head">
                 <div class="pref-card-title">Doctor status</div>
-                <div class="pref-card-note">Live runtime</div>
               </div>
               <div class="settings-stat-grid">
                 <div class="settings-stat">
@@ -5229,8 +4348,8 @@ _HTML = r"""<!DOCTYPE html>
       <!-- Security tab -->
       <div id="tab-security" class="settings-tab">
         <div class="pref-hero">
-          <div class="pref-hero-title">Security and approvals</div>
-          <div class="pref-hero-copy">Decide when Nullion can act immediately, when it should pause, and how permission memory should feel across web, Telegram, and delegated work.</div>
+          <div class="pref-hero-title">Security</div>
+          <div class="pref-hero-copy">When Nullion may act right away, and when it asks you first.</div>
         </div>
 
         <div class="pref-layout">
@@ -5238,7 +4357,6 @@ _HTML = r"""<!DOCTYPE html>
             <div class="pref-card security-autonomy-card">
               <div class="pref-card-head">
                 <div class="pref-card-title">Autonomy</div>
-                <div class="pref-card-note">How much Nulliøn may do alone</div>
               </div>
               <div class="pref-row">
                 <div>
@@ -5250,7 +4368,7 @@ _HTML = r"""<!DOCTYPE html>
               <div class="pref-row">
                 <div>
                   <div class="pref-row-title">Approval strictness</div>
-                  <div class="pref-row-desc">Controls how cautiously Sentinel asks for human sign-off in risk-based mode.</div>
+                  <div class="pref-row-desc">How often Nullion asks when it decides by risk.</div>
                 </div>
                 <select id="pref-approval-strictness">
                   <option value="strict">Strict</option>
@@ -5272,9 +4390,8 @@ _HTML = r"""<!DOCTYPE html>
                 <div class="sentinel-policy-head">
                   <div>
                     <div class="sentinel-policy-title">Tool actions</div>
-                    <div class="sentinel-policy-note">Commands, files, browser actions, account changes, and plugin tools.</div>
+                    <div class="sentinel-policy-note">Commands, files, the browser and connected apps.</div>
                   </div>
-                  <div class="sentinel-policy-kicker">Local tools</div>
                 </div>
                 <div class="pref-chips sentinel-mode-grid" id="pref-sentinel-mode">
                   <button class="pref-chip" data-val="allow_all">Allow all</button>
@@ -5286,10 +4403,9 @@ _HTML = r"""<!DOCTYPE html>
               <section class="pref-card sentinel-policy-card network-policy">
                 <div class="sentinel-policy-head">
                   <div>
-                    <div class="sentinel-policy-title">Outgoing requests</div>
-                    <div class="sentinel-policy-note">Web fetches, browser navigation, API calls, webhooks, downloads, and external domains.</div>
+                    <div class="sentinel-policy-title">Internet</div>
+                    <div class="sentinel-policy-note">Opening pages, downloads and other services.</div>
                   </div>
-                  <div class="sentinel-policy-kicker">Network</div>
                 </div>
                 <div class="pref-chips sentinel-mode-grid" id="pref-outbound-mode">
                   <button class="pref-chip" data-val="allow_all">Allow all</button>
@@ -5317,10 +4433,9 @@ _HTML = r"""<!DOCTYPE html>
             <section class="pref-card domain-management-card">
               <div class="domain-management-head">
                 <div>
-                  <div class="domain-management-title">Domain access</div>
-                  <div class="domain-management-note">Search, add, or remove saved network boundaries and active permits.</div>
+                  <div class="domain-management-title">Websites</div>
+                  <div class="domain-management-note">Which websites are always allowed or never.</div>
                 </div>
-                <div class="domain-management-kicker">Boundary memory</div>
               </div>
               <div class="domain-policy-grid">
                 <div class="domain-policy-list allow">
@@ -5362,7 +4477,6 @@ _HTML = r"""<!DOCTYPE html>
           <div class="pref-card">
             <div class="pref-card-head">
               <div class="pref-card-title">Access</div>
-              <div class="pref-card-note">Messaging members</div>
             </div>
             <div class="pref-row">
               <div>
@@ -5377,7 +4491,6 @@ _HTML = r"""<!DOCTYPE html>
           <aside class="user-add-card">
             <div class="pref-card-head">
               <div class="pref-card-title">Add member</div>
-              <div class="pref-card-note">Local registry</div>
             </div>
             <div class="form-group">
               <label>Display name</label>
@@ -5430,7 +4543,6 @@ _HTML = r"""<!DOCTYPE html>
           <div class="pref-card-head">
             <div>
               <div class="pref-card-title">Connections</div>
-              <div class="pref-card-note">Provider accounts, API tokens, and local secret references</div>
             </div>
           </div>
           <div class="form-hint" style="margin-bottom:12px">Choose a supported account or API connection type. Secrets pasted here are written to the local env file and the connection registry keeps only reference names. Members need their own connection unless the admin explicitly shares one credential across workspaces.</div>
@@ -5748,7 +4860,6 @@ _HTML = r"""<!DOCTYPE html>
             <div class="setup-hero-title">Connect Nullion to this machine</div>
             <div class="setup-hero-copy">Start with the workspace folder. Search keys and local media commands stay tucked away until you need them.</div>
           </div>
-          <div class="setup-save-note">Saved on this computer</div>
         </div>
 
         <div class="setup-layout">
@@ -5759,7 +4870,6 @@ _HTML = r"""<!DOCTYPE html>
                   <div class="setup-card-title">Workspace access</div>
                   <div class="setup-card-copy">Choose the folders Nullion can use for project work. File changes still follow the normal approval flow.</div>
                 </div>
-                <div class="setup-card-kicker">Required</div>
               </div>
               <div class="setup-grid">
                 <div class="form-group">
@@ -5781,7 +4891,6 @@ _HTML = r"""<!DOCTYPE html>
                   <div class="setup-card-title">Web search</div>
                   <div class="setup-card-copy">Search works without a key, in the browser you chose for it. A search API key makes it faster and more reliable, because search engines sometimes turn browsers away.</div>
                 </div>
-                <div class="setup-card-kicker">Optional</div>
               </div>
               <div class="setup-provider-row">
                 <div class="form-group" style="margin-bottom:0">
@@ -5906,92 +5015,9 @@ _HTML = r"""<!DOCTYPE html>
 
       </div>
 
-      <!-- ── Crons tab ──────────────────────────────────────────────────────── -->
-      <div id="tab-crons" class="settings-tab">
-        <div class="settings-panel">
-          <div class="settings-panel-title">Live trackers</div>
-          <p class="cron-subcopy">Frequent checks for a limited time. A tracker runs until its deadline, unless you ask it to stop after the first match. Ask in chat to start one.</p>
-          <div class="form-group">
-            <label for="live-parallel-limit">How many live checks can run in parallel?</label>
-            <input id="live-parallel-limit" type="number" min="1" max="16" disabled style="width:80px">
-            <button class="btn-sm" onclick="saveLiveParallelLimit()">Save</button>
-            <span id="live-parallel-message" role="status"></span>
-            <div class="form-hint">Separate capacity from recurring jobs. A source can limit how frequently it can be checked.</div>
-          </div>
-          <div id="live-trackers-list"><div class="empty">No live trackers</div></div>
-        </div>
-
-        <div class="settings-panel">
-          <div class="cron-toolbar">
-            <div>
-              <div class="settings-panel-title">Scheduled tasks</div>
-              <div class="cron-subcopy">Run recurring instructions automatically. Each cron sends its task to Nullion as a chat message.</div>
-            </div>
-            <div class="cron-toolbar-actions">
-              <label class="cron-workspace-filter">
-                <span>Workspace</span>
-                <select id="cron-workspace-filter" onchange="renderCronsTab(_cronsCache)">
-                  <option value="">All workspaces</option>
-                </select>
-              </label>
-              <button class="btn-sm" onclick="showCronForm()" id="cron-add-btn">＋ New cron</button>
-            </div>
-          </div>
-
-          <div class="pref-row" style="margin-bottom:16px">
-            <div><label for="cron-parallel-limit">Maximum parallel scheduled jobs</label>
-              <div class="form-hint">Independent jobs can run together. Each scheduled task runs only once at a time.</div>
-              <span id="cron-capacity-state" role="status"></span></div>
-            <div><input id="cron-parallel-limit" type="number" min="1" max="32" disabled style="width:75px">
-              <button class="btn-sm" onclick="saveCronParallelLimit()">Save parallel limit</button>
-              <span id="cron-parallel-message" role="status"></span></div>
-          </div>
-
-          <!-- Inline create form -->
-          <div id="cron-form" class="cron-form-panel">
-            <div class="form-group" style="margin-bottom:12px">
-              <label>Name</label>
-              <input type="text" id="cron-form-name" placeholder="Daily health check" style="width:100%">
-            </div>
-            <div class="cron-form-grid">
-              <div class="form-group" style="margin-bottom:12px">
-                <label>Workspace</label>
-                <select id="cron-form-workspace" style="width:100%"></select>
-              </div>
-              <div class="form-group" style="margin-bottom:12px">
-                <label>Schedule <span style="color:var(--muted);font-weight:400">(cron expression)</span></label>
-                <input type="text" id="cron-form-schedule" placeholder="0 9 * * 1-5" style="width:100%">
-                <div class="form-hint">Examples: <code>0 9 * * *</code> = daily 9 AM &nbsp;·&nbsp; <code>*/30 * * * *</code> = every 30 min &nbsp;·&nbsp; <code>0 8 * * 1</code> = every Monday 8 AM</div>
-              </div>
-              <div class="form-group" style="margin-bottom:12px">
-                <label>Deliver result to</label>
-                <select id="cron-form-delivery" style="width:100%">
-                  <option value="web">Web dashboard</option>
-                  <option value="telegram">Telegram operator chat</option>
-                  <option value="slack">Slack</option>
-                  <option value="discord">Discord</option>
-                </select>
-                <div class="form-hint">Platform delivery uses the workspace owner or configured operator target.</div>
-              </div>
-            </div>
-            <div class="form-group" style="margin-bottom:14px">
-              <label>Task instruction</label>
-              <textarea id="cron-form-task" rows="2" placeholder="Run a health check and report any issues found." style="width:100%;resize:vertical;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);color:var(--text);padding:8px 12px;font:inherit;font-size:13px;outline:none"></textarea>
-            </div>
-            <div style="display:flex;gap:8px">
-              <button class="btn-sm" onclick="submitCronForm()">Save cron</button>
-              <button class="btn-sm btn-ghost" onclick="hideCronForm()">Cancel</button>
-            </div>
-            <div id="cron-form-err" style="color:#ef4444;font-size:12px;margin-top:8px;display:none"></div>
-          </div>
-
-          <!-- List -->
-          <div id="crons-tab-list" class="cron-list"><div class="empty">No crons yet — create one above.</div></div>
-        </div>
-      </div>
-
     </div><!-- /modal-body -->
 
+    </div><!-- /settings-body -->
     <div class="modal-footer">
       <span id="save-feedback"></span>
       <div style="display:flex;gap:8px;">
@@ -5999,8 +5025,7 @@ _HTML = r"""<!DOCTYPE html>
         <button class="card-btn primary" onclick="saveConfig()">Save changes</button>
       </div>
     </div>
-  </div>
-</div>
+</section>
 
 <div id="confirm-overlay" class="modal-overlay" style="display:none" role="dialog" aria-modal="true" aria-labelledby="confirm-title" onclick="if(event.target===this)resolveConfirm(false)">
   <div class="modal confirm-modal" onclick="event.stopPropagation()">
@@ -6086,41 +5111,36 @@ function invalidateConfigCaches() {
   _lastHeaderConfigPayload = null;
   _headerConfigFetchPromise = null;
 }
-// ── Nullion SVG icon library ──────────────────────────────────────────────────
+// Icons: one line style on a 24 grid. Color and size come from .ni in the style sheet.
 const NI = {
-  _svg: (d, extra='') => `<svg class="ni${extra}" viewBox="0 0 72 72" aria-hidden="true">${d}</svg>`,
-  _core: (d, extra='') => NI._svg(`<ellipse cx="36" cy="61" rx="17" ry="4.6" fill="rgba(0,0,0,.34)"/>${d}`, extra),
-  _pill: (stroke, inner, extra='') => NI._core(`<g transform="translate(36 36) scale(1.02) translate(-36 -36)"><circle cx="36" cy="36" r="24" fill="#201f2a" stroke="${stroke}" stroke-width="5"/>${inner}</g>`, extra),
-  globe:       () => NI._core('<g transform="translate(36 36) scale(.9) translate(-36 -36)"><circle cx="36" cy="36" r="24" fill="#201f2a" stroke="#5de5ff" stroke-width="5"/><path d="M14 36h44M36 14c-7 8-11 15-11 22s4 14 11 22M36 14c7 8 11 15 11 22s-4 14-11 22" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round"/></g>'),
-  clock:       () => NI._pill('#f2c45d', '<path d="M36 24v13l9 5" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>'),
-  allHistory:  () => NI._core('<g transform="translate(36 36) scale(1.02) translate(-36 -36)"><rect x="16" y="17" width="33" height="38" rx="8" fill="#201f2a" stroke="#5de5ff" stroke-width="5"/><path d="M27 28h12M27 36h12M27 44h8" stroke="#fff" stroke-width="4.5" stroke-linecap="round"/><circle cx="50" cy="48" r="10" fill="#201f2a" stroke="#f2c45d" stroke-width="4"/><path d="M50 43v6l4 2.5" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/></g>'),
-  archive:     () => NI._core('<g transform="translate(36 36) scale(1.1) translate(-36 -36)"><path d="M17 25h38v28a6 6 0 0 1-6 6H23a6 6 0 0 1-6-6V25Z" fill="#201f2a" stroke="#a98cff" stroke-width="5" stroke-linejoin="round"/><path d="M20 25l4-11h24l4 11M30 40h12" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></g>'),
-  history:     () => NI.clock(),
-  sliders:     () => NI._pill('#a98cff', '<path d="M23 29h26M23 36h26M23 43h17" fill="none" stroke="#fff" stroke-width="4.5" stroke-linecap="round"/><circle cx="33" cy="29" r="4" fill="#5de5ff"/><circle cx="43" cy="43" r="4" fill="#f2c45d"/>'),
-  clip:        () => NI._core('<g transform="translate(36 36) scale(1.03) translate(-36 -36)"><path d="m49 30-18 18a10 10 0 0 1-14-14l20-20a7 7 0 0 1 10 10L28 43a4 4 0 0 1-6-6l17-17" fill="none" stroke="#201f2a" stroke-width="12" stroke-linecap="round"/><path d="m49 30-18 18a10 10 0 0 1-14-14l20-20a7 7 0 0 1 10 10L28 43a4 4 0 0 1-6-6l17-17" fill="none" stroke="#5de5ff" stroke-width="7" stroke-linecap="round"/><path d="m49 30-18 18a10 10 0 0 1-14-14l20-20a7 7 0 0 1 10 10L28 43a4 4 0 0 1-6-6l17-17" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round"/></g>'),
-  trash:       () => NI._core('<g transform="translate(36 36) scale(1.08) translate(-36 -36)"><path d="M25 28h22l-2 27a6 6 0 0 1-6 5h-6a6 6 0 0 1-6-5l-2-27Z" fill="#201f2a" stroke="#ff887a" stroke-width="5" stroke-linejoin="round"/><path d="M23 24h26M31 24v-6h10v6" fill="none" stroke="#ff887a" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M32 35v15M40 35v15" stroke="#fff" stroke-width="4" stroke-linecap="round"/><path d="M29 31h14" stroke="#fff" stroke-width="3" stroke-linecap="round" opacity=".75"/></g>', ' ni-red'),
-  shield:      () => NI._core('<g transform="translate(36 36) scale(1.08) translate(-36 -36)"><path d="M36 13 55 22v14c0 13-8 22-19 27-11-5-19-14-19-27V22l19-9Z" fill="#201f2a" stroke="#a98cff" stroke-width="5" stroke-linejoin="round"/><path d="m28.5 36.5 5.2 5.4L45 29.5" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></g>'),
-  wrench:      () => NI._core('<g transform="translate(36 36) scale(1.12) translate(-36 -36)"><rect x="17" y="15" width="38" height="42" rx="9" fill="#201f2a" stroke="#5de5ff" stroke-width="5"/><path d="M27 28h18M27 37h18M27 46h10" stroke="#fff" stroke-width="5" stroke-linecap="round"/></g>'),
-  pulse:       () => NI._pill('#5fecc9', '<path d="M14 38h13l5-16 9 30 5-14h12" fill="none" stroke="#5fecc9" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><path d="M14 38h13l5-16 9 30 5-14h12" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>'),
-  chat:        () => NI._core('<g transform="translate(36 36) scale(1.05) translate(-36 -36)"><path d="M20 24a6 6 0 0 1 6-6h24a6 6 0 0 1 6 6v18a6 6 0 0 1-6 6H37l-13 8v-8h-4V24Z" fill="#201f2a" stroke="#a98cff" stroke-width="5" stroke-linejoin="round"/><path d="M30 30h16M30 38h11" stroke="#fff" stroke-width="4.5" stroke-linecap="round"/></g>'),
-  chatHistory: () => NI._core('<g transform="translate(36 36) scale(1.04) translate(-36 -36)"><path d="M18 22a6 6 0 0 1 6-6h23a6 6 0 0 1 6 6v15a6 6 0 0 1-6 6H35l-11 8v-8h-6V22Z" fill="#201f2a" stroke="#a98cff" stroke-width="5" stroke-linejoin="round"/><path d="M28 28h15M28 35h9" stroke="#fff" stroke-width="4.5" stroke-linecap="round"/><circle cx="48" cy="48" r="10" fill="#201f2a" stroke="#f2c45d" stroke-width="4"/><path d="M48 43v6l4 2.5" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/></g>'),
-  check:       () => NI._pill('#5fecc9', '<path d="m26 37 7 7 14-16" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>', ' ni-green'),
-  cross:       () => NI._pill('#ff887a', '<path d="M28 28 44 44M44 28 28 44" stroke="#fff" stroke-width="6" stroke-linecap="round"/>', ' ni-red'),
-  warn:        () => NI._core('<g transform="translate(36 36) scale(1.08) translate(-36 -36)"><path d="M36 14 59 56H13L36 14Z" fill="#201f2a" stroke="#f2c45d" stroke-width="5" stroke-linejoin="round"/><path d="M36 29v13M36 49h.1" stroke="#fff" stroke-width="6" stroke-linecap="round"/></g>', ' ni-yellow'),
-  connected:   () => NI.check(),
-  disconnected:() => NI.cross(),
-  brain:       () => NI._pill('#a98cff', '<path d="M36 23v26M27 34h18M29 42h14" stroke="#fff" stroke-width="4.5" stroke-linecap="round"/><path d="M28 25c-4 3-5 7-3 11-2 5 0 10 6 12M44 25c4 3 5 7 3 11 2 5 0 10-6 12" fill="none" stroke="#a98cff" stroke-width="4" stroke-linecap="round"/>'),
-  folder:      () => NI.archive(),
-  send:        () => NI._core('<g transform="translate(36 36) scale(1.04) translate(-36 -36)"><path d="M18 29 56 16 43 56 35 40 18 34l38-18" fill="#201f2a" stroke="#5fecc9" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="m35 40 21-24" stroke="#fff" stroke-width="4" stroke-linecap="round"/></g>'),
-  eye:         () => NI._pill('#5de5ff', '<path d="M17 36s7-11 19-11 19 11 19 11-7 11-19 11-19-11-19-11Z" fill="none" stroke="#fff" stroke-width="4.5" stroke-linejoin="round"/><circle cx="36" cy="36" r="5" fill="#5de5ff"/>'),
-  key:         () => NI._core('<g transform="translate(36 36) scale(1.04) translate(-36 -36)"><circle cx="28" cy="44" r="9" fill="#201f2a" stroke="#f2c45d" stroke-width="5"/><path d="m35 37 18-18M47 25l6 6M42 30l5 5" stroke="#fff" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/></g>'),
-  file:        () => NI._core('<g transform="translate(36 36) scale(1.08) translate(-36 -36)"><path d="M24 13h23l9 10v36H24V13Z" fill="#201f2a" stroke="#5de5ff" stroke-width="5" stroke-linejoin="round"/><path d="M47 13v12h9M31 38h17M31 47h13" stroke="#fff" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/></g>'),
-  terminal:    () => NI._core('<g transform="translate(36 36) scale(1.08) translate(-36 -36)"><rect x="15" y="19" width="42" height="34" rx="8" fill="#201f2a" stroke="#5fecc9" stroke-width="5"/><path d="m25 30 8 6-8 6M38 44h11" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></g>'),
-  computer:    () => NI._core('<g transform="translate(36 36) scale(1.05) translate(-36 -36)"><rect x="15" y="18" width="42" height="29" rx="7" fill="#201f2a" stroke="#5de5ff" stroke-width="5"/><path d="M27 56h18M36 47v9" stroke="#fff" stroke-width="5" stroke-linecap="round"/></g>'),
-  write:       () => NI._core('<g transform="translate(36 36) scale(1.05) translate(-36 -36)"><path d="M21 18h28a5 5 0 0 1 5 5v28a5 5 0 0 1-5 5H21V18Z" fill="#201f2a" stroke="#5de5ff" stroke-width="5" stroke-linejoin="round"/><path d="M31 45 48 28a4 4 0 0 0-6-6L25 39l-3 9 9-3Z" fill="none" stroke="#fff" stroke-width="4" stroke-linejoin="round"/></g>'),
-  task:        () => NI.check(),
-  cursor:      () => NI._core('<g transform="translate(36 36) scale(1.05) translate(-36 -36)"><path d="M23 15 50 43l-13 3-7 12-7-43Z" fill="#201f2a" stroke="#a98cff" stroke-width="5" stroke-linejoin="round"/><path d="m43 45 9 9" stroke="#fff" stroke-width="4.5" stroke-linecap="round"/></g>'),
-  keyboard:    () => NI._core('<g transform="translate(36 36) scale(1.05) translate(-36 -36)"><rect x="15" y="24" width="42" height="27" rx="8" fill="#201f2a" stroke="#5de5ff" stroke-width="5"/><path d="M25 34h.1M34 34h.1M43 34h.1M26 42h20" stroke="#fff" stroke-width="5" stroke-linecap="round"/></g>'),
+  _svg: (d, extra='') => `<svg class="ni${extra}" viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`,
+  globe: () => NI._svg('<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c-5 5-5 12 0 17M12 3.5c5 5 5 12 0 17"/>'),
+  clock: () => NI._svg('<circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/>'),
+  allHistory: () => NI._svg('<path d="M4 6h16M4 12h10M4 18h7"/><circle cx="18" cy="16" r="3.5"/><path d="M18 14.5V16l1 1"/>'),
+  archive: () => NI._svg('<path d="M4 8h16v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM4 8l2-4h12l2 4M9 12h6"/>'),
+  sliders: () => NI._svg('<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>'),
+  clip: () => NI._svg('<path d="m20 11-8.5 8.5a5 5 0 0 1-7-7L13 4a3.3 3.3 0 0 1 4.7 4.7l-8.4 8.4a1.7 1.7 0 0 1-2.4-2.4L14 7.6"/>'),
+  trash: () => NI._svg('<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/>'),
+  shield: () => NI._svg('<path d="M12 3.5 19 6v5.5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6zM9 12l2 2 4-4"/>'),
+  wrench: () => NI._svg('<path d="M14.5 6.5a4 4 0 0 1 5-2.5l-2.7 2.7 1.5 1.5L21 5.5a4 4 0 0 1-5.5 5L7 19a2.1 2.1 0 0 1-3-3l8.5-8.5"/>'),
+  pulse: () => NI._svg('<path d="M3 12h4l2.5-6 4.5 12 2.5-6H21"/>'),
+  chat: () => NI._svg('<path d="M4 5h16v11H11l-4 4v-4H4zM8 9.5h8M8 12.5h5"/>'),
+  check: () => NI._svg('<path d="M5 12.5 9.5 17 19 7"/>', ' ni-green'),
+  cross: () => NI._svg('<path d="m6 6 12 12M18 6 6 18"/>', ' ni-red'),
+  warn: () => NI._svg('<path d="M12 4 21 19.5H3zM12 10v4M12 17v.01"/>', ' ni-yellow'),
+  brain: () => NI._svg('<path d="M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3zM9 9h6"/>'),
+  send: () => NI._svg('<path d="M20 4 3.5 10.5l6.5 3 3 6.5zM10 13.5 20 4"/>'),
+  eye: () => NI._svg('<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12"/><circle cx="12" cy="12" r="2.8"/>'),
+  key: () => NI._svg('<circle cx="8" cy="15.5" r="4"/><path d="m11 12.5 8-8M16 7.5l2.5 2.5"/>'),
+  file: () => NI._svg('<path d="M6 3h8l5 5v13H6zM14 3v5h5M9 13h7M9 17h5"/>'),
+  terminal: () => NI._svg('<rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="m7 9 3 3-3 3M12.5 15H17"/>'),
+  computer: () => NI._svg('<rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M12 16.5V20M8 20h8"/>'),
+  write: () => NI._svg('<path d="M4 20h4L19.5 8.5a2.8 2.8 0 0 0-4-4L4 16zM14 6l4 4"/>'),
+  cursor: () => NI._svg('<path d="m5 4 14 6-6 2.5L10.5 19z"/>'),
+  keyboard: () => NI._svg('<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M8 14h8"/>'),
+  chatHistory: () => NI.clock(),
+  folder: () => NI.archive(),
+  task: () => NI.check(),
 };
 
 let _confirmResolver = null;
@@ -6159,7 +5179,10 @@ function confirmAction({
     cancelBtn.style.display = '';
     cancelBtn.textContent = cancelText;
   }
-  iconEl.innerHTML = icon === 'trash' ? NI.trash() : icon === 'shield' ? NI.shield() : NI.warn();
+  iconEl.innerHTML = icon === 'trash' ? NI.trash() : icon === 'shield' ? NI.shield() : icon === 'chat' ? NI.write() : NI.warn();
+  overlay.classList.toggle('calm', icon === 'chat');
+  okBtn.classList.toggle('reject', icon !== 'chat');
+  okBtn.classList.toggle('primary', icon === 'chat');
   overlay.style.display = 'flex';
   okBtn.focus();
   return new Promise((resolve) => { _confirmResolver = resolve; });
@@ -6167,6 +5190,7 @@ function confirmAction({
 
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && document.getElementById('confirm-overlay')?.style.display === 'flex') {
+    event.stopImmediatePropagation();  // Only the question goes away, not the page under it.
     resolveConfirm(false);
   }
 });
@@ -6176,26 +5200,12 @@ function applyLensIconsToStaticChrome() {
     const el = document.querySelector(selector);
     if (el) el.innerHTML = icon;
   };
-  set('#browser-btn', NI.globe());
-  set('#allhistory-btn', NI.allHistory());
-  set('#history-btn', NI.chatHistory());
-  const settingsBtn = document.querySelector('#settings-btn');
-  if (settingsBtn) settingsBtn.innerHTML = `${NI.sliders()}<span>Settings</span>`;
-  const attachBtn = document.querySelector('#attach-btn');
-  if (attachBtn) attachBtn.innerHTML = `${NI.clip()}<input type="file" id="file-input" style="display:none" multiple>`;
-  set('#composer-archive-btn', NI.archive());
-  set('#composer-clear-btn', NI.trash());
-  const permissionTab = document.querySelector('.control-tab[data-pane="permissions"]');
-  if (permissionTab) permissionTab.innerHTML = `${NI.shield()} <span id="permission-count" class="badge">0</span>`;
-  const decisionTab = document.querySelector('.control-tab[data-pane="decisions"]');
-  if (decisionTab) decisionTab.innerHTML = `${NI.clock()} <span id="decision-count" class="badge">0</span>`;
-  const builderTab = document.querySelector('.control-tab[data-pane="builder"]');
-  if (builderTab) builderTab.innerHTML = `${NI.wrench()} <span id="builder-count" class="badge">0</span>`;
-  const doctorTab = document.querySelector('.control-tab[data-pane="doctor"]');
-  if (doctorTab) doctorTab.innerHTML = `${NI.pulse()} <span id="doctor-count" class="badge">0</span>`;
+  set('#browser-btn', `${NI.globe()}<span>Browser</span>`);
+  set('#history-btn', `${NI.clock()}<span>History</span>`);
+  set('#settings-btn', `${NI.sliders()}<span>Settings</span>`);
+  set('#composer-clear-btn', `${NI.trash()}<span>Delete this chat</span>`);
   const connectorIcons = document.querySelectorAll('.connector-icon');
   if (connectorIcons[0]) connectorIcons[0].innerHTML = NI.send();
-  if (connectorIcons[1]) connectorIcons[1].innerHTML = NI.check();
   if (connectorIcons[2]) connectorIcons[2].innerHTML = NI.chat();
   if (connectorIcons[3]) connectorIcons[3].innerHTML = NI.sliders();
 }
@@ -6222,9 +5232,7 @@ let _botTurnBubbles = new Map();
 let _finishedTurnIds = new Set();
 let _decisionHistory = [];
 let _decisionFilter = 'managed';
-const DASHBOARD_PREVIEW_LIMIT = 5;
-const FULL_LIST_PAGE_SIZE = 25;
-let _fullListViews = {};
+const LIST_PAGE_SIZE = 25;
 let _lastDashboardData = {};
 let _wsReconnectTimer = null;
 let _wsReconnectAttempt = 0;
@@ -7056,10 +6064,10 @@ function activityIcon(status, isGroup = false) {
   return '•';
 }
 
-function isActivityGroup(label, detail) {
+function isActivityGroup(label, detail, id = '') {
   const normalized = String(label || '').trim().toLowerCase();
   return Boolean(detail && String(detail).includes('\n'))
-    || normalized === 'using learned skill'
+    || id === 'skill'
     || normalized === 'mini-agents';
 }
 
@@ -7254,8 +6262,8 @@ function updateRunActivity(event) {
   ) {
     const skillDetails = _plannerSkillDetailsByTurn.get(turnId) || new Map();
     skillDetails.set(
-      String(event.label || 'Using learned skill'),
-      [String(event.label || 'Using learned skill'), String(event.detail || '')].filter(Boolean).join('\n'),
+      String(event.label || 'Using skill'),
+      [String(event.label || 'Using skill'), String(event.detail || '')].filter(Boolean).join('\n'),
     );
     _plannerSkillDetailsByTurn.set(turnId, skillDetails);
     for (const [groupId, mappedTurnId] of _turnIdByTaskGroup.entries()) {
@@ -7284,7 +6292,7 @@ function updateRunActivity(event) {
   const label = String(event.label || 'Working');
   const status = String(event.status || 'running');
   const detail = String(event.detail || '');
-  const group = isActivityGroup(label, detail);
+  const group = isActivityGroup(label, detail, String(event.id || '').trim());
   const wrap = ensureRunActivity(turnId);
   if (!wrap) return;
   updateRunActivityInWrap(wrap, event, currentActivityItems);
@@ -7312,7 +6320,7 @@ function updateRunActivityInWrap(wrap, event, fallbackItems = currentActivityIte
   const label = String(event.label || 'Working');
   const status = String(event.status || 'running');
   const detail = normalizeActivityDetailLines(event.detail || '');
-  const group = isActivityGroup(label, detail);
+  const group = isActivityGroup(label, detail, String(event.id || '').trim());
   const body = wrap.querySelector('.run-activity-body');
   if (!body) return;
   const items = (turnId ? _activityItemsByTurn.get(turnId) : fallbackItems) || fallbackItems || new Map();
@@ -7563,10 +6571,9 @@ function ensureBubbleTimestamp(bubble, value = null) {
 function addDefaultBotGreeting() {
   const messages = document.getElementById('messages');
   messages.innerHTML = `
-    <div class="timeline-event">Runtime session opened</div>
     <div class="msg bot">
       <div class="avatar logo-avatar" aria-hidden="true"></div>
-      <div class="bubble">Hi. I’m Nullion. Give me a mission and I’ll keep the plan, approvals, tools, and memory visible as I work.</div>
+      <div class="bubble">Hi, I’m Nullion. What can I do for you?</div>
     </div>`;
   ensureBubbleTimestamp(messages.querySelector('.msg.bot .bubble'));
   scrollMessagesToBottom({ force: true });
@@ -7617,8 +6624,14 @@ function setBotProgress(text, turnId = null) {
 // saves or counts this text, and the finished answer replaces all of it.
 function setBotPreview(text, turnId = null) {
   const current = turnId ? (_botTurnBubbles.get(turnId) || findBotBubbleByTurnId(turnId)) : botMsgEl;
-  if (!text || (current && current.dataset.rawText)) return;
+  if (current && current.dataset.rawText) return;
   const status = (current && current.dataset.statusText) || '';
+  if (!text) {
+    // The shown beginning was not the answer. Its status stands there again.
+    const line = current && current.querySelector('.answer-preview-status');  // It has the newest status.
+    if (line) setBotStatus(line.textContent || status, turnId).classList.add('request-progress-bubble');
+    return;
+  }
   const bubble = setBotStatus(status, turnId);
   const activity = detachRunActivity(bubble);
   bubble.classList.remove('thinking', 'request-progress-bubble');
@@ -7732,6 +6745,8 @@ async function connect() {
         const doneText = String(data.text || '').trim();
         const bubble = finalizeBotMsg(doneText || null, false, data.turn_id || null);
         addArtifactLinks(bubble, data.artifacts || []);
+        offerChoices(bubble, data.choices);
+        askForAttention();
         if (!bubble || String(bubble.dataset.rawText || '').trim() === '(no reply)') {
           refreshConversationAfterMissingTerminalReply(0, renderedConversationMessageCount());
         }
@@ -7834,7 +6849,111 @@ async function loadGatewayLifecycleEvents() {
 
 function setStatus(connected, label) {
   document.getElementById('status-dot').className = connected ? 'connected' : '';
-  document.getElementById('status-label').textContent = label || (connected ? 'Connected' : 'Reconnecting…');
+  const pill = document.querySelector('.status-pill');
+  // In a narrow window only the dot is left, so its words are in the tooltip too.
+  pill.title = document.getElementById('status-label').textContent = label || (connected ? 'Connected' : 'Reconnecting…');
+  pill.classList.toggle('quiet', connected && (!label || label === 'Connected'));
+  showWindowOffline(connected);
+}
+
+// ── The Nullion window ───────────────────────────────────────────────────────
+// In a browser all of this does nothing: only webview_app.py names its window in the address.
+const nullionWindow = document.documentElement.dataset.window || '';
+
+// What the page tells its window goes through the shared state of pywebview, page_changed in webview_app.py reads it.
+// Its other way builds functions from text, which our Content-Security-Policy rightly forbids.
+function tellWindowTo(name, value) {
+  if (!nullionWindow || !window.pywebview?.state) return false;
+  window.pywebview.state[name] = value;
+  return true;
+}
+
+// The menus of the window (mac_window.py) and the keys below all end here.
+const WINDOW_COMMANDS = {
+  'new-chat': () => archiveConversation(),
+  settings: () => openSettings(),
+  files: () => openWorkspaceFolder(),
+  chat: () => openPanel(null),
+  history: () => openHistory(),
+  attention: () => openAttentionItems(),
+};
+function windowCommand(name) {
+  if (WINDOW_COMMANDS[name]) return WINDOW_COMMANDS[name]();
+  if (PAGE_ABOUT[name]) return openPanel(name);
+}
+
+let _toldWindow = '';
+let _attentionBefore = null;
+function tellWindow() {
+  if (!nullionWindow || !Object.keys(_lastDashboardData || {}).length) return;
+  const theme = document.documentElement.dataset.theme || '';
+  const attention = attentionTotal(_lastDashboardData);
+  if (_attentionBefore !== null && attention > _attentionBefore) {
+    askForAttention();
+  }
+  _attentionBefore = attention;
+  if (_toldWindow === `${theme} ${attention}`) return;
+  if (tellWindowTo('page', { theme, needs_you: attention })) _toldWindow = `${theme} ${attention}`;
+  else setTimeout(tellWindow, 500);  // The page can be ready before its window is.
+}
+// Someone looks at something else, and an answer or a question is there. On a Mac the Dock icon jumps once.
+function askForAttention() {
+  if (!document.hasFocus()) tellWindowTo('notice', Date.now());
+}
+
+let _windowOfflineTimer = 0;
+function showWindowOffline(connected) {
+  if (connected || !nullionWindow) {
+    clearTimeout(_windowOfflineTimer);
+    _windowOfflineTimer = 0;
+    document.getElementById('window-offline').classList.remove('shown');
+  } else if (!_windowOfflineTimer) {
+    // A restart takes a few seconds and an update longer, both come back by themselves.
+    _windowOfflineTimer = setTimeout(() => {
+      if (!updateRunning) document.getElementById('window-offline').classList.add('shown');
+    }, 15000);
+  }
+}
+function startNullionFromWindow(button) {
+  tellWindowTo('start', Date.now());
+  button.disabled = true;
+  button.textContent = 'One moment…';  // Nothing starts while Nullion is only busy.
+  setTimeout(() => {  // By then it is back, and this line is gone.
+    button.disabled = false;
+    button.textContent = 'Try again';
+    document.querySelector('#window-offline span').textContent = "Nullion still doesn't answer. If trying again changes nothing, restart this computer.";
+  }, 45000);
+}
+
+// Another site never replaces the page of the window. It opens in the browser of this computer.
+document.addEventListener('click', event => {
+  const link = nullionWindow && event.target.closest?.('a[href]');
+  if (link && /^https?:$/.test(link.protocol) && link.origin !== location.origin) link.target = '_blank';
+}, true);
+// A file dropped beside the chat would otherwise be opened in place of Nullion.
+['dragover', 'drop'].forEach(type => document.addEventListener(type, event => {
+  if (event.dataTransfer?.types?.includes('Files')) event.preventDefault();
+}));
+
+if (nullionWindow === 'mac') {
+  // Without a title bar, the empty parts of the header move the window.
+  document.addEventListener('mousedown', event => {
+    if (event.button !== 0 || event.clientY >= 52) return;
+    if (event.target.closest('button, a, input, select, summary, textarea, label, .pop-menu')) return;
+    if (!event.target.closest('.brand, #topbar, .page-top') && !event.target.matches('#sidebar, .page, .page-in, .page-head, #confirm-overlay')) return;
+    event.preventDefault();
+    window.webkit?.messageHandlers?.nullionHeader?.postMessage(event.detail);
+  });
+} else if (nullionWindow) {
+  // On a Mac these keys belong to the menus. The order of the numbers is the one of the View menu there.
+  const pages = ['chat', 'history', 'attention', 'tasks', 'scheduled', 'trackers', 'memory', 'skills', 'control'];
+  document.addEventListener('keydown', event => {
+    if (!event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return;
+    const command = { n: 'new-chat', ',': 'settings', o: 'files' }[event.key] || pages[Number(event.key) - 1];
+    if (!command) return;
+    event.preventDefault();
+    windowCommand(command);
+  });
 }
 
 function buttonTooltipText(el) {
@@ -7880,10 +6999,6 @@ function positionTooltip(target) {
   layer.classList.add('visible');
   const rect = target.getBoundingClientRect();
   const tipRect = layer.getBoundingClientRect();
-  if (target.closest?.('.memory-brain-node, .memory-preview-callout')) {
-    positionMemoryTooltip(layer, rect, tipRect);
-    return;
-  }
   const side = target.getAttribute('data-tooltip-side') || 'top';
   let top = side === 'bottom' ? rect.bottom + 9 : rect.top - tipRect.height - 9;
   let left = rect.left + (rect.width / 2) - (tipRect.width / 2);
@@ -7894,40 +7009,10 @@ function positionTooltip(target) {
   layer.style.top = `${Math.round(top)}px`;
 }
 
-function positionMemoryTooltip(layer, rect, tipRect) {
-  const gap = 18;
-  const fitsRight = rect.right + gap + tipRect.width <= window.innerWidth - 8;
-  const fitsLeft = rect.left - gap - tipRect.width >= 8;
-  let left = fitsRight ? rect.right + gap : (fitsLeft ? rect.left - gap - tipRect.width : rect.left + rect.width / 2 - tipRect.width / 2);
-  let top = rect.top + rect.height / 2 - tipRect.height / 2;
-  if (!fitsRight && !fitsLeft) {
-    const fitsBelow = rect.bottom + gap + tipRect.height <= window.innerHeight - 8;
-    top = fitsBelow ? rect.bottom + gap : rect.top - gap - tipRect.height;
-  }
-  left = Math.max(8, Math.min(left, window.innerWidth - tipRect.width - 8));
-  top = Math.max(8, Math.min(top, window.innerHeight - tipRect.height - 8));
-  layer.style.left = `${Math.round(left)}px`;
-  layer.style.top = `${Math.round(top)}px`;
-}
-
 function hideTooltip() {
   const layer = document.getElementById('tooltip-layer');
   if (!layer) return;
   layer.classList.remove('visible');
-}
-
-function showMemoryHoverTooltip(text, clientX, clientY) {
-  const layer = document.getElementById('tooltip-layer');
-  if (!layer || !text || window.innerWidth <= 768) return;
-  layer.textContent = String(text);
-  layer.classList.add('visible');
-  const tipRect = layer.getBoundingClientRect();
-  let left = clientX + 14;
-  let top = clientY + 14;
-  if (left + tipRect.width > window.innerWidth - 8) left = clientX - tipRect.width - 14;
-  if (top + tipRect.height > window.innerHeight - 8) top = clientY - tipRect.height - 14;
-  layer.style.left = `${Math.round(Math.max(8, left))}px`;
-  layer.style.top = `${Math.round(Math.max(8, top))}px`;
 }
 
 const _tooltipObserver = new MutationObserver((mutations) => {
@@ -7954,11 +7039,11 @@ document.addEventListener('focusout', hideTooltip);
 document.addEventListener('scroll', hideTooltip, true);
 window.addEventListener('resize', hideTooltip);
 
-async function sendMessage() {
+async function sendMessage(option = '') {
   const input = document.getElementById('user-input');
-  const rawText = input.value.trim();
-  const outgoingAttachments = Array.isArray(window._pendingMessageAttachments) ? window._pendingMessageAttachments.slice() : [];
-  if (!outgoingAttachments.length && ['1', '2', '3', '4'].includes(rawText)) {
+  const rawText = option || input.value.trim();
+  const outgoingAttachments = !option && Array.isArray(window._pendingMessageAttachments) ? window._pendingMessageAttachments.slice() : [];
+  if (!option && !outgoingAttachments.length && ['1', '2', '3', '4'].includes(rawText)) {
     const lastMessage = document.querySelector('#messages > .msg:last-child');
     const bubble = lastMessage?.querySelector('.approval-bubble:not(.approval-resolved)');
     const action = bubble?.querySelector('[data-budget-choice="' + rawText + '"], [data-approval-choice="' + rawText + '"]');
@@ -7968,8 +7053,8 @@ async function sendMessage() {
       return;
     }
   }
-  window._pendingMessageAttachments = [];
-  const mode = document.getElementById('composer-mode').value;
+  if (!option) window._pendingMessageAttachments = [];
+  const mode = option ? 'chat' : document.getElementById('composer-mode').value;
   const attachmentSummary = outgoingAttachments.length
     ? `Attached: ${outgoingAttachments.map(a => a.name || 'file').join(', ')}`
     : '';
@@ -8023,7 +7108,7 @@ async function sendMessage() {
   addMessage('user', displayText, false, userMetadata);
   _pendingUserMessageMetadata = null;
   recordActivity('Sent message', `${mode[0].toUpperCase()}${mode.slice(1)} mode`);
-  input.value = ''; input.style.height = 'auto';
+  if (!option) { input.value = ''; input.style.height = 'auto'; }
   botMsgEl = null;
   resetRunActivity(turnId);
   if (plannerRequested && activityTraceEnabled) _activityForcedTurnIds.add(turnId);
@@ -8083,6 +7168,7 @@ async function sendHttpMessage(text, turnId = null, attachments = []) {
       const bubble = finalizeBotMsg(msg.text || '(no reply)', false, turnId);
       addThinkingBlock(msg.thinking || '', turnId);
       addArtifactLinks(bubble, msg.artifacts || []);
+      offerChoices(bubble, msg.choices);
       refreshDashboard();
     }
     finishTurnUi(turnId);
@@ -8127,6 +7213,33 @@ function withModeInstruction(text, mode) {
   return (prefixes[mode] || '') + text;
 }
 
+// The server saves the options of an answer. Their list can be clicked until the next message is sent,
+// and a click sends only the number. The draft, the files and the mode wait for the next message.
+function offerChoices(bubble, choices) {
+  if (!bubble || !choices?.length) return;
+  const list = Array.from(bubble.querySelectorAll('ol')).findLast(item =>
+    item.children.length === choices.length && Array.from(item.children).every((row, i) => row.value === i + 1));
+  if (!list) return;
+  retireChoices();
+  list.classList.add('choice-list');
+  for (const row of list.children) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'choice-number';
+    button.setAttribute('aria-label', `${row.value}. ${row.textContent}`);
+    button.textContent = row.value;
+    button.addEventListener('click', () => sendMessage(button.textContent));
+    row.prepend(button);
+  }
+}
+
+function retireChoices() {
+  const list = document.querySelector('.choice-list');
+  if (!list) return;
+  list.classList.remove('choice-list');
+  list.querySelectorAll('.choice-number').forEach(button => button.remove());
+}
+
 function usePrompt(text) {
   const input = document.getElementById('user-input');
   input.value = text;
@@ -8140,7 +7253,7 @@ function focusComposer({ force = false } = {}) {
   const active = document.activeElement;
   const activeTag = String(active?.tagName || '').toLowerCase();
   const activeIsTypingField = ['input', 'textarea', 'select'].includes(activeTag) || active?.isContentEditable;
-  const overlayOpen = Array.from(document.querySelectorAll('.modal-overlay, .settings-overlay, #confirm-overlay'))
+  const overlayOpen = Array.from(document.querySelectorAll('.modal-overlay, .page'))
     .some((el) => {
       const style = window.getComputedStyle(el);
       return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
@@ -8150,6 +7263,7 @@ function focusComposer({ force = false } = {}) {
 }
 
 function addMessage(role, text, isError = false, metadata = null) {
+  if (role === 'user') retireChoices();
   const messages = document.getElementById('messages');
   const div = document.createElement('div');
   div.className = `msg ${role}`;
@@ -8238,9 +7352,6 @@ async function openLogs() {
   const logsTabButton = Array.from(document.querySelectorAll('.snav-btn'))
     .find((button) => button.textContent.trim() === 'Logs');
   showTab('logs', logsTabButton || null);
-}
-
-function closeLogs() {
 }
 
 function renderLogOptionValue(source) {
@@ -8524,7 +7635,7 @@ function approvalTitle(toolName) {
   if (raw.includes('message') || raw.includes('email')) return '✉️ Send this message?';
   if (raw.includes('memory')) return '🧠 Update memory?';
   if (raw.includes('package') || raw.includes('install')) return '📦 Install package?';
-  return '🧩 Approve action?';
+  return 'Allow this step?';
 }
 
 function approvalTitleFor(a) {
@@ -8929,6 +8040,7 @@ function refreshConversationAfterMissingTerminalReply(attempt = 0, minCount = nu
           _messageMetadataByTurn.set(reply.turn_id, { artifacts: reply.artifacts || [] });
           const bubble = finalizeBotMsg(reply.text, false, reply.turn_id);
           addArtifactLinks(bubble, reply.artifacts || []);
+          offerChoices(bubble, reply.choices);
           finishTurnUi(reply.turn_id);
         }
         if (_pendingTerminalReplyRecoveries.size && attempt < 90) refreshConversationAfterMissingTerminalReply(attempt + 1, baselineCount);
@@ -9061,187 +8173,8 @@ function escAttr(s) {
   return escHtml(s).replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
-const DEFAULT_SKILL_PACK_CATALOG = [
-  {
-    pack_id: 'nullion/web-research',
-    name: 'Web Research',
-    status: 'built-in',
-    summary: 'Research, web search/fetch, source review, and current-information workflows.',
-  },
-  {
-    pack_id: 'nullion/browser-automation',
-    name: 'Browser Automation',
-    status: 'built-in',
-    summary: 'Navigate websites, test web apps, fill forms, and capture screenshots with approvals.',
-  },
-  {
-    pack_id: 'nullion/files-and-docs',
-    name: 'Files and Documents',
-    status: 'built-in',
-    summary: 'Work with local files, notes, reports, spreadsheets, slide decks, and document artifacts.',
-  },
-  {
-    pack_id: 'nullion/pdf-documents',
-    name: 'PDF Documents',
-    status: 'built-in',
-    summary: 'Create, convert, verify, and deliver real PDF artifacts instead of HTML or path-only replies.',
-  },
-  {
-    pack_id: 'nullion/email-calendar',
-    name: 'Email and Calendar',
-    status: 'built-in',
-    summary: 'Inbox triage, drafted replies, meeting prep, scheduling, reminders, and calendar summaries.',
-  },
-  {
-    pack_id: 'nullion/github-code',
-    name: 'GitHub and Code Review',
-    status: 'built-in',
-    summary: 'Repository work, code review, issues, pull requests, release notes, and CI triage.',
-  },
-  {
-    pack_id: 'nullion/media-local',
-    name: 'Local Media',
-    status: 'built-in',
-    summary: 'Audio transcription, image OCR, image understanding, and local image-generation workflows.',
-  },
-  {
-    pack_id: 'nullion/productivity-memory',
-    name: 'Productivity and Memory',
-    status: 'built-in',
-    summary: 'Task planning, daily summaries, recurring workflows, durable preferences, and follow-up organization.',
-  },
-  {
-    pack_id: 'nullion/connector-skills',
-    name: 'Connector/API Skills',
-    status: 'built-in',
-    summary: 'Guidance for SaaS/API connector gateways, MCP workflows, and custom HTTP bridges.',
-  },
-  {
-    pack_id: 'google/skills',
-    name: 'Google Skills',
-    status: 'available',
-    summary: 'Reference workflows for Google products and technologies. This is guidance only; connect accounts and plugins separately.',
-  },
-];
-
-function parseSkillPackIds(value) {
-  return Array.from(new Set(String(value || '')
-    .split(',')
-    .map((item) => item.trim())
-    .filter(Boolean)));
-}
-
 let installedConnectorSkillPacks = [];
 let skillAuthProviders = [];
-
-function renderSkillPackOptions(catalog, enabledValue) {
-  const container = document.getElementById('cfg-skill-pack-options');
-  const custom = document.getElementById('cfg-custom-skill-packs');
-  const hidden = document.getElementById('cfg-enabled-skill-packs');
-  if (!container || !custom || !hidden) return;
-  const entries = Array.isArray(catalog) && catalog.length ? catalog : DEFAULT_SKILL_PACK_CATALOG;
-  const enabled = new Set(parseSkillPackIds(enabledValue));
-  const knownIds = new Set(entries.map((entry) => entry.pack_id).filter(Boolean));
-  if (!entries.length) {
-    container.innerHTML = '<div class="skill-pack-empty">No built-in skill packs are available yet. Add a custom pack ID below.</div>';
-  } else {
-    container.innerHTML = entries.map((entry) => {
-      const id = String(entry.pack_id || '').trim();
-      if (!id) return '';
-      const rawStatus = String(entry.status || '').toLowerCase();
-      const isBuiltIn = rawStatus === 'built-in' || String(entry.source_url || '').toLowerCase() === 'built-in';
-      const checked = (isBuiltIn || enabled.has(id)) ? ' checked' : '';
-      const disabled = isBuiltIn ? ' disabled aria-readonly="true"' : '';
-      const statusLabel = isBuiltIn ? 'core' : entry.status;
-      const status = statusLabel ? `<span>${escHtml(statusLabel)}</span>` : '';
-      const isInstalled = String(entry.status || '').toLowerCase() === 'installed';
-      const canRemove = !isBuiltIn && (isInstalled || enabled.has(id));
-      const removeLabel = isInstalled ? 'Uninstall' : 'Remove';
-      const removeAction = canRemove
-        ? `<button class="mini-btn danger" type="button" onclick="uninstallSkillPackFromSettings('${escAttr(id)}', this)">${removeLabel}</button>`
-        : '';
-      return `
-        <div class="skill-pack-option">
-          <label class="skill-pack-choice">
-            <input type="checkbox" class="cfg-skill-pack-choice" data-skill-pack-id="${escAttr(id)}" value="${escAttr(id)}"${checked}${disabled}>
-            <span class="skill-pack-main">
-              <span class="skill-pack-title">${escHtml(entry.name || id)}</span>
-              <span class="skill-pack-summary">${escHtml(entry.summary || 'Reference instructions for repeatable workflows.')}</span>
-              <span class="skill-pack-foot"><code>${escHtml(id)}</code>${status}</span>
-            </span>
-          </label>
-          <div class="skill-pack-action">${removeAction}</div>
-        </div>`;
-    }).join('');
-  }
-  custom.value = '';
-  hidden.value = collectSkillPackConfig();
-}
-
-async function installSkillPackFromSettings() {
-  const sourceEl = document.getElementById('cfg-skill-pack-source');
-  const idEl = document.getElementById('cfg-skill-pack-install-id');
-  const statusEl = document.getElementById('skill-pack-install-status');
-  const source = sourceEl ? sourceEl.value.trim() : '';
-  const packId = idEl ? idEl.value.trim() : '';
-  if (!source) {
-    if (statusEl) statusEl.textContent = 'Enter a Git URL or local folder first.';
-    return;
-  }
-  if (statusEl) statusEl.textContent = 'Installing...';
-  try {
-    const r = await fetch('/api/skill-packs/install', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ source, pack_id: packId, enable: true }),
-    });
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok || data.ok === false) throw new Error(data.error || 'Install failed');
-    if (statusEl) {
-      const warnings = data.pack?.warnings?.length ? ` · ${data.pack.warnings.length} warning(s)` : '';
-      statusEl.textContent = `Installed ${data.pack?.pack_id || 'skill pack'}${warnings}. It is available for your next message.`;
-    }
-    if (sourceEl) sourceEl.value = '';
-    if (idEl) idEl.value = '';
-    await loadConfig({force: true});
-  } catch (e) {
-    if (statusEl) statusEl.textContent = `Install failed: ${e.message || e}`;
-  }
-}
-
-async function uninstallSkillPackFromSettings(packId, buttonEl = null) {
-  const statusEl = document.getElementById('skill-pack-install-status');
-  const id = String(packId || '').trim();
-  if (!id) return;
-  const previous = buttonEl ? buttonEl.textContent : '';
-  if (buttonEl) {
-    buttonEl.disabled = true;
-    buttonEl.textContent = 'Removing...';
-  }
-  if (statusEl) statusEl.textContent = 'Removing skill pack...';
-  try {
-    const r = await fetch('/api/skill-packs/uninstall', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ pack_id: id }),
-    });
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok || data.ok === false) throw new Error(data.error || 'Remove failed');
-    if (statusEl) {
-      statusEl.textContent = data.removed
-        ? `Uninstalled ${data.pack_id || id}. It is no longer available for your next message.`
-        : `Removed ${data.pack_id || id}. It is no longer available for your next message.`;
-    }
-    await loadConfig({force: true});
-  } catch (e) {
-    if (statusEl) statusEl.textContent = `Remove failed: ${e.message || e}`;
-  } finally {
-    if (buttonEl) {
-      buttonEl.disabled = false;
-      buttonEl.textContent = previous || 'Remove';
-    }
-  }
-}
 
 let _customCapabilitySummaryEdited = false;
 
@@ -9583,49 +8516,17 @@ async function rejectBuilderProposal(proposalId, buttonEl = null) {
   }
 }
 
-function collectSkillPackConfig() {
-  const selected = Array.from(document.querySelectorAll('.cfg-skill-pack-choice:checked'))
-    .map((input) => input.value.trim())
-    .filter(Boolean);
-  const custom = document.getElementById('cfg-custom-skill-packs');
-  const ids = Array.from(new Set([...selected, ...parseSkillPackIds(custom ? custom.value : '')]));
-  const value = ids.join(', ');
-  const hidden = document.getElementById('cfg-enabled-skill-packs');
-  if (hidden) hidden.value = value;
-  return value;
-}
-
-const BUILDER_SKILL_MARKER = '::builder-skill::';
-
-function splitBuilderNoticeText(text) {
-  const body = [];
-  const skills = [];
-  String(text || '').split('\n').forEach((line) => {
-    if (line.startsWith(BUILDER_SKILL_MARKER)) {
-      const title = line.slice(BUILDER_SKILL_MARKER.length).trim();
-      if (title) skills.push(title);
-      return;
-    }
-    body.push(line);
-  });
-  return { body: body.join('\n').replace(/\n+$/g, ''), skills };
-}
-
-function renderBuilderNotice(skills) {
-  if (!Array.isArray(skills) || !skills.length) return '';
-  const items = skills.map(title => `<div class="builder-notice-item">${escHtml(title)}</div>`).join('');
-  return `<div class="builder-notice"><div class="builder-notice-head"><span class="builder-notice-icon">${NI.wrench()}</span><span>Builder</span></div><div class="builder-notice-list">${items}</div></div>`;
-}
+// Older saved answers can end with lines that named newly learned skills. They are left out.
+const withoutLearnedSkillLines = text => String(text || '').split('\n').filter(line => !line.startsWith('::builder-skill::')).join('\n');
 
 function renderMessageText(text, options = {}) {
-  const builder = splitBuilderNoticeText(text);
   const placeholders = [];
   const stash = (html) => {
     const key = `\u0000${placeholders.length}\u0000`;
     placeholders.push(html);
     return key;
   };
-  let html = escHtml(builder.body || '');
+  let html = escHtml(withoutLearnedSkillLines(text));
   html = html.replace(/```(?:([a-z0-9_+.-]{1,32})[ \t]*)?\n([\s\S]*?)```/gi, (_, language, code) =>
     stash(`<pre><code${language ? ` class="language-${language.toLowerCase()}"` : ''}>${code.replace(/\n$/, '')}</code></pre>`)
   );
@@ -9663,7 +8564,7 @@ function renderMessageText(text, options = {}) {
   for (let index = placeholders.length - 1; index >= 0; index--) {
     html = html.replaceAll(`\u0000${index}\u0000`, () => placeholders[index]);
   }
-  return html + renderBuilderNotice(builder.skills);
+  return html;
 }
 
 function renderMessageBlocks(html) {
@@ -9770,6 +8671,8 @@ function renderMessageBlocks(html) {
       continue;
     }
     closeList();
+    // Lists, headings and tables bring their own space, so a blank line after one adds none.
+    if (!line.trim() && /<\/(?:[uo]l|h\d|div|blockquote)>$/.test(out[out.length - 1] || '')) continue;
     out.push(line ? `${line}<br>` : '<br>');
   }
   flushQuote();
@@ -9898,6 +8801,7 @@ function approvalCardHtml(a) {
           <span class="approval-glyph" aria-hidden="true">${approvalToolIcon(toolName)}</span>
           <div>
             <div class="approval-title" data-approval-title-original="${escAttr(title)}">${escHtml(title)}</div>
+            ${cameInHtml(a)}
             <div class="approval-copy">${escHtml(copy)}</div>
           </div>
         </div>
@@ -9953,7 +8857,7 @@ function approvalFullTarget(a) {
 function decisionTitle(a) {
   const kind = approvalKind(a);
   const target = approvalTarget(a);
-  return kind === 'domain' ? `Web access · ${target}` : `Tool request · ${target}`;
+  return kind === 'domain' ? `Website ${target}` : permissionName(target);
 }
 
 function decisionDetailParts(a) {
@@ -9980,19 +8884,28 @@ function decisionDetail(a) {
   return decisionDetailParts(a).meta;
 }
 
-function decisionDetailHtml(a) {
-  const detail = decisionDetailParts(a);
-  return `
-    <div class="decision-detail">${escHtml(detail.meta || 'No additional request details')}</div>
-    ${targetCodeBlockHtml(detail.target, detail.targetLabel, 'decision-code-block')}`;
-}
-
 function dashboardTimeLabel(raw) {
   if (!raw) return '';
   const date = new Date(raw);
   if (Number.isNaN(date.getTime())) return '';
   return formatUserDateTime(date, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 }
+
+// When a card came in. Every card that waits for an answer shows it right below its title.
+function cameInAt(item) {
+  return [item.created_at, item.started_at, item.updated_at].find(raw => Number.isFinite(Date.parse(raw || ''))) || '';
+}
+
+function cameInText(item, changedAt = '') {
+  const at = dashboardTimeLabel(cameInAt(item));
+  const changed = dashboardTimeLabel(changedAt);
+  return at && changed && changed !== at ? `${at} · updated ${changed}` : at;
+}
+
+const doctorTimeText = item => cameInText(item, item.updated_at || item.resolved_at || item.decided_at);
+const cameInHtml = (item, text = cameInText(item)) => text ? `<div class="control-time">${escHtml(text)}</div>` : '';
+
+const newestFirst = items => [...items].sort((a, b) => (Date.parse(cameInAt(b)) || 0) - (Date.parse(cameInAt(a)) || 0));
 
 function decisionTime(a) {
   return dashboardTimeLabel(a.decided_at || a.created_at);
@@ -10009,25 +8922,22 @@ function decisionIsOneTime(a) {
 function decisionItemHtml(a) {
   const status = approvalStatusValue(a.status);
   const kind = approvalKind(a);
-  const toolIcon = approvalToolIcon(a.tool_name || a.action || (kind === 'domain' ? 'allow_boundary' : 'use_tool'));
-  const statusLabel = a.replaced ? 'Replaced' : status === 'denied' ? 'Rejected' : (decisionIsOneTime(a) ? 'Allowed once' : status);
-  const meta = decisionTime(a);
+  const statusLabel = a.replaced ? 'Replaced' : status === 'denied' ? 'Not allowed' : (decisionIsOneTime(a) ? 'Allowed once' : 'Always allowed');
+  const detail = decisionDetailParts(a);
   const canAllow = status === 'denied' && !a.replaced;
   const canRevoke = status === 'approved' && decisionHasDurablePermission(a);
-  return `
-    <div class="decision-item" data-kind="${escHtml(kind)}" data-status="${escHtml(status)}">
-      <div class="decision-top">
-        <span class="decision-icon">${toolIcon}</span>
-        <span class="decision-title">${escHtml(decisionTitle(a))}</span>
-        <span class="decision-status ${escHtml(status)}">${escHtml(statusLabel)}</span>
-      </div>
-      ${decisionDetailHtml(a)}
-      ${meta ? `<div class="decision-meta">${escHtml(meta)}</div>` : ''}
-      ${(canAllow || canRevoke) ? `<div class="control-actions">
-        ${canAllow ? `<button class="mini-btn good" onclick="allowDecision('${escHtml(a.approval_id)}','once')">Allow once</button><button class="mini-btn good" onclick="allowDecision('${escHtml(a.approval_id)}','always')">Always allow</button>` : ''}
-        ${canRevoke ? `<button class="mini-btn danger" onclick="revokeDecision('${escHtml(a.approval_id)}')">Revoke permission</button>` : ''}
-      </div>` : ''}
-    </div>`;
+  return rowHtml({
+    cls: 'decision-item', attrs: `data-kind="${escAttr(kind)}" data-status="${escAttr(status)}"`,
+    title: decisionTitle(a),
+    lines: [
+      `<span class="decision-status ${escAttr(status)}">${escHtml(statusLabel)}</span>${decisionTime(a) ? ' · ' + escHtml(decisionTime(a)) : ''}`,
+      a.requested_by ? escHtml(a.requester_line || `Requested from ${a.requested_by}`) : '',
+    ],
+    more: targetCodeBlockHtml(detail.target, detail.targetLabel),
+    actions: `${canAllow ? `<button class="mini-btn" onclick="allowDecision('${escHtml(a.approval_id)}','once')">Allow once</button>` : ''}
+      ${canAllow && (a.display_choices || ['Always allow']).includes('Always allow') ? `<button class="mini-btn" onclick="allowDecision('${escHtml(a.approval_id)}','always')">Always allow</button>` : ''}
+      ${canRevoke ? `<button class="mini-btn danger" onclick="revokeDecision('${escHtml(a.approval_id)}')">Take back</button>` : ''}`.trim(),
+  });
 }
 
 function setDecisionFilter(filter) {
@@ -10059,106 +8969,158 @@ function renderDecisionHistory(list) {
   badge.textContent = _decisionHistory.length;
   badge.className = 'badge' + (_decisionHistory.length ? ' green' : '');
   if (!filtered.length) {
-    el.innerHTML = '<div class="empty"><strong>No decisions here</strong>Active permissions and rejected requests stay here. One-time approvals are tucked under the One-time filter.</div>';
+    el.innerHTML = '<div class="empty"><strong>Nothing here</strong>What you allow or refuse shows up here.</div>';
     return;
   }
   renderDynamicList(el, filtered, decisionItemHtml, {
     key: 'decisions',
-    title: `Decision history · ${filtered.length}`,
-    className: 'decision-list',
+    className: 'rows',
   });
 }
 
-let _currentFullListKey = null;
-let _fullListRenderCounts = {};
+const _lists = {};
 
-function syncOpenFullList(key, itemHtmlList, { title, className = 'control-list' }) {
-  const overlay = document.getElementById('full-list-overlay');
-  if (!overlay) return;
-  _fullListViews[key] = { title, className, items: itemHtmlList || [] };
-  if (_currentFullListKey !== key || overlay.style.display !== 'flex') return;
-  renderFullListPage(key);
+// A long list shows its newest part, and the rest in place, on the same page.
+function renderDynamicList(el, items, renderItem, { key, className = 'cards' }) {
+  _lists[key] = { shown: LIST_PAGE_SIZE, ..._lists[key], el, items: items || [], renderItem, className };
+  showList(key);
 }
 
-function renderLimitedList(el, itemHtmlList, { key, title, className = 'control-list', limit = DASHBOARD_PREVIEW_LIMIT }) {
-  const items = itemHtmlList || [];
-  renderDynamicList(el, items, item => String(item || ''), { key, title, className, limit });
-  syncOpenFullList(key, items, { title, className });
-}
-
-function renderDynamicList(el, itemList, renderItem, { key, title, className = 'control-list', limit = DASHBOARD_PREVIEW_LIMIT }) {
-  const items = itemList || [];
-  const renderer = typeof renderItem === 'function' ? renderItem : (item => String(item || ''));
-  const visible = items.slice(0, limit).map((item, index) => renderer(item, index)).join('');
-  if (items.length <= limit) {
-    el.innerHTML = visible;
-    _fullListViews[key] = { title, className, items, renderItem: renderer };
-    if (_currentFullListKey === key) renderFullListPage(key);
-    return;
-  }
-  _fullListViews[key] = { title, className, items, renderItem: renderer };
-  el.innerHTML = visible + `<div class="view-all-row"><button class="view-all-btn" onclick="openFullList('${escHtml(key)}')">View all ${items.length}</button></div>`;
-  if (_currentFullListKey === key) renderFullListPage(key);
-}
-
-function openFullList(key) {
-  const view = _fullListViews[key];
-  if (!view) return;
-  _currentFullListKey = key;
-  _fullListRenderCounts[key] = Math.min((view.items || []).length, FULL_LIST_PAGE_SIZE);
-  renderFullListPage(key);
-  document.getElementById('full-list-overlay').style.display = 'flex';
-}
-
-function renderFullListPage(key) {
-  const view = _fullListViews[key];
-  const body = document.getElementById('full-list-body');
-  const titleEl = document.getElementById('full-list-title');
-  if (!view || !body || !titleEl) return;
-  const modal = document.querySelector('#full-list-overlay .full-list-modal');
-  if (modal) modal.classList.toggle('memory-modal', key === 'memory');
-  const items = view.items || [];
-  if (key === 'memory') {
-    // A dashboard refresh must not discard what the user is typing.
-    if (_memoryEditing && body.querySelector('.memory-edit')) return;
-    titleEl.textContent = view.title || 'Memory';
-    if (!items.length) {
-      body.innerHTML = '<div class="empty"><strong>Memory quiet</strong>Facts, preferences, and project context will collect here.</div>';
-      return;
-    }
-    body.innerHTML = memoryMapHtml(items);
-    body.insertAdjacentHTML('beforeend', memoryListHtml(items));
-    requestAnimationFrame(() => applyMemoryForceLayout(body));
-    return;
-  }
-  const shown = Math.min(_fullListRenderCounts[key] || FULL_LIST_PAGE_SIZE, items.length);
-  _fullListRenderCounts[key] = shown;
-  titleEl.textContent = view.title || 'All items';
-  const renderer = typeof view.renderItem === 'function' ? view.renderItem : (item => String(item || ''));
-  const visible = items.slice(0, shown).map((item, index) => renderer(item, index)).join('');
+function showList(key) {
+  const { el, items, renderItem, className, shown } = _lists[key];
   const more = items.length - shown;
-  const footer = items.length > FULL_LIST_PAGE_SIZE
-    ? `<div class="full-list-footer"><div class="full-list-count">Showing ${shown} of ${items.length}</div>${more > 0 ? `<button class="view-all-btn" onclick="loadMoreFullList('${escHtml(key)}')">Load ${Math.min(FULL_LIST_PAGE_SIZE, more)} more</button>` : ''}</div>`
-    : '';
-  body.innerHTML = `<div class="${escHtml(view.className || 'control-list')}">${visible}</div>${footer}`;
+  el.innerHTML = `<div class="${className}">${items.slice(0, shown).map(renderItem).join('')}</div>`
+    + (more > 0 ? `<button class="view-all-btn" type="button" onclick="showMoreOfList('${escHtml(key)}')">Show ${Math.min(LIST_PAGE_SIZE, more)} more of ${more}</button>` : '');
 }
 
-function loadMoreFullList(key) {
-  const view = _fullListViews[key];
-  if (!view) return;
-  const current = _fullListRenderCounts[key] || FULL_LIST_PAGE_SIZE;
-  _fullListRenderCounts[key] = Math.min(current + FULL_LIST_PAGE_SIZE, (view.items || []).length);
-  renderFullListPage(key);
+function showMoreOfList(key) {
+  _lists[key].shown += LIST_PAGE_SIZE;
+  showList(key);
 }
 
-function closeFullList() {
-  _memoryEditing = false;
-  _currentFullListKey = null;
-  document.getElementById('full-list-overlay').style.display = 'none';
+// One line of a list: what it is, what to know about it, and what can be done.
+// `lines`, `more`, `actions` and `attrs` are HTML, so any text in them has to arrive escaped.
+function rowHtml({ title, lines = [], more = '', actions = '', attrs = '', cls = '' }) {
+  return `<div class="row ${cls}" ${attrs}><div class="row-text"><div class="row-title">${escHtml(title)}</div>
+    ${lines.filter(Boolean).map(line => `<div class="row-line">${line}</div>`).join('')}${more}</div>
+    ${actions ? `<div class="row-actions">${actions}</div>` : ''}</div>`;
 }
 
-function closeAttentionModal() {
-  document.getElementById('attention-overlay').style.display = 'none';
+const deleteButtonHtml = (name, onclick) =>
+  `<button class="icon-btn quiet-danger" type="button" title="Delete" aria-label="Delete ${escAttr(name)}" onclick="${onclick}">${NI.trash()}</button>`;
+
+const groupHtml = (title, rows) => rows.length
+  ? `<section class="list-group"><h3>${escHtml(title)} <span class="badge">${rows.length}</span></h3><div class="rows">${rows.join('')}</div></section>` : '';
+
+// Today needs only the time. Any other day says which one.
+function whenText(raw) {
+  const date = new Date(raw || '');
+  if (Number.isNaN(date.getTime())) return '';
+  const today = new Date();
+  if (formatUserDate(date) === formatUserDate(today)) return formatUserTime(date);
+  const year = formatUserDate(date, { year: 'numeric' }) === formatUserDate(today, { year: 'numeric' }) ? {} : { year: 'numeric' };
+  return formatUserDateTime(date, { ...year, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+
+function everyText(seconds) {
+  const total = Number(seconds);
+  const [size, unit] = [[86400, 'day'], [3600, 'hour'], [60, 'minute'], [1, 'second']].find(([length]) => total % length === 0) || [1, 'second'];
+  return total === size ? `Every ${unit}` : `Every ${total / size} ${unit}s`;
+}
+
+// Everything beside the chat is a page over it, and one page is open at a time.
+const PAGE_ABOUT = {
+  tasks: ['Tasks', 'What Nullion is working on now.'],
+  scheduled: ['Scheduled', 'Jobs that run by themselves.'],
+  trackers: ['Trackers', 'Frequent checks for a limited time. Ask in the chat to start one.'],
+  skills: ['Skills', 'How you want things done.'],
+  memory: ['Memory', 'What Nullion remembers about you.'],
+  control: ['Permissions', 'What Nullion may do without asking, and what you answered.'],
+  health: ['Health', 'How Nullion itself is doing.'],
+};
+const PAGE_IDS = { attention: 'attention-overlay', history: 'history-overlay', settings: 'settings-overlay', update: 'update-overlay' };
+let currentPage = '';
+
+function openPanel(view) {
+  const next = PAGE_ABOUT[view] || PAGE_IDS[view] ? view : '';
+  toggleMenu(false);
+  if (currentPage === 'update' && updateRunning && next !== 'update') return Promise.resolve(false);
+  if (currentPage === 'settings' && next !== 'settings') {
+    return maySettingsClose().then(ok => { if (ok) showPage(next); return ok; });
+  }
+  showPage(next);
+  return Promise.resolve(true);
+}
+
+function showPage(next) {
+  const before = currentPage;
+  currentPage = next;
+  const id = next ? PAGE_IDS[next] || 'dash-panel' : '';
+  document.querySelectorAll('.page').forEach(page => { page.style.display = page.id === id ? 'flex' : 'none'; });
+  document.getElementById('chat-panel').inert = Boolean(next);
+  document.querySelectorAll('#sidebar [data-view]').forEach(item => {
+    item.setAttribute('aria-pressed', String(item.dataset.view === (next || 'chat')));
+  });
+  if (!next) {
+    if (before) document.querySelector(`#sidebar [data-view="${before}"]`)?.focus({ preventScroll: true });
+    return;
+  }
+  const page = document.getElementById(id);
+  if (PAGE_ABOUT[next]) {
+    const [title, about] = PAGE_ABOUT[next];
+    document.getElementById('dash-title').textContent = title;
+    document.getElementById('dash-about').textContent = about;
+    page.querySelectorAll('[data-view]').forEach(part => part.classList.toggle('shown', part.dataset.view === next));
+  }
+  if (before === next) return;
+  page.scrollTop = 0;
+  page.focus({ preventScroll: true });
+  if (next === 'attention') renderAttentionModal(_lastDashboardData || {});
+  if (next === 'skills' && !skillFormHasText()) showSkills();
+  if (next === 'scheduled' || next === 'trackers') loadCronsTab();
+}
+
+function toggleMenu(open = !document.body.classList.contains('menu-open')) {
+  document.body.classList.toggle('menu-open', open);
+  document.getElementById('menu-btn').setAttribute('aria-expanded', String(open));
+}
+
+document.getElementById('sidebar').addEventListener('click', event => {
+  if (event.target.closest('button')) toggleMenu(false);
+});
+document.addEventListener('click', event => {
+  const menu = document.getElementById('chat-menu');
+  if (menu.open && (!menu.contains(event.target) || event.target.closest('#tool-chip, #composer-clear-btn'))) menu.open = false;
+});
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape') return;
+  document.getElementById('chat-menu').open = false;
+  toggleMenu(false);
+});
+
+function setTheme(choice) {
+  if (choice) document.documentElement.dataset.theme = choice;
+  else delete document.documentElement.dataset.theme;
+  try {
+    if (choice) localStorage.setItem(window.__NULLION_THEME_KEY__, choice);
+    else localStorage.removeItem(window.__NULLION_THEME_KEY__);
+  } catch (_) { /* Without storage the choice lasts until the page is closed. */ }
+  showThemeChoice();
+  tellWindow();
+}
+
+function showThemeChoice() {
+  const current = document.documentElement.dataset.theme || '';
+  document.querySelectorAll('[data-theme-choice]').forEach(button => {
+    button.setAttribute('aria-pressed', String(button.dataset.themeChoice === current));
+  });
+}
+showThemeChoice();
+
+function setNavCount(id, count, urgent = false) {
+  const badge = document.getElementById(id);
+  badge.textContent = count || '';
+  badge.className = 'badge' + (urgent && count ? ' yellow' : '');
 }
 
 function showControlPane(pane) {
@@ -10172,19 +9134,23 @@ function showControlPane(pane) {
 }
 
 function openAttentionItems() {
-  renderAttentionModal(_lastDashboardData || {});
-  document.getElementById('attention-overlay').style.display = 'flex';
+  openPanel('attention');
 }
 
+// The menu bar opens the page with #approvals.
+function openAddressedPart() {
+  if (location.hash === '#approvals') openAttentionItems();
+}
+window.addEventListener('hashchange', openAddressedPart);
+openAddressedPart();
+
 function attentionModalIsOpen() {
-  const overlay = document.getElementById('attention-overlay');
-  return Boolean(overlay && overlay.style.display !== 'none');
+  return currentPage === 'attention';
 }
 
 function pendingApprovalsNewestFirst(list) {
   // The newest card belongs to what just happened. Behind a page of older ones nobody would see it.
-  return (list || []).filter(a => approvalStatusValue(a.status) === 'pending')
-    .sort((a, b) => (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0));
+  return newestFirst((list || []).filter(a => approvalStatusValue(a.status) === 'pending'));
 }
 
 function attentionPayload(data = {}) {
@@ -10204,7 +9170,9 @@ function attentionPayload(data = {}) {
     ...(data.mini_agent_tasks || []).map(item => ({ ...item, attention_kind: 'mini-agent' })),
     ...(data.cron_delivery_tasks || []).map(item => ({ ...item, attention_kind: 'cron-delivery' })),
   ].filter(item => ['waiting_approval', 'waiting_input', 'blocked', 'failed'].includes(String(item.status || '').toLowerCase()));
-  return { pendingApprovals, builderItems, doctorItems, taskItems };
+  return {
+    pendingApprovals, builderItems: newestFirst(builderItems), doctorItems: newestFirst(doctorItems), taskItems: newestFirst(taskItems),
+  };
 }
 
 function attentionTotal(data = {}) {
@@ -10214,14 +9182,13 @@ function attentionTotal(data = {}) {
 
 function attentionSectionHtml(title, items, renderer) {
   if (!items.length) return '';
-  return `<section class="attention-section">
-    <div class="attention-section-head"><span>${escHtml(title)}</span><span class="badge yellow">${items.length}</span></div>
-    <div class="control-list">${items.map(renderer).join('')}</div>
+  return `<section class="attention-section list-group">
+    <h3>${escHtml(title)} <span class="badge">${items.length}</span></h3>
+    <div class="cards">${items.map(renderer).join('')}</div>
   </section>`;
 }
 
 function builderItemCardHtml(p) {
-  const timestamp = dashboardTimeLabel(p.updated_at || p.created_at || p.decided_at);
   const isMemoryFull = String(p.decision_type || '') === 'memory_full';
   const isDependency = String(p.approval_mode || '') === 'dependency';
   const isPending = String(p.status || '').toLowerCase() === 'pending';
@@ -10243,31 +9210,26 @@ function builderItemCardHtml(p) {
     <button class="mini-btn" onclick="rejectBuilderProposal('${escAttr(p.proposal_id)}', this)">Skip</button>
   </div>` : '';
   return `<div class="control-card">
-    <div class="control-top"><span class="control-icon">${NI.wrench()}</span><span class="control-title">${escHtml(p.title || p.proposal_id)}</span><span class="decision-status ${escHtml(p.status || '')}">${escHtml(status)}</span></div>
+    <div class="control-top"><span class="control-title">${escHtml(p.title || p.proposal_id)}</span><span class="decision-status ${escHtml(p.status || '')}">${escHtml(status)}</span></div>
+    ${cameInHtml(p)}
     <div class="control-meta">${escHtml(p.summary || '')}</div>
     ${acceptanceBenefit ? `<div class="control-meta builder-benefit">${escHtml(acceptanceBenefit)}</div>` : ''}
     ${metaBits.length ? `<div class="control-meta">${escHtml(metaBits.join(' · '))}</div>` : ''}
-    ${timestamp ? `<div class="control-time">${escHtml(timestamp)}</div>` : ''}
     ${memoryActions}
     ${dependencyActions}
   </div>`;
 }
 
 function attentionTaskCardHtml(item) {
-  const isMiniAgent = item.attention_kind === 'mini-agent';
-  const isCronDelivery = item.attention_kind === 'cron-delivery';
-  const id = isMiniAgent
-    ? item.task_id
-    : (isCronDelivery ? (item.task_id || item.cron_id) : item.frame_id);
+  const kind = item.attention_kind;
+  const id = kind === 'mini-agent' ? item.task_id : (kind === 'cron-delivery' ? (item.task_id || item.cron_id) : item.frame_id);
   const title = item.title || item.summary || id || 'Task';
-  const detail = isMiniAgent
-    ? [item.agent_id ? `Agent: ${item.agent_id}` : '', item.group_id ? `Group: ${item.group_id}` : ''].filter(Boolean).join(' · ')
-    : (isCronDelivery ? (item.detail || item.cron_id || id || '') : (item.target || id || ''));
-  const killKind = isMiniAgent ? 'mini-agent' : (isCronDelivery ? 'cron-delivery' : 'frame');
+  const detail = kind === 'mini-agent' ? '' : (kind === 'cron-delivery' ? item.detail : item.target);
   return `<div class="control-card">
-    <div class="control-top"><span class="control-icon">${NI.pulse()}</span><span class="control-title">${escHtml(title)}</span><span class="decision-status ${escHtml(item.status || '')}">${escHtml(String(item.status || '').replaceAll('_', ' '))}</span></div>
-    ${detail ? `<div class="control-meta">${escHtml(detail)}</div>` : ''}
-    <div class="control-actions">${killKind ? taskActionButtonHtml(killKind, id, title) : ''}</div>
+    <div class="control-title">${escHtml(title)}</div>
+    ${cameInHtml(item)}
+    <div class="control-meta">${escHtml([taskStateText(item.status), detail].filter(Boolean).join(' · '))}</div>
+    <div class="control-actions">${taskActionButtonHtml(kind, id, title)}</div>
   </div>`;
 }
 
@@ -10277,9 +9239,9 @@ function renderAttentionModal(data = {}) {
   const payload = attentionPayload(data);
   const total = attentionTotal(data);
   const sections = [
-    attentionSectionHtml('Approvals', payload.pendingApprovals, approvalCardHtml),
-    attentionSectionHtml('Builder', payload.builderItems, builderItemCardHtml),
-    attentionSectionHtml('Doctor', payload.doctorItems, item => {
+    attentionSectionHtml('Waiting for your OK', payload.pendingApprovals, approvalCardHtml),
+    attentionSectionHtml('Suggestions', payload.builderItems, builderItemCardHtml),
+    attentionSectionHtml('From Doctor', payload.doctorItems, item => {
       const id = item.escalation_id || item.action_id || '';
       if (id) doctorItemCache.set(String(id), item);
       return doctorItemHtml(item);
@@ -10287,8 +9249,10 @@ function renderAttentionModal(data = {}) {
     attentionSectionHtml('Tasks', payload.taskItems, attentionTaskCardHtml),
   ].filter(Boolean).join('');
   body.innerHTML = total
-    ? `<div class="attention-summary"><span><strong>${total}</strong> item${total === 1 ? '' : 's'} need attention</span><span>Review, approve, clean up, or dismiss from here.</span></div>${sections}`
-    : '<div class="empty"><strong>No attention items</strong>Nothing needs a decision right now.</div>';
+    ? sections
+    : Object.keys(data).length
+      ? '<div class="empty"><strong>All done</strong>Nothing needs you right now.</div>'
+      : '<div class="empty">Loading…</div>';
 }
 
 async function revokePermission(kind, id) {
@@ -10326,6 +9290,12 @@ async function allowDecision(approvalId, mode = 'once', expires = null) {
   } catch (e) {
     alert(`Allow failed: ${e.message || e}`);
   }
+}
+
+// "tool:calendar_create" is a name for the program. People read "Calendar create".
+function permissionName(raw) {
+  const words = String(raw || '').replace(/^tool:/, '').replaceAll('_', ' ').trim();
+  return words ? words[0].toUpperCase() + words.slice(1) : 'Permission';
 }
 
 function renderPermissions(data) {
@@ -10390,62 +9360,53 @@ function renderPermissions(data) {
   badge.textContent = items.length;
   badge.className = 'badge' + (items.length ? ' green' : '');
   if (!items.length) {
-    el.innerHTML = '<div class="empty"><strong>No active grants</strong>Always-allowed tool and domain permissions will appear here.</div>';
+    el.innerHTML = '<div class="empty"><strong>Nothing is always allowed</strong>Nullion asks each time. What you choose to always allow shows up here.</div>';
     return;
   }
   const permissionItemHtml = item => {
     if (item.kind === 'boundary_permit_domain_audit') {
-      const tool = item.tool_name ? ` · ${item.tool_name}` : '';
-      const whenLabel = dashboardTimeLabel(item.accessed_at);
-      const meta = `Allowed by Allow all${tool}`;
-      return `<div class="control-card">
-        <div class="control-top"><span class="control-icon">${NI.globe()}</span><span class="control-title">${escHtml(`Web access · ${item.domain}`)}</span></div>
-        <div class="control-meta">${escHtml(meta)}</div>
-        ${targetCodeBlockHtml(item.target, 'URL', 'control-code-block')}
-        ${whenLabel ? `<div class="control-time">${escHtml(whenLabel)}</div>` : ''}
-      </div>`;
+      return rowHtml({
+        title: `Opened ${item.domain}`,
+        lines: [escHtml(['Because all websites are allowed', whenText(item.accessed_at)].filter(Boolean).join(' · '))],
+        more: targetCodeBlockHtml(item.target, 'Address'),
+      });
     }
     const isRule = item.kind === 'boundary_rule';
     const isPermit = item.kind === 'boundary_permit';
-    const icon = (isRule || isPermit) ? NI.shield() : NI.wrench();
-    const isAllowAllOutbound = (isRule || isPermit) && item.boundary_kind === 'outbound_network' && item.selector === '*';
-    const title = isAllowAllOutbound
-      ? 'Web access · all outbound domains'
-      : (isRule || isPermit)
-        ? `${item.boundary_kind.replaceAll('_', ' ')} · ${item.selector}`
-        : item.permission;
+    const isWeb = (isRule || isPermit) && item.boundary_kind === 'outbound_network';
+    const title = isWeb
+      ? (item.selector === '*' ? 'All websites' : `Website ${item.selector}`)
+      : permissionName(isRule || isPermit ? item.boundary_kind : item.permission);
     const scope = item.owner_name ? `Only ${item.owner_name}` : item.principal_id === 'global:operator'
-      ? 'All workspaces and sessions'
-      : (String(item.principal_id || '').startsWith('workspace:') ? 'This workspace and all sessions' : (item.principal_id || 'Legacy scope'));
-    const meta = `${scope} · ${permissionExpiryLabel(item.expires_at)} · from ${String(item.approval_id || item.rule_id || item.permit_id || item.grant_id).slice(0, 8)}`;
+      ? 'In every chat'
+      : (String(item.principal_id || '').startsWith('workspace:') ? 'In every chat of this person' : 'Only where you allowed it');
+    const given = whenText(item.accessed_at || item.granted_at || item.created_at || item.decided_at);
     const revokeKind = isPermit ? 'boundary-permit' : (isRule ? 'boundary-rule' : 'grant');
     const id = isPermit ? item.permit_id : (isRule ? item.rule_id : item.grant_id);
-    const targetLabel = (isRule || isPermit)
-      ? (item.boundary_kind === 'outbound_network' ? 'Scope' : 'Target')
-      : '';
-    const whenLabel = dashboardTimeLabel(item.accessed_at || item.granted_at || item.created_at || item.decided_at);
-    return `<div class="control-card">
-      <div class="control-top"><span class="control-icon">${icon}</span><span class="control-title">${escHtml(title)}</span></div>
-      <div class="control-meta">${escHtml(meta)}</div>
-      ${(isRule || isPermit) ? targetCodeBlockHtml(item.selector, targetLabel, 'control-code-block') : ''}
-      ${whenLabel ? `<div class="control-time">${escHtml(whenLabel)}</div>` : ''}
-      <div class="control-actions"><button class="mini-btn danger" onclick="revokePermission('${revokeKind}','${escHtml(id)}')">Revoke</button></div>
-    </div>`;
+    return rowHtml({
+      title,
+      lines: [escHtml([scope, permissionExpiryLabel(item.expires_at), given ? `allowed ${given}` : ''].filter(Boolean).join(' · '))],
+      more: (isRule || isPermit) && !isWeb ? targetCodeBlockHtml(item.selector, 'Target') : '',
+      actions: `<button class="mini-btn danger" onclick="revokePermission('${revokeKind}','${escHtml(id)}')">Take back</button>`,
+    });
   };
-  renderDynamicList(el, items, permissionItemHtml, { key: 'permissions', title: `Permissions · ${items.length}` });
+  renderDynamicList(el, items, permissionItemHtml, { key: 'permissions', className: 'rows' });
 }
 
-function renderBuilder(list) {
+function renderBuilder(proposals) {
+  // Of the suggested skills, only those for an app that isn't connected yet are still used.
+  const list = proposals.filter(item => item.approval_mode !== 'skill'
+    || (item.suggested_tags || []).some(tag => String(tag).startsWith('connector-app:')));
   const el = document.getElementById('builder-list');
   const badge = document.getElementById('builder-count');
   if (!el || !badge) return;
   badge.textContent = list.length;
   badge.className = 'badge' + (list.length ? ' yellow' : '');
   if (!list.length) {
-    el.innerHTML = '<div class="empty"><strong>Builder quiet</strong>Proposals and learned workflows will appear here.</div>';
+    el.innerHTML = '<div class="empty"><strong>No suggestions</strong>Nullion asks here before it installs a package, or when its memory is full.</div>';
     return;
   }
-  renderDynamicList(el, list, builderItemCardHtml, { key: 'builder', title: `Builder · ${list.length}` });
+  renderDynamicList(el, list, builderItemCardHtml, { key: 'builder' });
 }
 
 async function increaseMemoryLimits(btn) {
@@ -10523,23 +9484,6 @@ function doctorItemSortTime(item) {
   return Number.isNaN(time) ? 0 : time;
 }
 
-function doctorTimestampText(item) {
-  const createdRaw = item.created_at || item.createdAt || '';
-  const updatedRaw = item.updated_at || item.resolved_at || item.decided_at || '';
-  const format = raw => {
-    if (!raw) return '';
-    const date = new Date(raw);
-    if (Number.isNaN(date.getTime())) return '';
-    return formatUserDateTime(date, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-  };
-  const created = format(createdRaw);
-  const updated = format(updatedRaw);
-  if (created && updated && updatedRaw !== createdRaw) return `Created ${created} · Updated ${updated}`;
-  if (created) return `Created ${created}`;
-  if (updated) return `Updated ${updated}`;
-  return '';
-}
-
 const doctorItemCache = new Map();
 const doctorActionFeedback = new Map();
 const pendingCardActions = new Set();
@@ -10564,7 +9508,7 @@ function doctorActionButtonHtml(kind, id, action, label, title, className = 'min
 function taskActionButtonHtml(kind, id, title) {
   if (!kind || !id) return '';
   const disabled = pendingCardActions.has(pendingActionKey(`task:${kind}`, id, 'kill')) ? ' disabled aria-busy="true"' : '';
-  return `<button class="mini-btn danger" title="Stop this task and clear it from active work."${disabled} data-task-kind="${escAttr(kind)}" data-task-id="${escAttr(id)}" data-task-title="${escAttr(title)}" onclick="killTaskFromButton(this)">Kill</button>`;
+  return `<button class="mini-btn danger" title="Stop this task and clear it from active work."${disabled} data-task-kind="${escAttr(kind)}" data-task-id="${escAttr(id)}" data-task-title="${escAttr(title)}" onclick="killTaskFromButton(this)">Stop</button>`;
 }
 
 function askDoctorAboutItem(id) {
@@ -10577,7 +9521,7 @@ function askDoctorAboutItem(id) {
     '',
     `Title: ${doctorNotice(item).title}`,
     `Status: ${doctorStatusText(item.status)}`,
-    `Timestamp: ${doctorTimestampText(item) || 'none'}`,
+    `Timestamp: ${doctorTimeText(item) || 'none'}`,
     `What happened: ${doctorNotice(item).happened}`,
     `What Doctor did: ${doctorNotice(item).done || 'nothing yet'}`,
     `Recommendation code: ${item.recommendation_code || 'none'}`,
@@ -10585,8 +9529,8 @@ function askDoctorAboutItem(id) {
     '',
     'Tell me what went wrong, what evidence to check, and which repair option you recommend. If a safe automatic fix exists, tell me what button to use; otherwise suggest a manual repair plan.'
   ].join('\n');
+  openPanel(null);
   usePrompt(prompt);
-  closeFullList();
 }
 
 async function updateDoctorItem(kind, id, action) {
@@ -10627,7 +9571,6 @@ function doctorItemHtml(item) {
   doctorItemCache.set(String(id), item);
   const status = String(item.status || '');
   const statusText = doctorStatusText(status);
-  const timestampText = doctorTimestampText(item);
   const feedback = doctorActionFeedback.get(`${isEscalation ? 'sentinel' : 'doctor'}:${id}`) || item.last_result || item.result_summary || item.completed_message || '';
   const notice = doctorNotice(item);
   const choicesHtml = (notice.choices || []).map(choice =>
@@ -10637,12 +9580,12 @@ function doctorItemHtml(item) {
     ? (status === 'resolved' ? '' : `${status === 'escalated' ? doctorActionButtonHtml('sentinel', id, 'acknowledge', 'Mark reviewed', 'Mark this Sentinel item as reviewed.') : ''}${doctorActionButtonHtml('sentinel', id, 'resolve', 'Mark resolved', 'Close this Sentinel item after it has been handled.', 'mini-btn good')}`)
     : (['completed','cancelled','failed'].includes(status) ? '' : `${choicesHtml}<button class="mini-btn" title="Open a chat about this notice." onclick="askDoctorAboutItem('${escHtml(id)}')">Ask Doctor</button>`);
   return `<div class="control-card">
-    <div class="control-top"><span class="control-icon">${NI.pulse()}</span><span class="control-title">${escHtml(notice.title)}</span><span class="decision-status ${escHtml(status)}">${escHtml(statusText)}</span></div>
+    <div class="control-top"><span class="control-title">${escHtml(notice.title)}</span><span class="decision-status ${escHtml(status)}">${escHtml(statusText)}</span></div>
+    ${cameInHtml(item, doctorTimeText(item))}
     <div class="doctor-body">
-      <div class="doctor-note"><strong>What happened</strong>${escHtml(notice.happened)}</div>
+      <div class="doctor-note">${escHtml(notice.happened)}</div>
       ${notice.done ? `<div class="doctor-note">${escHtml(notice.done)}</div>` : ''}
       ${feedback ? `<div class="control-meta">${escHtml(feedback)}</div>` : ''}
-      ${timestampText ? `<div class="control-time">${escHtml(timestampText)}</div>` : ''}
     </div>
     ${actions ? `<div class="control-actions">${actions}</div>` : ''}
   </div>`;
@@ -10658,37 +9601,10 @@ function renderDoctor(data) {
   if (!el || !badge) return;
   badge.textContent = activeItems.length;
   badge.className = 'badge' + (activeItems.length ? ' yellow' : '');
-  if (!items.length) {
-    el.innerHTML = '<div class="empty"><strong>Doctor quiet</strong>Health actions and sentinel escalations will appear here.</div>';
-    delete _fullListViews.doctor;
-    return;
-  }
-  const htmlForItem = doctorItemHtml;
-  _fullListViews.doctor = {
-    title: `Doctor history · ${items.length}`,
-    className: 'control-list',
-    items,
-    renderItem: htmlForItem,
-  };
-  if (!activeItems.length) {
-    const historyButton = historyItems.length
-      ? `<div class="view-all-row"><button class="view-all-btn" onclick="openFullList('doctor')">View history ${historyItems.length}</button></div>`
-      : '';
-    el.innerHTML = `<div class="empty"><strong>No active Doctor actions</strong>Closed and noted items are in history.</div>${historyButton}`;
-    if (_currentFullListKey === 'doctor') renderFullListPage('doctor');
-    return;
-  }
-  renderDynamicList(el, activeItems, htmlForItem, { key: 'doctor', title: `Active Doctor · ${activeItems.length}` });
-  _fullListViews.doctor = {
-    title: `Doctor history · ${items.length}`,
-    className: 'control-list',
-    items,
-    renderItem: htmlForItem,
-  };
-  if (_currentFullListKey === 'doctor') renderFullListPage('doctor');
-  if (historyItems.length && activeItems.length <= DASHBOARD_PREVIEW_LIMIT) {
-    el.innerHTML += `<div class="view-all-row"><button class="view-all-btn" onclick="openFullList('doctor')">View history ${historyItems.length}</button></div>`;
-  }
+  if (activeItems.length) renderDynamicList(el, activeItems, doctorItemHtml, { key: 'doctor' });
+  else el.innerHTML = '<div class="empty">Doctor found nothing that needs you.</div>';
+  document.getElementById('doctor-past').hidden = !historyItems.length;
+  renderDynamicList(document.getElementById('doctor-past-list'), historyItems, doctorItemHtml, { key: 'doctor-past' });
 }
 
 // ── Dashboard ─────────────────────────────────────────────────────────────────
@@ -10698,9 +9614,9 @@ async function killTask(kind, id, title) {
   const actionKey = pendingActionKey(`task:${kind}`, id, 'kill');
   if (pendingCardActions.has(actionKey)) return;
   const ok = await confirmAction({
-    title: 'Kill task?',
+    title: 'Stop this task?',
     message: `Stop "${label}" and clear it from active work.`,
-    confirmText: 'Kill task',
+    confirmText: 'Stop',
     icon: 'trash',
   });
   if (!ok) return;
@@ -10759,7 +9675,6 @@ async function refreshDashboard() {
     const data = await API('/api/status?full=1');
     _lastDashboardData = data;
     renderMission(data);
-    renderApprovals(data.approvals || []);
     renderLiveTrackers(data.live_trackers || []);
     reconcileApprovalBubbles(data.approvals || []);
     renderPermissions(data);
@@ -10769,7 +9684,6 @@ async function refreshDashboard() {
     if (attentionModalIsOpen()) renderAttentionModal(data);
     renderTasks(data.task_frames || [], data.mini_agent_tasks || [], data.cron_delivery_tasks || []);
     recoverMissingTerminalReplyFromIdleDashboard(data);
-    renderSkills(data.skills || []);
     renderMemory(data.memory || []);
     renderHealth(data.health);
     renderActivity(data);
@@ -10781,6 +9695,20 @@ async function refreshDashboard() {
   } finally {
     dashboardRefreshPromise = null;
   }
+}
+
+// A card answered in Telegram or anywhere else goes away here within seconds. This only asks whether
+// a card changed, so the whole status is read when one did and not every time.
+let cardsVersion = null;
+async function watchCards() {
+  if (document.hidden) return;
+  try {
+    const response = await fetch('/api/status/cards');
+    if (!response.ok) return;
+    const { version } = await response.json();
+    if (cardsVersion !== null && version !== cardsVersion) refreshDashboard();
+    cardsVersion = version;
+  } catch (_) {}  // The regular refresh says when Nullion can't be reached.
 }
 
 let dashboardEvents = null;
@@ -10812,70 +9740,21 @@ function connectDashboardEvents() {
   };
 }
 
-function renderDotChip(el, text, tone) {
-  if (!el) return;
-  if (el.classList.contains('runtime-status-button')) {
-    el.className = `runtime-status-button ${tone || ''}`.trim();
-    el.innerHTML = `<span class="chip-dot"></span><span>${escHtml(text)}</span>`;
-    return;
-  }
-  el.className = `chip ${tone || ''}`.trim();
-  el.innerHTML = `<span class="chip-dot"></span><span>${escHtml(text)}</span>`;
-}
-
-function renderCountChip(el, count, singular, tone) {
-  if (!el) return;
-  const value = Number(count) || 0;
-  const label = el.classList.contains('runtime-status-button')
-    ? singular
-    : `${singular} item${value === 1 ? '' : 's'}`;
-  if (el.classList.contains('runtime-status-button')) {
-    el.className = `runtime-status-button ${tone || ''}`.trim();
-    el.innerHTML = `<span class="chip-count">${escHtml(value)}</span><span>${escHtml(label)}</span>`;
-    return;
-  }
-  el.className = `chip ${tone || ''}`.trim();
-  el.innerHTML = `<span class="chip-count">${escHtml(value)}</span><span>${escHtml(label)}</span>`;
-}
-
 function renderMission(data) {
-  const approvals = (data.approvals || []).filter(a => approvalStatusValue(a.status) === 'pending');
-  const health = data.health || {};
   const attention = attentionTotal(data);
-  const title = document.getElementById('mission-title');
-  const subtitle = document.getElementById('mission-subtitle');
-  const attentionChip = document.getElementById('attention-chip');
   const toolChip = document.getElementById('tool-chip');
   if (toolChip) {
     const toolCount = Number(data.tool_count ?? 0) || 0;
     toolChip.title = `${toolCount} registered tool${toolCount === 1 ? '' : 's'} available to Nullion right now.`;
+    toolChip.querySelector('span').textContent = `Tools (${toolCount})`;
   }
-  if (attentionChip) {
-    attentionChip.title = attention > 0 ? 'Open everything that needs attention.' : 'Nothing needs attention right now.';
+  const chip = document.getElementById('attention-chip');
+  if (chip) {
+    chip.className = attention > 0 ? 'yellow' : '';
+    chip.innerHTML = `<span class="chip-count">${attention}</span> need${attention === 1 ? 's' : ''} you`;
   }
-  if (title) title.textContent = 'Waiting for your next instruction';
-  if (approvals.length) {
-    if (subtitle) subtitle.textContent = `${approvals.length} request${approvals.length === 1 ? '' : 's'} need a decision before work can continue.`;
-  } else {
-    if (subtitle) subtitle.textContent = 'Nullion is idle, connected to its runtime store, and ready to plan, act, ask for approval, or remember context.';
-  }
-  renderCountChip(attentionChip, attention, 'attention', attention > 0 ? 'yellow' : '');
-  renderDotChip(toolChip, `${data.tool_count ?? 0} tools`, 'subtle');
-}
-
-function renderApprovals(list) {
-  const el = document.getElementById('approvals-list');
-  const badge = document.getElementById('approval-count');
-  const pending = pendingApprovalsNewestFirst(list);
-  badge.textContent = pending.length;
-  badge.className = 'badge' + (pending.length > 0 ? ' yellow' : '');
-  document.getElementById('metric-approvals').textContent = pending.length;
-  if (!pending.length) { el.innerHTML = '<div class="empty"><strong>Clear</strong>No tool or policy decisions are waiting.</div>'; return; }
-  renderDynamicList(el, pending, approvalCardHtml, {
-    key: 'approvals',
-    title: `Pending approvals · ${pending.length}`,
-    className: 'control-list',
-  });
+  setNavCount('nav-attention-count', attention, true);
+  tellWindow();
 }
 
 function elapsedStartForTask(item) {
@@ -10901,9 +9780,14 @@ function elapsedBadgeHtml(item) {
   return `<span class="task-elapsed" data-elapsed-since="${escAttr(raw)}">${escHtml(label)}</span>`;
 }
 
+const TASK_STATES = {
+  active: 'Working', running: 'Working', verifying: 'Checking the result', pending: 'Waiting to start', queued: 'Waiting to start',
+  waiting_approval: 'Waiting for your OK', waiting_input: 'Waiting for your answer', blocked: 'Stuck', failed: 'Failed',
+};
+const taskStateText = status => TASK_STATES[String(status || '').toLowerCase()] || String(status || '').replaceAll('_', ' ');
+
 function taskCardMetaHtml(item) {
-  const elapsed = elapsedBadgeHtml(item);
-  return `${escHtml(item.kind)} · ${escHtml(item.status)}${elapsed ? ' · ' + elapsed : ''}${item.detail ? ' · ' + escHtml(item.detail) : ''}`;
+  return [escHtml(item.kind), escHtml(taskStateText(item.status)), elapsedBadgeHtml(item), escHtml(item.detail || '')].filter(Boolean).join(' · ');
 }
 
 function updateElapsedCounters() {
@@ -10916,33 +9800,27 @@ function updateElapsedCounters() {
 
 function renderTasks(list, miniAgentTasks = [], cronDeliveryTasks = []) {
   const el = document.getElementById('tasks-list');
-  const badge = document.getElementById('task-count');
   const activeFrames = list.filter(t => ['active','running','waiting_approval','waiting_input','verifying'].includes(String(t.status || '').toLowerCase()));
   const activeMiniAgents = miniAgentTasks.filter(t => ['pending','blocked','queued','running','waiting_input'].includes(String(t.status || '').toLowerCase()));
   const activeCronDeliveries = cronDeliveryTasks.filter(t => ['pending','blocked','queued','running','waiting_input'].includes(String(t.status || '').toLowerCase()));
   const active = [
     ...activeFrames.map(t => ({
-      kind: 'Task frame',
+      kind: '',
       killKind: 'frame',
       id: t.frame_id,
       title: t.summary || t.frame_id,
       status: t.status,
-      detail: t.target ? `Target: ${t.target}` : t.frame_id,
+      detail: t.target || '',
       started_at: t.started_at || '',
       created_at: t.created_at || '',
       updated_at: t.updated_at || '',
     })),
     ...activeMiniAgents.map(t => ({
-      kind: 'Mini-Agent',
+      kind: 'Helper',
       killKind: 'mini-agent',
       id: t.task_id,
       title: t.title || t.task_id,
       status: t.status,
-      detail: [
-        t.agent_id ? `Agent: ${t.agent_id}` : '',
-        t.group_id ? `Group: ${t.group_id}` : '',
-        Array.isArray(t.allowed_tools) && t.allowed_tools.length ? `Tools: ${t.allowed_tools.join(', ')}` : 'Reasoning only',
-      ].filter(Boolean).join(' · '),
       started_at: t.started_at || '',
       created_at: t.created_at || '',
       updated_at: t.updated_at || '',
@@ -10953,378 +9831,347 @@ function renderTasks(list, miniAgentTasks = [], cronDeliveryTasks = []) {
       id: t.task_id || t.cron_id || '',
       title: t.title || t.cron_name || t.cron_id || t.task_id || 'Scheduled task',
       status: t.status,
-      detail: t.detail || t.cron_id || '',
+      detail: t.detail || '',
       started_at: t.started_at || '',
       created_at: t.created_at || '',
       updated_at: t.updated_at || '',
     })),
   ];
-  badge.textContent = active.length;
-  document.getElementById('metric-active').textContent = active.length;
-  if (!active.length) { el.innerHTML = '<div class="empty"><strong>Idle</strong>No active task frame, scheduled run, or Mini-Agent work.</div>'; return; }
-  renderDynamicList(el, active, t => `
-    <div class="card task-card">
-      <div class="task-card-main">
-        <div class="card-title">${escHtml(t.title)}</div>
-        <div class="card-meta">${taskCardMetaHtml(t)}</div>
-      </div>
-      <div class="task-actions">${t.killKind ? taskActionButtonHtml(t.killKind, t.id, t.title) : ''}</div>
-    </div>`, { key: 'tasks', title: `Tasks · ${active.length}`, className: 'control-list' });
+  setNavCount('nav-task-count', active.length);
+  if (!active.length) { el.innerHTML = '<div class="empty"><strong>Nothing running</strong>When you ask for something, you can follow it or stop it here.</div>'; return; }
+  renderDynamicList(el, active, t => rowHtml({
+    cls: 'task-card', title: t.title, lines: [taskCardMetaHtml(t), escHtml(cameInText(t))],
+    actions: t.killKind ? taskActionButtonHtml(t.killKind, t.id, t.title) : '',
+  }), { key: 'tasks', className: 'rows' });
   updateElapsedCounters();
 }
 
-function renderSkills(list) {
-  const el = document.getElementById('skills-list');
-  const badge = document.getElementById('skill-count');
-  badge.textContent = list.length;
-  if (!list.length) { el.innerHTML = '<div class="empty"><strong>No saved skills</strong>Repeated workflows will appear here once Nullion learns them.</div>'; return; }
-  renderDynamicList(el, list, s => `
-    <div class="card">
-      <div class="card-title">${escHtml(s.title)}</div>
-      <div class="card-meta">Trigger: ${escHtml(s.trigger)}</div>
-    </div>`, { key: 'skills', title: `Skills · ${list.length}`, className: 'control-list' });
+// Skills: the ones people write or install. Everything here goes through /api/skill-packs.
+const SKILLS_SHOWN = 5;
+let skillPacks = null;
+let skillScreen = 0;  // Goes up with every screen, so a late answer never replaces a newer one.
+
+async function skillRequest(path, body = null) {
+  let answer = null;
+  try {
+    const response = await fetch(`/api/skill-packs${path}`, body === null ? {} : {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    answer = await response.json();
+    if (response.ok && answer.ok !== false) return answer;
+  } catch (_) {
+    throw new Error('Nullion did not answer. Please try again.');
+  }
+  throw new Error(answer?.error || 'That did not work. Please try again.');
 }
+
+function skillsShow(html, screen = ++skillScreen) {
+  const view = document.getElementById('skills-list');
+  view.innerHTML = html;
+  document.getElementById('dash-panel').scrollTop = 0;
+  return screen;
+}
+
+const skillNote = (text, kind = '') => text ? `<div class="skill-note ${kind}" role="status">${escHtml(text)}</div>` : '';
+const skillsBack = '<button class="skill-quiet" type="button" onclick="leaveSkillForm()">‹ All skills</button>';
+// A folder with several skills has only its id, such as "documents/reports". For an own one the last part is enough.
+const packName = pack => (pack.skills?.length === 1 && pack.skills[0].name)
+  || (pack.kind === 'own' && pack.name === pack.pack_id ? pack.name.split('/').pop() : pack.name);
+
+function skillError(error) {
+  const view = document.getElementById('skills-list');
+  view.querySelector('.skill-note.bad')?.remove();
+  const place = view.querySelector('[data-skill-error]');
+  if (place) place.innerHTML = skillNote(error.message, 'bad');
+  else view.insertAdjacentHTML('afterbegin', skillNote(error.message, 'bad'));
+  view.querySelector('.skill-note.bad')?.scrollIntoView({ block: 'nearest' });
+}
+
+const clearSkillError = form => { form.querySelector('[data-skill-error]').textContent = ''; };
+
+async function withSkillButton(button, work) {
+  button.disabled = true;
+  try { await work(); } catch (error) { skillError(error); } finally { button.disabled = false; }
+}
+
+// A slow answer never replaces what somebody opened or typed in the meantime.
+async function skillsDone(screen, note) {
+  if (screen === skillScreen) await showSkills(note);
+  else await loadSkillPacks();
+}
+
+async function loadSkillPacks() {
+  skillPacks = (await skillRequest('')).packs || [];
+  setNavCount('nav-skill-count', skillPacks.filter(pack => pack.kind !== 'builtin' && pack.enabled).length);
+  return skillPacks;
+}
+
+async function showSkills(note = '') {
+  const screen = skillPacks ? skillsShow(skillListHtml(note)) : skillsShow('<div class="empty">Loading your skills</div>');
+  try {
+    await loadSkillPacks();
+    if (screen === skillScreen) skillsShow(skillListHtml(note), screen);
+  } catch (error) {
+    if (screen !== skillScreen) return;
+    if (!skillPacks) skillsShow('<button class="skill-plain" type="button" onclick="showSkills()">Try again</button>', screen);
+    skillError(error);
+  }
+}
+
+function skillRowHtml(pack) {
+  const skills = pack.skills || [];
+  const what = skills.length === 1 ? skills[0].description : `${skills.length} skills.`;
+  const problem = skills.find(skill => skill.problem)?.problem;
+  const id = escAttr(pack.pack_id);
+  const inside = pack.editable && skills.length === 1
+    ? `<button class="skill-quiet" type="button" onclick="changeSkill('${id}', 0)">Change</button>`
+    : `<button class="skill-quiet" type="button" onclick="lookInsideSkill('${id}')">Look inside</button>`;
+  return `<div class="skill-row" data-pack="${id}"><b>${escHtml(packName(pack))}</b>
+    <label class="toggle-switch"><input type="checkbox" aria-label="${escAttr(packName(pack))}" ${pack.enabled ? 'checked' : ''} onchange="switchSkill('${id}', this)"><span class="toggle-slider"></span></label>
+    ${what ? `<p>${escHtml(what)}</p>` : ''}
+    ${pack.kind === 'installed' ? `<p>From ${escHtml(String(pack.source || '').replace(/^https:\/\//, ''))}</p>` : ''}
+    <p>${pack.shared === false ? 'Only you' : 'Everyone on this Nullion'}</p>
+    ${problem ? `<p class="problem">${escHtml(problem)}</p>` : ''}
+    <div class="skill-acts">${inside}
+      ${pack.kind === 'installed' ? `<button class="skill-quiet" type="button" onclick="withSkillButton(this, () => updateSkill('${id}'))">Update</button>` : ''}
+      <button class="skill-quiet" type="button" onclick="removeSkill('${id}', this)">Remove</button></div></div>`;
+}
+
+function skillListHtml(note) {
+  const own = skillPacks.filter(pack => pack.kind !== 'builtin');
+  const builtin = skillPacks.filter(pack => pack.kind === 'builtin');
+  return `${skillNote(note, 'good')}
+    <button class="skill-main" type="button" onclick="addSkill('write')">Add a skill</button>
+    <h4>Your skills</h4>
+    ${own.length ? `<div class="skill-box">${own.map(skillRowHtml).join('')}</div>`
+      : '<p>None yet. A skill tells Nullion how you want something done, such as how your weekly report should look.</p>'}
+    ${builtin.length ? `<h4>Built in</h4><details class="skill-box"><summary class="skill-row"><b>${builtin.length} skills that come with Nullion</b><span class="skill-quiet skill-closed">Show</span><p>They are always on.</p></summary>
+      ${builtin.map(pack => `<div class="skill-row"><b>${escHtml(pack.name)}</b><p>${escHtml(pack.skills?.[0]?.description || '')}</p></div>`).join('')}</details>` : ''}`;
+}
+
+async function switchSkill(packId, input) {
+  input.disabled = true;
+  try {
+    const answer = await skillRequest('/enabled', { pack_id: packId, enabled: input.checked });
+    input.checked = answer.enabled;
+    await loadSkillPacks();
+  } catch (error) {
+    input.checked = !input.checked;
+    skillError(error);
+  } finally { input.disabled = false; }
+}
+
+async function removeSkill(packId, button) {
+  const pack = skillPacks.find(item => item.pack_id === packId);
+  if (!await confirmAction({
+    title: `Remove ${packName(pack)}?`,
+    message: pack.kind === 'own' ? 'Its text is deleted and cannot be brought back.' : 'You can install it again from the same link.',
+    confirmText: 'Remove', icon: 'trash',
+  })) return;
+  await withSkillButton(button, async () => {
+    const screen = skillScreen;
+    await skillRequest('/uninstall', { pack_id: packId });
+    await skillsDone(screen, `${packName(pack)} is removed.`);
+  });
+}
+
+const skillFieldsHtml = (skill = {}) => `
+  <label>Name<input id="skill-name" maxlength="80" autocomplete="off" placeholder="Weekly report" value="${escAttr(skill.name || '')}"></label>
+  <label>When should Nullion use it?<input id="skill-when" autocomplete="off" placeholder="When I ask for my weekly report" value="${escAttr(skill.description || '')}"></label>
+  <label>What should it do?<textarea id="skill-body" placeholder="Write it the way you would explain it to a person.">${escHtml(skill.body || '')}</textarea></label>`;
+
+function skillFields() {
+  const [name, description, body] = ['skill-name', 'skill-when', 'skill-body'].map(id => document.getElementById(id).value.trim());
+  if (!name || !description || !body) throw new Error('Please fill in all three fields.');
+  return { name, description, body };
+}
+
+function addSkill(way, skill = {}, note = '') {
+  const ways = [
+    ['write', 'Write one', 'Tell Nullion in your own words how to do something.', `${skillNote(note)}${skillFieldsHtml(skill)}
+      <div data-skill-error></div><button class="skill-main" type="submit">Save and switch on</button>`],
+    ['link', 'From a link', 'A skill someone shares on GitHub or GitLab.', `
+      <label>Link<input id="skill-source" type="url" inputmode="url" autocomplete="off" placeholder="https://github.com/google/skills"></label>
+      <p>Nothing is installed yet. You see what is inside first.</p>
+      <div data-skill-error></div><button class="skill-main" type="submit">Look inside</button>`],
+    ['computer', 'From a file or folder', 'A skill you already have.', `
+      <label>File<input id="skill-file" type="file" accept=".md,.txt,text/markdown,text/plain" onchange="readSkillFile(this)"></label>
+      <label>Or a folder on the computer where Nullion runs<input id="skill-source" autocomplete="off" placeholder="~/Documents/my-skill"></label>
+      <div data-skill-error></div><button class="skill-main" type="submit">Look inside</button>`],
+  ];
+  skillsShow(`${skillsBack}<h4>Add a skill</h4>${ways.map(([id, title, text, form]) => `
+    <button class="skill-way" type="button" aria-expanded="${id === way}" onclick="switchSkillWay('${id}')"><b>${title}</b><p>${text}</p></button>
+    ${id === way ? `<form class="skill-form" data-way="${id}" onsubmit="submitSkillForm(event)" oninput="clearSkillError(this)">${form}</form>` : ''}`).join('')}`);
+}
+
+const skillFormHasText = () => ['skill-name', 'skill-when', 'skill-body'].some(id => {
+  const field = document.getElementById(id);
+  return field && field.value !== field.defaultValue;
+});
+
+async function mayLeaveSkillForm() {
+  return !skillFormHasText() || confirmAction({
+    title: 'Leave without saving?', message: 'What you wrote here is lost.', confirmText: 'Leave', cancelText: 'Keep writing',
+  });
+}
+
+async function leaveSkillForm() { if (await mayLeaveSkillForm()) showSkills(); }
+async function switchSkillWay(way) {
+  if (!document.querySelector(`.skill-form[data-way="${way}"]`) && await mayLeaveSkillForm()) addSkill(way);
+}
+
+function submitSkillForm(event) {
+  event.preventDefault();
+  const form = event.target;
+  withSkillButton(form.querySelector('[type="submit"]'), async () => {
+    const screen = skillScreen;
+    if (form.dataset.way === 'write') {
+      const skill = skillFields();
+      await skillRequest('/create', skill);
+      await skillsDone(screen, `${skill.name} is on. Ask Nullion something that fits to try it.`);
+    } else if (form.dataset.way === 'change') {
+      const skill = skillFields();
+      await skillRequest('/text', { pack_id: form.dataset.pack, path: form.dataset.path, ...skill });
+      await skillsDone(screen, `${skill.name} is changed.`);
+    } else {
+      const source = document.getElementById('skill-source').value.trim();
+      if (!source) throw new Error(form.dataset.way === 'link' ? 'Please paste a link first.' : 'Please choose a file or type a folder first.');
+      await previewSkill(source);
+    }
+  });
+}
+
+async function readSkillFile(input) {
+  const file = input.files[0];
+  if (!file) return;
+  try {
+    if (file.size > 200000) throw new Error('This file is too large for a skill.');
+    const answer = await skillRequest('/preview', { text: await file.text() });
+    const skill = answer.skills?.[0] || {};
+    if (skill.truncated) throw new Error('This file is too long to open here. Put it into a folder and type the folder below.');
+    addSkill('write', skill, skillWarnings(answer.warnings) || 'Please check the three fields, then save.');
+  } catch (error) { input.value = ''; skillError(error); }
+}
+
+const skillWarnings = warnings => warnings?.length
+  ? `Please check first: ${warnings.join('; ')}. A skill can't run anything by itself, and Nullion still asks before it does something for you.` : '';
+
+function skillInsideHtml(skills, textButton) {
+  const row = (skill, index) => `<div class="skill-row"><b>${escHtml(skill.name || skill.path)}</b>${textButton(skill, index)}
+    <p>${escHtml(skill.description || '')}</p>${skill.problem ? `<p class="problem">${escHtml(skill.problem)}</p>` : ''}</div>`;
+  const rest = skills.slice(SKILLS_SHOWN);
+  return `<div class="skill-box">${skills.slice(0, SKILLS_SHOWN).map(row).join('')}
+    ${rest.length ? `<details><summary class="skill-row skill-closed"><span class="skill-quiet">Show all ${skills.length}</span></summary>${rest.map((skill, index) => row(skill, index + SKILLS_SHOWN)).join('')}</details>` : ''}</div>`;
+}
+
+let previewedSkill = null;
+async function previewSkill(source, update = null) {
+  const screen = skillScreen;
+  const answer = await skillRequest('/preview', { source });
+  if (screen !== skillScreen) return;
+  previewedSkill = { source, ...answer, update };
+  const other = update ? null : answer.other_skill;
+  const known = update || answer.already_installed;
+  const usable = !other && answer.skills.some(skill => !skill.problem);
+  skillsShow(`${skillsBack}<h4>${update ? 'Look before you update' : 'Look before you install'}</h4>
+    ${skillInsideHtml(answer.skills, (skill, index) => `<button class="skill-quiet" type="button" aria-expanded="false" onclick="togglePreviewText(${index}, this)">Read</button>`)}
+    <p>From ${escHtml(source)}${answer.other_files ? `. Also contains ${answer.other_files === 1 ? 'one other file' : `${answer.other_files} other files`}.` : ''}</p>
+    ${skillNote(skillWarnings(answer.warnings))}
+    ${known && !update && !other ? skillNote('You already have this one. Installing it again replaces it, with any changes you made to it.') : ''}
+    <div data-skill-error></div>
+    ${other ? skillNote(`This has the same short name as ${other.name}, ${other.source === 'written in Nullion' ? 'which you wrote' : `which came from ${other.source}`}. Nullion doesn't replace it. To install this one, remove ${other.name} first.`, 'bad')
+      : usable ? '' : skillNote("This can't be installed the way it is.", 'bad')}
+    <div class="${usable ? 'skill-duo' : 'skill-form'}"><button class="skill-plain" type="button" onclick="showSkills()">${usable ? 'Cancel' : 'Back'}</button>
+    ${usable ? `<button class="skill-main" type="button" onclick="withSkillButton(this, installPreviewedSkill)">${update ? 'Update' : known ? 'Replace' : 'Install'}</button>` : ''}</div>`);
+}
+
+function toggleSkillText(button, text) {
+  const row = button.closest('.skill-row');
+  const open = row.querySelector('.skill-text');
+  if (open) open.remove();
+  else {
+    const box = document.createElement('pre');
+    box.className = 'skill-text';
+    box.style.gridColumn = '1 / -1';
+    box.tabIndex = 0;
+    box.textContent = text;
+    row.append(box);
+  }
+  button.textContent = open ? 'Read' : 'Hide';
+  button.setAttribute('aria-expanded', String(!open));
+}
+const togglePreviewText = (index, button) => {
+  const skill = previewedSkill.skills[index];
+  toggleSkillText(button, (skill.text || '') + (skill.truncated ? '\n\n[The text goes on. Read the rest at its source.]' : ''));
+};
+
+async function installPreviewedSkill() {
+  const { source, pack_id, update, already_installed, files_seen } = previewedSkill;
+  const screen = skillScreen;
+  const packId = update?.pack_id || pack_id;
+  // Without "enable" a skill keeps its state, and a new one is switched on.
+  await skillRequest('/install', { source, pack_id: packId, force: Boolean(update || already_installed), files_seen });
+  const pack = (await loadSkillPacks()).find(item => item.pack_id === packId);
+  const name = pack ? packName(pack) : packId;
+  await skillsDone(screen, update ? `${name} is updated.` : pack?.enabled ? `${name} is on. Ask Nullion something that fits to try it.` : `${name} is installed and switched off.`);
+}
+
+async function updateSkill(packId) {
+  const pack = skillPacks.find(item => item.pack_id === packId);
+  await previewSkill(pack.source, pack);
+}
+
+function lookInsideSkill(packId) {
+  const pack = skillPacks.find(item => item.pack_id === packId);
+  skillsShow(`${skillsBack}<h4>${escHtml(pack.name)}</h4>${skillInsideHtml(pack.skills, (skill, index) => pack.editable
+    ? `<button class="skill-quiet" type="button" onclick="changeSkill('${escAttr(packId)}', ${index})">Change</button>`
+    : `<button class="skill-quiet" type="button" aria-expanded="false" onclick="toggleInstalledText('${escAttr(packId)}', ${index}, this)">Read</button>`)}
+    ${skillNote(skillWarnings(pack.warnings))}`);
+}
+
+const skillText = (pack, index) => skillRequest(`/text?${new URLSearchParams({ pack_id: pack.pack_id, path: pack.skills[index].path })}`);
+function toggleInstalledText(packId, index, button) {
+  const pack = skillPacks.find(item => item.pack_id === packId);
+  withSkillButton(button, async () => toggleSkillText(button, button.textContent === 'Hide' ? '' : (await skillText(pack, index)).text));
+}
+
+async function changeSkill(packId, index) {
+  const pack = skillPacks.find(item => item.pack_id === packId);
+  const screen = skillScreen;
+  try {
+    const skill = await skillText(pack, index);
+    if (screen !== skillScreen) return;
+    skillsShow(`${skillsBack}<h4>Change a skill</h4><form class="skill-form" data-way="change" data-pack="${escAttr(packId)}" data-path="${escAttr(skill.path)}" onsubmit="submitSkillForm(event)" oninput="clearSkillError(this)">
+      ${skillFieldsHtml(skill)}<div data-skill-error></div><button class="skill-main" type="submit">Save</button></form>`);
+  } catch (error) { skillError(error); }
+}
+
+function openSkillsFromSettings() {
+  openPanel('skills');
+}
+
+let _memoryItems = [];
+let _memoryEditing = false;
 
 function renderMemory(list) {
+  _memoryItems = sortMemoryByRecentUse(uniqueMemoryItems(list));
+  setNavCount('nav-memory-count', _memoryItems.length);
+  document.getElementById('memory-search').placeholder = `Search ${_memoryItems.length} memories`;
+  document.getElementById('memory-search-box').hidden = document.getElementById('memory-delete-all').hidden = !_memoryItems.length;
+  renderMemoryList();
+}
+
+function renderMemoryList() {
   const el = document.getElementById('memory-list');
-  const badge = document.getElementById('memory-count');
-  const note = document.getElementById('memory-preview-note');
-  const visibleMemory = sortMemoryByRecentUse(uniqueMemoryItems(list));
-  badge.textContent = visibleMemory.length;
-  const previewCount = Math.min(12, visibleMemory.length);
-  if (note) note.textContent = visibleMemory.length ? `Latest ${previewCount} of ${visibleMemory.length}` : '';
-  _fullListViews.memory = {
-    title: `Memory · ${visibleMemory.length}`,
-    className: 'memory-chip-list full',
-    items: visibleMemory,
-    renderItem: item => memoryChipHtml(item, true),
-  };
-  if (!visibleMemory.length) {
-    el.innerHTML = '<div class="empty"><strong>Memory quiet</strong>Facts, preferences, and project context will collect here.</div>';
-    if (_currentFullListKey === 'memory') renderFullListPage('memory');
-    return;
-  }
-  const visible = memoryPreviewHtml(visibleMemory.slice(0, previewCount));
-  const more = `<div class="view-all-row"><button class="view-all-btn" onclick="openFullList('memory')">View all memories</button></div>`;
-  el.innerHTML = `${visible}${more}`;
-  requestAnimationFrame(() => applyMemoryPreviewForceLayout(el));
-  if (_currentFullListKey === 'memory') renderFullListPage('memory');
-}
-
-function memoryPreviewHtml(items) {
-  const memories = items || [];
-  const maxScore = memories.reduce((max, item) => Math.max(max, memoryScore(item)), 0);
-  const labels = memories.map((item, index) => {
-    const score = memoryScore(item);
-    const kind = String(item.kind || 'fact');
-    const tier = memoryPreviewTier(kind);
-    const value = String(item.value || '');
-    const displayText = value || 'Saved memory';
-    const title = displayText;
-    const shortText = displayText.length > 30 ? `${displayText.slice(0, 27)}...` : displayText;
-    return {
-      index,
-      score,
-      level: memoryScoreLevel(score, maxScore),
-      kind,
-      tier,
-      title,
-      shortText,
-    };
-  });
-  const labelHtml = labels.map(label => (
-    `<span class="memory-preview-callout${label.level <= 1 ? ' soft' : ''}" data-tooltip="${escAttr(label.title)}" data-index="${label.index}" data-kind="${escAttr(label.kind)}" data-tier="${escAttr(label.tier)}" data-score="${label.score}" data-level="${label.level}">${escHtml(label.shortText)}</span>`
-  )).join('');
-  return `<div class="memory-preview" aria-label="Memory preview map" data-max-score="${maxScore}">
-    <canvas class="memory-preview-canvas" aria-hidden="true"></canvas>
-    <div class="memory-preview-regions" aria-hidden="true">
-      <span class="memory-preview-region long">Long-term</span>
-      <span class="memory-preview-region mid">Mid-term</span>
-      <span class="memory-preview-region short">Short-term</span>
-    </div>
-    <div class="memory-preview-label-layer">${labelHtml}</div>
-    <div class="memory-preview-legend" aria-label="Memory permanence color scale"><span>More permanent</span><span class="memory-preview-gradient" aria-hidden="true"></span><span>Recent</span></div>
-  </div>`;
-}
-
-function applyMemoryPreviewForceLayout(root) {
-  const preview = root?.querySelector?.('.memory-preview');
-  if (!preview) return;
-  const canvas = preview.querySelector('.memory-preview-canvas');
-  const elements = [...preview.querySelectorAll('.memory-preview-callout')];
-  if (!canvas || !elements.length) return;
-  if (window._memoryPreviewAnimation) cancelAnimationFrame(window._memoryPreviewAnimation);
-  const width = Math.max(260, preview.clientWidth || 320);
-  const height = Math.max(190, preview.clientHeight || 222);
-  const maxScore = Number(preview.dataset.maxScore || 0);
-  const ctx = canvas.getContext('2d');
-  canvas.width = Math.round(width * 2);
-  canvas.height = Math.round(height * 2);
-  ctx.setTransform(2, 0, 0, 2, 0, 0);
-  const anchors = {
-    long: [width * 0.72, height * 0.36],
-    mid: [width * 0.28, height * 0.54],
-    short: [width * 0.56, height * 0.78],
-  };
-  const nodes = elements.map((el, index) => {
-    const score = Math.max(0, Number(el.dataset.score || 0));
-    const level = Math.max(0, Math.min(4, Number(el.dataset.level || 0)));
-    const tier = String(el.dataset.tier || 'short');
-    const norm = memoryPreviewScoreNorm(score, maxScore);
-    const anchor = anchors[tier] || anchors.short;
-    return {
-      el,
-      index,
-      title: el.getAttribute('data-tooltip') || el.getAttribute('title') || '',
-      score,
-      level,
-      tier,
-      norm,
-      r: 7 + norm * 13,
-      phase: index * 0.83,
-      x: anchor[0] + Math.sin(index) * 10,
-      y: anchor[1] + Math.cos(index) * 10,
-      targetX: anchor[0],
-      targetY: anchor[1],
-    };
-  });
-  const d3 = window.d3Force || null;
-  if (d3?.forceSimulation && d3?.forceX && d3?.forceY && d3?.forceManyBody && d3?.forceCollide) {
-    const simulation = d3.forceSimulation(nodes)
-      .force('x', d3.forceX(node => node.targetX).strength(0.055))
-      .force('y', d3.forceY(node => node.targetY).strength(0.07))
-      .force('charge', d3.forceManyBody().strength(node => -28 - node.r * 4.2))
-      .force('collide', d3.forceCollide(node => node.r + 16).strength(1).iterations(8))
-      .stop();
-    for (let tick = 0; tick < 360; tick += 1) simulation.tick();
-    simulation.stop();
-  } else {
-    const grouped = { long: [], mid: [], short: [] };
-    nodes.forEach(node => (grouped[node.tier] || grouped.short).push(node));
-    Object.entries(grouped).forEach(([tier, group]) => {
-      const anchor = anchors[tier] || anchors.short;
-      group.forEach((node, index) => {
-        node.x = anchor[0] + (index % 2 ? 20 : -20);
-        node.y = anchor[1] + (index - group.length / 2) * 24;
-      });
-    });
-  }
-  nodes.forEach(node => {
-    node.baseX = Math.max(node.r + 12, Math.min(width - node.r - 12, node.x));
-    node.baseY = Math.max(node.r + 12, Math.min(height - node.r - 34, node.y));
-  });
-  const labelNodes = memoryPreviewLayoutLabels(nodes, width, height);
-  const labelByIndex = new Map(labelNodes.map(label => [label.index, label]));
-  let mouse = null;
-  let latestPoints = [];
-  preview.onmousemove = event => {
-    if (event.target?.closest?.('.memory-preview-callout')) {
-      mouse = null;
-      return;
-    }
-    const box = preview.getBoundingClientRect();
-    mouse = { x: event.clientX - box.left, y: event.clientY - box.top };
-    const hovered = latestPoints
-      .map(point => ({ point, distance: Math.hypot(point.x - mouse.x, point.y - mouse.y) }))
-      .sort((a, b) => a.distance - b.distance)[0];
-    if (hovered && hovered.distance <= hovered.point.node.r + 16) {
-      showMemoryHoverTooltip(hovered.point.node.title, event.clientX, event.clientY);
-    } else {
-      hideTooltip();
-    }
-  };
-  preview.onmouseleave = () => {
-    mouse = null;
-    hideTooltip();
-  };
-  const pointFor = (node, tick) => {
-    const motion = 4;
-    let x = node.baseX + Math.sin(tick * 0.0011 + node.phase) * motion;
-    let y = node.baseY + Math.cos(tick * 0.0013 + node.phase) * (motion * 0.8);
-    if (mouse) {
-      const dx = x - mouse.x;
-      const dy = y - mouse.y;
-      const distance = Math.max(1, Math.hypot(dx, dy));
-      if (distance < 118) {
-        const push = (1 - distance / 118) * 28;
-        x += (dx / distance) * push;
-        y += (dy / distance) * push;
-      }
-    }
-    return {
-      x: Math.max(node.r + 10, Math.min(width - node.r - 10, x)),
-      y: Math.max(node.r + 10, Math.min(height - node.r - 32, y)),
-    };
-  };
-  const draw = tick => {
-    ctx.clearRect(0, 0, width, height);
-    const points = nodes.map(node => ({ node, ...pointFor(node, tick) }));
-    latestPoints = points;
-    memoryPreviewDrawLinks(ctx, points, maxScore);
-    memoryPreviewDrawNodes(ctx, points, maxScore, tick);
-    points.forEach(point => {
-      const label = labelByIndex.get(point.node.index);
-      if (!label) return;
-      const x = Math.max(label.w / 2 + 10, Math.min(width - label.w / 2 - 10, point.x + label.dx));
-      const y = Math.max(label.h / 2 + 10, Math.min(height - label.h / 2 - 30, point.y + label.dy));
-      label.el.style.left = `${Math.round(x)}px`;
-      label.el.style.top = `${Math.round(y)}px`;
-    });
-    window._memoryPreviewAnimation = requestAnimationFrame(draw);
-  };
-  window._memoryPreviewAnimation = requestAnimationFrame(draw);
-}
-
-function memoryPreviewTier(kind) {
-  const value = String(kind || '');
-  if (value === 'preference') return 'long';
-  if (value === 'environment_fact') return 'mid';
-  return 'short';
-}
-
-function memoryPreviewScoreNorm(score, maxScore) {
-  if (!maxScore || maxScore <= 0) return 0;
-  return Math.max(0, Math.min(1, Number(score || 0) / maxScore));
-}
-
-function memoryPreviewRgb(tier, norm) {
-  const baseByTier = {
-    long: [124, 106, 255],
-    mid: [52, 211, 153],
-    short: [245, 158, 11],
-  };
-  const base = baseByTier[tier] || baseByTier.short;
-  const light = [226, 222, 255];
-  const dark = base.map(value => Math.round(value * 0.38));
-  const towardLight = Math.max(0, 1 - norm) * 0.55;
-  const towardDark = norm * 0.58;
-  return base.map((value, index) => {
-    const lifted = value + (light[index] - value) * towardLight;
-    return Math.round(lifted + (dark[index] - lifted) * towardDark);
-  });
-}
-
-function memoryPreviewColor(node, alpha, maxScore) {
-  const norm = typeof node.norm === 'number' ? node.norm : memoryPreviewScoreNorm(node.score, maxScore);
-  const rgb = memoryPreviewRgb(node.tier, norm);
-  return `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${alpha})`;
-}
-
-function memoryPreviewBaseColor(node, alpha) {
-  const baseByTier = {
-    long: [124, 106, 255],
-    mid: [52, 211, 153],
-    short: [245, 158, 11],
-  };
-  const rgb = baseByTier[node.tier] || baseByTier.short;
-  return `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${alpha})`;
-}
-
-function memoryPreviewLayoutLabels(nodes, width, height) {
-  const labels = nodes.map((node, index) => {
-    const side = node.tier === 'long' ? 'right' : node.tier === 'mid' ? 'left' : 'bottom';
-    const w = Math.min(156, Math.max(78, node.el.offsetWidth || 112));
-    const h = Math.max(24, node.el.offsetHeight || 26);
-    const targetX = node.baseX + (side === 'right' ? 72 : side === 'left' ? -72 : 0);
-    const targetY = node.baseY + (side === 'bottom' ? 42 : 0);
-    return { ...node, w, h, x: targetX, y: targetY, targetX, targetY, side };
-  });
-  const d3 = window.d3Force || null;
-  if (d3?.forceSimulation && d3?.forceX && d3?.forceY) {
-    const simulation = d3.forceSimulation(labels)
-      .force('x', d3.forceX(label => label.targetX).strength(0.18))
-      .force('y', d3.forceY(label => label.targetY).strength(0.18))
-      .force('collide', memoryPreviewLabelCollide(10))
-      .stop();
-    for (let tick = 0; tick < 260; tick += 1) {
-      simulation.tick();
-      memoryPreviewClampLabels(labels, width, height);
-    }
-    simulation.stop();
-  }
-  labels.forEach(label => {
-    memoryPreviewClampLabel(label, width, height);
-    label.dx = label.x - label.baseX;
-    label.dy = label.y - label.baseY;
-  });
-  return labels;
-}
-
-function memoryPreviewLabelCollide(padding = 10) {
-  let nodes = [];
-  function force(alpha) {
-    for (let i = 0; i < nodes.length; i += 1) {
-      for (let j = i + 1; j < nodes.length; j += 1) {
-        const a = nodes[i];
-        const b = nodes[j];
-        const dx = b.x - a.x || 1e-6;
-        const dy = b.y - a.y || 1e-6;
-        const ox = (a.w + b.w) / 2 + padding - Math.abs(dx);
-        const oy = (a.h + b.h) / 2 + padding - Math.abs(dy);
-        if (ox <= 0 || oy <= 0) continue;
-        if (ox < oy) {
-          const shift = ox * 0.55 * alpha * (dx < 0 ? -1 : 1);
-          a.x -= shift;
-          b.x += shift;
-        } else {
-          const shift = oy * 0.55 * alpha * (dy < 0 ? -1 : 1);
-          a.y -= shift;
-          b.y += shift;
-        }
-      }
-    }
-  }
-  force.initialize = values => { nodes = values; };
-  return force;
-}
-
-function memoryPreviewClampLabels(labels, width, height) {
-  labels.forEach(label => memoryPreviewClampLabel(label, width, height));
-}
-
-function memoryPreviewClampLabel(label, width, height) {
-  label.x = Math.max(label.w / 2 + 10, Math.min(width - label.w / 2 - 10, label.x));
-  label.y = Math.max(label.h / 2 + 10, Math.min(height - label.h / 2 - 30, label.y));
-}
-
-function memoryPreviewDrawLinks(ctx, points, maxScore) {
-  points.forEach((a, index) => {
-    points.slice(index + 1).forEach(b => {
-      const sameTier = a.node.tier === b.node.tier;
-      const scoreClose = Math.abs(a.node.score - b.node.score) <= 3;
-      const distance = Math.hypot(a.x - b.x, a.y - b.y);
-      if ((!sameTier && !scoreClose) || distance > 128) return;
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(b.x, b.y);
-      ctx.strokeStyle = sameTier ? memoryPreviewColor(a.node, 0.14, maxScore) : 'rgba(180,160,255,0.07)';
-      ctx.lineWidth = sameTier ? 1.05 : 0.8;
-      ctx.stroke();
-    });
-  });
-}
-
-function memoryPreviewDrawNodes(ctx, points, maxScore, tick) {
-  points.forEach(point => {
-    const node = point.node;
-    const pulse = 1 + Math.sin(tick * 0.002 + node.phase) * 0.035;
-    const radius = node.r * pulse;
-    const glow = ctx.createRadialGradient(point.x, point.y, 0, point.x, point.y, radius * 3.4);
-    glow.addColorStop(0, memoryPreviewBaseColor(node, 0.68));
-    glow.addColorStop(0.42, memoryPreviewBaseColor(node, 0.26));
-    glow.addColorStop(1, memoryPreviewColor(node, 0, maxScore));
-    ctx.fillStyle = glow;
-    ctx.beginPath();
-    ctx.arc(point.x, point.y, radius * 3.4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(point.x, point.y, radius, 0, Math.PI * 2);
-    ctx.fillStyle = memoryPreviewColor(node, 0.94, maxScore);
-    ctx.fill();
-    ctx.strokeStyle = memoryPreviewBaseColor(node, 0.82);
-    ctx.lineWidth = 1.35;
-    ctx.stroke();
-  });
+  // A refresh must not discard what someone is typing.
+  const search = document.getElementById('memory-search');
+  search.disabled = Boolean(_memoryEditing && el.querySelector('.memory-edit'));
+  if (search.disabled) return;
+  const wanted = search.value.trim().toLocaleLowerCase();
+  const shown = _memoryItems.filter(m => `${m.value || ''} ${m.search_words || ''}`.toLocaleLowerCase().includes(wanted));
+  el.innerHTML = memoryListHtml(shown) || (_memoryItems.length
+    ? '<div class="empty">Nothing found. Try another word.</div>'
+    : '<div class="empty"><strong>No memories yet</strong>Say “Remember that…” in the chat, and it is kept here.</div>');
 }
 
 function uniqueMemoryItems(list) {
@@ -11357,34 +10204,10 @@ function memoryRecencyTime(item) {
   return 0;
 }
 
-function memoryChipHtml(m, full = false) {
-    const id = String(m.entry_id || '');
-    const key = String(m.key || 'memory');
-    const value = String(m.value || '');
-    const encodedId = encodeURIComponent(id);
-    const valueLimit = full ? 72 : 38;
-    const displayText = value ? (value.length > valueLimit ? `${value.slice(0, valueLimit - 3)}...` : value) : key;
-    const label = memoryKindLabel(m.kind);
-    const title = `${label} memory: ${displayText}`;
-    return `<span class="memory-chip${full ? ' full' : ''}" title="${escAttr(title)}">
-      <span class="memory-chip-kind">${escHtml(memoryKindShortLabel(m.kind))}</span>
-      <span class="memory-chip-text">${escHtml(displayText)}</span>
-      <button class="memory-chip-x" title="Delete memory" aria-label="Delete memory" onclick="event.stopPropagation();deleteMemoryItem(decodeURIComponent('${escAttr(encodedId)}'))">×</button>
-    </span>`;
-}
+const MEMORY_GROUPS = { preference: 'Preferences', environment_fact: 'Setup and projects', fact: 'About you' };
 
 function memoryKindLabel(kind) {
-  const value = String(kind || '');
-  if (value === 'preference') return 'Long-term';
-  if (value === 'environment_fact') return 'Mid-term';
-  return 'Short-term';
-}
-
-function memoryKindShortLabel(kind) {
-  const value = String(kind || '');
-  if (value === 'preference') return 'Long';
-  if (value === 'environment_fact') return 'Mid';
-  return 'Short';
+  return MEMORY_GROUPS[kind] || MEMORY_GROUPS.fact;
 }
 
 function memoryScore(m) {
@@ -11392,350 +10215,8 @@ function memoryScore(m) {
   return Number.isFinite(score) ? Math.max(0, score) : 0;
 }
 
-function memoryScoreLevel(score, maxScore) {
-  if (score <= 0) return 0;
-  if (maxScore <= 0) return 1;
-  return Math.max(1, Math.min(4, Math.ceil((score / maxScore) * 4)));
-}
-
-function memoryMapHtml(items) {
-  const memories = items || [];
-  const maxScore = memories.reduce((max, item) => Math.max(max, memoryScore(item)), 0);
-  const counts = memories.reduce((acc, item) => {
-    const label = memoryKindLabel(item.kind);
-    acc[label] = (acc[label] || 0) + 1;
-    return acc;
-  }, {});
-  const tabs = ['Long-term', 'Mid-term', 'Short-term'].map(label => (
-    `<span class="memory-map-tab">${escHtml(label)} <strong>${counts[label] || 0}</strong></span>`
-  )).join('');
-  const legend = `<div class="memory-map-legend" aria-label="Memory score color scale">
-    <span class="memory-legend-label">More permanent</span>
-    <span class="memory-legend-gradient" aria-hidden="true"></span>
-    <span class="memory-legend-label" title="Lighter memories are newer or less recalled.">Recent</span>
-  </div>`;
-  const nodes = memories.map((item, index) => {
-    const score = memoryScore(item);
-    return memoryBrainNodeHtml({
-      item,
-      index,
-      score,
-      level: memoryScoreLevel(score, maxScore),
-      kind: String(item.kind || 'fact'),
-      tier: memoryPreviewTier(item.kind),
-    });
-  }).join('');
-  const height = memoryMapHeight(memories.length);
-  return `<div class="memory-map">
-    <div class="memory-map-topbar">
-      <div class="memory-map-toolbar">${tabs}</div>
-      <div class="memory-map-actions">${legend}<button class="mini-btn danger" onclick="deleteAllMemory()">Delete all</button></div>
-    </div>
-    <div class="memory-brain" data-max-score="${maxScore}" style="min-height:${height}px">
-      <canvas class="memory-brain-canvas" aria-hidden="true"></canvas>
-      <div class="memory-brain-regions" aria-hidden="true">
-        <span class="memory-brain-region long">Long-term</span>
-        <span class="memory-brain-region mid">Mid-term</span>
-        <span class="memory-brain-region short">Short-term</span>
-      </div>
-      <div class="memory-brain-cluster">${nodes}</div>
-    </div>
-  </div>`;
-}
-
-function memoryMapHeight(count) {
-  if (count <= 6) return 420;
-  if (count <= 18) return 560;
-  return Math.min(1180, 560 + Math.ceil((count - 18) / 8) * 92);
-}
-
-function memoryNodeLayout(memories, maxScore) {
-  const sorted = [...(memories || [])].sort((a, b) => {
-    const scoreDelta = memoryScore(b) - memoryScore(a);
-    if (scoreDelta) return scoreDelta;
-    return String(a.key || '').localeCompare(String(b.key || ''));
-  });
-  const sparseLayouts = {
-    0: { height: 108, points: [] },
-    1: { height: 106, points: [{ x: 50, y: 24 }] },
-    2: { height: 126, points: [{ x: 34, y: 32 }, { x: 66, y: 22 }] },
-    3: { height: 146, points: [{ x: 50, y: 18 }, { x: 25, y: 56 }, { x: 75, y: 56 }] },
-  };
-  if (sorted.length <= 3) {
-    const sparse = sparseLayouts[sorted.length];
-    const nodes = sorted.map((item, index) => {
-      const score = memoryScore(item);
-      const level = memoryScoreLevel(score, maxScore);
-      return {
-        item,
-        index,
-        x: sparse.points[index].x,
-        y: sparse.points[index].y,
-        score,
-        level,
-        kind: String(item.kind || 'fact'),
-        sparse: true,
-      };
-    });
-    return { nodes, height: sparse.height, maxScore };
-  }
-  const columns = [18, 50, 82];
-  const rowHeight = 78;
-  const height = Math.max(250, 104 + Math.ceil(Math.max(1, sorted.length) / 2) * rowHeight);
-  const columnPattern = [
-    [1, 0, 2],
-    [0, 2, 1],
-    [2, 1, 0],
-  ];
-  const nodes = sorted.map((item, index) => {
-    const row = Math.floor(index / columns.length);
-    const col = columnPattern[row % columnPattern.length][index % columns.length];
-    const score = memoryScore(item);
-    const level = memoryScoreLevel(score, maxScore);
-    const y = 26 + row * rowHeight + (col === 1 ? 0 : 10);
-    return {
-      item,
-      index,
-      x: columns[col],
-      y,
-      score,
-      level,
-      kind: String(item.kind || 'fact'),
-    };
-  });
-  return { nodes, height, maxScore };
-}
-
-function memoryConnectionSvg(layout, links) {
-  if (!links.length) return '';
-  const lines = links.map(link => (
-    `<line class="${escAttr(link.className)}" data-from="${link.from.index}" data-to="${link.to.index}" x1="${link.from.x}" y1="${link.from.y + 18}" x2="${link.to.x}" y2="${link.to.y + 18}"></line>`
-  )).join('');
-  return `<svg class="memory-link-svg" viewBox="0 0 100 ${layout.height}" preserveAspectRatio="none" aria-hidden="true">${lines}</svg>`;
-}
-
-function memoryConnectionLines(nodes) {
-  if ((nodes || []).length < 3) return [];
-  const links = [];
-  const seen = new Set();
-  const addLink = (from, to, className) => {
-    if (!from || !to || from === to) return;
-    const ids = [String(from.item.entry_id || from.index), String(to.item.entry_id || to.index)].sort();
-    const key = `${ids[0]}:${ids[1]}:${className}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    links.push({ from, to, className });
-  };
-  for (const kind of ['preference', 'environment_fact', 'fact']) {
-    const group = nodes.filter(node => node.kind === kind).sort((a, b) => a.y - b.y || a.x - b.x);
-    for (let index = 1; index < group.length; index += 1) {
-      addLink(group[index - 1], group[index], 'memory-link-tier');
-    }
-  }
-  const byScore = [...nodes].sort((a, b) => b.score - a.score);
-  for (let index = 1; index < byScore.length && links.length < Math.max(4, nodes.length + 2); index += 1) {
-    if (Math.abs(byScore[index - 1].score - byScore[index].score) <= 3) {
-      addLink(byScore[index - 1], byScore[index], byScore[index].score <= 1 ? 'memory-link-fresh' : 'memory-link-score');
-    }
-  }
-  return links.slice(0, Math.max(0, nodes.length + 3));
-}
-
-function applyMemoryForceLayout(root) {
-  const brain = root?.querySelector?.('.memory-brain');
-  const cluster = root?.querySelector?.('.memory-brain-cluster');
-  if (!brain || !cluster) return;
-  const canvas = brain.querySelector('.memory-brain-canvas');
-  const elements = [...cluster.querySelectorAll('.memory-brain-node')];
-  if (!canvas || !elements.length) return;
-  if (window._memoryMapAnimation) cancelAnimationFrame(window._memoryMapAnimation);
-  const width = Math.max(320, brain.clientWidth || 720);
-  const height = Math.max(420, brain.clientHeight || Number(brain.style.minHeight?.replace('px', '') || 0));
-  const maxScore = Number(brain.dataset.maxScore || 0);
-  const ctx = canvas.getContext('2d');
-  canvas.width = Math.round(width * 2);
-  canvas.height = Math.round(height * 2);
-  ctx.setTransform(2, 0, 0, 2, 0, 0);
-  const anchors = {
-    long: [width * 0.7, height * 0.32],
-    mid: [width * 0.27, height * 0.5],
-    short: [width * 0.55, height * 0.78],
-  };
-  const nodes = elements.map((el, index) => {
-    const score = Math.max(0, Number(el.dataset.score || 0));
-    const level = Math.max(0, Math.min(4, Number(el.dataset.level || 0)));
-    const tier = String(el.dataset.tier || 'short');
-    const norm = memoryPreviewScoreNorm(score, maxScore);
-    const anchor = anchors[tier] || anchors.short;
-    return {
-      el,
-      index,
-      title: el.getAttribute('data-tooltip') || el.getAttribute('title') || '',
-      score,
-      level,
-      tier,
-      norm,
-      r: 10 + norm * 19,
-      phase: index * 0.71,
-      x: anchor[0] + Math.sin(index * 1.7) * 22,
-      y: anchor[1] + Math.cos(index * 1.3) * 22,
-      targetX: anchor[0],
-      targetY: anchor[1],
-    };
-  });
-  const d3 = window.d3Force || null;
-  if (d3?.forceSimulation && d3?.forceX && d3?.forceY && d3?.forceManyBody && d3?.forceCollide) {
-    const simulation = d3.forceSimulation(nodes)
-      .force('x', d3.forceX(node => node.targetX).strength(0.052))
-      .force('y', d3.forceY(node => node.targetY).strength(0.068))
-      .force('charge', d3.forceManyBody().strength(node => -32 - node.r * 4.5))
-      .force('collide', d3.forceCollide(node => node.r + 22).strength(1).iterations(9))
-      .stop();
-    for (let tick = 0; tick < 420; tick += 1) simulation.tick();
-    simulation.stop();
-  } else {
-    const grouped = { long: [], mid: [], short: [] };
-    nodes.forEach(node => (grouped[node.tier] || grouped.short).push(node));
-    Object.entries(grouped).forEach(([tier, group]) => {
-      const anchor = anchors[tier] || anchors.short;
-      group.forEach((node, index) => {
-        node.x = anchor[0] + (index % 2 ? 28 : -28);
-        node.y = anchor[1] + (index - group.length / 2) * 32;
-      });
-    });
-  }
-  nodes.forEach(node => {
-    node.baseX = Math.max(node.r + 16, Math.min(width - node.r - 16, node.x));
-    node.baseY = Math.max(node.r + 18, Math.min(height - node.r - 18, node.y));
-  });
-  const labelNodes = memoryMapLayoutLabels(nodes, width, height);
-  const labelByIndex = new Map(labelNodes.map(label => [label.index, label]));
-  let mouse = null;
-  let hoveredNodeIndex = null;
-  let latestPoints = [];
-  const pointerOverNode = event => Boolean(event.target?.closest?.('.memory-brain-node, .memory-node-delete'));
-  elements.forEach((el, index) => {
-    el.onmouseenter = () => { hoveredNodeIndex = index; };
-    el.onmouseleave = () => { if (hoveredNodeIndex === index) hoveredNodeIndex = null; };
-  });
-  brain.onmousemove = event => {
-    if (pointerOverNode(event)) {
-      mouse = null;
-      return;
-    }
-    const box = brain.getBoundingClientRect();
-    mouse = { x: event.clientX - box.left, y: event.clientY - box.top };
-    const hovered = latestPoints
-      .map(point => ({ point, distance: Math.hypot(point.x - mouse.x, point.y - mouse.y) }))
-      .sort((a, b) => a.distance - b.distance)[0];
-    if (hovered && hovered.distance <= hovered.point.node.r + 18) {
-      showMemoryHoverTooltip(hovered.point.node.title, event.clientX, event.clientY);
-    } else {
-      hideTooltip();
-    }
-  };
-  brain.onmouseleave = () => {
-    mouse = null;
-    hideTooltip();
-  };
-  const pointFor = (node, tick) => {
-    const motion = 5;
-    const paused = hoveredNodeIndex === node.index;
-    let x = node.baseX + (paused ? 0 : Math.sin(tick * 0.0011 + node.phase) * motion);
-    let y = node.baseY + (paused ? 0 : Math.cos(tick * 0.0013 + node.phase) * (motion * 0.8));
-    if (mouse) {
-      const dx = x - mouse.x;
-      const dy = y - mouse.y;
-      const distance = Math.max(1, Math.hypot(dx, dy));
-      if (distance < 136) {
-        const push = (1 - distance / 136) * 34;
-        x += (dx / distance) * push;
-        y += (dy / distance) * push;
-      }
-    }
-    return {
-      x: Math.max(node.r + 14, Math.min(width - node.r - 14, x)),
-      y: Math.max(node.r + 14, Math.min(height - node.r - 14, y)),
-    };
-  };
-  const draw = tick => {
-    ctx.clearRect(0, 0, width, height);
-    const points = nodes.map(node => ({ node, ...pointFor(node, tick) }));
-    latestPoints = points;
-    memoryPreviewDrawLinks(ctx, points, maxScore);
-    memoryPreviewDrawNodes(ctx, points, maxScore, tick);
-    points.forEach(point => {
-      const label = labelByIndex.get(point.node.index);
-      if (!label) return;
-      const x = Math.max(label.w / 2 + 12, Math.min(width - label.w / 2 - 12, point.x + label.dx));
-      const y = Math.max(label.h / 2 + 12, Math.min(height - label.h / 2 - 12, point.y + label.dy));
-      label.el.style.left = `${Math.round(x)}px`;
-      label.el.style.top = `${Math.round(y)}px`;
-    });
-    window._memoryMapAnimation = requestAnimationFrame(draw);
-  };
-  window._memoryMapAnimation = requestAnimationFrame(draw);
-}
-
-function memoryMapLayoutLabels(nodes, width, height) {
-  const labels = nodes.map((node) => {
-    const side = node.tier === 'long' ? 'right' : node.tier === 'mid' ? 'left' : 'bottom';
-    const w = Math.min(230, Math.max(118, node.el.offsetWidth || 178));
-    const h = Math.max(30, node.el.offsetHeight || 34);
-    const targetX = node.baseX + (side === 'right' ? 104 : side === 'left' ? -104 : 0);
-    const targetY = node.baseY + (side === 'bottom' ? 54 : 0);
-    return { ...node, w, h, x: targetX, y: targetY, targetX, targetY, side };
-  });
-  const d3 = window.d3Force || null;
-  if (d3?.forceSimulation && d3?.forceX && d3?.forceY) {
-    const simulation = d3.forceSimulation(labels)
-      .force('x', d3.forceX(label => label.targetX).strength(0.16))
-      .force('y', d3.forceY(label => label.targetY).strength(0.16))
-      .force('collide', memoryPreviewLabelCollide(16))
-      .stop();
-    for (let tick = 0; tick < 320; tick += 1) {
-      simulation.tick();
-      labels.forEach(label => {
-        label.x = Math.max(label.w / 2 + 12, Math.min(width - label.w / 2 - 12, label.x));
-        label.y = Math.max(label.h / 2 + 12, Math.min(height - label.h / 2 - 12, label.y));
-      });
-    }
-    simulation.stop();
-  }
-  labels.forEach(label => {
-    label.x = Math.max(label.w / 2 + 12, Math.min(width - label.w / 2 - 12, label.x));
-    label.y = Math.max(label.h / 2 + 12, Math.min(height - label.h / 2 - 12, label.y));
-    label.dx = label.x - label.baseX;
-    label.dy = label.y - label.baseY;
-  });
-  return labels;
-}
-
-let _memoryEditing = false;
-
-function memoryBrainNodeHtml(node) {
-  const m = node.item;
-  const id = String(m.entry_id || '');
-  const key = String(m.key || 'memory');
-  const value = String(m.value || '');
-  const encodedId = encodeURIComponent(id);
-  const score = node.score;
-  const level = node.level;
-  const displayText = value || 'Saved memory';
-  const title = displayText;
-  const textLimit = 44 + level * 6;
-  const shortText = displayText.length > textLimit ? `${displayText.slice(0, textLimit - 3)}...` : displayText;
-  return `<span class="memory-brain-node score-${level}${level <= 1 ? ' soft' : ''}" data-tooltip="${escAttr(title)}" data-kind="${escAttr(node.kind)}" data-tier="${escAttr(node.tier)}" data-score="${score}" data-level="${level}">
-    <span class="memory-brain-copy">
-      <span class="memory-brain-text">${escHtml(shortText)}</span>
-    </span>
-    <button class="memory-node-delete" aria-label="Delete memory" onclick="event.stopPropagation();deleteMemoryItem(decodeURIComponent('${escAttr(encodedId)}'))">×</button>
-  </span>`;
-}
-
 function memoryUseLabel(m) {
-  const use = m.always_included ? 'Always included' : 'Used when it matches your question';
-  return m.expires_at ? `${use} · Kept until ${formatUserDateTime(m.expires_at)}` : use;
+  return [m.expires_at ? `Kept until ${formatUserDate(m.expires_at)}` : '', m.always_included ? 'Always used' : ''].filter(Boolean).join(' · ');
 }
 
 function memorySourceLabel(source) {
@@ -11747,23 +10228,24 @@ function memorySourceLabel(source) {
 }
 
 function memoryListHtml(items) {
-  const rows = (items || []).map(m => {
+  const row = m => {
     const id = escAttr(encodeURIComponent(String(m.entry_id || '')));
-    const when = dashboardTimeLabel(m.updated_at || m.created_at);
-    const words = m.search_words ? `<div class="control-meta">Also found by: ${escHtml(m.search_words)}</div>` : '';
-    const before = m.replaced_value ? `<div class="control-meta">Replaced: ${escHtml(m.replaced_value)}
-      <button class="mini-btn" onclick="bringBackMemoryItem(decodeURIComponent('${id}'))">Bring back</button></div>` : '';
-    const edit = m.editable === false || m.value_truncated ? ''
-      : `<button class="mini-btn" onclick="editMemoryItem(decodeURIComponent('${id}'))">Edit</button>`;
-    return `<div class="control-card memory-row" data-entry="${id}">
-      <div class="memory-row-value">${escHtml(m.value || '')}</div>
-      <div class="control-meta">${escHtml([memoryUseLabel(m), memorySourceLabel(m.source), when].filter(Boolean).join(' · '))}</div>
-      ${words}
-      ${before}
-      <div class="control-actions">${edit}<button class="mini-btn danger" onclick="deleteMemoryItem(decodeURIComponent('${id}'))">Delete</button></div>
-    </div>`;
-  }).join('');
-  return `<div class="control-list memory-rows" aria-label="Saved memories">${rows}</div>`;
+    const when = whenText(m.updated_at || m.created_at);
+    return rowHtml({
+      title: m.value || '', cls: 'memory-row', attrs: `data-entry="${id}"`,
+      lines: [
+        escHtml([memoryUseLabel(m), `${memorySourceLabel(m.source)}${when ? ', ' + when : ''}`].filter(Boolean).join(' · ')),
+        m.search_words ? `Also found by: ${escHtml(m.search_words)}` : '',
+        m.replaced_value ? `Replaced: ${escHtml(m.replaced_value)}
+          <button class="mini-btn" onclick="bringBackMemoryItem(decodeURIComponent('${id}'))">Bring back</button>` : '',
+      ],
+      actions: `${m.editable === false || m.value_truncated ? ''
+        : `<button class="icon-btn" type="button" title="Edit" aria-label="Edit" onclick="editMemoryItem(decodeURIComponent('${id}'))">${NI.write()}</button>`}
+        <button class="icon-btn quiet-danger" type="button" title="Delete" aria-label="Delete" onclick="deleteMemoryItem(decodeURIComponent('${id}'))">${NI.trash()}</button>`,
+    });
+  };
+  return Object.values(MEMORY_GROUPS).map(label =>
+    groupHtml(label, (items || []).filter(m => memoryKindLabel(m.kind) === label).map(row))).join('');
 }
 
 function editMemoryItem(id) {
@@ -11777,11 +10259,12 @@ function editMemoryItem(id) {
     <div class="control-actions"><button class="mini-btn good" type="submit">Save</button><button class="mini-btn" type="button">Cancel</button></div>
   </form>`;
   _memoryEditing = true;
+  document.getElementById('memory-search').disabled = true;
   const form = row.querySelector('form');
   form.value.value = item.value || '';
   form.words.value = item.search_words || '';
   form.value.focus();
-  const done = () => { _memoryEditing = false; if (_currentFullListKey === 'memory') renderFullListPage('memory'); };
+  const done = () => { _memoryEditing = false; renderMemoryList(); };
   form.querySelector('[type="button"]').onclick = done;
   form.onsubmit = async event => {
     event.preventDefault();
@@ -11850,7 +10333,7 @@ function updateLocalMemoryList(nextMemory) {
 async function deleteAllMemory() {
   const ok = await confirmAction({
     title: 'Delete all saved memory?',
-    message: 'All memory for this workspace will be removed. This cannot be undone.',
+    message: 'Everything Nullion remembers about you will be gone. This cannot be undone.',
     confirmText: 'Delete all',
     icon: 'trash',
   });
@@ -11868,43 +10351,37 @@ async function deleteAllMemory() {
 }
 
 function renderHealth(health) {
-  const dot = document.getElementById('health-dot');
-  const text = document.getElementById('health-text');
   if (!health) return;
-  const ok = health.attention_needed === 0;
-  dot.style.background = ok ? 'var(--green)' : 'var(--yellow)';
-  text.textContent = ok ? 'Healthy' : `${health.attention_needed} item${health.attention_needed !== 1 ? 's' : ''} need attention`;
+  const count = health.attention_needed;
+  const text = count ? `${count} ${count === 1 ? 'thing needs' : 'things need'} you` : 'Everything is running';
+  document.getElementById('health-dot').style.background = count ? 'var(--yellow)' : 'var(--green)';
+  document.getElementById('health-text').textContent = count ? 'Needs attention' : 'Healthy';
+  document.getElementById('health-summary').innerHTML = `<div class="rows">${rowHtml({
+    title: text, cls: count ? 'state-warn' : 'state-ok',
+    actions: count ? '<button class="mini-btn" type="button" onclick="openAttentionItems()">Show</button>' : '',
+  })}</div>`;
 }
 
 function renderActivity(data) {
   const el = document.getElementById('activity-list');
-  const frames = data.task_frames || [];
   const miniAgentTasks = data.mini_agent_tasks || [];
   const cronDeliveryTasks = data.cron_delivery_tasks || [];
   const activeMiniAgents = miniAgentTasks.filter(t => ['pending','blocked','queued','running','waiting_input'].includes(String(t.status || '').toLowerCase()));
   const activeCronRuns = cronDeliveryTasks.filter(t => ['pending','blocked','queued','running','waiting_input'].includes(String(t.status || '').toLowerCase()));
   const approvals = (data.approvals || []).filter(a => approvalStatusValue(a.status) === 'pending');
-  const skills = data.skills || [];
-  const memory = data.memory || [];
   const rows = [];
-  if (approvals.length) rows.push(['Approval needed', `${approvals.length} pending operator decision${approvals.length === 1 ? '' : 's'}.`]);
-  if (activeMiniAgents.length) rows.push(['Mini-Agents active', `${activeMiniAgents.length} delegated task${activeMiniAgents.length === 1 ? '' : 's'} processing in the background.`]);
-  if (activeCronRuns.length) rows.push(['Scheduled runs active', `${activeCronRuns.length} cron run${activeCronRuns.length === 1 ? '' : 's'} currently delivering.`]);
-  if (frames.length) rows.push(['Task frame tracked', `${frames.length} total frame${frames.length === 1 ? '' : 's'} in runtime state.`]);
-  if (skills.length) rows.push(['Skills available', `${skills.length} learned workflow${skills.length === 1 ? '' : 's'} ready.`]);
-  if (memory.length) rows.push(['Memory loaded', `${memory.length} context entr${memory.length === 1 ? 'y' : 'ies'} available.`]);
-  if (!rows.length) rows.push(['Idle', 'Waiting for the next operator instruction.']);
-  renderDynamicList(el, rows, ([title, body]) => `
-    <div class="activity-item"><span class="activity-dot"></span><span><strong>${escHtml(title)}</strong><br>${escHtml(body)}</span></div>
-  `, { key: 'activity', title: `Recent activity · ${rows.length}`, className: 'activity-list' });
+  const many = (count, one, more) => `${count} ${count === 1 ? one : more}`;
+  if (approvals.length) rows.push([many(approvals.length, 'question is', 'questions are') + ' waiting for you', 'Open “Needs you” to answer.']);
+  if (activeMiniAgents.length) rows.push([many(activeMiniAgents.length, 'helper is', 'helpers are') + ' working', 'In the background, on a task of yours.']);
+  if (activeCronRuns.length) rows.push([many(activeCronRuns.length, 'scheduled job is', 'scheduled jobs are') + ' running', 'The result comes when it is done.']);
+  if (!rows.length) rows.push(['Nothing is running', 'Nullion waits for your next question.']);
+  renderDynamicList(el, rows, activityRowHtml, { key: 'activity', className: 'rows' });
 }
 
+const activityRowHtml = ([title, body]) => rowHtml({ title, lines: [escHtml(body)], cls: 'activity-item' });
+
 function recordActivity(title, body) {
-  const el = document.getElementById('activity-list');
-  const div = document.createElement('div');
-  div.className = 'activity-item';
-  div.innerHTML = `<span class="activity-dot"></span><span><strong>${escHtml(title)}</strong><br>${escHtml(body)}</span>`;
-  el.prepend(div);
+  document.querySelector('#activity-list .rows')?.insertAdjacentHTML('afterbegin', activityRowHtml([title, body]));
 }
 
 // ── Settings modal ─────────────────────────────────────────────────────────────
@@ -11913,7 +10390,8 @@ function recordActivity(title, body) {
 let updateRunning = false;
 
 function openUpdate() {
-  document.getElementById('update-overlay').style.display = 'flex';
+  if (updateRunning) return;
+  openPanel('update');
   document.getElementById('update-idle').style.display = 'block';
   document.getElementById('update-running').style.display = 'none';
   document.getElementById('update-done').style.display = 'none';
@@ -11925,8 +10403,7 @@ function openUpdate() {
   updateRunning = false;
 }
 function closeUpdate() {
-  if (updateRunning) return;
-  document.getElementById('update-overlay').style.display = 'none';
+  if (currentPage === 'update') openPanel(null);
 }
 function setUpdateResult(kind, title, message, opts = {}) {
   const card = document.getElementById('update-result-card');
@@ -11989,10 +10466,10 @@ async function startUpdate() {
           'success',
           alreadyCurrent ? 'Already up to date' : 'Update installed',
           alreadyCurrent
-            ? 'This runtime is already on the latest available version.'
+            ? 'You have the newest version.'
             : 'Nulliøn restarts by itself. Waiting for it to come back online.',
           {
-            showVersions: true,
+            showVersions: !alreadyCurrent,
             fromVersion: d.from_version || 'current',
             toVersion: d.to_version || 'latest'
           }
@@ -12013,7 +10490,7 @@ async function startUpdate() {
     const isWarn = d.ok && d.message.startsWith('⚠️');
     const lineIcon = isWarn ? '⚠️' : d.ok ? NI.check() : NI.cross();
     const line  = document.createElement('div');
-    if (isWarn) line.style.color = '#facc15';
+    if (isWarn) line.style.color = 'var(--yellow)';
     line.innerHTML = `${lineIcon} <span style="color:var(--text-secondary)">[${d.step}]</span> ${escHtml(d.message.replace(/^⚠️\s*/, ''))}`;
     log.appendChild(line);
     log.scrollTop = log.scrollHeight;
@@ -12231,7 +10708,8 @@ async function refreshSettingsBaseline({force = false} = {}) {
 
 function openSettings() {
   const overlay = document.getElementById('settings-overlay');
-  overlay.style.display = 'flex';
+  if (currentPage === 'settings') return;
+  openPanel('settings');
   settingsSnapshotReady = false;
   settingsDirtyExplicit = false;
   // Lazy forms belong to this opening of Settings. Discarded values from a
@@ -12241,15 +10719,14 @@ function openSettings() {
   window.__nullionProfileLoaded = false;
   usersTabLoaded = false;
   connectionsTabLoaded = false;
-  renderSkillPackOptions(DEFAULT_SKILL_PACK_CATALOG, '');
   renderCapabilityDependencies([]);
   refreshSettingsBaseline();
   const activeTab = overlay.querySelector('.settings-tab.active');
   if (activeTab) showTab(activeTab.id.slice(4), overlay.querySelector('.snav-btn.active'));
 }
 
-async function closeSettings() {
-  if (settingsSaveInProgress) return;
+async function maySettingsClose() {
+  if (settingsSaveInProgress) return false;
   if (settingsHaveUnsavedChanges()) {
     const discard = await confirmAction({
       title: 'Discard unsaved settings?',
@@ -12258,17 +10735,18 @@ async function closeSettings() {
       cancelText: 'Keep editing',
       icon: 'warn',
     });
-    if (!discard) return;
+    if (!discard) return false;
   }
-  document.getElementById('settings-overlay').style.display = 'none';
   settingsDirtyExplicit = false;
-}
-function overlayClick(e) {
-  // Keep settings open on backdrop clicks so unsaved edits are not lost by accident.
+  return true;
 }
 
-document.getElementById('settings-overlay')?.addEventListener('input', markSettingsDirty, true);
-document.getElementById('settings-overlay')?.addEventListener('change', markSettingsDirty, true);
+function closeSettings() {
+  return currentPage === 'settings' ? openPanel(null) : Promise.resolve(true);
+}
+
+document.getElementById('settings-overlay')?.addEventListener('input', event => event.target.closest('.limit-field') || markSettingsDirty(), true);
+document.getElementById('settings-overlay')?.addEventListener('change', event => event.target.closest('.limit-field') || markSettingsDirty(), true);
 document.getElementById('settings-overlay')?.addEventListener('click', (event) => {
   if (event.target.closest('.pref-chip')) markSettingsDirty();
 }, true);
@@ -12276,8 +10754,11 @@ document.getElementById('settings-overlay')?.addEventListener('click', (event) =
 function showTab(name, btn) {
   document.querySelectorAll('.settings-tab').forEach(t => t.classList.remove('active'));
   document.querySelectorAll('.snav-btn').forEach(b => b.classList.remove('active'));
-  document.getElementById('tab-' + name).classList.add('active');
+  const tab = document.getElementById('tab-' + name);
+  tab.classList.add('active');
+  tab.parentElement.scrollTop = 0;  // All sections share one scroll position.
   if (btn) btn.classList.add('active');
+  btn?.scrollIntoView({ block: 'nearest', inline: 'center' });
   if (name === 'builder' || name === 'doctor') loadBuilderDoctorSettingsSummary();
   if (name === 'preferences') loadPreferences();
   if (name === 'security') {
@@ -12290,7 +10771,7 @@ function showTab(name, btn) {
     loadConnectionsTab();
   }
   if (name === 'setup') loadConnectionsTab();
-  if (name === 'crons') loadCronsTab();
+  if (name === 'execution') loadCronsTab();
   if (name === 'logs') loadLogs();
 }
 
@@ -12336,7 +10817,7 @@ function dataRetentionTypesPayloadValue() {
 }
 
 function applyDataRetentionTypesConfig(value) {
-  const selected = Array.isArray(value) && value.length
+  const selected = Array.isArray(value)  // An empty list means that the person ticked nothing.
     ? new Set(value.map(item => String(item).trim()).filter(Boolean))
     : null;
   document.querySelectorAll('#doctor-data-types input[type="checkbox"]').forEach(input => {
@@ -12358,8 +10839,7 @@ function cleanupCountLabel(key, value) {
     doctor_actions: 'Doctor records',
     task_frames: 'task runs',
     mini_agent_runs: 'mini-agent runs',
-    builder_proposals: 'Builder proposals',
-    skills: 'Builder skills merged',
+    builder_proposals: 'suggestions',
     chat_events: 'chat records',
     log_files: 'log files',
   };
@@ -12390,14 +10870,9 @@ async function loadBuilderDoctorSettingsSummary(options = {}) {
   try {
     const data = await API('/api/settings/summary');
     builderDoctorSummaryLoaded = true;
-    const builder = data.builder || {};
     const doctor = data.doctor || {};
     const health = data.health || {};
     const attention = Number(health.attention_needed || 0);
-    setTextIfPresent('builder-settings-proposals', Number(builder.proposals || 0));
-    setTextIfPresent('builder-settings-skills', Number(builder.skills || 0));
-    setTextIfPresent('builder-settings-open', Number(builder.open_proposals || 0));
-    setTextIfPresent('builder-settings-learned', Number(builder.skills || 0));
     setTextIfPresent('doctor-settings-actions', Number(doctor.actions || 0));
     setTextIfPresent('doctor-settings-recommendations', Number(doctor.recommendations || 0));
     setTextIfPresent('doctor-settings-open', Number(doctor.open_actions || 0));
@@ -12437,9 +10912,37 @@ async function runDoctorDiagnose() {
   }
 }
 
-async function runDoctorCleanupNow() {
+// The age for which the person agreed that old chats are deleted. Until then they stay.
+let chatRetentionConfirmedDays = '';
+
+// Returns whether old chats may go. Without a yes the other kinds are still cleaned, and chats are no longer ticked.
+async function confirmOldChatDeletion({ always = false } = {}) {
+  const days = String(dataRetentionDaysPayloadValue());
+  const chats = document.querySelector('#doctor-data-types input[value="chat"]');
+  if (!chats?.checked || !(Number(days) >= 1)) {
+    if (!always) chatRetentionConfirmedDays = '';  // A yes ends with its setting.
+    return false;
+  }
+  if (!always && chatRetentionConfirmedDays === days) return true;
+  const agreed = await confirmAction({
+    title: `Delete chats older than ${days} day${days === '1' ? '' : 's'}?`,
+    message: (always ? '' : 'From now on this happens every day. ') + `${DELETED_CHAT_NOTE} ${WAITING_REQUESTS_STAY}`,
+    confirmText: 'Delete old chats',
+    cancelText: 'Keep my chats',
+    icon: 'trash',
+  });
+  if (!always) chatRetentionConfirmedDays = agreed ? days : '';
+  if (!agreed) {
+    chats.checked = false;
+    updateDataRetentionTypeCards();
+  }
+  return agreed;
+}
+
+async function runDoctorCleanupNow({ always = true } = {}) {
   try {
     const payload = {
+      chat_retention_confirmed: await confirmOldChatDeletion({ always }),
       data_retention_days: dataRetentionDaysPayloadValue(),
       data_retention_types: dataRetentionTypesPayloadValue(),
     };
@@ -12486,7 +10989,7 @@ async function enableDoctorAutoClean() {
   const toggle = document.getElementById('cfg-smart-cleanup-enabled');
   if (toggle) toggle.checked = true;
   await saveConfig();
-  await runDoctorCleanupNow();
+  await runDoctorCleanupNow({ always: false });
 }
 
 // Populated from loadConfig — tracks provider credential state
@@ -13036,17 +11539,17 @@ function onProviderChange() {
       placeholders[prov] || 'sk-...';
   }
   const hints = {
-    openai:     'OpenAI model IDs. First row is active. e.g. gpt-5.5, gpt-5.6-sol',
-    anthropic:  'Anthropic model IDs. First row is active. e.g. claude-opus-4-6, claude-sonnet-4-6',
-    codex:      'Codex model IDs. First row is active. e.g. gpt-5.5, gpt-5.6-sol',
-    openrouter: 'OpenRouter slugs. First row is active. e.g. openai/gpt-5.5, google/gemini-3.8-flash',
-    gemini:     'Gemini model IDs. First row is active. e.g. models/gemini-3.8-flash, models/gemini-helium',
-    ollama:     'Local model names. First row is active. e.g. llama3.3, qwen3.5:latest, gemma3',
-    groq:       'Groq model IDs. First row is active. e.g. openai/gpt-oss-120b, openai/gpt-oss-20b',
-    mistral:    'Mistral model IDs. First row is active. e.g. mistral-large-latest, mistral-medium-3-5',
-    deepseek:   'DeepSeek model IDs. First row is active. e.g. deepseek-flash, deepseek-v4-pro',
-    xai:        'xAI model IDs. First row is active. e.g. grok-4.7, grok-4.3',
-    together:   'Together AI model IDs. First row is active. e.g. zai-org/GLM-5.3, deepseek-ai/DeepSeek-V4.1-Flash',
+    openai:     'OpenAI model IDs. First row is active.',
+    anthropic:  'Anthropic model IDs. First row is active.',
+    codex:      'Codex model IDs. First row is active.',
+    openrouter: 'OpenRouter slugs. First row is active.',
+    gemini:     'Gemini model IDs. First row is active.',
+    ollama:     'Local model names. First row is active.',
+    groq:       'Groq model IDs. First row is active.',
+    mistral:    'Mistral model IDs. First row is active.',
+    deepseek:   'DeepSeek model IDs. First row is active.',
+    xai:        'xAI model IDs. First row is active.',
+    together:   'Together AI model IDs. First row is active.',
     custom:     'Model IDs exposed by your endpoint. First row is active.',
   };
   document.getElementById('model-hint').textContent = hints[prov] || 'Rows save top-to-bottom as the comma-separated fallback order; the first model is active.';
@@ -13285,14 +11788,14 @@ async function loadConfig(options = {}) {
     document.getElementById('cfg-doctor-enabled').checked = cfg.doctor_enabled !== false;
     document.getElementById('cfg-smart-cleanup-enabled').checked = cfg.smart_cleanup_enabled !== false;
     applyDataRetentionConfig(cfg.data_retention_days ?? '');
-    applyDataRetentionTypesConfig(cfg.data_retention_types || []);
+    chatRetentionConfirmedDays = String(cfg.chat_retention_confirmed_days ?? '');
+    applyDataRetentionTypesConfig(cfg.data_retention_types);
     document.getElementById('cfg-chat-enabled').checked = cfg.chat_enabled !== false;
     document.getElementById('cfg-memory-enabled').checked = cfg.memory_enabled !== false;
     document.getElementById('cfg-memory-smart-cleanup').checked = cfg.memory_smart_cleanup === true;
     document.getElementById('cfg-memory-long-term-limit').value = cfg.memory_long_term_limit ?? 100;
     document.getElementById('cfg-memory-mid-term-limit').value = cfg.memory_mid_term_limit ?? 100;
     document.getElementById('cfg-memory-short-term-limit').value = cfg.memory_short_term_limit ?? 100;
-    document.getElementById('cfg-skill-learning').checked = cfg.skill_learning !== false;
     document.getElementById('cfg-web-search').checked = cfg.web_access !== false;
     document.getElementById('cfg-browser-enabled').checked = cfg.browser_enabled !== false;
     document.getElementById('cfg-file-access').checked = cfg.file_access !== false;
@@ -13419,7 +11922,6 @@ async function loadConfig(options = {}) {
       provider: cfg.video_input_provider,
       model: cfg.video_input_model,
     });
-    renderSkillPackOptions(cfg.skill_pack_catalog, cfg.enabled_skill_packs || '');
     renderCapabilityDependencies(cfg.capability_dependencies || []);
     onCustomCapabilityDependencySourceChange();
     renderConnectionProviderOptions(cfg.installed_skill_packs, cfg.skill_auth_providers);
@@ -15370,11 +13872,15 @@ async function checkForUpdates() {
     const v = await API('/api/version');
     const btn = document.getElementById('update-btn');
     if (v.has_update) {
-      btn.innerHTML = `Update <span class="update-version">(${escHtml(v.latest)})</span>`;
+      btn.textContent = `Update (${v.latest})`;
       btn.style.display = 'flex';
     } else {
       btn.style.display = 'none';
     }
+    // On a phone the button is inside the closed menu, so the menu button says it too.
+    const menu = document.getElementById('menu-btn');
+    menu.classList.toggle('has-update', v.has_update);
+    menu.setAttribute('aria-label', v.has_update ? 'Menu, update available' : 'Menu');
   } catch(e) { /* silent */ }
 }
 
@@ -15384,6 +13890,7 @@ async function saveConfig() {
   const cancelBtn = document.getElementById('settings-cancel-btn');
   if (settingsSaveInProgress) return;
   settingsSaveInProgress = true;
+  const oldChatsMayGo = await confirmOldChatDeletion();
   const previousSaveText = saveBtn ? saveBtn.textContent : '';
   if (saveBtn) {
     saveBtn.disabled = true;
@@ -15436,13 +13943,13 @@ async function saveConfig() {
     smart_cleanup_enabled: document.getElementById('cfg-smart-cleanup-enabled').checked,
     data_retention_days: dataRetentionDaysPayloadValue(),
     data_retention_types: dataRetentionTypesPayloadValue(),
+    chat_retention_confirmed: oldChatsMayGo,
     chat_enabled:    document.getElementById('cfg-chat-enabled').checked,
     memory_enabled:  document.getElementById('cfg-memory-enabled').checked,
     memory_smart_cleanup: document.getElementById('cfg-memory-smart-cleanup').checked,
     memory_long_term_limit: positiveNumberInputValue('cfg-memory-long-term-limit', 100),
     memory_mid_term_limit: positiveNumberInputValue('cfg-memory-mid-term-limit', 100),
     memory_short_term_limit: positiveNumberInputValue('cfg-memory-short-term-limit', 100),
-    skill_learning:  document.getElementById('cfg-skill-learning').checked,
     web_access:      document.getElementById('cfg-web-search').checked,
     browser_enabled: document.getElementById('cfg-browser-enabled').checked,
     file_access:     document.getElementById('cfg-file-access').checked,
@@ -15479,7 +13986,6 @@ async function saveConfig() {
     image_generate_model: document.getElementById('cfg-image-generate-provider').value === 'model' ? imageGenerateModel.model : '',
     video_input_provider: document.getElementById('cfg-video-input-provider').value === 'model' ? videoInputModel.provider : '',
     video_input_model: document.getElementById('cfg-video-input-provider').value === 'model' ? videoInputModel.model : '',
-    enabled_skill_packs: collectSkillPackConfig(),
   };
   // Only send secrets if the user actually typed something (not placeholder dots)
   if (tgToken && !tgToken.startsWith('•')) payload.tg_token = tgToken;
@@ -15562,21 +14068,6 @@ async function saveConfig() {
     if (cancelBtn) cancelBtn.disabled = false;
   }
 }
-
-// Per-provider model lists used when no specific model is typed
-const _PROVIDER_MODELS = {
-  openai:     ['gpt-5.5', 'gpt-5.6-sol'],
-  anthropic:  ['claude-opus-4-6', 'claude-sonnet-4-6', 'claude-haiku-4-5'],
-  codex:      ['gpt-5.5', 'gpt-5.6-sol'],
-  openrouter: ['openai/gpt-5.5', 'google/gemini-3.8-flash'],
-  gemini:     ['models/gemini-3.8-flash', 'models/gemini-helium'],
-  ollama:     ['llama3.3', 'qwen3.5:latest', 'gemma3'],
-  groq:       ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
-  mistral:    ['mistral-large-latest', 'mistral-medium-3-5'],
-  deepseek:   ['deepseek-flash', 'deepseek-v4-pro'],
-  xai:        ['grok-4.7', 'grok-4.3'],
-  together:   ['zai-org/GLM-5.3', 'deepseek-ai/DeepSeek-V4.1-Flash'],
-};
 
 async function testModelConnection(modelIndex = null) {
   const btn        = document.getElementById('model-test-btn');
@@ -16046,8 +14537,9 @@ async function uploadFiles(files) {
   return results;
 }
 const _origSendMessage = sendMessage;
-sendMessage = async function() {
+sendMessage = async function(option = '') {
   _chatUserInteractedSinceLoad = true;
+  if (option) return _origSendMessage(option);
   if (_pendingFiles.length) {
     let uploaded = [];
     try {
@@ -16070,11 +14562,9 @@ sendMessage = async function() {
   focusComposer();
 };
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') {
-    closeImagePreview();
-    closeLogs();
-    closeSettings();
-  }
+  if (e.key !== 'Escape' || e.defaultPrevented) return;
+  if (document.getElementById('image-preview-overlay').style.display !== 'none') closeImagePreview();
+  else if (currentPage) openPanel(null);
 });
 
 // ── Chat history persistence ──────────────────────────────────────────────────
@@ -16262,12 +14752,15 @@ async function _restoreConversation() {
         }
         data.messages = latestData.messages || [];
         data.unanswered_turn_ids = latestData.unanswered_turn_ids || [];
+        data.choices = latestData.choices;
       } else {
         data.messages = [];
         data.unanswered_turn_ids = [];
+        data.choices = [];
       }
     }
     renderRestoredMessages(data.messages || [], { preserveLiveTaskCards: true });
+    offerChoices(document.querySelector('#messages > .msg:last-child.bot .bubble'), data.choices);
     unanswered = data.unanswered_turn_ids || [];
   } catch (_) { /* network not ready yet — fine */ }
   if (!document.getElementById('messages').children.length) addDefaultBotGreeting();
@@ -16275,15 +14768,27 @@ async function _restoreConversation() {
   _recoverUnseenReplies(unanswered);
 }
 
+const DELETED_CHAT_NOTE = 'This cannot be undone. Files, memories, tasks, trackers, scheduled jobs and records of what Nullion did stay. '
+  + 'What a scheduled job already sent also stays in the database, so that it does not report it again. '
+  + 'Backups made before an update still contain the messages until newer ones replace them.';
+const WAITING_REQUESTS_END = 'Requests that wait for your approval there end.';
+const WAITING_REQUESTS_STAY = 'Requests that wait for your approval keep their text until you answer or they expire after 30 days.';
+
+async function deleteChat(url) {
+  const response = await fetch(url, { method: 'DELETE' });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.ok === false) throw new Error(data.error || 'Delete failed');
+}
+
 // Archive current conversation → clear screen → start fresh
 async function archiveConversation() {
   const ok = await confirmAction({
-    title: 'Archive this conversation?',
-    message: 'It will move to Chat History and a fresh session will start.',
-    confirmText: 'Archive',
-    icon: 'warn',
+    title: 'Start a new chat?',
+    message: 'This one stays in History.',
+    confirmText: 'New chat',
+    icon: 'chat',
   });
-  if (!ok) return;
+  if (!ok || !await openPanel(null)) return;
   try {
     await fetch(`/api/chat/history/${encodeURIComponent(conversationId)}/archive`, { method: 'POST' });
   } catch (_) { /* best-effort */ }
@@ -16296,14 +14801,17 @@ async function archiveConversation() {
 async function clearConversation() {
   const ok = await confirmAction({
     title: 'Permanently delete this conversation?',
-    message: 'This cannot be undone.',
+    message: `${WAITING_REQUESTS_END} ${DELETED_CHAT_NOTE}`,
     confirmText: 'Delete',
     icon: 'trash',
   });
   if (!ok) return;
   try {
-    await fetch(`/api/chat/history/${encodeURIComponent(conversationId)}`, { method: 'DELETE' });
-  } catch (_) { /* best-effort */ }
+    await deleteChat(`/api/chat/history/${encodeURIComponent(conversationId)}`);
+  } catch (e) {
+    alert(`Delete failed: ${e.message || e}`);
+    return;
+  }
   conversationId = _newConvId();
   localStorage.setItem('nullion_chat_restore_suppressed', 'true');
   resetWebConversationUI();
@@ -16327,13 +14835,19 @@ function resetWebConversationUI() {
 // History modal ───────────────────────────────────────────────────────────────
 
 function openHistory() {
-  document.getElementById('history-overlay').style.display = 'flex';
+  showHistoryTab(false);
   loadHistory();
 }
 
-function closeHistory() {
-  document.getElementById('history-overlay').style.display = 'none';
+// Two ways to look back: the chats that were put away, and every channel by day.
+function showHistoryTab(allChannels) {
+  openPanel('history');
+  document.getElementById('history-list').style.display = allChannels ? 'none' : '';
+  document.getElementById('allhist-overlay').style.display = allChannels ? '' : 'none';
+  document.getElementById('savedchats-btn').classList.toggle('active', !allChannels);
+  document.getElementById('allhistory-btn').classList.toggle('active', allChannels);
 }
+
 
 async function loadHistory() {
   const list = document.getElementById('history-list');
@@ -16343,14 +14857,14 @@ async function loadHistory() {
     const convs = data.conversations || [];
     renderHistoryModal(convs);
   } catch (e) {
-    list.innerHTML = '<div class="empty" style="color:#ef4444">Failed to load history.</div>';
+    list.innerHTML = '<div class="empty" style="color:var(--red)">Failed to load history.</div>';
   }
 }
 
 function renderHistoryModal(convs) {
   const list = document.getElementById('history-list');
   if (!convs.length) {
-    list.innerHTML = '<div class="empty">No archived conversations yet.</div>';
+    list.innerHTML = '<div class="empty"><strong>No saved chats yet</strong>“New chat” keeps the old one here.</div>';
     return;
   }
   const historyRowHtml = c => {
@@ -16358,18 +14872,17 @@ function renderHistoryModal(convs) {
     const msgCount = c.message_count ?? '?';
     const date = c.last_message_at || c.created_at || '';
     const dateStr = date ? formatUserDate(date, { month: 'short', day: 'numeric', year: 'numeric' }) : '';
-    return `<div class="hist-row">
-      <div class="hist-info" style="flex:1;min-width:0;cursor:pointer" onclick="viewArchivedConv('${escAttr(c.id)}', '${escAttr(title)}')">
-        <div class="hist-title">${escHtml(title)}</div>
-        <div class="hist-meta">${msgCount} messages${dateStr ? ' · ' + dateStr : ''}</div>
-      </div>
-      <button class="hist-del" title="Delete permanently" onclick="deleteArchivedConv('${escAttr(c.id)}', this)">${NI.trash()}</button>
+    return `<div class="row hist-row">
+      <button class="row-text hist-info" type="button" onclick="viewArchivedConv('${escAttr(c.id)}', this.querySelector('.row-title').textContent)">
+        <span class="row-title">${escHtml(title)}</span>
+        <span class="row-line">${msgCount} ${msgCount === 1 ? 'message' : 'messages'}${dateStr ? ' · ' + dateStr : ''}</span>
+      </button>
+      <div class="row-actions">${deleteButtonHtml(title, `deleteArchivedConv('${escAttr(c.id)}')`)}</div>
     </div>`;
   };
   renderDynamicList(list, convs, historyRowHtml, {
     key: 'archived-history',
-    title: `Archived conversations · ${convs.length}`,
-    className: 'control-list',
+    className: 'rows',
   });
 }
 
@@ -16378,7 +14891,7 @@ async function viewArchivedConv(convId, title) {
   try {
     const data = await fetch(`/api/chat/history/${encodeURIComponent(convId)}`).then(r => r.json());
     const msgs = data.messages || [];
-    closeHistory();
+    openPanel(null);
 
     renderRestoredMessages(msgs);
     const container = document.getElementById('messages');
@@ -16403,20 +14916,17 @@ function clearAndStartFresh() {
   finishTurnUi();
 }
 
-async function deleteArchivedConv(convId, btn) {
+async function deleteArchivedConv(convId) {
   const ok = await confirmAction({
     title: 'Permanently delete this archived conversation?',
-    message: 'This archived conversation will be removed permanently.',
+    message: `${WAITING_REQUESTS_END} ${DELETED_CHAT_NOTE}`,
     confirmText: 'Delete',
     icon: 'trash',
   });
   if (!ok) return;
   try {
-    await fetch(`/api/chat/history/${encodeURIComponent(convId)}/hard`, { method: 'DELETE' });
-    btn.closest('.hist-row').remove();
-    if (!document.querySelectorAll('.hist-row').length) {
-      document.getElementById('history-list').innerHTML = '<div class="empty">No archived conversations yet.</div>';
-    }
+    await deleteChat(`/api/chat/history/${encodeURIComponent(convId)}/hard`);
+    renderHistoryModal(_lists['archived-history'].items.filter(c => c.id !== convId));
   } catch (e) {
     alert('Delete failed.');
   }
@@ -16446,7 +14956,7 @@ function _localDateKey(date) {
 }
 
 function openAllHistory() {
-  document.getElementById('allhist-overlay').style.display = 'flex';
+  showHistoryTab(true);
   const now = new Date();
   const localDate = _localDateKey(now).split('-').map(Number);
   _ahCalYear  = localDate[0];
@@ -16454,18 +14964,15 @@ function openAllHistory() {
   _loadAhChannels();
 }
 
-function closeAllHistory() {
-  document.getElementById('allhist-overlay').style.display = 'none';
-}
 
 async function _loadAhChannels() {
   const list = document.getElementById('allhist-chan-list');
-  list.innerHTML = '<div style="padding:12px 14px;color:var(--muted);font-size:12px">Loading\u2026</div>';
+  list.innerHTML = '<div class="empty">Loading\u2026</div>';
   try {
     const data = await fetch('/api/history/channels').then(r => r.json());
     const channels = data.channels || [];
     if (!channels.length) {
-      list.innerHTML = '<div style="padding:12px 14px;color:var(--muted);font-size:12px">No history yet.</div>';
+      list.innerHTML = '<div class="empty">No history yet.</div>';
       return;
     }
     list.innerHTML = '';
@@ -16478,14 +14985,9 @@ async function _loadAhChannels() {
       const lastDate = ch.last_message_at
         ? formatUserDate(ch.last_message_at, {month:'short', day:'numeric'})
         : '';
-      const icon = ch.channel === 'web' ? '\uD83C\uDF10'
-                 : ch.channel.startsWith('telegram:') ? '\u2708\uFE0F'
-                 : ch.channel.startsWith('slack:') ? '\uD83D\uDCAC'
-                 : ch.channel.startsWith('discord:') ? '\uD83C\uDFAE'
-                 : '\uD83D\uDCAC';
       el.innerHTML =
-        '<div class="ahchan-name">' + icon + ' ' + escHtml(ch.channel_label) + '</div>' +
-        '<div class="ahchan-meta">' + ch.conversation_count + ' conv'
+        '<div class="ahchan-name">' + escHtml(ch.channel_label) + '</div>' +
+        '<div class="ahchan-meta">' + ch.conversation_count + (ch.conversation_count === 1 ? ' chat' : ' chats')
           + (lastDate ? ' \u00B7 ' + lastDate : '') + '</div>';
       el.setAttribute('aria-label', 'Open history channel ' + ch.channel_label + (lastDate ? ', last message ' + lastDate : ''));
       el.onclick = () => _selectAhChannel(ch.channel, ch.channel_label);
@@ -16495,7 +14997,7 @@ async function _loadAhChannels() {
       _selectAhChannel(channels[0].channel, channels[0].channel_label);
     }
   } catch (e) {
-    list.innerHTML = '<div style="padding:12px 14px;color:#ef4444;font-size:12px">Failed to load.</div>';
+    list.innerHTML = '<div class="empty">Failed to load.</div>';
   }
 }
 
@@ -16603,7 +15105,7 @@ async function _selectAhDate(dateStr) {
     });
     convList.querySelector('.ahconv-row').click();
   } catch (e) {
-    convList.innerHTML = '<div style="padding:10px 18px;color:#ef4444;font-size:12px">Failed.</div>';
+    convList.innerHTML = '<div style="padding:10px 18px;color:var(--red);font-size:12px">Failed.</div>';
   }
 }
 
@@ -16612,7 +15114,7 @@ async function deleteAhDate(dateStr, btn) {
   const channelLabel = document.getElementById('allhist-right-title').textContent || _ahChannel;
   const ok = await confirmAction({
     title: 'Permanently delete chat history?',
-    message: `Delete all ${channelLabel} chat history for ${dateStr}. This cannot be undone.`,
+    message: `This deletes the ${channelLabel} messages of ${dateStr}. Messages of other days stay. ${WAITING_REQUESTS_END} ${DELETED_CHAT_NOTE}`,
     confirmText: 'Delete day',
     icon: 'trash',
   });
@@ -16629,7 +15131,7 @@ async function deleteAhDate(dateStr, btn) {
     if (!r.ok || data.ok === false) throw new Error(data.error || 'Delete failed');
     document.getElementById('allhist-conv-list').innerHTML =
       '<div style="padding:10px 18px;color:var(--muted);font-size:12px">Deleted ' +
-      (data.deleted || 0) + ' conversation' + (data.deleted === 1 ? '' : 's') + ' for ' + escHtml(dateStr) + '.</div>';
+      (data.deleted || 0) + ' message' + (data.deleted === 1 ? '' : 's') + ' of ' + escHtml(dateStr) + '.</div>';
     document.getElementById('allhist-messages').innerHTML =
       '<div id="allhist-empty">Pick another day on the calendar to see conversations.</div>';
     await _renderAhCalendar();
@@ -16672,7 +15174,7 @@ async function _loadAhMessages(convId, rowEl, dateStr = '') {
     });
     msgPane.scrollTop = msgPane.scrollHeight;
   } catch (e) {
-    msgPane.innerHTML = '<div style="color:#ef4444;font-size:12px;padding:14px">Failed.</div>';
+    msgPane.innerHTML = '<div style="color:var(--red);font-size:12px;padding:14px">Failed.</div>';
   }
 }
 
@@ -16718,7 +15220,7 @@ function cronHealthLabel(status) {
 function cronCheckTime(value) {
   if (!value) return 'Not yet';
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? 'Not yet' : formatUserDateTime(date);
+  return whenText(date) || 'Not yet';
 }
 
 function cronHealthDetails(job) {
@@ -16726,16 +15228,16 @@ function cronHealthDetails(job) {
   const options = job.artifact_delivery_options || {};
   const monitoring = options.doctor_monitoring_enabled ?? options.tracker_status_notifications ?? true;
   const limit = options.doctor_streak_limit ?? '';
-  return `<div class="cron-meta cron-health" role="status">${escHtml(cronHealthLabel(status))}</div>
-    <div class="cron-meta">Last attempt: ${escHtml(cronCheckTime(status.last_attempt_at))}<br>
-    Last successful check: ${escHtml(cronCheckTime(status.last_success_at))}</div>
-    <div class="cron-meta">Past 24 hours: ${Number(status.successful_checks_24h) || 0} successful · ${Number(status.incomplete_checks_24h) || 0} incomplete</div>
-    <details class="cron-meta cron-doctor-settings"><summary>Doctor monitoring</summary>
-      <label for="cron-doctor-${job.id}"><input id="cron-doctor-${job.id}" type="checkbox" ${monitoring ? 'checked' : ''}> Monitor this scheduled task</label><br>
-      <label for="cron-limit-${job.id}">Custom streak threshold</label>
-      <input id="cron-limit-${job.id}" type="number" min="1" max="1000" value="${limit === '' ? '' : Number(limit)}" style="width:75px">
-      <p>Default: ${status.is_tracker ? 'a notice after the first failed check, repeated weekly while it keeps failing, or after 12 successful checks with no match' : 'one notice after 3 failed checks'}.</p>
-      <button class="btn-sm" onclick="saveCronDoctorSettings('${job.id}')">Save monitoring</button>
+  return `<p class="cron-health" role="status">${escHtml(cronHealthLabel(status))}</p>
+    <p>Last try: ${escHtml(cronCheckTime(status.last_attempt_at))}<br>
+    Last time it worked: ${escHtml(cronCheckTime(status.last_success_at))}<br>
+    Past 24 hours: ${Number(status.successful_checks_24h) || 0} worked, ${Number(status.incomplete_checks_24h) || 0} did not finish</p>
+    <details class="cron-doctor-settings"><summary>Tell me when it fails</summary>
+      <label for="cron-doctor-${job.id}"><input id="cron-doctor-${job.id}" type="checkbox" ${monitoring ? 'checked' : ''}> Doctor watches this job</label>
+      <label for="cron-limit-${job.id}">Tell me after this many in a row</label>
+      <input id="cron-limit-${job.id}" type="number" min="1" max="1000" value="${limit === '' ? '' : Number(limit)}" class="small-number">
+      <p>Without a number: ${status.is_tracker ? 'a notice after the first failed check, repeated weekly while it keeps failing, or after 12 successful checks with no match' : 'one notice after 3 failed checks'}.</p>
+      <button class="btn-sm" onclick="saveCronDoctorSettings('${job.id}')">Save</button>
       <span id="cron-doctor-message-${job.id}" role="status"></span>
     </details>`;
 }
@@ -16777,28 +15279,35 @@ async function saveCronParallelLimit() {
 }
 
 function renderLiveTrackers(jobs) {
-  const count = document.getElementById('live-tracker-count');
-  if (count) count.textContent = jobs.filter(j => j.state === 'active' || j.state === 'blocked').length;
-  const stateLabels = {active:'Watching',blocked:'Paused — source needs attention',matched:'Match found',expired:'Finished — deadline reached',stopped:'Stopped'};
-  const rows = jobs.map(j => `<div class="cron-row" data-live-tracker-id="${escAttr(j.id)}">
-    <div class="cron-info"><div class="cron-name">${escHtml(j.name)}</div>
-    <div class="cron-meta">${escHtml(j.state === 'active' && j.last_problem ? 'Retrying — check needs attention' : stateLabels[j.state] || j.state)} · Every ${Number(j.interval_seconds)} seconds</div>
-    <div class="cron-meta">Ends ${escHtml(formatUserDateTime(j.expires_at))}</div>
-    <div class="cron-meta">${j.last_checked_at ? 'Last check '+escHtml(formatUserTime(j.last_checked_at)) : 'Waiting for first check'} · ${Number(j.checks)} checks</div>
-    ${j.last_outcome === 'no_match' && j.state === 'active' ? '<div class="cron-meta">No match yet</div>' : ''}
-    ${j.last_problem ? `<div class="cron-meta">${escHtml(j.last_problem.message)}</div>` : ''}
-    ${j.last_problem && j.state === 'blocked' ? `<div class="cron-meta">What you can do: ${escHtml(j.last_problem.remedy)}</div>` : ''}
-    ${j.state === 'active' && j.last_problem ? `<div class="cron-meta">Next retry ${escHtml(formatUserDateTime(j.next_check_at))}</div>` : ''}
-    ${j.notification_status === 'retrying' ? '<div class="cron-meta">Alert delivery is retrying</div>' : ''}
-    ${j.notification_status === 'undelivered' ? '<div class="cron-meta">Alert could not be delivered before it became stale</div>' : ''}</div>
-    ${['blocked','stopped'].includes(j.state) && new Date(j.expires_at) > new Date() ? `<button class="btn-sm" onclick="liveTrackerAction('${escAttr(j.id)}','resume')">Resume</button>` : ''}
-    ${['active','blocked'].includes(j.state) ? `<button class="btn-sm btn-ghost" onclick="liveTrackerAction('${escAttr(j.id)}','stop')">Stop</button>` : ''}
-    <button type="button" class="btn-sm btn-ghost" aria-label="Delete ${escAttr(j.name)}" onclick="deleteLiveTracker('${escAttr(j.id)}', this)">Delete</button>
-  </div>`).join('') || '<div class="empty">No live trackers</div>';
-  const panel = document.getElementById('live-trackers-list');
-  if (panel) panel.innerHTML = rows;
-  const dash = document.getElementById('live-trackers-dash');
-  if (dash) dash.innerHTML = rows;
+  const watching = jobs.filter(j => j.state === 'active' || j.state === 'blocked').length;
+  setNavCount('nav-tracker-count', watching);
+  const row = j => {
+    const running = j.state === 'active' || j.state === 'blocked';
+    const checked = j.last_checked_at ? `last check ${whenText(j.last_checked_at)}${j.last_outcome === 'no_match' ? ', no match yet' : ''}` : 'waiting for the first check';
+    const ended = { matched: 'Match found', expired: 'Time is up, no match', stopped: 'Stopped' }[j.state] || 'Finished';
+    const problem = j.last_problem || {};
+    const lines = running
+      ? [j.state === 'blocked' ? `<strong>Paused.</strong> ${escHtml(problem.message || '')}` : '',
+         j.state === 'blocked' && problem.remedy ? escHtml(problem.remedy) : '',
+         j.state === 'active' && j.last_problem ? `${escHtml(problem.message)} Next try ${escHtml(whenText(j.next_check_at))}.` : '',
+         escHtml(`${everyText(j.interval_seconds)} · ${checked} · until ${whenText(j.expires_at)}`)]
+      : [escHtml([ended, whenText(j.state === 'expired' ? j.expires_at : j.last_checked_at)].filter(Boolean).join(' · ')),
+         j.state !== 'matched' && j.last_problem ? escHtml(problem.message) : ''];
+    if (j.notification_status === 'retrying') lines.push('The message about it is being sent again.');
+    if (j.notification_status === 'undelivered') lines.push('The message about it could not be sent in time.');
+    const id = escAttr(j.id);
+    return rowHtml({
+      title: j.name, lines, attrs: `data-live-tracker-id="${id}"`,
+      cls: j.state === 'active' && !j.last_problem ? 'state-ok' : running ? 'state-warn' : '',
+      actions: `${['blocked', 'stopped'].includes(j.state) && new Date(j.expires_at) > new Date() ? `<button class="btn-sm" onclick="liveTrackerAction('${id}','resume')">Resume</button>` : ''}
+        ${running ? `<button class="btn-sm btn-ghost" onclick="liveTrackerAction('${id}','stop')">Stop</button>` : ''}
+        ${deleteButtonHtml(j.name, `deleteLiveTracker('${id}', this)`)}`,
+    });
+  };
+  const isRunning = j => j.state === 'active' || j.state === 'blocked';
+  document.getElementById('live-trackers-dash').innerHTML =
+    groupHtml('Watching', jobs.filter(isRunning).map(row)) + groupHtml('Finished', jobs.filter(j => !isRunning(j)).map(row))
+    || '<div class="empty"><strong>No trackers</strong>Ask in the chat, for example “Tell me when these tickets cost less than $80”.</div>';
 }
 
 async function liveTrackerAction(id, action) {
@@ -16811,9 +15320,9 @@ async function liveTrackerAction(id, action) {
 }
 
 async function deleteLiveTracker(id, button) {
-  const name = button.closest('[data-live-tracker-id]').querySelector('.cron-name').textContent;
+  const name = button.closest('[data-live-tracker-id]').querySelector('.row-title').textContent;
   const confirmed = await confirmAction({
-    title: 'Delete this live tracker?',
+    title: 'Delete this tracker?',
     message: `“${name}” will be removed. Future checks and alerts will stop.`,
     confirmText: 'Delete',
     icon: 'trash',
@@ -16901,13 +15410,11 @@ async function loadCronsTab() {
     if (workspaceFilter) workspaceFilter.disabled = false;
     populateCronWorkspaceFilter(jobs);
     renderCronsTab(jobs);
-    renderCronsDash(jobs);
   } catch(error) {
     if (generation !== _cronLoadGeneration) return;
     const workspaceFilter = document.getElementById('cron-workspace-filter');
     if (workspaceFilter) workspaceFilter.disabled = true;
     showCronInventoryError('crons-tab-list', error.message);
-    showCronInventoryError('crons-dash-list', error.message);
   }
 }
 
@@ -16931,74 +15438,61 @@ function populateCronWorkspaceFilter(jobs) {
   if (!select) return;
   const previous = select.value || '';
   const options = cronWorkspaceOptions(jobs);
-  select.innerHTML = '<option value="">All workspaces</option>' + options
-    .map(item => `<option value="${escHtml(item.workspace_id)}">${escHtml(item.label)} · ${escHtml(item.workspace_id)}</option>`)
+  select.innerHTML = '<option value="">Everyone</option>' + options
+    .map(item => `<option value="${escHtml(item.workspace_id)}">${escHtml(item.label)}</option>`)
     .join('');
   select.value = options.some(item => item.workspace_id === previous) ? previous : '';
 }
 
 function renderCronsTab(jobs) {
+  setNavCount('nav-scheduled-count', jobs.filter(j => j.enabled).length);
   const el = document.getElementById('crons-tab-list');
-  if (!el) return;
-  const workspaceFilter = document.getElementById('cron-workspace-filter')?.value || '';
-  const visibleJobs = workspaceFilter
-    ? jobs.filter(j => String(j.workspace_id || 'workspace_admin') === workspaceFilter)
-    : jobs;
-  if (!jobs.length) { el.innerHTML = '<div class="empty">No crons yet — create one above.</div>'; return; }
-  if (!visibleJobs.length) {
-    el.innerHTML = '<div class="empty">No crons in this workspace.</div>';
-    return;
-  }
-  el.innerHTML = visibleJobs.map(j => `
-    <div class="cron-row" id="crow-${j.id}">
-      <div class="cron-info">
-        <div class="cron-name">${escHtml(j.name)}</div>
-        <div class="cron-meta">
-          ${escHtml(cronScheduleLabel(j))}
-          &nbsp;·&nbsp; ${escHtml(j.workspace_id || 'workspace_admin')}
-          &nbsp;·&nbsp; ${j.enabled ? 'next ' + escHtml(cronNextRunLabel(j)) : 'disabled'}
-          ${j.last_run ? '&nbsp;·&nbsp; last ' + formatUserDateTime(j.last_run) : ''}
-          ${!j.tracker_status && j.last_result && j.last_result !== 'ok' ? `${NI.warn()} ${escHtml(j.last_result)}` : ''}
-        </div>
-        ${j.scheduler_status === 'waiting_for_capacity' ? '<div class="cron-meta">Waiting for a worker</div>' : j.scheduler_status === 'running' ? '<div class="cron-meta">Running now</div>' : ''}
-        ${cronHealthDetails(j)}
-        <div class="cron-meta">Delivery: ${escHtml(cronDeliveryLabel(j))}</div>
-        <div class="cron-meta cron-task">${escHtml(j.task.slice(0, 120))}${j.task.length > 120 ? '…' : ''}</div>
-      </div>
-      <label class="cron-toggle" title="${j.enabled ? 'Enabled — click to disable' : 'Disabled — click to enable'}">
-        <input type="checkbox" ${j.enabled ? 'checked' : ''} onchange="toggleCronItem('${j.id}', this.checked)">
-        <span class="cron-slider"></span>
-      </label>
-      <button class="cron-del" title="Delete cron" onclick="deleteCronItem('${j.id}')">✕</button>
-    </div>
-  `).join('');
+  const people = new Map(cronWorkspaceOptions(jobs).map(item => [item.workspace_id, item.label]));
+  const chosen = document.getElementById('cron-workspace-filter').value;
+  const owner = j => String(j.workspace_id || 'workspace_admin');
+  const severalOwners = new Set(jobs.map(owner)).size > 1;
+  document.getElementById('cron-workspace-box').hidden = !severalOwners;
+  const visible = severalOwners && chosen ? jobs.filter(j => owner(j) === chosen) : jobs;
+  const row = j => {
+    const status = j.tracker_status;
+    const busy = { waiting_for_capacity: 'Starts as soon as another job is done', running: 'Running now' }[j.scheduler_status];
+    const failed = status ? ['incomplete', 'delivery_failed', 'needs_attention', 'delayed', 'waiting_for_approval', 'interrupted'].includes(status.state)
+      : j.last_result && j.last_result !== 'ok';
+    const task = String(j.task || '');
+    return rowHtml({
+      title: j.name, cls: `cron-row ${failed && j.enabled ? 'state-warn' : ''}`, attrs: `id="crow-${escAttr(j.id)}"`,
+      lines: [
+        escHtml([cronScheduleLabel(j), j.enabled ? `next ${cronNextRunLabel(j)}` : j.last_run ? `last run ${whenText(j.last_run)}` : '',
+          severalOwners ? people.get(owner(j)) || owner(j) : ''].filter(Boolean).join(' · ')),
+        busy ? escHtml(busy) : '',
+        failed ? escHtml(status ? cronHealthLabel(status) : String(j.last_result)) : '',
+      ],
+      more: `<details class="row-more"><summary>Details</summary>
+        <p class="cron-task">${escHtml(task)}</p>
+        <p>Sends the result to: ${escHtml(cronDeliveryLabel(j))}${j.last_run ? `<br>Last run: ${escHtml(whenText(j.last_run))}` : ''}</p>
+        ${cronHealthDetails(j)}</details>`,
+      actions: `<label class="cron-toggle" title="${j.enabled ? 'On. Click to switch off' : 'Off. Click to switch on'}">
+          <input type="checkbox" aria-label="${escAttr(j.name)}" ${j.enabled ? 'checked' : ''} onchange="toggleCronItem('${j.id}', this.checked)">
+          <span class="cron-slider"></span>
+        </label>${deleteButtonHtml(j.name, `deleteCronItem('${j.id}')`)}`,
+    });
+  };
+  // What is open and what was typed there but not saved yet stays.
+  const open = [...el.querySelectorAll('details[open]')].map(item => [item.closest('.cron-row').id, item.className]);
+  const typed = [...el.querySelectorAll('.cron-doctor-settings input')]
+    .filter(input => input.type === 'checkbox' ? input.checked !== input.defaultChecked : input.value !== input.defaultValue)
+    .map(({ id, checked, value }) => ({ id, checked, value }));
+  el.innerHTML = groupHtml('On', visible.filter(j => j.enabled).map(row)) + groupHtml('Off', visible.filter(j => !j.enabled).map(row))
+    || '<div class="empty"><strong>No jobs yet</strong>Ask in the chat, for example “Tell me the weather every morning at 7”, or add one here.</div>';
+  open.forEach(([id, part]) => { const item = document.getElementById(id)?.querySelector(`.${part}`); if (item) item.open = true; });
+  typed.forEach(({ id, ...was }) => { const input = document.getElementById(id); if (input) Object.assign(input, was); });
 }
 
 function cronDeliveryLabel(job) {
   const channel = String((job && job.delivery_channel) || '').toLowerCase();
-  const target = String((job && job.delivery_target) || '').trim();
-  if (channel === 'telegram') return target ? `Telegram · ${target}` : 'Telegram operator chat';
-  if (channel === 'slack') return target ? `Slack · ${target}` : 'Slack workspace target';
-  if (channel === 'discord') return target ? `Discord · ${target}` : 'Discord workspace target';
-  if (channel === 'web') return 'Web dashboard';
-  return target ? `Legacy · ${target}` : 'Legacy default';
+  return { telegram: 'Telegram', slack: 'Slack', discord: 'Discord' }[channel] || 'This web chat';
 }
 
-function renderCronsDash(jobs) {
-  const el = document.getElementById('crons-dash-list');
-  const cnt = document.getElementById('cron-count');
-  if (!el) return;
-  const enabled = jobs.filter(j => j.enabled);
-  if (cnt) cnt.textContent = enabled.length;
-  if (!jobs.length) { el.innerHTML = '<div class="empty">No scheduled tasks</div>'; return; }
-  renderDynamicList(el, jobs, j => `
-    <div class="cron-dash-row">
-      <div class="cron-dash-dot ${j.enabled ? 'on' : ''}"></div>
-      <div class="cron-dash-name">${escHtml(j.name)}</div>
-      <div class="cron-dash-next">${j.tracker_status ? escHtml(cronHealthLabel(j.tracker_status)) + ' · ' : ''}${escHtml(j.workspace_id || 'workspace_admin')} · ${j.enabled ? escHtml(cronNextRunLabel(j)) : 'off'}</div>
-    </div>
-  `, { key: 'scheduled', title: `Scheduled tasks · ${jobs.length}`, className: 'control-list' });
-}
 
 async function toggleCronItem(id, enabled) {
   try {
@@ -17015,8 +15509,8 @@ async function toggleCronItem(id, enabled) {
 
 async function deleteCronItem(id) {
   const ok = await confirmAction({
-    title: 'Delete this cron?',
-    message: 'The scheduled task will stop running.',
+    title: 'Delete this job?',
+    message: 'It will not run again.',
     confirmText: 'Delete',
     icon: 'trash',
   });
@@ -17064,7 +15558,7 @@ async function submitCronForm() {
   const delivery = document.getElementById('cron-form-delivery').value || 'web';
   const errEl    = document.getElementById('cron-form-err');
   if (!name || !schedule || !task) {
-    errEl.textContent = 'Name, schedule and task are all required.';
+    errEl.textContent = 'Please fill in the name, when it runs and what it should do.';
     errEl.style.display = 'block';
     return;
   }
@@ -17084,7 +15578,7 @@ async function submitCronForm() {
     });
     const d = await r.json();
     if (!d.ok) {
-      errEl.textContent = d.error || 'Failed to create cron.';
+      errEl.textContent = d.error || 'The job could not be saved.';
       errEl.style.display = 'block';
       return;
     }
@@ -17096,15 +15590,21 @@ async function submitCronForm() {
   }
 }
 
-// Refresh crons dashboard occasionally; the full status dashboard has its own refresh.
-setInterval(() => readCronInventory().then(renderCronsDash).catch(error => showCronInventoryError('crons-dash-list', error.message)), 120000);
+// Refresh the jobs occasionally; the full status dashboard has its own refresh.
+setInterval(() => {
+  // Not while someone reads or types in there.
+  if (currentPage !== 'scheduled' || !document.querySelector('#crons-tab-list .row-more[open]')) loadCronsTab();
+}, 120000);
 
 // ── Init ──────────────────────────────────────────────────────────────────────
 connect();
 refreshDashboard();
 connectDashboardEvents();
 loadHeaderConfig();
+loadSkillPacks().catch(() => {});  // The number in the menu. Opening Skills says what went wrong.
 setInterval(refreshDashboard, 30000);
+setInterval(watchCards, 3000);
+document.addEventListener('visibilitychange', watchCards);
 setInterval(updateElapsedCounters, 1000);
 checkForUpdates();
 loadCronsTab();
@@ -17112,7 +15612,7 @@ _restoreConversation();
 </script>
 </body>
 </html>
-""".replace("{{NULLION_VERSION}}", _version_tag())
+""".replace("{{NULLION_VERSION}}", _version_tag()).replace("{{NULLION_THEME}}", THEME_BOOTSTRAP + "\n<style>\n" + theme_css() + "</style>")
 
 
 def _web_artifact_descriptors(
@@ -19868,11 +18368,6 @@ def _web_screenshot_reply(url: str) -> str:
     return f"Done — captured a screenshot of {url}."
 
 
-def _web_screenshot_failure_reply(result: ScreenshotDeliveryResult) -> str:
-    detail = result.error or "The browser screenshot did not complete."
-    return f"I couldn't capture the screenshot of {result.url}. {detail}"
-
-
 def _web_artifact_roots(runtime) -> list[Path]:
     artifact_roots = [artifact_root_for_runtime(runtime), messaging_upload_root()]
     try:
@@ -19884,67 +18379,6 @@ def _web_artifact_roots(runtime) -> list[Path]:
     except Exception:
         pass
     return artifact_roots
-
-
-def _store_web_screenshot_suspended_turn(
-    runtime,
-    *,
-    approval_id: str,
-    conversation_id: str,
-    user_text: str,
-) -> None:
-    store = getattr(runtime, "store", None)
-    if store is None:
-        return
-    store.add_suspended_turn(
-        SuspendedTurn(
-            approval_id=approval_id,
-            conversation_id=conversation_id,
-            chat_id=None,
-            message=f"/chat {user_text}",
-            request_id=None,
-            message_id=None,
-            created_at=datetime.now(UTC),
-            mission_id=None,
-            pending_step_idx=None,
-            messages_snapshot=[{"role": "user", "content": [{"type": "text", "text": user_text}]}],
-            pending_tool_calls=[],
-        )
-    )
-    try:
-        runtime.checkpoint()
-    except Exception:
-        logger.debug("Unable to checkpoint web screenshot suspended turn", exc_info=True)
-
-
-def _store_web_agent_turn_limit_extension_approval(
-    runtime,
-    *,
-    conversation_id: str,
-    user_text: str,
-    request_id: str | None,
-    messages_snapshot: list[dict[str, Any]] | None,
-    current_max_iterations: int | None,
-    tool_results: list[ToolResult],
-    required_attachment_extensions: tuple[str, ...] = (),
-    conversation_turn_id: str | None = None,
-    limit_result=None,
-    principal_id: str | None = None,
-) -> str | None:
-    store = getattr(runtime, "store", None)
-    if store is None:
-        return None
-    try:
-        from nullion.agent_turn_limits import store_hard_limit_approval
-        resume_state = {"conversation_turn_id": conversation_turn_id} if conversation_turn_id else {}
-        return store_hard_limit_approval(runtime, result=limit_result, principal_id=principal_id, conversation_id=conversation_id,
-            message=f'/chat {user_text}', request_id=request_id, message_id=request_id,
-            messages_snapshot=messages_snapshot, current_max_iterations=current_max_iterations,
-            tool_result_count=len(tool_results), requested_extensions=required_attachment_extensions,
-            resume_state=resume_state)
-    except Exception:
-        logger.debug('Unable to store web agent turn limit approval', exc_info=True)
-        return None
 
 
 def _web_agent_turn_limit_approval_payload(
@@ -19969,17 +18403,6 @@ def _web_agent_turn_limit_approval_payload(
         },
         runtime=runtime,
     )
-
-
-def _web_screenshot_payload_if_requested(
-    runtime,
-    *,
-    user_text: str,
-    conversation_id: str,
-    registry,
-) -> dict[str, Any] | None:
-    _ = (runtime, user_text, conversation_id, registry)
-    return None
 
 
 class _WebAttachmentPlanState(TypedDict, total=False):
@@ -21658,13 +20081,6 @@ def create_app(runtime, orchestrator, registry):
             media_type="image/svg+xml",
         )
 
-    @app.get("/assets/d3-force.bundle.min.js")
-    async def _d3_force_asset():
-        path = Path(__file__).resolve().parent / "assets" / "d3-force.bundle.min.js"
-        if path.exists():
-            return FileResponse(path, media_type="application/javascript")
-        return Response(content="window.d3Force=null;", media_type="application/javascript")
-
     # Max upload size for the file upload endpoint. The chat pipeline accepts
     # arbitrary files and describes non-media uploads by local path for tools.
     def _max_upload_bytes() -> int:
@@ -21687,6 +20103,9 @@ def create_app(runtime, orchestrator, registry):
             response.headers["X-Frame-Options"] = "DENY"
             response.headers[OWN_PAGE_HEADER] = "1"
             response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+            if request.url.path.startswith("/api/"):
+                # No browser and no window keeps a copy of an answer.
+                response.headers.setdefault("Cache-Control", "no-store")
             if "Content-Security-Policy" not in response.headers:
                 response.headers["Content-Security-Policy"] = (
                     "default-src 'self'; "
@@ -22519,9 +20938,10 @@ def create_app(runtime, orchestrator, registry):
                 output=result.get("output") or {}
                 receipt=output.get("action_receipt") or {}
                 if (result.get("status")=="completed" and receipt.get("object_type")=="live_tracker"
-                        and receipt.get("action")==("extended" if job.get("extension_count") else "created")
-                        and receipt.get("object_id")==job["id"] and output.get("expires_at")==job["expires_at"]):
-                    return _live_store.confirm_start_receipt(job["id"], job["expires_at"])
+                        and receipt.get("action") in {"updated", "extended" if job.get("extension_count") else "created"}
+                        and receipt.get("object_id")==job["id"] and output.get("expires_at")==job["expires_at"]
+                        and (output.get("condition_revision") or 0)==(job.get("condition_revision") or 0)):
+                    return _live_store.confirm_start_receipt(job["id"], job["expires_at"], job.get("condition_revision"))
         return False
 
     _live_engine = LiveTrackerEngine(_live_store, registry=registry, runtime_store=lambda: runtime.store,
@@ -22815,7 +21235,8 @@ def create_app(runtime, orchestrator, registry):
                         stored_tool_results(event.get("tool_results")), needs_input=event.get("needs_input") is True,
                         fulfilled=event.get("response_fulfilled")))
                     replies.append({"turn_id": event["turn_id"], "text": redact_text(visible_text),
-                                    "artifacts": hydrated[0].get("artifacts", []) if hydrated else []})
+                                    "artifacts": hydrated[0].get("artifacts", []) if hydrated else [],
+                                    "choices": _open_choices(runtime, conv_id, event["turn_id"])})
                 return JSONResponse({"ok": True, "terminal_replies": replies})
             # Before the saved answers: a request that ends in between is then in both, not in neither.
             running = set(web_turn_tracker.active_turns(conv_id))
@@ -22838,6 +21259,7 @@ def create_app(runtime, orchestrator, registry):
             # A stopped or lost question gets no answer any more, so no page may go on asking for one.
             to_come = running | {event["turn_id"] for event in saved_answers(set(unanswered) - running)}
             unanswered = [turn_id for turn_id in unanswered if turn_id in to_come]
+            last_shown = history[-1].get("runtime_turn_id") if history else None
             for row in history:
                 row.pop("runtime_turn_id", None)
             msgs = _hydrate_chat_history_media(runtime, history, principal_id=conv_id)
@@ -22848,6 +21270,8 @@ def create_app(runtime, orchestrator, registry):
                 "messages": msgs,
                 # Questions of the web chat that no page has shown an answer to: it is saved, or still being written.
                 "unanswered_turn_ids": unanswered[-20:],
+                # The page makes the options of its last answer clickable, so that must be the newest one.
+                "choices": _open_choices(runtime, conv_id, last_shown) if last_shown and not date else [],
             })
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
@@ -22899,9 +21323,7 @@ def create_app(runtime, orchestrator, registry):
     async def clear_chat(conv_id: str):
         """Permanently delete all messages in a conversation."""
         try:
-            store = _get_chat_store()
-            store.clear_conversation(conv_id)
-            _record_web_conversation_reset(runtime, conv_id)
+            await asyncio.to_thread(_delete_chat, runtime, _get_chat_store().clear_conversation, conv_id)
             return JSONResponse({"ok": True})
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
@@ -22912,9 +21334,7 @@ def create_app(runtime, orchestrator, registry):
     async def hard_delete_chat(conv_id: str):
         """Hard-delete an archived conversation permanently."""
         try:
-            store = _get_chat_store()
-            store.delete_conversation_permanently(conv_id)
-            _record_web_conversation_reset(runtime, conv_id)
+            await asyncio.to_thread(_delete_chat, runtime, _get_chat_store().delete_conversation_permanently, conv_id)
             return JSONResponse({"ok": True})
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
@@ -23006,16 +21426,12 @@ def create_app(runtime, orchestrator, registry):
 
     @app.delete("/api/history/conversations/{channel:path}/{date}")
     async def delete_history_conversations_for_date(channel: str, date: str):
-        """Hard-delete all conversations on a channel for a specific YYYY-MM-DD date."""
+        """Hard-delete the messages of one YYYY-MM-DD day on a channel. Those of other days stay."""
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
             return JSONResponse({"ok": False, "error": "date must be YYYY-MM-DD"}, status_code=400)
         try:
-            store = _get_chat_store()
-            _sync_runtime_chat_history_to_store(runtime, store)
-            deleted_ids = store.delete_conversations_for_channel_date(channel, date, return_ids=True)
-            for conversation_id in deleted_ids:
-                _record_web_conversation_reset(runtime, conversation_id)
-            return JSONResponse({"ok": True, "channel": channel, "date": date, "deleted": len(deleted_ids)})
+            deleted = await asyncio.to_thread(_delete_chat_day, runtime, _get_chat_store(), channel, date)
+            return JSONResponse({"ok": True, "channel": channel, "date": date, "deleted": deleted})
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
@@ -23379,10 +21795,39 @@ def create_app(runtime, orchestrator, registry):
             return JSONResponse(payload, headers={"X-Nullion-Status-Cache": "hit"})
         return None
 
+    card_states: dict[tuple[str, str], tuple[str, str | None, str | None]] = {}
+    card_states_signature: object = None
+    card_states_lock = threading.Lock()
+
+    def _current_card_states() -> dict[tuple[str, str], tuple[str, str | None, str | None]]:
+        """Read again only after the database changed, because open pages ask every few seconds."""
+        nonlocal card_states, card_states_signature
+        checkpoint_path = getattr(runtime, "checkpoint_path", None)
+        if checkpoint_path is None:
+            return {}
+        with card_states_lock:
+            signature = _checkpoint_file_signature(Path(checkpoint_path))
+            if signature is None or signature != card_states_signature:
+                read = _saved_card_states(Path(checkpoint_path))
+                if read is not None:  # Otherwise the last known states stay, and the next request tries again.
+                    card_states, card_states_signature = read, signature
+            return card_states
+
+    def _card_states_version() -> str:
+        # A task counts only while it needs the person, so ordinary work doesn't make every open page read everything.
+        cards = [(key, state) for key, state in _current_card_states().items()
+                 if key[0] != "task_frames" or state[0] in {"waiting_approval", "waiting_input", "blocked", "failed"}]
+        return hashlib.sha256(repr(sorted(cards)).encode()).hexdigest()[:16]
+
+    @app.get("/api/status/cards")
+    def cards_version_api():
+        """Changes when a card came in or was answered in any channel. The page then reads the whole status."""
+        return JSONResponse({"version": _card_states_version()})
+
     def _status_cache_fingerprint() -> str | None:
         # Mutating API routes explicitly invalidate the cache; keep polling cheap.
         checkpoint_fingerprint = getattr(runtime, "last_checkpoint_fingerprint", None)
-        return str(checkpoint_fingerprint or "")
+        return f"{checkpoint_fingerprint or ''}|{_card_states_version()}"
 
     @app.middleware("http")
     async def _invalidate_status_cache_after_api_mutation(request: Request, call_next):
@@ -23503,7 +21948,6 @@ def create_app(runtime, orchestrator, registry):
             "sentinel_escalations": [],
             "task_frames": [],
             "mini_agent_tasks": [],
-            "skills": [],
             "memory": [],
             "health": {"attention_needed": 0, "counts": counts},
             "storage": {},
@@ -23519,7 +21963,6 @@ def create_app(runtime, orchestrator, registry):
             for record in builder_records
             if str(getattr(record, "status", "") or "").lower() in {"pending", "warning", "needs_attention"}
         ]
-        skills = getattr(store, "skills", {})
         doctor_actions = list(getattr(store, "list_doctor_actions", lambda: [])())
         doctor_recommendations = list(getattr(store, "list_doctor_recommendations", lambda: [])())
         open_doctor_actions = [
@@ -23550,7 +21993,6 @@ def create_app(runtime, orchestrator, registry):
             "builder": {
                 "proposals": len(builder_records),
                 "open_proposals": len(builder_open),
-                "skills": len(skills) if isinstance(skills, dict) else 0,
             },
             "doctor": {
                 "actions": len(doctor_actions),
@@ -23577,7 +22019,7 @@ def create_app(runtime, orchestrator, registry):
             # off the ASGI event loop so chat completion and health requests
             # can be delivered while a status refresh is in progress.
             await asyncio.to_thread(_sync_runtime_store_from_checkpoint)
-            current_fingerprint = _status_cache_fingerprint()
+            current_fingerprint = await asyncio.to_thread(_status_cache_fingerprint)
             cache_now = time.monotonic()
             cached = await asyncio.to_thread(
                 _status_cache_response, cache_now, cache_ttl_s, fingerprint=current_fingerprint)
@@ -23730,11 +22172,19 @@ def create_app(runtime, orchestrator, registry):
                 "audit_entries": permit_audit,
                 "active": active,
             })
+        # While a request runs here, the store keeps its own copy and doesn't see what another channel answered.
+        saved_cards = _current_card_states()
+        approvals_answered = doctor_answered = 0
         approvals = []
         for a in store.list_approval_requests():
+            status_value = str(getattr(a.status, "value", a.status))
+            decided_at, decided_by = a.decided_at.isoformat() if getattr(a, "decided_at", None) else None, getattr(a, "decided_by", None)
+            saved = saved_cards.get(("approval_requests", a.approval_id))
+            if status_value == "pending" and saved and saved[0] not in {"", "pending"}:
+                status_value, decided_at, decided_by = saved
+                approvals_answered += 1
             if is_member_limit_card(a):
                 continue  # Their own answer and their own choice, shown only in their chat.
-            status_value = str(getattr(a.status, "value", a.status))
             context = a.context if isinstance(a.context, dict) else {}
             approval_display = approval_display_from_request(a)
             approval_tool_name = (
@@ -23754,8 +22204,8 @@ def create_app(runtime, orchestrator, registry):
                 "requester_name": requester_name(getattr(a, "requested_by", "")),
                 "requester_line": requester_line(a),
                 "created_at": a.created_at.isoformat() if getattr(a, "created_at", None) else None,
-                "decided_at": a.decided_at.isoformat() if getattr(a, "decided_at", None) else None,
-                "decided_by": getattr(a, "decided_by", None),
+                "decided_at": decided_at,
+                "decided_by": decided_by,
                 "replaced": approval_was_replaced(a),
                 "reason": getattr(a, "decision_reason", "") or getattr(a, "reason", ""),
                 "context": context,
@@ -23777,6 +22227,12 @@ def create_app(runtime, orchestrator, registry):
             _run_doctor_data_cleanup(runtime)
         task_frames = []
         for frame in store.task_frames.values():
+            saved = saved_cards.get(("task_frames", frame.frame_id))
+            if _waiting_task_frame_is_dead(store, frame) or (
+                _task_frame_status_value(frame) in {"waiting_approval", "waiting_input"}
+                and saved and saved[0] in _TERMINAL_TASK_FRAME_STATUSES
+            ):
+                continue  # What it waited for was answered.
             task_frames.append({
                 "frame_id": frame.frame_id,
                 "summary": frame.summary,
@@ -23861,12 +22317,6 @@ def create_app(runtime, orchestrator, registry):
             })
         mini_agent_tasks = _dashboard_ordered_task_items(mini_agent_tasks)
         cron_delivery_tasks = _dashboard_ordered_task_items(_active_cron_delivery_tasks(store))
-
-        # Skills
-        skills = [
-            {"title": s.title, "trigger": s.trigger}
-            for s in store.skills.values()
-        ]
 
         # Memory
         memory = []
@@ -24011,6 +22461,13 @@ def create_app(runtime, orchestrator, registry):
             logger.debug("web status: failed to evaluate memory pressure", exc_info=True)
 
         doctor_settings = load_settings()
+        listed_doctor_actions = []
+        for action in store.list_doctor_actions():
+            saved = saved_cards.get(("doctor_actions", action.get("action_id")))
+            if action.get("status") == "pending" and saved and saved[0] in {"completed", "cancelled", "failed"}:
+                action["status"] = saved[0]
+                doctor_answered += 1
+            listed_doctor_actions.append(action)
         doctor_actions = sorted(
             (
                 {
@@ -24018,7 +22475,7 @@ def create_app(runtime, orchestrator, registry):
                     **{key: value for key, value in action.items() if key not in {"reason", "source_reason", "details"}},
                     "notice": doctor_notice(action, settings=doctor_settings).as_payload(),
                 }
-                for action in store.list_doctor_actions()
+                for action in listed_doctor_actions
             ),
             key=lambda item: (item.get("status", ""), item.get("severity", ""), item.get("action_id", "")),
         )
@@ -24039,6 +22496,8 @@ def create_app(runtime, orchestrator, registry):
 
         # Health
         counts = _status_counts_payload(store)
+        for key, answered in (("pending_approval_requests", approvals_answered), ("pending_doctor_actions", doctor_answered)):
+            counts[key] = max(0, counts.get(key, 0) - answered)
         attention = (
             counts.get("pending_approval_requests", 0)
             + counts.get("pending_doctor_actions", 0)
@@ -24085,7 +22544,6 @@ def create_app(runtime, orchestrator, registry):
             "mini_agent_tasks": mini_agent_tasks,
             "cron_delivery_tasks": cron_delivery_tasks,
             "live_trackers": [public_tracker(j) for j in _live_store.list(None)],
-            "skills": skills,
             "memory": memory,
             "health": health,
             "storage": storage,
@@ -24106,7 +22564,6 @@ def create_app(runtime, orchestrator, registry):
             "task_frames": _status_limit("task_frames", 100),
             "mini_agent_tasks": _status_limit("mini_agent_tasks", 50),
             "cron_delivery_tasks": _status_limit("cron_delivery_tasks", 50),
-            "skills": _status_limit("skills", 100),
             "memory": memory_limit,
         }
         status_meta = {"cache_ttl_s": cache_ttl_s, "limits": status_limits, "truncated": {}}
@@ -24129,7 +22586,7 @@ def create_app(runtime, orchestrator, registry):
             threshold_ms = 750.0
         if elapsed_ms >= threshold_ms:
             logger.info(
-                "web status timing total_ms=%.1f maintenance=%s approvals=%s grants=%s boundary_rules=%s permits=%s task_frames=%s mini_agents=%s skills=%s memory=%s builder_proposals=%s doctor_actions=%s sentinel_escalations=%s",
+                "web status timing total_ms=%.1f maintenance=%s approvals=%s grants=%s boundary_rules=%s permits=%s task_frames=%s mini_agents=%s memory=%s builder_proposals=%s doctor_actions=%s sentinel_escalations=%s",
                 elapsed_ms,
                 run_maintenance,
                 len(approvals),
@@ -24138,7 +22595,6 @@ def create_app(runtime, orchestrator, registry):
                 len(boundary_permits),
                 len(task_frames),
                 len(mini_agent_tasks),
-                len(skills),
                 len(memory),
                 len(builder_proposals),
                 len(doctor_actions),
@@ -24169,7 +22625,7 @@ def create_app(runtime, orchestrator, registry):
 
         return EventSourceResponse(
             _sse(),
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
     @app.delete("/api/memory/{entry_id}")
     async def delete_user_memory_entry(entry_id: str):
@@ -24482,8 +22938,13 @@ def create_app(runtime, orchestrator, registry):
             if retention_error:
                 return JSONResponse({"ok": False, "error": retention_error}, status_code=400)
             before_storage = _storage_status_payload(runtime)
+            if body.get("chat_retention_confirmed") is True:
+                asked_days = retention_env.get("NULLION_DATA_RETENTION_DAYS", str(_data_retention_days() or ""))
+                retention_env["NULLION_CHAT_RETENTION_CONFIRMED_DAYS"] = asked_days
+            else:  # A page from before the question deletes no chats, whatever was agreed to for every day.
+                retention_env["NULLION_CHAT_RETENTION_CONFIRMED_DAYS"] = None
             with _temporary_cleanup_retention_env(retention_env):
-                removed = _run_doctor_data_cleanup(runtime)
+                removed = _run_doctor_data_cleanup(runtime, force=True)
                 after_storage = _storage_status_payload(runtime)
                 applied_retention_days = _data_retention_days_config_value()
                 applied_retention_types = _data_retention_types_config_value()
@@ -24787,7 +23248,6 @@ def create_app(runtime, orchestrator, registry):
                         conversation_id=requested_by,
                         user_text=f"Approved {getattr(current_req, 'resource', 'tool')} action",
                         tool_result=direct_tool_result, approval=current_req,
-                        prior_tool_results=_web_completed_pending_tool_results_from_suspended_turn(suspended_turn),
                     )
 
                 async def resume_approval_context(req):
@@ -24936,10 +23396,6 @@ def create_app(runtime, orchestrator, registry):
                     resume_payload = await resume_existing_suspended_turn()
                 resume_payload = _finished_resume(resume_payload)
                 resumed_text = resume_payload.get("text") if isinstance(resume_payload, dict) else None
-                if resume_payload is None:
-                    resume_payload = await resume_approval_context(req)
-                    resume_payload = _finished_resume(resume_payload)
-                    resumed_text = resume_payload.get("text") if isinstance(resume_payload, dict) else None
                 try:
                     if resume_payload is None:
                         from nullion.chat_operator import resume_approved_telegram_request
@@ -25001,39 +23457,6 @@ def create_app(runtime, orchestrator, registry):
             )
         except Exception:
             return False
-
-    def _connector_access_value_for_skill_packs(enabled_skill_packs: str) -> str:
-        return "true" if _active_connector_connection_exists() else "false"
-
-    def _remove_enabled_skill_pack(pack_id: str) -> str:
-        normalized = normalize_pack_id(pack_id)
-        remaining: list[str] = []
-        for raw in os.environ.get("NULLION_ENABLED_SKILL_PACKS", "").split(","):
-            value = raw.strip()
-            if not value:
-                continue
-            try:
-                if normalize_pack_id(value) == normalized:
-                    continue
-            except ValueError:
-                pass
-            remaining.append(value)
-        return ", ".join(dict.fromkeys(remaining))
-
-    def _apply_enabled_skill_packs(enabled_value: str) -> dict[str, str]:
-        updates = {
-            "NULLION_ENABLED_SKILL_PACKS": enabled_value,
-            "NULLION_SKILL_PACK_ACCESS_ENABLED": "true" if enabled_value.strip() else "false",
-            "NULLION_CONNECTOR_ACCESS_ENABLED": _connector_access_value_for_skill_packs(enabled_value),
-        }
-        if enabled_value.strip():
-            os.environ["NULLION_ENABLED_SKILL_PACKS"] = enabled_value
-        else:
-            os.environ.pop("NULLION_ENABLED_SKILL_PACKS", None)
-        os.environ["NULLION_SKILL_PACK_ACCESS_ENABLED"] = updates["NULLION_SKILL_PACK_ACCESS_ENABLED"]
-        os.environ["NULLION_CONNECTOR_ACCESS_ENABLED"] = updates["NULLION_CONNECTOR_ACCESS_ENABLED"]
-        _write_env_updates(_find_env_path(), updates)
-        return updates
 
     def _normalized_capability_dependency_id(dependency_id: str) -> str:
         from nullion.capability_dependencies import get_capability_dependency
@@ -25136,6 +23559,7 @@ def create_app(runtime, orchestrator, registry):
             or _primary_model_entry(provider_models.get(provider, ""))
             or _primary_model_entry(legacy_model)
         )
+        _put_running_model_first(provider_models, provider, model_name)
         providers_enabled = (
             {k: bool(v) for k, v in (creds.get("providers_enabled") or {}).items() if isinstance(k, str)}
             if isinstance(creds.get("providers_enabled"), dict) else {}
@@ -25239,6 +23663,7 @@ def create_app(runtime, orchestrator, registry):
             or _primary_model_entry(provider_models.get(provider, ""))
             or _primary_model_entry(legacy_model)
         )
+        _put_running_model_first(provider_models, provider, model_name)
         reasoning_effort = normalize_reasoning_effort(
             str(creds.get("reasoning_effort") or "")
             or os.environ.get("NULLION_REASONING_EFFORT")
@@ -25251,7 +23676,6 @@ def create_app(runtime, orchestrator, registry):
         memory_smart_cleanup = os.environ.get("NULLION_MEMORY_SMART_CLEANUP_ENABLED", "false").lower() not in ("0", "false", "no", "off")
         from nullion.builder_memory import memory_policy_from_env
         memory_policy = memory_policy_from_env()
-        skill_learning = os.environ.get("NULLION_SKILL_LEARNING_ENABLED", "true").lower() not in ("0", "false", "no", "off")
         web_access = os.environ.get("NULLION_WEB_ACCESS_ENABLED", "true").lower() not in ("0", "false", "no", "off")
         browser_enabled = os.environ.get("NULLION_BROWSER_ENABLED", "true").lower() not in ("0", "false", "no", "off")
         file_access = os.environ.get("NULLION_FILE_ACCESS_ENABLED", "true").lower() not in ("0", "false", "no", "off")
@@ -25495,7 +23919,6 @@ def create_app(runtime, orchestrator, registry):
             "memory_long_term_limit": memory_policy.long_term_limit,
             "memory_mid_term_limit": memory_policy.mid_term_limit,
             "memory_short_term_limit": memory_policy.short_term_limit,
-            "skill_learning":  skill_learning,
             "web_access":      web_access,
             "browser_enabled": browser_enabled,
             "file_access":     file_access,
@@ -25515,6 +23938,7 @@ def create_app(runtime, orchestrator, registry):
             "show_thinking":    show_thinking,
             "data_retention_days": data_retention_days,
             "data_retention_types": data_retention_types,
+            "chat_retention_confirmed_days": os.environ.get("NULLION_CHAT_RETENTION_CONFIRMED_DAYS", ""),
             "web_session_allow_duration": _web_session_allow_duration_value(),
             "web_session_allow_label": _web_session_allow_duration_label(),
             "browser_backend": browser_backend,
@@ -25575,7 +23999,7 @@ def create_app(runtime, orchestrator, registry):
             "video_input_provider": video_input_provider,
             "video_input_model": video_input_model,
             "video_input_model_options": video_input_model_options,
-            "enabled_skill_packs": os.environ.get("NULLION_ENABLED_SKILL_PACKS", ""),
+            "enabled_skill_packs": ", ".join(skill_library.enabled_pack_ids()),
             "installed_skill_packs": [
                 {
                     "pack_id": pack.pack_id,
@@ -25615,60 +24039,114 @@ def create_app(runtime, orchestrator, registry):
             "capability_dependencies": capability_dependencies,
         })
 
-    @app.post("/api/skill-packs/install")
-    async def install_skill_pack_api(request: Request):
+    def _set_skill_pack_enabled(pack_id: str, enabled: bool) -> dict[str, str]:
+        updates = skill_library.set_pack_enabled(
+            pack_id, enabled, NULLION_CONNECTOR_ACCESS_ENABLED="true" if _active_connector_connection_exists() else "false")
+        _hot_reload_live_config(reason="skill pack change")
+        return updates
+
+    async def _skill_request(request: Request, work: Callable[[dict[str, Any]], dict[str, Any]]) -> JSONResponse:
+        """Answer one Skills page request. The work touches files or the network, so it leaves the event loop free."""
+        from starlette.concurrency import run_in_threadpool
+
         try:
             body = await request.json()
-            if not isinstance(body, dict):
-                body = {}
         except Exception:
             body = {}
-        source = str(body.get("source") or "").strip()
-        pack_id = str(body.get("pack_id") or "").strip() or None
-        force = bool(body.get("force", False))
-        enable = bool(body.get("enable", True))
-        if not source:
-            return JSONResponse({"ok": False, "error": "source is required"}, status_code=400)
         try:
-            pack = install_skill_pack(source, pack_id=pack_id, force=force)
-            _clear_web_stable_context_cache(reason="skill pack install")
-            updates: dict[str, str] = {}
-            if enable:
-                current = [
-                    item.strip()
-                    for item in os.environ.get("NULLION_ENABLED_SKILL_PACKS", "").split(",")
-                    if item.strip()
-                ]
-                if pack.pack_id not in current:
-                    current.append(pack.pack_id)
-                enabled_value = ", ".join(current)
-                updates["NULLION_ENABLED_SKILL_PACKS"] = enabled_value
-                updates["NULLION_SKILL_PACK_ACCESS_ENABLED"] = "true"
-                updates["NULLION_CONNECTOR_ACCESS_ENABLED"] = _connector_access_value_for_skill_packs(enabled_value)
-                os.environ["NULLION_ENABLED_SKILL_PACKS"] = enabled_value
-                os.environ["NULLION_SKILL_PACK_ACCESS_ENABLED"] = "true"
-                os.environ["NULLION_CONNECTOR_ACCESS_ENABLED"] = updates["NULLION_CONNECTOR_ACCESS_ENABLED"]
-                _write_env_updates(_find_env_path(), updates)
-                _hot_reload_live_config(reason="skill pack install")
-            return JSONResponse(
-                {
-                    "ok": True,
-                    "pack": {
-                        "pack_id": pack.pack_id,
-                        "source": pack.source,
-                        "installed_at": pack.installed_at,
-                        "skills_count": pack.skills_count,
-                        "warnings": list(pack.warnings),
-                        "path": pack.path,
-                    },
-                    "enabled": enable,
-                    "updated": list(updates.keys()),
-                }
-            )
+            return JSONResponse({"ok": True, **await run_in_threadpool(work, body if isinstance(body, dict) else {})})
         except FileExistsError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+        except FileNotFoundError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.get("/api/skill-packs")
+    async def skill_library_api(request: Request):
+        return await _skill_request(request, lambda _body: {"packs": skill_library.library()})
+
+    @app.get("/api/skill-packs/text")
+    async def skill_text_api(request: Request):
+        query = request.query_params
+        return await _skill_request(request, lambda _body: skill_library.skill_text(
+            query.get("pack_id", ""), query.get("path", "")))
+
+    @app.post("/api/skill-packs/text")
+    async def save_skill_text_api(request: Request):
+        def work(body: dict[str, Any]) -> dict[str, Any]:
+            return skill_library.save_skill(
+                str(body.get("pack_id") or ""), str(body.get("path") or ""),
+                text=str(body["text"]) if body.get("text") is not None else None,
+                **{key: str(body.get(key) or "") for key in ("name", "description", "body")})
+
+        return await _skill_request(request, work)
+
+    @app.post("/api/skill-packs/create")
+    async def create_skill_api(request: Request):
+        def work(body: dict[str, Any]) -> dict[str, Any]:
+            created = skill_library.create_skill(
+                **{key: str(body.get(key) or "") for key in ("name", "description", "body")})
+            _set_skill_pack_enabled(created["pack_id"], True)
+            return created
+
+        return await _skill_request(request, work)
+
+    @app.post("/api/skill-packs/preview")
+    async def preview_skill_api(request: Request):
+        def work(body: dict[str, Any]) -> dict[str, Any]:
+            if body.get("text") is not None:
+                return skill_library.preview_text(str(body["text"]))
+            source = str(body.get("source") or "").strip()
+            if not source:
+                raise ValueError("source is required")
+            return skill_library.preview_source(source, pack_id=str(body.get("pack_id") or "").strip() or None)
+
+        return await _skill_request(request, work)
+
+    @app.post("/api/skill-packs/enabled")
+    async def switch_skill_pack_api(request: Request):
+        def work(body: dict[str, Any]) -> dict[str, Any]:
+            pack_id, enabled = normalize_pack_id(str(body.get("pack_id") or "")), body.get("enabled")
+            if not isinstance(enabled, bool):
+                raise ValueError("enabled must be true or false")
+            if pack_id in builtin_nullion_skill_pack_ids():
+                raise ValueError("Built-in skill packs are part of Nullion and cannot be switched off.")
+            if enabled and pack_id not in {row["pack_id"] for row in skill_library.library()}:
+                raise FileNotFoundError("This skill is not installed.")
+            _set_skill_pack_enabled(pack_id, enabled)
+            return {"pack_id": pack_id, "enabled": enabled}
+
+        return await _skill_request(request, work)
+
+    @app.post("/api/skill-packs/install")
+    async def install_skill_pack_api(request: Request):
+        def work(body: dict[str, Any]) -> dict[str, Any]:
+            source = str(body.get("source") or "").strip()
+            pack_id = str(body.get("pack_id") or "").strip() or None
+            if not source:
+                raise ValueError("source is required")
+            wanted = normalize_pack_id(pack_id) if pack_id else derive_pack_id_from_source(source)
+            known = get_installed_skill_pack(wanted) is not None
+            pack = install_skill_pack(source, pack_id=pack_id, force=bool(body.get("force", False)), same_source=True,
+                                      files_seen=str(body["files_seen"]) if body.get("files_seen") else None)
+            # An update keeps a pack that was switched off as it is, unless the request says otherwise.
+            enable = bool(body.get("enable", not known or pack.pack_id in skill_library.enabled_pack_ids()))
+            updates = _set_skill_pack_enabled(pack.pack_id, True) if enable else {}
+            return {
+                "pack": {
+                    "pack_id": pack.pack_id,
+                    "source": pack.source,
+                    "installed_at": pack.installed_at,
+                    "skills_count": pack.skills_count,
+                    "warnings": list(pack.warnings),
+                    "path": pack.path,
+                },
+                "enabled": enable,
+                "updated": list(updates),
+            }
+
+        return await _skill_request(request, work)
 
     @app.post("/api/skill-packs/uninstall")
     async def uninstall_skill_pack_api(request: Request):
@@ -25692,18 +24170,15 @@ def create_app(runtime, orchestrator, registry):
                     status_code=400,
                 )
             removed_pack = uninstall_skill_pack(normalized_id)
-            enabled_value = _remove_enabled_skill_pack(normalized_id)
-            updates = _apply_enabled_skill_packs(enabled_value)
-            live_reload_errors = _hot_reload_live_config(reason="skill pack uninstall")
+            updates = _set_skill_pack_enabled(normalized_id, False)
             return JSONResponse(
                 {
                     "ok": True,
                     "pack_id": normalized_id,
                     "removed": removed_pack is not None,
                     "disabled": True,
-                    "enabled_skill_packs": enabled_value,
+                    "enabled_skill_packs": updates["NULLION_ENABLED_SKILL_PACKS"],
                     "updated": list(updates.keys()),
-                    **live_reload_errors,
                 }
             )
         except ValueError as exc:
@@ -26196,6 +24671,10 @@ def create_app(runtime, orchestrator, registry):
         model_provider = str(body.get("model_provider") or "").strip()
         if not model_name:
             return JSONResponse({"ok": False, "error": "model_name is required"}, status_code=400)
+        from nullion.live_model import cannot_use
+        chosen_provider = model_provider or os.environ.get("NULLION_MODEL_PROVIDER") or "openai"
+        if problem := await asyncio.to_thread(cannot_use, chosen_provider, model_name, stored=_read_credentials_json() or {}):
+            return JSONResponse({"ok": False, "error": f"The default was not changed. {problem}"}, status_code=400)
         try:
             from nullion.runtime_config import persist_admin_forced_model
             persist_admin_forced_model(model_name)
@@ -26336,7 +24815,7 @@ def create_app(runtime, orchestrator, registry):
 
         return EventSourceResponse(
             _sse(),
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
 
     class _WebConfigSaveState(TypedDict, total=False):
@@ -26442,16 +24921,26 @@ def create_app(runtime, orchestrator, registry):
         updates: dict[str, str] = {}
         selected_base_url = None
         typed_key = str(api_key or "") if not str(api_key or "").startswith("•") else ""
-        if provider_sent and provider and not is_disabling and getattr(orchestrator, "model_client", None) is not None:
+        new_default = False
+        if (provider_sent or model_sent) and provider and not is_disabling and getattr(orchestrator, "model_client", None) is not None:
             stored = _read_credentials_json() or {}
             active = str(os.environ.get("NULLION_MODEL_PROVIDER") or stored.get("provider") or "").strip().lower()
-            if active and active != str(provider).strip().lower():
-                wanted = model if model_sent else stored_provider_value(stored, provider, "models", "model")
-                problem = await asyncio.to_thread(
-                    cannot_use, provider, _primary_model_entry(wanted), api_key=typed_key, stored=stored)
+            running = _primary_model_entry(os.environ.get("NULLION_MODEL")) or _primary_model_entry(
+                stored_provider_value(stored, active, "models", "model"))
+            saved_list = stored_provider_value(stored, provider, "models", "model") or ""
+            wanted = _split_model_entries(model if model_sent else saved_list)
+            switched = bool(active) and active != str(provider).strip().lower()
+            new_default = switched or bool(wanted and running and wanted[0] != running)
+            # Only what is new is tried, so saving another setting asks no model.
+            known = {running, *_split_model_entries(saved_list)}
+            tried = [*wanted[:1]] if new_default else []
+            tried += [name for name in wanted if name not in known and name not in tried]
+            for name in tried or ([None] if switched else []):
+                problem = await asyncio.to_thread(cannot_use, provider, name, api_key=typed_key, stored=stored)
                 if problem:
+                    in_use = " · ".join(part for part in (active, running) if part)
                     return JSONResponse(
-                        {"ok": False, "error": f"These settings were not saved, {active} stays in use. {problem}"}, status_code=400)
+                        {"ok": False, "error": f"These settings were not saved, {in_use} stays in use. {problem}"}, status_code=400)
         if model_config_sent:
             try:
                 creds = _read_credentials_json()
@@ -26529,6 +25018,11 @@ def create_app(runtime, orchestrator, registry):
                             creds["model"] = active_model
                         else:
                             creds.pop("model", None)
+                if new_default:
+                    # A default for all chats comes before this choice, so an older one would silently win.
+                    for name in ("admin_forced_model", "admin_forced_provider"):
+                        creds.pop(name, None)
+                        os.environ.pop(f"NULLION_{name.upper()}", None)
                 if reasoning_effort:
                     creds["reasoning_effort"] = reasoning_effort
                 if media_models_body is not None:
@@ -26644,7 +25138,6 @@ def create_app(runtime, orchestrator, registry):
             "image_generate_model": "NULLION_IMAGE_GENERATE_MODEL",
             "video_input_provider": "NULLION_VIDEO_INPUT_PROVIDER",
             "video_input_model": "NULLION_VIDEO_INPUT_MODEL",
-            "enabled_skill_packs": "NULLION_ENABLED_SKILL_PACKS",
             "web_session_allow_duration": "NULLION_WEB_SESSION_ALLOW_DURATION",
         }
 
@@ -26712,36 +25205,6 @@ def create_app(runtime, orchestrator, registry):
                     continue
                 updates[env_name] = ""
                 os.environ.pop(env_name, None)
-
-        if "enabled_skill_packs" in body:
-            enabled_skill_packs = str(body.get("enabled_skill_packs") or "")
-            skill_pack_access = "true" if enabled_skill_packs.strip() else "false"
-            has_connector_connection = False
-            try:
-                from nullion.connections import load_connection_registry
-
-                has_connector_connection = any(
-                    (
-                        str(getattr(connection, "provider_id", "")).strip().lower().startswith("skill_pack_connector_")
-                        or str(getattr(connection, "provider_id", "")).strip().lower().endswith("_connector_provider")
-                    )
-                    for connection in load_connection_registry().connections
-                    if getattr(connection, "active", True)
-                )
-            except Exception:
-                has_connector_connection = False
-            connector_access = "true" if (
-                has_connector_connection
-            ) else "false"
-            updates["NULLION_SKILL_PACK_ACCESS_ENABLED"] = skill_pack_access
-            updates["NULLION_CONNECTOR_ACCESS_ENABLED"] = connector_access
-            updates["NULLION_ENABLED_SKILL_PACKS"] = enabled_skill_packs
-            os.environ["NULLION_SKILL_PACK_ACCESS_ENABLED"] = skill_pack_access
-            os.environ["NULLION_CONNECTOR_ACCESS_ENABLED"] = connector_access
-            if enabled_skill_packs.strip():
-                os.environ["NULLION_ENABLED_SKILL_PACKS"] = enabled_skill_packs
-            else:
-                os.environ.pop("NULLION_ENABLED_SKILL_PACKS", None)
 
         media_enabled_env_keys = [
             (
@@ -26846,7 +25309,6 @@ def create_app(runtime, orchestrator, registry):
             ("discord_enabled", "NULLION_DISCORD_ENABLED"),
             ("memory_enabled", "NULLION_MEMORY_ENABLED"),
             ("memory_smart_cleanup", "NULLION_MEMORY_SMART_CLEANUP_ENABLED"),
-            ("skill_learning", "NULLION_SKILL_LEARNING_ENABLED"),
             ("web_access", "NULLION_WEB_ACCESS_ENABLED"),
             ("browser_enabled", "NULLION_BROWSER_ENABLED"),
             ("file_access", "NULLION_FILE_ACCESS_ENABLED"),
@@ -26895,6 +25357,13 @@ def create_app(runtime, orchestrator, registry):
                 os.environ["NULLION_DATA_RETENTION_TYPES"] = ",".join(ordered_types)
             else:
                 os.environ["NULLION_DATA_RETENTION_TYPES"] = "none"
+
+        if "data_retention_days" in body or "data_retention_types" in body:
+            agreed = body.get("chat_retention_confirmed") is True or _old_chats_may_go()
+            # A yes ends with its setting: Never, another age or no chats, and the next time asks again.
+            confirmed = str(_data_retention_days() or "") if agreed and "chat" in _data_retention_types() else ""
+            updates["NULLION_CHAT_RETENTION_CONFIRMED_DAYS"] = confirmed
+            os.environ["NULLION_CHAT_RETENTION_CONFIRMED_DAYS"] = confirmed
 
         for numeric_key, env_name, minimum in [
             ("mini_agent_timeout_seconds", "NULLION_MINI_AGENT_TIMEOUT_SECONDS", 1),
@@ -27037,7 +25506,7 @@ def create_app(runtime, orchestrator, registry):
                     return
                 yield format_sse_event(comment="ping")
                 await asyncio.sleep(0.25)
-        return EventSourceResponse(events(), headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        return EventSourceResponse(events(), headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
     _PROFILE_PATH = _web_nullion_home_path() / "profile.json"
 
@@ -28005,7 +26474,8 @@ def create_app(runtime, orchestrator, registry):
                         default_tool_name="tool",
                         runtime=runtime, turn_id=payload.get("turn_id"),
                     ))
-                return JSONResponse(_http_platform_chat_message_payload(result))
+                return JSONResponse({**_http_platform_chat_message_payload(result),
+                                 "choices": _open_choices(runtime, str(conv_id), payload.get("turn_id"))})
 
             result = await loop.run_in_executor(None, lambda: _shared_platform_chat_turn(allow_mini_agents=False))
             if registration is not None and await registration.is_superseded():
@@ -28018,7 +26488,8 @@ def create_app(runtime, orchestrator, registry):
                     default_tool_name="tool",
                     runtime=runtime, turn_id=payload.get("turn_id"),
                 ))
-            return JSONResponse(_http_platform_chat_message_payload(result))
+            return JSONResponse({**_http_platform_chat_message_payload(result),
+                                 "choices": _open_choices(runtime, str(conv_id), payload.get("turn_id"))})
         except asyncio.CancelledError:
             if registration is None or not registration.is_cancelled():
                 raise
@@ -28431,6 +26902,7 @@ def create_app(runtime, orchestrator, registry):
                         "type": "done",
                         "text": "" if (result.get("reply_already_sent") or task_status_reply_sent) else reply,
                         "artifacts": result.get("artifacts", []),
+                        "choices": _open_choices(runtime, str(conv_id), turn_id),
                     }))
                 return
 
@@ -28539,6 +27011,7 @@ def create_app(runtime, orchestrator, registry):
                     "type": "done",
                     "text": "" if (result.get("reply_already_sent") or task_status_reply_sent) else reply,
                     "artifacts": result.get("artifacts", []),
+                    "choices": _open_choices(runtime, str(conv_id), turn_id),
                 }))
 
         try:
@@ -28676,20 +27149,6 @@ def create_app(runtime, orchestrator, registry):
     return app
 
 
-def _text_from_message_content(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for item in content:
-            if isinstance(item, dict) and item.get("type") == "text":
-                text = item.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-        return "".join(parts)
-    return ""
-
-
 def _web_approval_required_payload(
     result: Mapping[str, Any],
     *,
@@ -28788,57 +27247,6 @@ def _web_approval_required_payload(
     }
 
 
-def _last_user_text_from_snapshot(messages: list[dict[str, Any]] | None) -> str | None:
-    if not messages:
-        return None
-    for message in reversed(messages):
-        if message.get("role") == "user":
-            text = _text_from_message_content(message.get("content")).strip()
-            if text:
-                return text
-    return None
-
-
-def _is_stale_approval_notice(message: dict[str, Any]) -> bool:
-    if message.get("role") != "assistant":
-        return False
-    if message.get("type") in {"approval_notice", "tool_approval_notice"}:
-        return True
-    if message.get("approval_notice") is True or message.get("stale_approval_notice") is True:
-        return True
-    metadata = message.get("metadata") or message.get("meta")
-    if isinstance(metadata, dict):
-        return bool(
-            metadata.get("approval_notice")
-            or metadata.get("stale_approval_notice")
-            or metadata.get("tool_approval_requested")
-        )
-    content = message.get("content")
-    if isinstance(content, list):
-        return any(
-            isinstance(block, dict)
-            and block.get("type") in {"approval_notice", "tool_approval_notice"}
-            for block in content
-        )
-    return False
-
-
-def _resume_history_from_snapshot(messages: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    if not messages:
-        return []
-    last_user_index = None
-    for idx in range(len(messages) - 1, -1, -1):
-        if messages[idx].get("role") == "user":
-            last_user_index = idx
-            break
-    history = list(messages[:last_user_index]) if last_user_index is not None else list(messages)
-    while history and _is_stale_approval_notice(history[-1]):
-        history.pop()
-        if history and history[-1].get("role") == "user":
-            history.pop()
-    return history
-
-
 def _approval_display_from_request(req: Any) -> tuple[str, str, bool]:
     display = approval_display_from_request(req)
     return display.label, display.detail, display.is_web_request
@@ -28929,6 +27337,76 @@ def _short_error_text(exc: BaseException) -> str:
 
 def _is_new_command(text: str) -> bool:
     return is_new_command_text(text)
+
+
+def _delete_runtime_messages(runtime, belongs=None, *, conversation_ids=None):
+    """Remove messages where they are saved, and from the memory of this process."""
+    from nullion.chat_deletion import DeletedMessages, delete_messages, forget_deleted_messages
+    from nullion.history_index import forget_history_indexes
+
+    if not _has_runtime_database(runtime):
+        return DeletedMessages()
+    runtime.checkpoint()  # What only this process knows so far goes with the rest.
+    deleted = delete_messages(runtime.checkpoint_path, belongs, conversation_ids=conversation_ids)
+    forget_deleted_messages(runtime.store, runtime.checkpoint_path)
+    forget_history_indexes()
+    return deleted
+
+
+def _has_runtime_database(runtime) -> bool:
+    path = getattr(runtime, "checkpoint_path", None)
+    return path is not None and Path(path).suffix.lower() in {".db", ".sqlite", ".sqlite3"} and Path(path).exists()
+
+
+def _delete_chat(runtime, delete_from_list, conversation_id: str) -> None:
+    # The list goes last: if the database is busy, the chat stays visible and can be deleted again.
+    _delete_runtime_messages(runtime, conversation_ids=[conversation_id])
+    _end_waiting_requests(runtime, [conversation_id])
+    delete_from_list(conversation_id)
+    _record_web_conversation_reset(runtime, conversation_id)
+
+
+def _end_waiting_requests(runtime, conversation_ids, belongs=lambda _moment: True, *, turns=None) -> None:
+    """End what waits for a yes in deleted chats. It holds their words, and an answer would bring them back.
+
+    Not every request knows its question. Then the time of the request decides.
+    """
+    from nullion.approval_resume import end_request
+    from nullion.approvals import ApprovalStatus
+
+    for held in runtime.store.list_suspended_turns():
+        asked = held.created_at if held.created_at.tzinfo else held.created_at.replace(tzinfo=UTC)
+        question = held.conversation_id, (held.resume_token or {}).get("conversation_turn_id")
+        known = turns is not None and question[1]
+        if held.conversation_id not in conversation_ids or not (question in turns if known else belongs(asked)):
+            continue
+        approval = runtime.store.get_approval_request(held.approval_id)
+        try:
+            if approval is not None and approval.status is ApprovalStatus.PENDING:
+                runtime.deny_approval_request(held.approval_id, actor="runtime", reason="Its chat was deleted.")
+            elif approval is None or approval.status is ApprovalStatus.DENIED:
+                end_request(runtime, held.approval_id)
+        except (KeyError, ValueError):  # Somebody answered it at the same moment. What was allowed goes on.
+            logger.info("A request of a deleted chat was answered already", exc_info=True)
+
+
+def _delete_chat_day(runtime, store, channel: str, date: str) -> int:
+    """Delete the messages of one day in the person's own time zone. Return how many the list lost."""
+    from nullion.chat_store import _local_history_timezone
+
+    zone = _local_history_timezone()
+
+    def on_that_day(moment: datetime) -> bool:
+        return moment.astimezone(zone).date().isoformat() == date
+
+    _sync_runtime_chat_history_to_store(runtime, store, force=True)
+    chats = [chat["id"] for chat in store.list_conversations_for_channel_date(channel, date)]
+    deleted = _delete_runtime_messages(runtime, on_that_day, conversation_ids=chats)
+    _end_waiting_requests(runtime, chats, on_that_day, turns=deleted.turns)
+    count, empty = store.delete_messages(on_that_day, channel=channel, gone=deleted.turns, kept=deleted.kept)
+    for conversation_id in empty:
+        _record_web_conversation_reset(runtime, conversation_id)
+    return count
 
 
 def _record_web_conversation_reset(runtime, conversation_id: str, *, history_retained: bool = False) -> None:
@@ -29281,13 +27759,51 @@ def _task_frame_is_open(frame: TaskFrame) -> bool:
     return str(status or "").lower() in {status.value for status in _OPEN_WEB_TASK_FRAME_STATUSES}
 
 
-def _pending_approval_for_conversation(store, conversation_id: str) -> bool:
+def _saved_card_states(path: Path) -> dict[tuple[str, str], tuple[str, str | None, str | None]] | None:
+    """The saved status of every card. Another channel may have answered one that this process still holds as open.
+
+    This also runs while a request does, so it reads three small lists and gives up quickly when the database is busy.
+    """
+    if path.suffix.lower() not in {".db", ".sqlite", ".sqlite3"}:
+        return {}
+    states = {}
+    try:
+        with sqlite_connection(str(path), timeout=0.2) as conn:
+            for table, collection in (
+                ("approvals", "approval_requests"), ("doctor_actions", "doctor_actions"), ("tasks_missions", "task_frames"),
+            ):
+                for key, *state in conn.execute(
+                    "SELECT item_key, json_extract(payload, '$.status'), json_extract(payload, '$.decided_at'), "
+                    f"json_extract(payload, '$.decided_by') FROM {table} WHERE collection = ? AND json_valid(payload) "
+                    "ORDER BY item_key", (collection,),
+                ):
+                    states[collection, str(key)] = (str(state[0] or ""), state[1], state[2])
+    except Exception:
+        logger.debug("Could not read the saved card states", exc_info=True)
+        return None
+    return states
+
+
+def _task_waits_for_approval(store, frame: TaskFrame, approval_id) -> bool:
+    """Whether this open card can be the one the task waits for. A chat can have open cards of other requests too."""
+    held = store.get_suspended_turn(approval_id) if hasattr(store, "get_suspended_turn") else None
+    turn_id = (getattr(held, "resume_token", None) or {}).get("conversation_turn_id")
+    if turn_id:
+        return turn_id in (frame.source_turn_id, frame.last_activity_turn_id)
+    # The card doesn't say which request it belongs to, so only the chat's current task may wait for it.
+    if not hasattr(store, "get_active_task_frame_id"):
+        return True
+    return store.get_active_task_frame_id(frame.conversation_id) == frame.frame_id
+
+
+def _pending_approval_for_frame(store, frame: TaskFrame) -> bool:
+    conversation_id = str(frame.conversation_id)
     list_approval_requests = getattr(store, "list_approval_requests", None)
     if list_approval_requests is None:
         return False
     for approval in list_approval_requests() or []:
         approval_status = str(getattr(getattr(approval, "status", None), "value", getattr(approval, "status", ""))).lower()
-        if approval_status != "pending":
+        if approval_status != "pending" or not _task_waits_for_approval(store, frame, getattr(approval, "approval_id", "")):
             continue
         if getattr(approval, "requested_by", None) == conversation_id:
             return True
@@ -29313,7 +27829,7 @@ def _waiting_task_frame_is_dead(store, frame: TaskFrame) -> bool:
             updated_at = updated_at.replace(tzinfo=UTC)
         if (datetime.now(UTC) - updated_at).total_seconds() < _DEAD_TASK_FRAME_GRACE_SECONDS:
             return False
-    if _pending_approval_for_conversation(store, conversation_id):
+    if _pending_approval_for_frame(store, frame):
         return False
     list_suspended_turns = getattr(store, "list_suspended_turns", None)
     if list_suspended_turns is None:
@@ -29322,7 +27838,7 @@ def _waiting_task_frame_is_dead(store, frame: TaskFrame) -> bool:
         if getattr(suspended, "conversation_id", None) == conversation_id:
             approval = store.get_approval_request(getattr(suspended, "approval_id", "")) if hasattr(store, "get_approval_request") else None
             status = str(getattr(getattr(approval, "status", None), "value", getattr(approval, "status", ""))).lower()
-            if status == "pending":
+            if status == "pending" and _task_waits_for_approval(store, frame, suspended.approval_id):
                 return False
     return True
 
@@ -29581,7 +28097,7 @@ _TASK_HISTORY_RETENTION_SECONDS_DEFAULT = 24 * 60 * 60
 _MINI_AGENT_HISTORY_RETENTION_SECONDS_DEFAULT = 24 * 60 * 60
 _RETENTION_DATA_TYPES = (
     {"id": "chat", "label": "Chat history"},
-    {"id": "builder", "label": "Builder learnings"},
+    {"id": "builder", "label": "Answered Builder suggestions"},
     {"id": "doctor", "label": "Doctor logs"},
     {"id": "tasks", "label": "Task runs"},
     {"id": "approvals", "label": "Approvals"},
@@ -29598,6 +28114,12 @@ def _data_retention_days() -> int | None:
     except ValueError:
         return None
     return value if value >= 1 else None
+
+
+def _old_chats_may_go() -> bool:
+    """Whether the person agreed that chats older than the current limit are deleted for good."""
+    days = _data_retention_days()
+    return days is not None and os.environ.get("NULLION_CHAT_RETENTION_CONFIRMED_DAYS") == str(days)
 
 
 def _data_retention_days_config_value() -> int | str:
@@ -29887,16 +28409,9 @@ def _cleanup_old_dashboard_records(runtime, *, now: datetime | None = None) -> d
 
 def _cleanup_builder_learning_records(runtime, *, now: datetime | None = None) -> dict[str, int]:
     store = getattr(runtime, "store", None)
-    counts = {"builder_proposals": 0, "skills": 0}
+    counts = {"builder_proposals": 0}
     if store is None:
         return counts
-    try:
-        from nullion.runtime import deduplicate_skills
-
-        counts["skills"] += int(deduplicate_skills(store, actor="doctor_cleanup") or 0)
-    except Exception:
-        logger.debug("Unable to deduplicate Builder skills during cleanup", exc_info=True)
-
     retention_days = _data_retention_days()
     if retention_days is None or "builder" not in _data_retention_types():
         return counts
@@ -29916,7 +28431,26 @@ def _cleanup_builder_learning_records(runtime, *, now: datetime | None = None) -
     return counts
 
 
-def _cleanup_conversation_event_records(runtime, *, now: datetime | None = None) -> dict[str, int]:
+_OLD_CHATS_DELETED: dict[str, datetime] = {}  # Up to when, for each database. The status page asks again and again.
+
+
+def _delete_old_chats(runtime, cutoff: datetime) -> int:
+    from nullion.chat_store import get_chat_store
+
+    database = str(runtime.checkpoint_path)
+    if _OLD_CHATS_DELETED.get(database) == cutoff:
+        return 0
+
+    def is_old(moment: datetime) -> bool:
+        return moment < cutoff
+
+    deleted = _delete_runtime_messages(runtime, is_old)
+    get_chat_store().delete_messages(is_old, gone=deleted.turns, kept=deleted.kept)
+    _OLD_CHATS_DELETED[database] = cutoff
+    return deleted.count
+
+
+def _cleanup_conversation_event_records(runtime, *, now: datetime | None = None, force: bool = False) -> dict[str, int]:
     store = getattr(runtime, "store", None)
     counts = {"chat_events": 0}
     retention_days = _data_retention_days()
@@ -29929,6 +28463,17 @@ def _cleanup_conversation_event_records(runtime, *, now: datetime | None = None)
     if observed_at.tzinfo is None:
         observed_at = observed_at.replace(tzinfo=UTC)
     age = timedelta(days=retention_days)
+    if not _old_chats_may_go():
+        return counts  # Set before old chats really went, or without the question. Nobody agreed to lose them.
+    if _has_runtime_database(runtime):
+        cutoff = (observed_at - age).astimezone(UTC)
+        if not force:  # Once a day is enough: afterwards every process compares its history with the database.
+            cutoff = cutoff.replace(hour=0, minute=0, second=0, microsecond=0)
+        try:
+            counts["chat_events"] = _delete_old_chats(runtime, cutoff)
+        except Exception:
+            logger.warning("Old chats could not be deleted this time", exc_info=True)
+        return counts
     kept: list[dict[str, Any]] = []
     for event in events:
         if isinstance(event, dict) and event.get("event_type") == "conversation.chat_turn" and _record_is_older_than(event, observed_at, age):
@@ -29979,13 +28524,13 @@ def _cleanup_runtime_log_files(*, now: datetime | None = None) -> dict[str, int]
     return counts
 
 
-def _run_doctor_data_cleanup(runtime, *, now: datetime | None = None) -> dict[str, int]:
+def _run_doctor_data_cleanup(runtime, *, now: datetime | None = None, force: bool = False) -> dict[str, int]:
     observed_at = now or datetime.now(UTC)
     counts: dict[str, int] = {}
     for bucket in (
         _cleanup_old_dashboard_records(runtime, now=observed_at),
         _cleanup_builder_learning_records(runtime, now=observed_at),
-        _cleanup_conversation_event_records(runtime, now=observed_at),
+        _cleanup_conversation_event_records(runtime, now=observed_at, force=force),
         _cleanup_runtime_log_files(now=observed_at),
     ):
         for key, value in bucket.items():
@@ -31063,15 +29608,6 @@ async def _resume_telegram_turn_from_web_approval(
     }
 
 
-def _web_completed_pending_tool_results_from_suspended_turn(
-    suspended_turn: SuspendedTurn | None,
-) -> list[ToolResult]:
-    from nullion.execution_outcome import stored_tool_results
-
-    return [row for row in stored_tool_results(getattr(suspended_turn, "pending_tool_calls", None))
-            if normalize_tool_status(row.status) == "completed"]
-
-
 def _web_artifact_paths_from_tool_results(tool_results: Iterable[ToolResult]) -> list[str]:
     return artifact_paths_from_tool_results(tool_results)
 
@@ -31219,7 +29755,7 @@ def _resume_web_turn_from_snapshot(runtime, *, approval_id: str, orchestrator, r
         return {"type": "message", "text": reply or "", "delivery_handled": not reply}
 
     from nullion.approval_resume import scheduled_approval_history_message
-    from nullion.chat_operator import _approval_resume_source, approved_continuation
+    from nullion.chat_operator import _approval_resume_source
 
     scheduled_history_projection = (
         {"approval_id": approval_id, "kind": "scheduled_approval"}
@@ -31249,200 +29785,34 @@ def _resume_web_turn_from_snapshot(runtime, *, approval_id: str, orchestrator, r
     if delegated_approval(approval) or not claim_approval_resume(runtime, approval_id):
         return None
 
+    from nullion.approval_continuation import continue_approved_request
+    from nullion.approval_resume import settle_unfinished_calendar_run, update_resumed_task_frame
     from nullion.code_mode_sessions import checkpoint_reference
 
-    context = approval.context or {}
-    saved_program = checkpoint_reference(suspended_turn.pending_tool_calls)
-    if (saved_program or context.get("delegated_resume")) and (
-        (not suspended_turn.messages_snapshot and not saved_program)
-        or not callable(getattr(orchestrator, "resume_turn", None))
-    ):
-        return {"type": "message", "text": "The saved program could not be resumed. The approved action was not run."}
-
-    # The snapshot can end with a runtime recovery instruction in a user-role
-    # message. The suspended request is the durable source of the user's intent.
-    user_text = str(suspended_turn.message or "").removeprefix("/chat ").strip()
-    if not user_text:
-        user_text = _last_user_text_from_snapshot(suspended_turn.messages_snapshot)
-    if not user_text:
-        return None
-
     conversation_id = suspended_turn.conversation_id or "web:resume"
-    if suspended_turn.mission_id and not callable(getattr(orchestrator, "resume_turn", None)):
-        return {"type": "message", "text": "The saved task could not resume."}
-    screenshot_payload = None if suspended_turn.mission_id else _web_screenshot_payload_if_requested(
-        runtime,
-        user_text=user_text,
-        conversation_id=conversation_id,
-        registry=registry,
-    )
-    if screenshot_payload is not None:
-        store.remove_suspended_turn(approval_id)
-        if screenshot_payload.get("suspended_for_approval"):
-            return _web_approval_required_payload(screenshot_payload, runtime=runtime)
-        return {
-            "type": "message",
-            "text": screenshot_payload.get("text", "(no reply)"),
-            "artifacts": screenshot_payload.get("artifacts", []),
-        }
-    from nullion.request_progress import approval_resume_progress
-    callbacks, report_saving = approval_resume_progress(activity_callback, registry)
-    prior_tool_results = _web_completed_pending_tool_results_from_suspended_turn(suspended_turn)
-    from nullion.approval_resume import confirm_scheduled_send
-
-    def confirmation_turn_id(*, source_anchor=None) -> str:
-        anchor = source_anchor or _approval_resume_source(runtime, approval, suspended_turn)
-        return anchor.turn_id if anchor else f"approval-resume:{approval_id}"
-
-    continuation = approved_continuation(runtime, suspended_turn,
-        tool_registry=registry, orchestrator=orchestrator)
-    try:
-        from nullion.chat_operator import execute_approved_pending_tool_call
-
-        direct_tool_result = None if continuation else execute_approved_pending_tool_call(
-            runtime,
-            suspended_turn,
-            tool_registry=registry,
-        )
-    except Exception:
-        logger.exception("Failed to execute approved pending tool call for approval %s", approval_id)
-        direct_tool_result = None
-    if direct_tool_result is None and not continuation:
-        try:
-            from nullion.chat_operator import execute_approved_tool_call_from_approval_context
-
-            direct_tool_result = execute_approved_tool_call_from_approval_context(
-                runtime,
-                approval_id,
-                tool_registry=registry,
-                resume_claim_owned=True,
-            )
-        except Exception:
-            logger.exception("Failed to execute approved tool context for approval %s", approval_id)
-            direct_tool_result = None
-    from nullion.approval_resume import (
-        resume_after_calendar_change, scheduled_calendar_continuation, settle_unfinished_calendar_run)
-
-    calendar_continuation = scheduled_calendar_continuation(
-        approval, suspended_turn, direct_tool_result, orchestrator=orchestrator)
-    if direct_tool_result is not None and callbacks:
-        callbacks["tool_result_callback"](direct_tool_result)
-    if calendar_continuation:
-        continuation = calendar_continuation
-    elif direct_tool_result is not None:
-        report_saving()
-        store.remove_suspended_turn(approval_id)
-        try:
-            runtime.checkpoint()
-        except Exception:
-            logger.debug("Unable to checkpoint after approved tool resume", exc_info=True)
-        receipt = confirm_scheduled_send(runtime, approval, conversation_id=conversation_id,
-                                         tool_results=[direct_tool_result], prior=prior_tool_results)
-        receipt_turn_id = confirmation_turn_id() if receipt is direct_tool_result else None
-        return _web_direct_tool_result_resume_payload(
-            runtime,
-            conversation_id=conversation_id,
-            user_text=user_text,
-            tool_result=direct_tool_result, approval=approval,
-            prior_tool_results=prior_tool_results,
-            confirmation_only=receipt_turn_id is not None,
-            conversation_turn_id=receipt_turn_id or (
-                confirmation_turn_id() if scheduled_history_projection is not None else None),
-            approval_resume_projection=scheduled_history_projection,
-        )
-    if not continuation:
-        from nullion.approvals import requires_exact_tool_review
-        if requires_exact_tool_review(approval):
-            return {"type": "message", "text": "I couldn't restore the approved action. The action was not replayed."}
-    if orchestrator is None:
-        return None
-    history = _resume_history_from_snapshot(suspended_turn.messages_snapshot)
-    turn_orchestrator = turn_orchestrator or _orchestrator_for_admin_forced_model(orchestrator, runtime)
-    logger.info("Resuming web approval %s for conversation %s", approval_id, conversation_id)
-    from nullion.reminders import reminder_chat_context
-
-    resume_max_iterations = max_iterations_from_resume_token(getattr(suspended_turn, "resume_token", None))
-    from nullion.agent_turn_limits import (
-        attach_research_budget_approval, has_research_budget_checkpoint, is_bound_hard_limit,
-        restore_hard_limit_approval, restore_research_budget_approval,
-    )
-
     source_anchor = budget_source or _approval_resume_source(runtime, approval, suspended_turn)
     source_turn_id = source_anchor.turn_id if source_anchor and source_anchor.original_turn_resolved else None
-    resume_principal = approval.requested_by if suspended_turn.mission_id else conversation_id
-    execution_text = user_text
-    resume_options = {}
-    resumed_research = has_research_budget_checkpoint(suspended_turn)
-    resumed_bound_hard_limit = is_bound_hard_limit(approval, suspended_turn)
-    if resumed_research:
-        if source_anchor is None:
-            return {"type": "message", "text": "The saved research could not resume."}
-        if not callable(getattr(turn_orchestrator, "resume_turn", None)):
-            return {"type": "message", "text": "The saved research could not resume."}
-        try:
-            previous, registry, resume_principal = restore_research_budget_approval(
-                runtime, suspended_turn, registry)
-        except (ValueError, TypeError, KeyError):
-            return {"type": "message", "text": "The saved research could not resume."}
-        resume_options = {"previous_result": previous, "tool_flow_context": {"allow_research_budget_pause": True}}
-    elif resumed_bound_hard_limit:
-        if source_anchor is None or not callable(getattr(turn_orchestrator, "resume_turn", None)):
-            return {"type": "message", "text": "The saved request could not resume."}
-        try:
-            previous, registry, resume_principal, execution_text = restore_hard_limit_approval(
-                runtime, suspended_turn, registry)
-        except (ValueError, TypeError, KeyError):
-            return {"type": "message", "text": "The saved request could not resume."}
-        resume_options = {"previous_result": previous, "tool_flow_context": {"allow_research_budget_pause": True}}
-    with reminder_chat_context(conversation_id):
-        resume_turn = getattr(turn_orchestrator, "resume_turn", None)
-        if calendar_continuation and callable(resume_turn):
-            resume_turn = resume_after_calendar_change(resume_turn, direct_tool_result)
-        if callable(resume_turn):
-            result = resume_turn(
-                conversation_id=conversation_id,
-                principal_id=resume_principal,
-                user_message=execution_text,
-                messages_snapshot=suspended_turn.messages_snapshot or [],
-                **continuation,
-                tool_registry=registry,
-                policy_store=store,
-                approval_store=store,
-                max_iterations=resume_max_iterations,
-                **resume_options, **callbacks,
-            )
-        else:
-            result = turn_orchestrator.run_turn(
-                conversation_id=conversation_id,
-                principal_id=resume_principal,
-                user_message=user_text,
-                conversation_history=history,
-                tool_registry=registry,
-                policy_store=store,
-                approval_store=store,
-                max_iterations=resume_max_iterations,
-                **callbacks,
-            )
-    tool_results = list(getattr(result, "tool_results", []) or [])
-    suspended_again = getattr(result, "suspended_for_approval", False)
-    from nullion.approval_resume import awaiting_choice, update_resumed_task_frame
+    anchor_turn_id = source_anchor.turn_id if source_anchor else f"approval-resume:{approval_id}"
 
-    waiting = awaiting_choice(result)
-    email_confirmation = (None if waiting or suspended_again else confirm_scheduled_send(
-        runtime, approval, conversation_id=conversation_id, tool_results=tool_results, prior=prior_tool_results))
-    if email_confirmation is None and not waiting:
-        attach_research_budget_approval(runtime, result, conversation_id=conversation_id,
-            principal_id=resume_principal, message=suspended_turn.message,
-            request_id=suspended_turn.request_id, message_id=suspended_turn.message_id,
-            current_max_iterations=resume_max_iterations, conversation_turn_id=source_turn_id)
-    from nullion.chat_operator import recover_approved_scheduled_email
-    recovered_send = None if waiting else recover_approved_scheduled_email(runtime, suspended_turn, result, tool_registry=registry)
-    if recovered_send is not None and callbacks:
-        callbacks["tool_result_callback"](recovered_send)
+    def ready_model():
+        nonlocal turn_orchestrator
+        turn_orchestrator = turn_orchestrator or _orchestrator_for_admin_forced_model(orchestrator, runtime)
+        return turn_orchestrator
+
+    done = continue_approved_request(
+        runtime, suspended_turn, approval, orchestrator=orchestrator, registry=registry,
+        conversation_id=conversation_id,
+        principal_id=approval.requested_by if suspended_turn.mission_id else conversation_id,
+        source_turn_id=source_turn_id, activity_callback=activity_callback, ready_model=ready_model)
+    result, tool_results, user_text = done.result, done.tool_results, done.request
+    if done.stopped:
+        store.remove_suspended_turn(approval_id)
+        return {"type": "message", "text": done.stopped}
     # The exact deletion and its one-time claim have already committed. Save
     # the chat receipt before scheduling the full runtime snapshot.
     delete_confirmation_only = False
-    if (not waiting and saved_program and approval.resource == "delete_cron" and recovered_send is None and not suspended_again
+    if (result is not None and not done.waiting and checkpoint_reference(suspended_turn.pending_tool_calls)
+            and approval.resource == "delete_cron" and not done.next_approval_id
             and not getattr(result, "reached_iteration_limit", False)
             and not getattr(result, "artifacts", None) and not getattr(result, "required_artifact_extensions", None)
             and scope_declares_message_only(tool_results)
@@ -31461,7 +29831,7 @@ def _resume_web_turn_from_snapshot(runtime, *, approval_id: str, orchestrator, r
                 and receipt.get("type") == "action_receipt" and receipt.get("action") == "deleted"
                 and receipt.get("object_type") == "cron" and receipt.get("object_id") == arguments.get("id")
             )
-    report_saving()
+    done.saving()
     store.remove_suspended_turn(approval_id)
     if not delete_confirmation_only:
         try:
@@ -31469,16 +29839,16 @@ def _resume_web_turn_from_snapshot(runtime, *, approval_id: str, orchestrator, r
         except Exception:
             logger.debug("Unable to checkpoint after resuming web approval", exc_info=True)
 
-    if recovered_send is not None:
-        receipt = confirm_scheduled_send(runtime, approval, conversation_id=conversation_id,
-                                         tool_results=[recovered_send], prior=prior_tool_results)
-        receipt_turn_id = confirmation_turn_id(source_anchor=source_anchor) if receipt is recovered_send else None
-        return _web_direct_tool_result_resume_payload(runtime, conversation_id=conversation_id,
-            user_text=user_text, tool_result=recovered_send, approval=approval, prior_tool_results=prior_tool_results,
-            confirmation_only=receipt_turn_id is not None, conversation_turn_id=receipt_turn_id or (
-                confirmation_turn_id(source_anchor=source_anchor) if scheduled_history_projection is not None else None),
+    receipt = done.receipt or done.sent
+    if receipt is not None:
+        confirmed = receipt is done.sent
+        return _web_direct_tool_result_resume_payload(
+            runtime, conversation_id=conversation_id, user_text=user_text, tool_result=receipt, approval=approval,
+            prior_tool_results=[row for row in tool_results if row is not receipt] if result is not None else done.prior,
+            confirmation_only=confirmed,
+            conversation_turn_id=anchor_turn_id if confirmed or scheduled_history_projection is not None else None,
             approval_resume_projection=scheduled_history_projection)
-    if getattr(result, "suspended_for_approval", False):
+    if done.next_approval_id and getattr(result, "suspended_for_approval", False):
         label, detail, trigger_flow_label, is_web_request = _approval_display_from_turn_result(runtime, result)
         return _web_approval_required_payload({
             "approval_id": result.approval_id,
@@ -31487,53 +29857,28 @@ def _resume_web_turn_from_snapshot(runtime, *, approval_id: str, orchestrator, r
             "trigger_flow_label": trigger_flow_label,
             "is_web_request": is_web_request,
         }, runtime=runtime)
+    if done.next_approval_id and (
+            payload := _web_agent_turn_limit_approval_payload(runtime, approval_id=done.next_approval_id)) is not None:
+        return payload
+    waiting, report = done.waiting, done.report
     resume_token = getattr(suspended_turn, "resume_token", None) or {}
     conversation_turn_id = (budget_source.turn_id if budget_source is not None else
                             resume_token.get("conversation_turn_id") or getattr(result, "turn_id", None))
     if not isinstance(conversation_turn_id, str) or not conversation_turn_id.strip():
         conversation_turn_id = _last_web_conversation_turn_id(runtime, conversation_id=conversation_id)
-    if email_confirmation is not None:
-        return _web_direct_tool_result_resume_payload(
-            runtime, conversation_id=conversation_id, user_text=user_text, tool_result=email_confirmation,
-            prior_tool_results=[entry for entry in tool_results if entry is not email_confirmation],
-            confirmation_only=True,
-            conversation_turn_id=confirmation_turn_id(source_anchor=source_anchor),
-            approval_resume_projection=scheduled_history_projection,
-        )
-    if not waiting and getattr(result, "reached_iteration_limit", False):
-        new_approval_id = _store_web_agent_turn_limit_extension_approval(
-            runtime,
-            conversation_id=conversation_id,
-            user_text=user_text,
-            request_id=getattr(suspended_turn, "request_id", None),
-            messages_snapshot=getattr(result, "messages_snapshot", None) or suspended_turn.messages_snapshot
-            or [{"role": "user", "content": [{"type": "text", "text": user_text}]}],
-            current_max_iterations=resume_max_iterations or default_agent_turn_max_iterations(),
-            tool_results=list(getattr(result, "tool_results", []) or []),
-            conversation_turn_id=source_turn_id,
-            limit_result=result,
-            principal_id=resume_principal,
-        )
-        payload = _web_agent_turn_limit_approval_payload(runtime, approval_id=new_approval_id)
-        if payload is not None:
-            return payload
     from nullion.research_budget import approved_limits_from_usage, suspended_research_scope
 
-    saved_scope = suspended_research_scope(suspended_turn.pending_tool_calls) if continuation else None
+    saved_scope = suspended_research_scope(suspended_turn.pending_tool_calls) if done.from_checkpoint is None else None
     saved_decision = saved_scope.get("scope") if saved_scope is not None else None
-    from nullion.approval_resume import scheduled_approval_report
-
-    report = None if waiting else scheduled_approval_report(
-        approval, conversation_id=conversation_id, tool_results=tool_results,
-        paused_rows=suspended_turn.pending_tool_calls)
     failure = getattr(result, "response_fulfilled", None) is False
     project_reply = report is None and not waiting and not failure
     if report is not None:
         declared_extensions = report.required_extensions
     elif not project_reply:
         declared_extensions = ()
-    elif resumed_research or resumed_bound_hard_limit:
-        declared_extensions = tuple(result.required_artifact_extensions) or tuple(previous.required_artifact_extensions)
+    elif done.from_checkpoint is not None:
+        declared_extensions = tuple(result.required_artifact_extensions) or tuple(
+            done.from_checkpoint.required_artifact_extensions)
     elif (
         isinstance(saved_decision, dict)
         and saved_decision.get("valid") is True
@@ -31569,7 +29914,7 @@ def _resume_web_turn_from_snapshot(runtime, *, approval_id: str, orchestrator, r
             prompt=user_text,
             tool_results=tool_results,
             principal_id=conversation_id,
-            registry=registry,
+            registry=done.registry,
             requested_extension=requested_attachment_extension,
             existing_artifact_paths=resumed_paths,
         ) or []
@@ -31672,7 +30017,7 @@ def _resume_web_turn_from_snapshot(runtime, *, approval_id: str, orchestrator, r
             final_text = local_discovery_reply
     approval_resume_projection = scheduled_history_projection
     if scheduled_history_projection is not None:
-        conversation_turn_id = confirmation_turn_id(source_anchor=source_anchor)
+        conversation_turn_id = anchor_turn_id
     if budget_source is not None:
         _register_web_budget_continuation(
             store, conversation_id=conversation_id, turn_id=budget_source.turn_id, user_text=user_text,
@@ -31843,6 +30188,15 @@ def _orchestrator_for_video_attachments(orchestrator, attachments):
 # enter through nullion.platform_chat.run_platform_chat_request, which delegates
 # to the shared typed chat ingress in nullion.messaging_turn_graph.
 
+def _open_choices(runtime, conversation_id: str, turn_id: object = None) -> list[str]:
+    """The numbered options of the newest answer, as saved with it. The page makes them clickable."""
+    latest = runtime.store.list_recent_conversation_events(
+        conversation_id, event_type="conversation.chat_turn", limit=1)
+    if not latest or turn_id and latest[0].get("turn_id") != turn_id:
+        return []
+    return list(latest[0].get("numbered_choices") or [])
+
+
 def _web_http_visible_text(result: dict[str, object], *, default: str = "(no reply)") -> str:
     text = str(result.get("text") or "").strip()
     if text:
@@ -31908,7 +30262,9 @@ def _waiting_page(host: str, port: int, reason: Callable[[], str]):
     refusal = {"status": "waiting", "ok": False}
     elsewhere = "The key of the saved data can't be read. Open Nullion on the computer it runs on to see why."
     page = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
-            "<meta http-equiv=refresh content=10><title>Nullion is waiting</title>"
+            # Loads again only when somebody answers. While the start replaces this page, nobody does for a moment.
+            "<script>setInterval(()=>fetch('/').then(()=>location.replace('/'),()=>{}),5000)</script>"
+            "<title>Nullion is waiting</title>"
             f"<body style='font:16px system-ui;margin:4em auto;max-width:34em;padding:0 1em'><h1>Nullion is waiting</h1>"
             "<p>%s</p><p>Nullion tries again every 30 seconds and continues by itself.</p>")
 
@@ -31969,6 +30325,9 @@ def _run_web_server(args) -> None:
         sys.exit(1)
 
     app = create_app(runtime, orchestrator, registry)
+    from nullion.command_sandbox import note_web_port
+
+    note_web_port(args.port)
 
     try:
         import uvicorn

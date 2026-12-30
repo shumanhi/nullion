@@ -1,4 +1,4 @@
-"""LlamaIndex publication over captured research evidence without provider access."""
+"""The general answer form, for turns without whole pages, and the decoding that every answer form shares. It asks no provider."""
 
 from copy import deepcopy
 from functools import lru_cache
@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from jsonschema import Draft202012Validator
 from more_itertools import unique_everseen
-from pydantic import BaseModel, ConfigDict, Field, RootModel, TypeAdapter, OnErrorOmit
+from pydantic import BaseModel, ConfigDict, Field, RootModel, TypeAdapter
 from typing_extensions import NotRequired, TypedDict
 
 from llama_index.core.output_parsers import PydanticOutputParser
@@ -20,25 +20,6 @@ from nullion.research_item_review import MAX_RESEARCH_ITEMS
 _DRAFT_PARSER = PydanticOutputParser(output_cls=RootModel[dict[str, object]])
 
 
-class _CitedSection(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    text: str = Field(min_length=1, max_length=600)
-    outcomes: list[str] = Field(min_length=1, max_length=16)
-    refs: list[str] = Field(min_length=1, max_length=2)
-
-
-_CITED_SECTIONS = TypeAdapter(list[OnErrorOmit[_CitedSection]])
-
-
-class _CitedPublication(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    sections: list[_CitedSection] = Field(max_length=8)
-
-
-class _LinkedPublication(_CitedPublication):
-    link_refs: list[str] = Field(max_length=16, description="Only opened URLs satisfying the requested link objective. Use [] if none.")
-
-
 class PublicationRequest(NamedTuple):
     """Provider-independent arguments and a local decoder for one scheduled model step."""
 
@@ -46,92 +27,6 @@ class PublicationRequest(NamedTuple):
     decode: Callable[[object], object]
     # The words of finished paragraphs that can be shown while the rest is written, or None if they need the whole answer.
     preview: Callable[[str, str], str | None] | None = None
-
-
-def prepare_cited_sections(options, definition, *, passages, source_ref, outcomes, diagnostics=None, batch=False) -> PublicationRequest:
-    """Use displayed passages for facts and opened URL IDs for links."""
-    from nullion.retained_work_context import INSPECT_TOOL
-
-    choose_links = batch and source_ref is not None
-    schema = (_LinkedPublication if choose_links else _CitedPublication).model_json_schema()
-    if choose_links:
-        schema['properties']['link_refs']['items']['enum'] = source_ref[1]
-    fields = schema['$defs']['_CitedSection']['properties']
-    fields['refs']['items']['enum'] = list(passages)
-    fields['outcomes']['items']['enum'] = list(outcomes)
-    tool = {**definition, 'description': 'Publish supported sections using displayed passage IDs.',
-            'input_schema': schema}
-    tools = [tool if entry['name'] == tool['name'] else entry for entry in options['tools']]
-    request = {**options, 'tools': tools,
-        'system': str(options.get('system') or '') + '\nAnswer from the captured passages. Name the subject of each section. Use sections with text, '
-        'fact outcome IDs, and displayed passage evidence IDs in refs. Omit unsupported sections. '
-        'Explain each supported conclusion in your own words. For tables apply the relevant column header, '
-        'row and conditions together. Do not paste flattened rows. Links and source credits are added by the runtime. '
-        'Use present_research_answer or return the equivalent JSON.'}
-
-    def decode(response):
-        if not isinstance(response, dict) or _incomplete(response):
-            return response
-        calls = [row for row in response.get('content') or () if isinstance(row, dict)
-                 and row.get('type') == 'tool_use' and row.get('name') == tool['name']]
-        inspections = []
-        reasoning = [row for row in response.get("content") or () if isinstance(row, dict)
-                     and row.get("type") == "thinking" and row.get("provider_field") == "reasoning_content"]
-        if len(tools) > 1:
-            inspections = [row for row in response.get('content') or () if isinstance(row, dict)
-                           and row.get('type') == 'tool_use' and row.get('name') == INSPECT_TOOL]
-        drafts = [row['input'] for row in calls if isinstance(row.get('input'), dict)]
-        if not calls:
-            from nullion.agent_turn.receipts import _model_response_text
-
-            try:
-                drafts = [_DRAFT_PARSER.parse(_model_response_text(response)).root]
-            except ValueError:
-                drafts = []
-        rows = [d['sections'] for d in drafts if isinstance(d.get('sections'), list)]
-        submitted = [section for group in rows for section in group]
-        parsed = _CITED_SECTIONS.validate_python(submitted)
-        sections = [section for section in parsed if section.text.strip()
-                    and set(section.refs) <= passages.keys() and set(section.outcomes) <= outcomes.keys()][:8]
-        if diagnostics is not None:
-            diagnostics.update(cited_sections=len(sections), submitted_sections=len(submitted),
-                               sections_missing=not rows,
-                               malformed_sections=len(submitted) - len(parsed),
-                               unknown_passages=sum(not set(row.refs) <= passages.keys() for row in parsed),
-                               unknown_outcomes=sum(not set(row.outcomes) <= outcomes.keys() for row in parsed))
-        if inspections and not sections:
-            return {**response, 'content': [*reasoning, *inspections]}
-        proofs = [{'outcomes': list(dict.fromkeys(row.outcomes)), 'refs': list(dict.fromkeys(row.refs))} for row in sections]
-        if source_ref:
-            refs = source_ref[1]
-            if choose_links:
-                selected = [ref for d in drafts if isinstance(d.get('link_refs'), list) for ref in d['link_refs']]
-                refs = [ref for ref in refs if ref in selected]
-            if refs:
-                proofs.append({'outcomes': source_ref[0], 'refs': refs})
-        findings = [{'text': row.text, 'evidence': [{'evidence_ref': ref} for ref in dict.fromkeys(row.refs)]}
-                    for row in sections]
-        answer = '\n\n'.join(dict.fromkeys(row.text.strip() for row in sections)) or 'No supported section was submitted.'
-        return {**response, 'research_writer': 'llamaindex', 'cited_section_publication': True, 'stop_reason': 'tool_use',
-                'content': [*reasoning, *inspections, {'type': 'tool_use', 'id': calls[0]['id'] if len(calls) == 1 else f'cited-{uuid4().hex}',
-                             'name': tool['name'], 'input': {'answer': answer, 'proofs': proofs, 'findings': findings}}]}
-
-    return PublicationRequest(request, decode)
-
-
-def cited_source_excerpt(passages, objectives):
-    """Select a short literal excerpt when the writer supplies no usable section."""
-    from nullion.llama_research import native_sentence_spans
-    from nullion.request_outcomes import literal_research_excerpt
-    from nullion.research_ranking import research_text_scores
-
-    sentences = list(dict.fromkeys(sentence for passage in passages.values() for line in passage.splitlines()
-                                    for _, sentence in native_sentence_spans(line) if 35 <= len(sentence) <= 420))
-    if not sentences:
-        return ''
-    scores = research_text_scores(sentences, ' '.join(objectives))
-    excerpt = literal_research_excerpt(sentences[int(scores.argmax()) if scores is not None else 0])
-    return f'**From the source**\n\n> {excerpt}' if excerpt else ''
 
 
 def _distinct_batch(entries, limit):

@@ -106,6 +106,7 @@ from nullion.policy import (
     boundary_rules_for_principal,
     evaluate_boundary_request,
     normalize_outbound_network_selector,
+    recorded_site,
     permission_owner_candidates,
     permission_scope_principal,
 )
@@ -115,7 +116,7 @@ from nullion.reviewed_arguments import FINGERPRINT_KEY, reviewed_arguments_conte
 from nullion.runtime_store import RuntimeStore
 from nullion.scheduled_artifact_contract import deliverables_schema
 from nullion.tips import MEDIA_PROVIDER_SETUP_TIP, format_setup_tip
-from nullion.tool_boundaries import extract_boundary_facts
+from nullion.tool_boundaries import command_programs, extract_boundary_facts
 
 
 _WEB_FETCH_MAX_REDIRECTS = 5
@@ -979,7 +980,9 @@ def _effective_filesystem_roots(
 
 
 def _path_within_any_root(path: Path, roots: tuple[Path, ...]) -> bool:
-    return any(_is_within_allowed_root(path, root) for root in roots)
+    from nullion.command_sandbox import own_file
+
+    return any(_is_within_allowed_root(path, root) for root in roots) and not own_file(path)
 
 
 def _safe_generated_artifact_filename(raw_name: object, *, suffix: str, fallback_stem: str) -> str:
@@ -1075,7 +1078,7 @@ def _generated_output_path_should_use_workspace_artifacts(path: Path) -> bool:
         data_home = nullion_data_home()
     except Exception:
         return False
-    return _path_within_any_root(path, (data_home,))
+    return _is_within_allowed_root(path, data_home)
 
 
 def _is_workspace_scratch_path(path: Path, principal_id: str | None) -> bool:
@@ -1104,7 +1107,7 @@ def _file_write_artifact_path_should_use_workspace_artifacts(
     try:
         from nullion.artifacts import nullion_data_home
 
-        if _path_within_any_root(path, (nullion_data_home(),)):
+        if _is_within_allowed_root(path, nullion_data_home()):
             return True
     except Exception:
         pass
@@ -1188,13 +1191,11 @@ def _web_fetch_tls_context() -> ssl.SSLContext:
         return ssl.create_default_context()
 
 
-
 def _is_global_literal_ip(host: str) -> bool:
     try:
         return ip_address(host.strip().lower()).is_global
     except ValueError:
         return False
-
 
 
 _NETWORK_MODE_NONE = "none"
@@ -1437,7 +1438,6 @@ def _email_html_body_from_invocation(invocation: ToolInvocation) -> str:
     return decode_html_document(_read_email_source(invocation, html_path, resolved)).strip()
 
 
-
 def _read_email_source(invocation: ToolInvocation, selector: str, path: Path) -> bytes:
     from hashlib import sha256
 
@@ -1525,7 +1525,6 @@ def _network_is_approved(*, target: str, approved_targets: object) -> bool:
     return any(isinstance(pattern, str) and _selector_matches_target(selector=pattern, target=target) for pattern in approved_targets)
 
 
-
 def _normalize_network_mode(network_mode: object) -> str | None:
     if not isinstance(network_mode, str):
         return None
@@ -1534,7 +1533,6 @@ def _normalize_network_mode(network_mode: object) -> str | None:
     if network_mode in _VALID_NETWORK_MODES:
         return network_mode
     return None
-
 
 
 def _network_attempt_allowed(*, attempt: dict[str, object], network_mode: str | None, approved_targets: object) -> bool:
@@ -1550,10 +1548,8 @@ def _network_attempt_allowed(*, attempt: dict[str, object], network_mode: str | 
     return True
 
 
-
 def _is_restrictive_network_mode(network_mode: str | None) -> bool:
     return network_mode in _RESTRICTIVE_NETWORK_MODES
-
 
 
 def _missing_backend_attested_capabilities(
@@ -1568,10 +1564,8 @@ def _missing_backend_attested_capabilities(
     )
 
 
-
 def _requires_probe_derived_launcher_attestation(required_capabilities: Iterable[str]) -> bool:
     return any(isinstance(capability, str) and capability.startswith("network_policy_enforced") for capability in required_capabilities)
-
 
 
 def _launcher_command_requires_probe_attestation(command: object) -> bool:
@@ -1581,7 +1575,6 @@ def _launcher_command_requires_probe_attestation(command: object) -> bool:
     if not normalized_command:
         return False
     return Path(normalized_command).parent != Path()
-
 
 
 def _verify_launcher_v2_evidence(
@@ -1720,7 +1713,6 @@ class _DefaultTerminalAttestationVerifier:
         return TerminalAttestationVerificationResult(is_valid=True)
 
 
-
 def verify_terminal_backend_attestation(
     descriptor: TerminalBackendDescriptor,
     *,
@@ -1729,7 +1721,6 @@ def verify_terminal_backend_attestation(
 ) -> TerminalAttestationVerificationResult:
     active_verifier = verifier or _DefaultTerminalAttestationVerifier()
     return active_verifier.verify(descriptor, required_capabilities=required_capabilities)
-
 
 
 class ToolRiskLevel(str, Enum):
@@ -2133,10 +2124,6 @@ _CRON_TOOL_PROPERTIES: dict[str, dict[str, object]] = {
         "additionalProperties": False,
     },
 }
-
-
-def _cron_tool_properties() -> dict[str, object]:
-    return copy.deepcopy(_CRON_TOOL_PROPERTIES)
 
 
 def _default_input_schema_for_tool(tool_name: str) -> dict[str, object]:
@@ -2936,6 +2923,10 @@ def _default_tool_schemas():
                     "maximum": 300,
                     "description": "Optional execution timeout in seconds.",
                 },
+                "without_limits": {
+                    "type": "boolean",
+                    "description": "Only after this command failed because of Nullion's own limits. The person is asked and can allow this one command once.",
+                },
             },
             "required": ["command"],
             "additionalProperties": False,
@@ -3482,6 +3473,7 @@ def filesystem_error_metadata(exc: BaseException, *, reason: str) -> dict[str, o
 class TerminalExecutionPolicy:
     network_mode: str | None
     approved_targets: tuple[str, ...]
+    without_limits: bool = False  # The person allowed this one command to run without Nullion's own limits.
 
 
 @dataclass(frozen=True, slots=True)
@@ -4496,7 +4488,6 @@ class SubprocessTerminalExecutorBackend:
         policy: TerminalExecutionPolicy,
         shell: str | None = None,
     ) -> TerminalExecutionResult:
-        del policy
         # launchd and login-shell startup can select a global Python even
         # when Nullion itself runs in its installed virtual environment.
         # Activate that existing environment after shell profiles; never
@@ -4514,7 +4505,11 @@ class SubprocessTerminalExecutorBackend:
         invocation = _resolve_terminal_shell_invocation(command, shell=shell)
         try:
             if os.name == "posix":
-                completed = self._run_owned_process(invocation.argv, cwd=cwd, timeout=timeout, env=runtime_env)
+                from nullion.command_sandbox import sandboxed
+
+                completed = self._run_owned_process(
+                    sandboxed(tuple(invocation.argv), without_limits=policy.without_limits), cwd=cwd,
+                    timeout=timeout, env=runtime_env)
             else:
                 completed = subprocess.run(
                     list(invocation.argv), shell=False, capture_output=True, text=True,
@@ -4712,8 +4707,10 @@ class SandboxLauncherTerminalExecutorBackend:
         env = {**without_secrets(os.environ), **invocation.env}
         try:
             if os.name == "posix":
+                from nullion.command_sandbox import sandboxed
+
                 completed = SubprocessTerminalExecutorBackend._run_owned_process(
-                    invocation.argv, cwd=cwd, timeout=timeout, env=env)
+                    sandboxed(tuple(invocation.argv), without_limits=policy.without_limits), cwd=cwd, timeout=timeout, env=env)
             else:
                 completed = subprocess.run(
                     list(invocation.argv), shell=False, capture_output=True, text=True,
@@ -4742,9 +4739,6 @@ class SandboxLauncherTerminalExecutorBackend:
             shell="launcher",
             argv=invocation.argv,
         )
-
-
-
 
 
 def normalize_tool_result(result: ToolResult) -> ToolResult:
@@ -4878,10 +4872,19 @@ def _action_receipt(
     objects: list[str] | None = None,
     not_done: list[str] | None = None,
     unchanged: list[str] | None = None,
+    restated_by: list[list[int]] | None = None,
+    must_say: str = "",
 ) -> dict[str, object]:
     """What was done. One action on several objects lists their names, and beside them what could not be done
-    and what was in the wanted state already."""
+    and what was in the wanted state already.
+
+    An answer that has one number of each `restated_by` group can say the same in its own words. Whether it may
+    then stand without this text is decided in `response_sanitizer`. `must_say` is a question or a limit that every
+    answer shows, also such an answer.
+    """
     return {
+        **({"must_say": must_say} if must_say else {}),
+        **({"restated_by": restated_by} if restated_by else {}),
         **({"objects": objects} if objects else {}),
         **({"not_done": not_done} if not_done else {}),
         **({"unchanged": unchanged} if unchanged else {}),
@@ -4965,7 +4968,6 @@ def _with_default_action_receipt(
         details=_generic_action_receipt_details(output),
     )
     return replace(result, output=output)
-
 
 
 def tool_definition(spec: ToolSpec, visible: set[str]) -> dict[str, object]:
@@ -5228,14 +5230,16 @@ class ToolRegistry:
             if not owns_current_execution():
                 return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
                                   {"reason": "cron_execution_lease_lost", "executed": False})
-        from nullion.research_budget import before_tool, after_tool
+        from nullion.research_budget import after_tool, before_tool, current_budget
         research_result = before_tool(spec, invocation)
         if research_result is not None:
             return research_result
         if _changes_something(spec) and not begin_tool_action():
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
                 {"reason": "request_cancelled", "executed": False})
-        result = _invoke_tool_handler_with_timeout(spec, handler, invocation)
+        early = getattr(current_budget(), "early_read", None)
+        result = (early.take(invocation, cancelled=tool_execution_cancelled) if early is not None else None
+                  ) or _invoke_tool_handler_with_timeout(spec, handler, invocation)
         metadata = dict(result.response_requirements) if isinstance(result.response_requirements, dict) else {}
         metadata.pop('_native_unavailable_file_producer_formats',None)
         metadata.pop('_native_scheduled_source_artifact', None)
@@ -5468,8 +5472,10 @@ def _account_tool_failure_output(
     *,
     query: str | None = None,
     message_id: str | None = None,
+    scope: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    output: dict[str, object] = {}
+    # Which account and period it was, so that a read of another one is never taken for its repetition.
+    output: dict[str, object] = {key: value for key, value in (scope or {}).items() if value}
     if query is not None:
         output["query"] = query
     if message_id is not None:
@@ -5707,12 +5713,10 @@ def _record_wildcard_boundary_permit_accesses(
         for fact in facts:
             if fact.kind is not permit.boundary_kind:
                 continue
-            domain = (
-                normalize_outbound_network_selector(fact.target)
-                if fact.kind is BoundaryKind.OUTBOUND_NETWORK
-                else fact.target
-            )
-            key = (permit.permit_id, domain, fact.target)
+            network = fact.kind is BoundaryKind.OUTBOUND_NETWORK
+            target = recorded_site(fact.target) if network else fact.target
+            domain = normalize_outbound_network_selector(target) if network else target
+            key = (permit.permit_id, domain, target)
             if key in seen:
                 continue
             seen.add(key)
@@ -5724,7 +5728,7 @@ def _record_wildcard_boundary_permit_accesses(
                 "boundary_kind": permit.boundary_kind.value,
                 "selector": permit.selector,
                 "domain": domain,
-                "target": fact.target,
+                "target": target,
                 "operation": fact.operation,
                 "tool_name": invocation.tool_name,
                 "invocation_id": invocation.invocation_id,
@@ -6512,6 +6516,8 @@ def _build_archive_create_handler(
                 return resolved
         return None
 
+    from nullion.command_sandbox import own_file
+
     def _iter_source_files(source: Path, *, include_metadata: bool) -> Iterable[tuple[Path, str]]:
         if source.is_file():
             if include_metadata or not _archive_entry_is_metadata(source.name):
@@ -6532,7 +6538,7 @@ def _build_archive_create_handler(
                     resolved_file = file_path.resolve()
                 except OSError:
                     continue
-                if not resolved_file.is_file():
+                if not resolved_file.is_file() or own_file(resolved_file):
                     continue
                 arcname = str(file_path.relative_to(source)).replace(os.sep, "/")
                 if not include_metadata and _archive_entry_is_metadata(arcname):
@@ -6794,9 +6800,11 @@ class ToolExecutor:
             "capsule_id": invocation.capsule_id,
             **payload,
         }
+        if payload.get("kind") == BoundaryKind.OUTBOUND_NETWORK.value:
+            details["target"] = recorded_site(str(payload["target"]))
         from nullion.latency_tracing import keeps_detailed_records
 
-        # The audit list always has the detected address, also when no outcome follows.
+        # The audit list always has the detected site, also when no outcome follows.
         if event_type != "tool.egress.detected" or keeps_detailed_records():
             self._store.add_event(make_event(event_type, invocation.principal_id, details))
         self._store.add_audit_record(make_audit_record(event_type, invocation.principal_id, details))
@@ -7118,7 +7126,7 @@ class ToolExecutor:
         return review(invocation)
 
     def _ensure_tool_approval_request(self, invocation: ToolInvocation, *, reviewed_email_files=None, reviewed_html=None,
-                                      approval_target=None):
+                                      approval_target=None, asks_each_time=False):
         existing = self._find_pending_tool_approval(invocation, reviewed_email_files=reviewed_email_files)
         if existing is not None:
             return existing
@@ -7151,6 +7159,8 @@ class ToolExecutor:
         }
         if approval_target:
             approval_context["approval_target"] = redact_value(approval_target)
+        if asks_each_time:
+            approval_context.update(asks_each_time=True, tool_permission_scope="exact_invocation")
         if invocation.tool_name == "delete_cron":
             from nullion.crons import get_cron
 
@@ -7505,6 +7515,15 @@ class ToolExecutor:
             if not facts:
                 return None
         for fact in facts:
+            if fact.kind is BoundaryKind.FILESYSTEM_ACCESS and invocation.tool_name != "terminal_exec":
+                from nullion.command_sandbox import own_file
+
+                target = Path(fact.target).expanduser().resolve()
+                if target.exists() and own_file(target):
+                    return self._deny_invocation(invocation, reason="nullion_own_file",
+                        error="Tools don't open the files directly in Nullion's folder or its settings. "
+                              "Use the workspace for files. The user can change settings in Nullion.",
+                        output={"reason": "nullion_own_file", "retryable": False})
             if _connector_request_boundary_preapproved(invocation, fact):
                 continue
             if (
@@ -7798,6 +7817,10 @@ class ToolExecutor:
             and not spec.handler_managed_approval
             else PolicyDecision.ALLOW
         )
+        # Neither an allow-all setting nor an earlier "always" answers for a command without the limits.
+        asks_each_time = invocation.tool_name == "terminal_exec" and invocation.arguments.get("without_limits") is True
+        if asks_each_time:
+            tool_decision = PolicyDecision.REQUIRE_APPROVAL
         exact_delete_approval_id = None
         if invocation.tool_name == "delete_cron":
             exact_delete_approval_id = (invocation.flow_context or {}).get("_exact_delete_resume_approval_id")
@@ -7805,6 +7828,9 @@ class ToolExecutor:
                             invocation, require_bound_invocation=bool(exact_delete_approval_id))
                         if exact_delete_approval_id or tool_decision is PolicyDecision.REQUIRE_APPROVAL
                         or invocation.tool_name == "email_send" else [])
+        if asks_each_time:
+            exact_grants = [grant for grant in exact_grants if (
+                self._store.get_approval_request(grant.approval_id).context or {}).get("decision_mode") != "always"]
         if exact_delete_approval_id:
             exact_grants = [grant for grant in exact_grants if grant.approval_id == exact_delete_approval_id]
             if not exact_grants:
@@ -7812,7 +7838,7 @@ class ToolExecutor:
                     error="The delete approval is no longer active. Review the request again.",
                     output={"reason": "approval_no_longer_active"})
         if (tool_decision is PolicyDecision.REQUIRE_APPROVAL or invocation.tool_name == "email_send") and not (
-            exact_grants or destructive_grants or self._has_required_tool_grant(invocation)
+            exact_grants or not asks_each_time and (destructive_grants or self._has_required_tool_grant(invocation))
         ):
             if (invocation.flow_context or {}).get("_scheduled_alert_read_existing_permissions_only") is True:
                 return self._scheduled_alert_read_permission_required(invocation)
@@ -7840,7 +7866,7 @@ class ToolExecutor:
             if isinstance(approval_target, ToolResult):
                 return approval_target
             approval = self._ensure_tool_approval_request(invocation, reviewed_email_files=review_files,
-                reviewed_html=review_html, approval_target=approval_target)
+                reviewed_html=review_html, approval_target=approval_target, asks_each_time=asks_each_time)
             approval_context = approval.context if isinstance(approval.context, dict) else {}
             return self._deny_invocation(
                 invocation,
@@ -7907,6 +7933,9 @@ class ToolExecutor:
             "capsule_id": invocation.capsule_id,
             "status": "started",
         }
+        if invocation.tool_name == "terminal_exec":
+            # Never the command itself: it can hold private text, and deleting a chat doesn't reach these lists.
+            details["programs"] = command_programs(invocation.arguments.get("command"))
         # The audit list always has this step. The event list repeats it only for detailed logging,
         # or for an action: if Nullion stops halfway, its start is the only trace.
         from nullion.latency_tracing import keeps_detailed_records
@@ -8017,7 +8046,6 @@ class ToolExecutor:
         return result
 
 
-
 def _is_within_allowed_root(path: Path, allowed_root: Path) -> bool:
     try:
         path.relative_to(allowed_root)
@@ -8026,8 +8054,11 @@ def _is_within_allowed_root(path: Path, allowed_root: Path) -> bool:
     return True
 
 
-
 def _is_approved_filesystem_path(path: Path, selectors: Iterable[str]) -> bool:
+    from nullion.command_sandbox import own_file
+
+    if own_file(path):
+        return False
     target = str(path)
     for selector in selectors:
         if not isinstance(selector, str) or not selector:
@@ -8430,7 +8461,6 @@ def _build_file_read_handler(
         )
 
     return handler
-
 
 
 def _build_file_write_handler(
@@ -13963,7 +13993,6 @@ def _build_pdf_edit_handler(
     return _validated_pdf_output_handler(handler)
 
 
-
 def _build_file_patch_handler(
     workspace_root: str | Path | None = None,
     allowed_roots: list[Path] | tuple[Path, ...] | None = None,
@@ -14087,7 +14116,6 @@ def _build_file_patch_handler(
     return handler
 
 
-
 def _build_workspace_summary_handler(
     workspace_root: str | Path | None = None,
     allowed_roots: list[Path] | tuple[Path, ...] | None = None,
@@ -14201,7 +14229,6 @@ def _build_workspace_summary_handler(
         )
 
     return handler
-
 
 
 def _terminal_deliverable_artifact_paths_since(
@@ -14381,6 +14408,7 @@ def _build_terminal_exec_handler(
             approved_targets=tuple(target for target in approved_targets if isinstance(target, str))
             if isinstance(approved_targets, (list, tuple, set, frozenset))
             else (),
+            without_limits=invocation.arguments.get("without_limits") is True,
         )
         shell = _normalize_terminal_shell(invocation.arguments.get("shell"))
         timeout_seconds = _terminal_timeout_seconds(invocation.arguments.get("timeout_seconds"))
@@ -14539,6 +14567,11 @@ def _build_terminal_exec_handler(
             "shell": completed.shell,
             "timeout_seconds": timeout_seconds,
         }
+        if completed.exit_code != 0 and not policy.without_limits:
+            from nullion.command_sandbox import limits_note
+
+            if note := limits_note(raw_command, f"{completed.stderr}\n{completed.stdout}"):
+                output["nullion_limits"] = note
         from nullion.absent_files import absent_after_command
         from nullion.response_fulfillment_contract import terminal_changed_files, terminal_local_files
 
@@ -14678,7 +14711,6 @@ def _build_terminal_exec_handler(
         )
 
     return handler
-
 
 
 def _http_retry_url_for_https_transport_failure(url: str) -> str | None:
@@ -16163,7 +16195,6 @@ def register_market_quote_tool(
     return registry
 
 
-
 def _register_access_tools(
     registry: ToolRegistry, *, workspace_root, allowed_roots, terminal_executor_backend,
     terminal_attestation_verifier, direct_web_fetch_enabled,
@@ -16459,14 +16490,15 @@ def _build_kernel_tool_registry(
             ToolSpec(
                 name="skill_pack_read",
                 description=(
-                    "Read an installed skill pack reference file by pack id and relative path. "
-                    "Use this when an enabled skill pack lists service-specific API reference docs."
+                    "Read a skill, or a reference file of a skill pack, by pack id and relative path. "
+                    "Use it first when a listed skill fits the request, or when a pack lists reference docs."
                 ),
                 risk_level=ToolRiskLevel.LOW,
                 side_effect_class=ToolSideEffectClass.READ,
                 requires_approval=False,
                 timeout_seconds=20,
                 capability_tags=("skill_pack",),
+                code_mode_allowed=False,  # The model has to see a skill to follow it.
             ),
             _build_skill_pack_read_handler(),
         )
@@ -16477,7 +16509,6 @@ def _build_kernel_tool_registry(
     from nullion.admin_settings import register_admin_settings_tools
     register_admin_settings_tools(registry)
     return registry
-
 
 
 def create_core_tool_registry(
@@ -16498,7 +16529,6 @@ def create_core_tool_registry(
     )
 
 
-
 def create_plugin_tool_registry(
     *,
     workspace_root: str | Path | None = None,
@@ -16517,7 +16547,6 @@ def create_plugin_tool_registry(
     )
 
 
-
 def create_extension_tool_registry(
     *,
     workspace_root: str | Path | None = None,
@@ -16533,7 +16562,6 @@ def create_extension_tool_registry(
     )
 
 
-
 def create_default_tool_registry(
     *,
     workspace_root: str | Path | None = None,
@@ -16547,7 +16575,6 @@ def create_default_tool_registry(
         terminal_executor_backend=terminal_executor_backend,
         terminal_attestation_verifier=terminal_attestation_verifier,
     )
-
 
 
 build_default_tool_registry = create_default_tool_registry
@@ -18205,7 +18232,7 @@ def _build_connector_email_search_handler() -> ToolHandler:
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
                 status="failed",
-                output=_account_tool_failure_output(invocation.principal_id, query=raw_query),
+                output=_account_tool_failure_output(invocation.principal_id, query=raw_query, scope={"provider_id": provider_id}),
                 error=str(exc),
             )
 
@@ -18666,7 +18693,8 @@ def _build_connector_calendar_list_handler() -> ToolHandler:
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
                 status="failed",
-                output=_account_tool_failure_output(invocation.principal_id),
+                output=_account_tool_failure_output(invocation.principal_id, scope={
+                    "provider_id": provider_id, "start": raw_start, "end": raw_end, "query": query}),
                 error=str(exc),
             )
 
@@ -19160,9 +19188,13 @@ def _build_skill_pack_read_handler() -> ToolHandler:
                 error="Missing required argument: path",
             )
         try:
+            from .skill_library import is_skill_owner, loaded_skill_name, pack_is_on
             from .skill_pack_installer import read_skill_pack_reference
 
+            if not pack_is_on(pack_id, owner=is_skill_owner(invocation.principal_id)):
+                raise PermissionError("This skill is switched off or not installed. Continue without it.")
             text = read_skill_pack_reference(pack_id, path)
+            skill = loaded_skill_name(pack_id, path, text)
         except Exception as exc:
             output: dict[str, object] = {"pack_id": pack_id, "path": path}
             if isinstance(exc, FileNotFoundError):
@@ -19183,7 +19215,7 @@ def _build_skill_pack_read_handler() -> ToolHandler:
             invocation_id=invocation.invocation_id,
             tool_name=invocation.tool_name,
             status="completed",
-            output={"pack_id": pack_id, "path": path, "text": text},
+            output={"pack_id": pack_id, "path": path, "text": text, **({"skill": skill} if skill else {})},
             error=None,
         )
 
@@ -19228,7 +19260,9 @@ def _build_web_search_handler(
             )
 
         from nullion.public_search_batch import search_query_context
+        from nullion.request_progress import current_sources, publish_current_sources
 
+        publish_current_sources(invocation, current_sources(searches=[raw_query]))
         with search_query_context(invocation) as diagnostics:
             return query_result(invocation, raw_query, limit, diagnostics)
 
@@ -19335,7 +19369,6 @@ def _web_search_candidate_for_fallback(result: dict[str, object]) -> dict[str, s
     if isinstance(title, str) and title.strip():
         candidate["title"] = title.strip()
     return candidate
-
 
 
 def _build_file_search_handler(
@@ -19672,7 +19705,6 @@ def register_search_plugin(
     return registry
 
 
-
 def register_web_extension(
     registry: ToolRegistry,
     *,
@@ -19684,7 +19716,6 @@ def register_web_extension(
         web_fetcher=web_fetcher,
         web_searcher=web_searcher,
     )
-
 
 
 def register_email_plugin(
@@ -19768,7 +19799,6 @@ def register_email_plugin(
     return registry
 
 
-
 def register_calendar_plugin(
     registry: ToolRegistry,
     *,
@@ -19797,7 +19827,6 @@ def register_calendar_plugin(
             _build_calendar_list_handler(calendar_lister),
         )
     return registry
-
 
 
 def _build_email_search_handler(
@@ -19847,7 +19876,6 @@ def _build_email_search_handler(
         )
 
     return handler
-
 
 
 def _build_email_read_handler(
@@ -19921,7 +19949,6 @@ def _call_provider_with_principal(provider: Callable, *args, principal_id: str):
     return provider(*args)
 
 
-
 def _build_calendar_list_handler(
     calendar_lister: Callable[[str, str, int], list[dict[str, object]]],
 ) -> ToolHandler:
@@ -19949,7 +19976,8 @@ def _build_calendar_list_handler(
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
                 status="failed",
-                output=_account_tool_failure_output(invocation.principal_id),
+                output=_account_tool_failure_output(invocation.principal_id, scope={
+                    "start": raw_start, "end": raw_end, "query": query}),
                 error=str(exc),
             )
         return ToolResult(
@@ -20277,7 +20305,6 @@ def register_media_plugin(
     return registry
 
 
-
 def _build_browser_navigate_handler(
     browser_navigator: Callable[[str], dict[str, object]],
 ) -> ToolHandler:
@@ -20348,7 +20375,6 @@ def register_browser_plugin(
             _build_browser_navigate_handler(browser_navigator),
         )
     return registry
-
 
 
 def register_workspace_plugin(
@@ -20426,7 +20452,6 @@ def register_workspace_plugin(
     if registry._access_builder is not None:
         registry._access_members.update(registry._specs.keys() - prior)
     return registry
-
 
 
 def register_browser_extension(

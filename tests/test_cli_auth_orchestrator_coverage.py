@@ -118,10 +118,16 @@ def test_cli_update_skill_pack_display_and_model_helpers(tmp_path, monkeypatch, 
 
     env_path = tmp_path / ".env"
     env_path.write_text("# keep\nNULLION_MODEL=\"old\"\nOTHER=x\n", encoding="utf-8")
-    cli._merge_env_updates(env_path, {"NULLION_MODEL": "new", "NULLION_MODEL_PROVIDER": "openai"})
+    from nullion.admin_settings import write_env_updates
+
+    write_env_updates(env_path, {"NULLION_MODEL": "new", "NULLION_MODEL_PROVIDER": "openai"})
     assert 'NULLION_MODEL="new"' in env_path.read_text(encoding="utf-8")
     assert 'NULLION_MODEL_PROVIDER="openai"' in env_path.read_text(encoding="utf-8")
     monkeypatch.setenv("NULLION_ENV_FILE", str(env_path))
+    from nullion import skill_library
+
+    switched = []
+    monkeypatch.setattr(skill_library, "set_pack_enabled", lambda pack_id, enabled: switched.append((pack_id, enabled)))
     monkeypatch.setitem(sys.modules, "nullion.skill_pack_installer", SimpleNamespace(
         BUILTIN_SKILL_PACK_PROMPTS={"builtin/pack": "prompt"},
         get_installed_skill_pack=lambda pack_id: None,
@@ -130,6 +136,7 @@ def test_cli_update_skill_pack_display_and_model_helpers(tmp_path, monkeypatch, 
         install_skill_pack=lambda source, pack_id=None, force=False: SimpleNamespace(pack_id=pack_id or "p2", source=source, skills_count=1, warnings=["warn"]),
     ))
     assert cli._enable_skill_pack_id("BUILTIN/PACK") == "builtin/pack"
+    assert switched == [("builtin/pack", True)]
     cli._run_skill_pack_cli(SimpleNamespace(skill_pack_command="list"))
     assert "p1" in capsys.readouterr().out
     cli._run_skill_pack_cli(SimpleNamespace(skill_pack_command="install", source="repo", pack_id="new/pack", force=False, no_enable=True))
@@ -139,14 +146,12 @@ def test_cli_update_skill_pack_display_and_model_helpers(tmp_path, monkeypatch, 
         task_frames={"f": SimpleNamespace(status="active", summary="doing", target=SimpleNamespace(value="target"))},
         list_approval_requests=lambda: [SimpleNamespace(status="pending", approval_id="approval-123456", tool_name="tool")],
         list_reminders=lambda: [SimpleNamespace(delivered_at=None)],
-        skills={"s": SimpleNamespace(title="Skill", trigger="when")},
     )
     cli._print_status(SimpleNamespace(store=store))
-    cli._print_skills(SimpleNamespace(store=store))
     registry = SimpleNamespace(list_specs=lambda: [ToolSpec("z", "desc" * 30, ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 1)])
     cli._print_tools(registry)
     output = capsys.readouterr().out
-    assert "Task frames" in output and "Skill" in output and "tools registered" in output
+    assert "Task frames" in output and "tools registered" in output
 
     cli._switch_model(model="gpt-test", provider="openai")
     assert load_encrypted_credentials(db_path=tmp_path / ".nullion" / "runtime.db")["model"] == "gpt-test"

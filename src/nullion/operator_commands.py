@@ -41,10 +41,7 @@ from nullion.runtime import (
     build_runtime_status_snapshot,
     format_doctor_diagnosis_for_operator,
     get_builder_proposal,
-    get_skill,
     list_builder_proposals,
-    list_skills,
-    render_skill_for_telegram,
 )
 from nullion.run_activity import set_verbose_mode, verbose_mode_status_text
 from nullion.runtime_persistence import read_runtime_status_store
@@ -59,7 +56,9 @@ from nullion.plugin_catalog import get_plugin_catalog_entry, list_plugin_catalog
 from nullion.skill_pack_catalog import get_skill_pack_catalog_entry, list_available_skill_packs
 from nullion.system_context import build_system_context_snapshot, format_system_context_for_prompt
 from nullion.tips import format_setup_tip
-from nullion.memory import UserMemoryEntry, effective_memory_kind, memory_entries_for_owner, memory_owner_for_web_admin
+from nullion.memory import (
+    MEMORY_GROUP_NAMES, UserMemoryEntry, effective_memory_kind, memory_entries_for_owner, memory_owner_for_web_admin,
+)
 from nullion.messaging_adapters import list_platform_delivery_receipts
 from nullion.session_stop import (
     SessionStopResult,
@@ -115,15 +114,10 @@ _OPERATOR_COMMAND_SPECS: tuple[OperatorCommandSpec, ...] = (
     OperatorCommandSpec("/revoke-grant <n|grant_id>", "Revoke one permission grant", "revoke_grant", access_state="write"),
     OperatorCommandSpec("/proposals", "List Builder proposals", "proposals"),
     OperatorCommandSpec("/proposal <n|proposal_id>", "Show one Builder proposal", "proposal"),
-    OperatorCommandSpec("/accept-proposal <n|proposal_id>", "Accept a saved skill proposal", "accept_proposal"),
+    OperatorCommandSpec("/accept-proposal <n|proposal_id>", "Accept a Builder proposal", "accept_proposal"),
     OperatorCommandSpec("/reject-proposal <n|proposal_id>", "Reject a saved proposal", "reject_proposal"),
     OperatorCommandSpec("/archive-proposal <n|proposal_id>", "Archive a saved proposal", "archive_proposal"),
     OperatorCommandSpec("/reminder cancel <task_id>", "Cancel a pending reminder", "reminder"),
-    OperatorCommandSpec("/skills", "List saved skills", "skills"),
-    OperatorCommandSpec("/skill <n|skill_id>", "Show one saved skill", "skill"),
-    OperatorCommandSpec("/skill-history <n|skill_id>", "Show one skill revision history", "skill_history"),
-    OperatorCommandSpec("/update-skill <skill_id> <field> <value>", "Update one skill field", "update_skill"),
-    OperatorCommandSpec("/revert-skill <skill_id> <revision>", "Revert to a prior skill revision", "revert_skill"),
     OperatorCommandSpec("/ping", "Liveness check", "ping"),
     OperatorCommandSpec("/version", "Show installed version", "version"),
     OperatorCommandSpec("/health", "Show runtime health summary", "health"),
@@ -147,8 +141,6 @@ _OPERATOR_COMMAND_SPECS: tuple[OperatorCommandSpec, ...] = (
     OperatorCommandSpec("/restore", "Restore newest backup", "restore"),
     OperatorCommandSpec("/restore latest", "Restore newest backup", None),
     OperatorCommandSpec("/restore <generation>", "Restore a specific backup", None),
-    OperatorCommandSpec("/auto-skill [conv_id]", "Scan conversation history and propose automatable skills", "auto_skill"),
-    OperatorCommandSpec("/accept-skill <n>", "Accept skill proposal number n from the last /auto-skill run", "accept_skill"),
 )
 
 _TELEGRAM_COMMAND_ALIASES = {
@@ -444,7 +436,6 @@ def _render_status(runtime: PersistentRuntime) -> str:
     return "\n".join(lines)
 
 
-
 def _render_health(runtime: PersistentRuntime) -> str:
     snapshot = build_runtime_status_snapshot(runtime.store)
     counts = snapshot["counts"]
@@ -653,7 +644,6 @@ def _reminder_cmd(runtime: PersistentRuntime, parts: list[str]) -> str:
     return f"Reminder not found: {task_id}"
 
 
-
 def _format_uptime_duration(total_seconds: int) -> str:
     hours, remainder = divmod(total_seconds, 3600)
     minutes, seconds = divmod(remainder, 60)
@@ -666,10 +656,8 @@ def _format_uptime_duration(total_seconds: int) -> str:
     return " ".join(parts)
 
 
-
 def _normalize_command_head(head: str) -> str:
     return normalize_operator_command_head(head)
-
 
 
 def _normalize_mention_suffix(token: str) -> str:
@@ -677,7 +665,6 @@ def _normalize_mention_suffix(token: str) -> str:
     if separator and value and mention:
         return value
     return token
-
 
 
 def _operator_timezone():
@@ -706,7 +693,6 @@ def _operator_timestamp_label(raw: object) -> str:
 
 def _event_timestamp_label(item: dict) -> str:
     return _operator_timestamp_label(item.get("updated_at") or item.get("created_at"))
-
 
 
 def _render_uptime(runtime: PersistentRuntime, *, now: datetime | None = None) -> str:
@@ -773,7 +759,6 @@ def _render_delivery_receipts(parts: list[str]) -> str:
     lines.extend(_delivery_receipt_line(receipt, index) for index, receipt in enumerate(receipts, start=1))
     _append_next(lines, "Use /deliveries all to inspect successful and partial deliveries too.")
     return "\n".join(lines)
-
 
 
 def _render_version(runtime: PersistentRuntime) -> str:
@@ -1184,139 +1169,6 @@ def _render_restore(runtime: PersistentRuntime, token: str | None) -> str:
     return f"{prefix}\nUse /status to review the recovered runtime state."
 
 
-
-def _render_skills(runtime: PersistentRuntime) -> str:
-    skills = list_skills(runtime.store)
-    if not skills:
-        return "🧠 Saved skills\n\nNo saved skills yet."
-
-    lines = ["🧠 Saved skills", ""]
-    for index, skill in enumerate(skills, start=1):
-        lines.append(_display_ref(f"{skill.title} — {skill.skill_id}", index))
-        lines.append(f"   {skill.summary}")
-    _append_next(lines, "Use /skill <n> to open one skill or /skill-history <n> for revisions.")
-    return "\n".join(lines)
-
-
-def _resolve_skill_token(runtime: PersistentRuntime, token: str | None):
-    if token is None:
-        return None
-    normalized_token = _normalize_mention_suffix(token)
-    direct = get_skill(runtime.store, normalized_token)
-    if direct is not None:
-        return direct
-    if normalized_token.isdigit():
-        index = int(normalized_token)
-        skills = list_skills(runtime.store)
-        if 1 <= index <= len(skills):
-            return skills[index - 1]
-    return None
-
-
-
-def _render_skill(runtime: PersistentRuntime, token: str | None) -> str:
-    if token is None:
-        return "Usage: /skill <n|skill_id>"
-    normalized_token = _normalize_mention_suffix(token)
-    skill = _resolve_skill_token(runtime, token)
-    if skill is None:
-        return f"Skill not found: {normalized_token}"
-    return render_skill_for_telegram(skill)
-
-
-
-def _render_skill_history(runtime: PersistentRuntime, token: str | None) -> str:
-    if token is None:
-        return "Usage: /skill-history <n|skill_id>"
-    normalized_token = _normalize_mention_suffix(token)
-    skill = _resolve_skill_token(runtime, token)
-    if skill is None:
-        return f"Skill not found: {normalized_token}"
-    lines = [
-        "🕘 Skill history",
-        f"{skill.title} — {skill.skill_id}",
-        f"Current revision: {skill.revision}",
-    ]
-    if not skill.revision_history:
-        lines.extend(["", "No prior revisions."])
-        return "\n".join(lines)
-
-    lines.extend(["", "Previous revisions:"])
-    for revision in reversed(skill.revision_history):
-        lines.append(f"- r{revision.revision}: {revision.summary}")
-    return "\n".join(lines)
-
-
-
-def _update_skill(runtime: PersistentRuntime, parts: list[str]) -> str:
-    if len(parts) < 4:
-        return "Usage: /update-skill <n|skill_id> <field> <value>"
-    skill_record = _resolve_skill_token(runtime, parts[1])
-    normalized_skill_id = skill_record.skill_id if skill_record is not None else _normalize_mention_suffix(parts[1])
-    field_name = parts[2].lower()
-    value = " ".join(parts[3:]).strip()
-    if field_name not in {"title", "summary", "trigger"}:
-        return (
-            f"Unsupported field for /update-skill: {field_name}. "
-            "Allowed: title, summary, trigger."
-        )
-    try:
-        skill = runtime.update_skill(normalized_skill_id, **{field_name: value})
-    except KeyError:
-        return f"Skill not found: {normalized_skill_id}"
-    except ValueError as exc:
-        return str(exc)
-    return f"Updated skill {normalized_skill_id}.\nRevision: {skill.revision}"
-
-
-
-def _revert_skill(runtime: PersistentRuntime, skill_token: str | None, revision_token: str | None) -> str:
-    if skill_token is None or revision_token is None:
-        return "Usage: /revert-skill <n|skill_id> <revision>"
-    skill_record = _resolve_skill_token(runtime, skill_token)
-    normalized_skill_id = skill_record.skill_id if skill_record is not None else _normalize_mention_suffix(skill_token)
-    normalized_revision = _normalize_mention_suffix(revision_token)
-    try:
-        target_revision = int(normalized_revision)
-    except ValueError:
-        return "Revision must be an integer."
-    if target_revision <= 0:
-        return "Revision must be an integer."
-
-    skill = get_skill(runtime.store, normalized_skill_id)
-    if skill is None:
-        return f"Skill not found: {normalized_skill_id}"
-    if target_revision == skill.revision:
-        return f"Skill {normalized_skill_id} is already at revision {target_revision}."
-
-    target_state = next(
-        (revision for revision in skill.revision_history if revision.revision == target_revision),
-        None,
-    )
-    if target_state is None:
-        return f"Revision not found for skill {normalized_skill_id}: {target_revision}"
-
-    updated = runtime.update_skill(
-        normalized_skill_id,
-        title=target_state.title,
-        summary=target_state.summary,
-        trigger=target_state.trigger,
-        steps=target_state.steps,
-        tags=target_state.tags,
-    )
-    return (
-        f"Reverted skill {normalized_skill_id} to revision {target_revision}.\n"
-        f"New revision: {updated.revision}"
-    )
-
-
-
-def _approval_permissions_for_request(request: ApprovalRequest) -> list[str]:
-    if request.action == "use_tool":
-        return [f"tool:{request.resource}"]
-    return [f"{request.action}:{request.resource}"]
-
-
 def _waiting_member_name(approval: ApprovalRequest) -> str | None:
     """A member's paused request holds what Nullion found for them. Only they decide on it."""
     from nullion.member_approvals import is_member_limit_card, member_display_name
@@ -1354,7 +1206,6 @@ def _parse_filter_tokens(tokens: list[str]) -> dict[str, str] | None:
     return parsed
 
 
-
 _APPROVAL_STATUS_PRIORITY = {
     "pending": 0,
     "approved": 1,
@@ -1380,7 +1231,6 @@ def _grant_state(grant: PermissionGrant, *, now: datetime | None = None) -> str:
     return "active"
 
 
-
 def _approval_sort_key(approval: ApprovalRequest) -> tuple[object, ...]:
     return (
         _APPROVAL_STATUS_PRIORITY.get(approval.status.value, 99),
@@ -1388,7 +1238,6 @@ def _approval_sort_key(approval: ApprovalRequest) -> tuple[object, ...]:
         approval.action,
         approval.approval_id,
     )
-
 
 
 def _grant_sort_key(grant: PermissionGrant) -> tuple[object, ...]:
@@ -1431,7 +1280,6 @@ def _resolve_grant_token(runtime: PersistentRuntime, token: str | None, *, acces
         if 1 <= index <= len(grants):
             return grants[index - 1]
     return None
-
 
 
 class OperatorAccessList(str):
@@ -1519,7 +1367,6 @@ def _render_approvals(
     return OperatorAccessList("\n".join(lines), "approval", shown)
 
 
-
 def _render_approval(runtime: PersistentRuntime, token: str | None, *, access_store=None) -> str:
     if token is None:
         return "Usage: /approval <n|approval_id>"
@@ -1557,7 +1404,6 @@ def _render_approval(runtime: PersistentRuntime, token: str | None, *, access_st
         ]
     )
     return "\n".join(lines)
-
 
 
 class ApprovalCommandSuccess(str):
@@ -1643,7 +1489,6 @@ def _approve_request(runtime: PersistentRuntime, token: str | None, choice: str 
     )
 
 
-
 def _deny_request(runtime: PersistentRuntime, token: str | None) -> str:
     if token is None:
         return "Usage: /deny <n|approval_id>"
@@ -1659,7 +1504,6 @@ def _deny_request(runtime: PersistentRuntime, token: str | None) -> str:
 
     tell_member_denied(approval)
     return f"Denied request {approval.approval_id}."
-
 
 
 def _render_grants(
@@ -1743,7 +1587,6 @@ def _render_grants(
     return OperatorAccessList("\n".join(lines), "grant", shown)
 
 
-
 def _render_grant(runtime: PersistentRuntime, token: str | None, *, access_store=None) -> str:
     if token is None:
         return "Usage: /grant <n|grant_id>"
@@ -1765,7 +1608,6 @@ def _render_grant(runtime: PersistentRuntime, token: str | None, *, access_store
     )
 
 
-
 def _revoke_grant(runtime: PersistentRuntime, token: str | None) -> str:
     if token is None:
         return "Usage: /revoke-grant <n|grant_id>"
@@ -1778,7 +1620,6 @@ def _revoke_grant(runtime: PersistentRuntime, token: str | None) -> str:
     except ValueError as exc:
         return str(exc)
     return f"Revoked grant {grant.grant_id}."
-
 
 
 def _parse_builder_proposal_page(tokens: list[str] | None) -> int | None:
@@ -1848,7 +1689,6 @@ def _resolve_builder_proposal_token(runtime: PersistentRuntime, token: str | Non
     return None
 
 
-
 def _render_builder_proposal(runtime: PersistentRuntime, token: str | None) -> str:
     if token is None:
         return "Usage: /proposal <n|proposal_id>"
@@ -1865,7 +1705,7 @@ def _render_builder_proposal(runtime: PersistentRuntime, token: str | None) -> s
         f"Status: {record.status}",
     ]
     if record.status == "accepted" and record.accepted_skill_id:
-        lines.append(f"Accepted skill: {record.accepted_skill_id} (/skill {record.accepted_skill_id})")
+        lines.append(f"Accepted skill: {record.accepted_skill_id}")
     lines.append(f"Confidence: {confidence_percent}% • Approval mode: {record.proposal.approval_mode}")
     if record.proposal.approval_mode == "dependency":
         for step in record.proposal.suggested_steps:
@@ -2017,8 +1857,9 @@ def _format_memory_entry(entry: UserMemoryEntry, index: int) -> str:
     updated = _memory_timestamp(entry)
     from nullion.preferences import format_user_datetime
     suffix = f" • {format_user_datetime(updated, date_style='configured')}" if updated else ""
-    kind = effective_memory_kind(entry, datetime.now(UTC))
-    return _display_ref(f"{entry.key} — {value} [{kind.value}]{suffix}", index)
+    group = MEMORY_GROUP_NAMES[effective_memory_kind(entry, datetime.now(UTC))]
+    end = f"until {format_user_datetime(entry.expires_at, date_style='configured')}" if entry.expires_at else "no end date"
+    return _display_ref(f"{entry.key} — {value} [{group}, {end}]{suffix}", index)
 
 
 def _render_memory(runtime: PersistentRuntime, args: list[str], *, owner: str | None = None) -> str:
@@ -2413,97 +2254,6 @@ def _switch_model(runtime: PersistentRuntime, model_name: str, *, provider: str 
     return f"✓ Switched to {display_name}{override_note}. It answers from your next question."
 
 
-# ── Auto-skill helpers ────────────────────────────────────────────────────────
-
-def _cmd_auto_skill(runtime: PersistentRuntime, conv_id: str | None) -> str:
-    """Run conversation analysis and return a formatted proposal list."""
-    from nullion.chat_store import get_chat_store
-    from nullion.conversation_analyzer import (
-        analyze_conversation,
-        analyze_all_recent,
-        cache_proposals,
-    )
-
-    store = get_chat_store()
-    model_client = getattr(runtime, "model_client", None)
-    if model_client is None:
-        return "No model client available — cannot analyse conversation."
-
-    existing_titles = [s.title for s in runtime.list_skills()]
-
-    if conv_id:
-        proposals = analyze_conversation(
-            store, model_client, conv_id,
-            existing_skill_titles=existing_titles,
-        )
-    else:
-        proposals = analyze_all_recent(
-            store, model_client,
-            max_conversations=3,
-            existing_skill_titles=existing_titles,
-        )
-
-    # Cache under a stable key so /accept-skill can reference by number
-    cache_key = conv_id or "__recent__"
-    cache_proposals(cache_key, proposals)
-
-    if not proposals:
-        from nullion.tips import format_tip
-
-        return (
-            "No automatable patterns detected in recent conversations.\n"
-            f"{format_tip('have a few multi-step exchanges with Nullion, then try again.')}"
-        )
-
-    lines = [f"🧠 Found {len(proposals)} skill proposal(s):\n"]
-    for i, p in enumerate(proposals, 1):
-        confidence_bar = "▓" * round(p.confidence * 10) + "░" * (10 - round(p.confidence * 10))
-        lines.append(
-            f"{i}. **{p.title}** [{confidence_bar} {p.confidence:.0%}]\n"
-            f"   {p.summary}\n"
-            f"   Trigger: \"{p.trigger}\"\n"
-            f"   Steps: {len(p.steps)}\n"
-            f"   Deep Agents validation: {len(p.deep_agent_validation_snapshot().get('checks', []))} checks ready\n"
-            f"   Evidence: {p.evidence}\n"
-        )
-    lines.append(f"Accept a proposal with /accept-skill <1–{len(proposals)}>")
-    return "\n".join(lines)
-
-
-def _cmd_accept_skill(runtime: PersistentRuntime, index_str: str | None, conv_id: str | None) -> str:
-    """Accept proposal N from the cached /auto-skill run."""
-    from nullion.conversation_analyzer import get_cached_proposals
-
-    if not index_str:
-        return "Usage: /accept-skill <n>  (where n is the proposal number from /auto-skill)"
-    try:
-        index = int(index_str)
-    except ValueError:
-        return f"Invalid proposal number: {index_str!r}"
-
-    cache_key = conv_id or "__recent__"
-    proposals = get_cached_proposals(cache_key)
-    if not proposals:
-        return "No cached proposals. Run /auto-skill first."
-
-    if index < 1 or index > len(proposals):
-        return f"Proposal {index} is out of range (1–{len(proposals)})."
-
-    proposal = proposals[index - 1]
-    try:
-        skill = runtime.create_skill(**proposal.to_skill_kwargs(), actor="auto-skill")
-    except Exception as exc:
-        return f"Failed to create skill: {exc}"
-
-    return (
-        f"✅ Skill created: **{skill.title}** (id: {skill.skill_id})\n"
-        f"Summary: {skill.summary}\n"
-        f"Trigger: \"{skill.trigger}\"\n"
-        f"Steps ({len(skill.steps)}): {'; '.join(skill.steps[:3])}"
-        + (" …" if len(skill.steps) > 3 else "")
-    )
-
-
 def _dispatch_operator_command(
     runtime: PersistentRuntime,
     text: str,
@@ -2513,6 +2263,7 @@ def _dispatch_operator_command(
     memory_owner: str | None = None,
     activity_callback=None,
     access_store: RuntimeStore | None = None,
+    platform: str = "telegram",
 ) -> str:
     command = text.strip()
     if not command:
@@ -2611,29 +2362,6 @@ def _dispatch_operator_command(
         token = parts[1] if len(parts) > 1 else None
         return _archive_builder_proposal(runtime, token)
 
-    if head == "/skills":
-        return _render_skills(runtime)
-
-    if head == "/skill":
-        if len(parts) > 2:
-            return "Usage: /skill <n|skill_id>"
-        token = parts[1] if len(parts) > 1 else None
-        return _render_skill(runtime, token)
-
-    if head == "/skill-history":
-        if len(parts) > 2:
-            return "Usage: /skill-history <n|skill_id>"
-        token = parts[1] if len(parts) > 1 else None
-        return _render_skill_history(runtime, token)
-
-    if head == "/update-skill":
-        return _update_skill(runtime, parts)
-
-    if head == "/revert-skill":
-        if len(parts) != 3:
-            return "Usage: /revert-skill <n|skill_id> <revision>"
-        return _revert_skill(runtime, parts[1], parts[2])
-
     if head == "/version":
         return _render_version(runtime)
 
@@ -2716,7 +2444,7 @@ def _dispatch_operator_command(
             return "Usage: /update [--ignore-checks|--force]"
         ignore_check_failures = any(arg in allowed_flags for arg in extra_args)
         return _update_app(runtime, service=service, ignore_check_failures=ignore_check_failures,
-                           activity_callback=activity_callback)
+                           activity_callback=activity_callback, channel=platform)
 
     if head == "/restart":
         return _restart_bot(runtime, service=service)
@@ -2745,18 +2473,6 @@ def _dispatch_operator_command(
             return "Usage: /model <provider> <model_name> or /model <model_name>"
         return _switch_model(runtime, normalized_model_name, provider=provider, service=service)
 
-    # ── Auto-skill commands ────────────────────────────────────────────────────
-
-    if head == "/auto-skill":
-        # Optional conv_id argument: /auto-skill [conv_id]
-        conv_id_arg = parts[1] if len(parts) > 1 else None
-        return _cmd_auto_skill(runtime, conv_id_arg)
-
-    if head == "/accept-skill":
-        index_str = parts[1] if len(parts) > 1 else None
-        # Accept from the most-recently analysed conversation (or __recent__)
-        return _cmd_accept_skill(runtime, index_str, conv_id=None)
-
     return _UNKNOWN_COMMAND
 
 
@@ -2772,6 +2488,7 @@ class _OperatorCommandState(TypedDict, total=False):
     head: str
     response: str
     access_store: RuntimeStore | None
+    platform: str
 
 
 def _operator_command_parse_node(state: _OperatorCommandState) -> dict[str, object]:
@@ -2800,6 +2517,7 @@ def _operator_command_dispatch_node(state: _OperatorCommandState) -> dict[str, o
             memory_owner=state.get("memory_owner"),
             activity_callback=state.get("activity_callback"),
             access_store=state.get("access_store"),
+            platform=state["platform"],
         )
     }
 
@@ -2818,7 +2536,7 @@ def _compiled_operator_command_graph():
 # Everything else changes Nullion itself or shows other people's work.
 MEMBER_COMMANDS = frozenset({
     "/help", "/chat", "/planner", "/stop", "/new", "/verbose", "/performance", "/thinking", "/stream", "/streaming",
-    "/memory", "/reminder", "/models", "/skills", "/skill", "/tools", "/ping", "/version", "/health", "/uptime",
+    "/memory", "/reminder", "/models", "/tools", "/ping", "/version", "/health", "/uptime",
 })
 ADMIN_ONLY_COMMAND_REPLY = "Only the admin can use this command."
 # Other people read the answer here, so nothing that lists saved state, settings or other work.
@@ -2840,6 +2558,7 @@ def handle_operator_command(
     memory_owner: str | None = None,
     activity_callback=None,
     access_store: RuntimeStore | None = None,
+    platform: str = "telegram",
 ) -> str:
     command = str(text or "").strip()
     head = _normalize_command_head(command.split()[0]) if command else "empty"
@@ -2852,6 +2571,7 @@ def handle_operator_command(
             "memory_owner": memory_owner,
             "activity_callback": activity_callback,
             "access_store": access_store,
+            "platform": platform,
         },
         config={"configurable": {"thread_id": f"operator-command:{head}"}},
     )

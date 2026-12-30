@@ -144,6 +144,5 @@ def test_web_reports_unreadable_cron_inventory_instead_of_empty(tmp_path, monkey
         response = page.request.get(server.base_url + "/api/crons")
         assert response.status == 503
         expect(page.locator("#crons-tab-list")).to_have_text(response.json()["error"])
-        expect(page.locator("#crons-dash-list")).to_have_text(response.json()["error"])
         expect(page.locator("#cron-workspace-filter")).to_be_disabled()
         browser.close()

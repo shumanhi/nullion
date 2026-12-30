@@ -5,7 +5,6 @@ from hypothesis import given, strategies as st
 
 from nullion.research_presentation import ResearchItem, ResearchItemField, render_research_items
 from nullion.tools import ToolResult
-from nullion.chat_operator import _direct_required_source_resource_retry
 from nullion.live_tracking import _semantic_match_keys, _match_key
 from nullion.plugins.browser_plugin import crawl4ai_records as capture
 from nullion.request_outcomes import _normalize_itemized_fields
@@ -92,7 +91,6 @@ def test_virtual_capture_keeps_siblings_and_limits_distinct_ids(ids, limit):
 @given(st.sampled_from(['completed', 'failed', 'error', 'denied']), st.booleans(), st.booleans(),
        st.sampled_from(['email_batch_incomplete', 'source_timeout', 'invalid_message_id']))
 def test_graph_and_chat_share_read_prerequisites(status, stored, explicit, reason):
-    from nullion.chat_operator import _turn_result_required_source_tool_names
     from nullion.recovery_contract import required_read_source
     data = {'reason': reason}
     if explicit:
@@ -105,8 +103,7 @@ def test_graph_and_chat_share_read_prerequisites(status, stored, explicit, reaso
     elif status in ('failed', 'error') and reason == 'invalid_message_id':
         expected = 'email_search'
     assert required_read_source(row) == expected
-    assert _turn_result_required_source_tool_names(SimpleNamespace(tool_results=[saved, row])) == (
-        (expected,) if expected else ())
+    assert required_read_source(saved) == expected
 
 
 @given(st.booleans(), st.booleans(), st.booleans(), st.booleans(),

@@ -1,7 +1,7 @@
 import pytest
 from nullion.agent_turn.state import _CompletionReviewDecision as Review, _CompletionReviewSupportedFinding as Finding
 from nullion.agent_turn.reports import _completion_review_open_task_reply
-from nullion.review_publication import render_supported_findings,finding_layout
+from nullion.review_publication import render_supported_findings
 
 
 def test_typed_layout_preserves_grouped_items_and_natural_paragraphs():
@@ -29,15 +29,6 @@ def test_legacy_and_explicit_prose_are_preserved_without_interpreting_punctuatio
     prose='One; two; three. 1. This is literal prose. 2. Keep it together.'
     assert render_supported_findings([Finding(prose,('a',))])==prose
     assert render_supported_findings([Finding(prose,('a',),'finding','paragraph')])==prose
-
-
-@pytest.mark.parametrize('presentation,section',[(None,None),('wrong','x\ny'),([],{}),('item','x'*81)])
-def test_malformed_layout_hints_cannot_discard_grounded_text(presentation,section):
-    style, label = finding_layout({'presentation':presentation, 'section':section})
-    row = Finding('A: 7.', ('runtime-source',), presentation=style, section=label)
-    assert render_supported_findings([row]).endswith('A: 7.')
-    assert label is None
-
 
 
 def test_clarification_stays_numbered_after_structured_findings():

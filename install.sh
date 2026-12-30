@@ -339,10 +339,8 @@ open_native_webview_now() {
     print_info "Opening Nullion in the desktop app..."
     wait_for_web_ui || print_info "Nullion is still warming up; the window will finish loading shortly."
     if [[ -x "$VENV_DIR/bin/nullion-webview" ]]; then
-        nohup "$VENV_DIR/bin/nullion-webview" \
-            --port "${NULLION_WEB_PORT}" \
-            --env-file "${NULLION_ENV_FILE}" \
-            --browser-fallback \
+        nohup "$VENV_DIR/bin/python" -c 'import sys; from pathlib import Path; from nullion.desktop_entrypoint import open_window; open_window(port=int(sys.argv[1]), env_file=Path(sys.argv[2]))' \
+            "${NULLION_WEB_PORT}" "${NULLION_ENV_FILE}" \
             >> "$NULLION_LOG_DIR/webview.log" \
             2>> "$NULLION_LOG_DIR/webview-error.log" &
         print_ok "Opened Nullion desktop app."
@@ -978,10 +976,6 @@ install_playwright_runtime() {
         return 1
     fi
     print_info "Installing Playwright Chromium runtime so browser automation is ready when enabled..."
-    "$VENV_DIR/bin/pip" install --quiet "playwright>=1.46" "playwright-stealth>=2.0.3" || {
-        print_err "Could not install Playwright Python packages."
-        return 1
-    }
     if "$VENV_DIR/bin/playwright" install chromium --with-deps 2>/dev/null || "$VENV_DIR/bin/playwright" install chromium; then
         PLAYWRIGHT_RUNTIME_READY=true
         print_ok "Playwright Chromium runtime ready."
@@ -1274,6 +1268,8 @@ fi
 print_header "Step 2 of 4 — Installing Nullion"
 
 mkdir -p "$NULLION_INSTALL_DIR" "$NULLION_LOG_DIR"
+# While this file is new, a click on the icon does not start Nullion from half-replaced files.
+touch "$NULLION_INSTALL_DIR/installing"
 
 # If we're running from inside a cloned repo, install from there.
 # Under `curl | bash`, Bash may not expose BASH_SOURCE[0], so treat stdin as remote install.
@@ -1345,7 +1341,9 @@ repair_pydantic_runtime() {
     else
         print_info "Repairing pydantic runtime..."
     fi
-    "$VENV_DIR/bin/python" -m pip install --quiet --no-cache-dir --force-reinstall --only-binary=:all: "pydantic>=2,<3" "pydantic-core>=2,<3"
+    # The same versions again, only freshly unpacked.
+    "$VENV_DIR/bin/python" -m pip install --quiet --no-cache-dir --force-reinstall --no-deps --only-binary=:all: \
+        $("$VENV_DIR/bin/python" -m pip freeze | grep -E "^pydantic(_core|-core)?==")
 }
 
 if [[ "$PLATFORM" == "macos" ]] || ! verify_python_runtime; then
@@ -1372,6 +1370,7 @@ if ! verify_python_runtime; then
         exit 1
     fi
 fi
+rm -f "$NULLION_INSTALL_DIR/installing"
 print_ok "Nullion installed."
 
 EXISTING_KEY_STORAGE="$(env_value NULLION_KEY_STORAGE)"
@@ -2925,9 +2924,13 @@ fi
 } > "$NULLION_ENV_FILE"
 chmod 600 "$NULLION_ENV_FILE"
 print_ok "Configuration saved to $NULLION_ENV_FILE"
+# The icon exists from the next step on. A click must not open the database while it is changed.
+trap 'rm -f "$NULLION_INSTALL_DIR/installing"; return_env_secrets' EXIT
+touch "$NULLION_INSTALL_DIR/installing"
 finalize_runtime_database
 save_connector_connections
 encrypt_env_secrets
+rm -f "$NULLION_INSTALL_DIR/installing"
 
 # ── Step 4: Auto-start ────────────────────────────────────────────────────
 print_header "Step 4 of 4 — Auto-start"
@@ -3245,6 +3248,12 @@ echo
 print_header "All done!"
 echo
 print_ok "Nullion v${NULLION_VERSION} is installed."
+APP_ICON="$("$VENV_DIR/bin/python" -c 'import sys; from pathlib import Path; from nullion.app_launcher import installed; print(installed(Path(sys.argv[1])) or "")' "$NULLION_INSTALL_DIR" 2>/dev/null || true)"
+if [[ -n "$APP_ICON" && "$PLATFORM" == "macos" ]]; then
+    print_info "Open it any time with the Nullion app: $APP_ICON"
+elif [[ -n "$APP_ICON" ]]; then
+    print_info "Open it any time with Nullion in your app menu."
+fi
 echo
 
 if [[ "${MACOS_TRAY_CONFIGURED:-false}" == "true" && "$PLATFORM" == "macos" ]]; then

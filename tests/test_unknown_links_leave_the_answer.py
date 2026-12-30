@@ -69,3 +69,67 @@ def test_words_and_other_lines_stay_as_they_are():
 ])
 def test_the_words_of_a_removed_link_stay_when_the_sentence_or_the_line_needs_them(line, kept):
     assert ground_research_links(line, (), lambda _: False) == kept
+
+
+LONG = 'https://www.laden.test/Feder-Stahl-20/dp/B0C5K2DJZT/ref=sr_1_1?dib=eyJ2&keywords=feder%2Bstahl&th=1'
+OTHER = 'https://www.laden.test/ばね-8/dp/B0D7H3QGGP/ref=sr_1_4?dib=eyJ2&th=1'
+
+
+def _from_saved_chat(line, *urls):
+    saved = ToolResult('h', 'chat_history_search', 'completed', {
+        'matches': [{'structured_refs': [{'type': 'url', 'url': url} for url in urls]}]}, None)
+    return ground_research_links(line, [saved], lambda _: False)
+
+
+@pytest.mark.parametrize('written, seen', [
+    ('https://www.laden.test/dp/B0C5K2DJZT', LONG),
+    ('https://laden.test/dp/B0C5K2DJZT/', LONG),
+    ('https://www.laden.test/dp/B0D7H3QGGP?th=1', OTHER),
+    (LONG.split('?')[0], LONG),
+])
+@pytest.mark.parametrize('line', ['- [Feder, 20 Stück]({}) – 0,8 mm', 'ばねは {} です'])
+def test_a_shortened_link_becomes_the_one_that_was_seen(written, seen, line):
+    shown = _from_saved_chat(line.format(written), LONG, OTHER)
+    assert shown.count(seen) == 1 and f'({written})' not in shown and '(not opened)' in shown
+
+
+@pytest.mark.parametrize('written, seen', [
+    # Another record, another site and another value were never shown.
+    ('https://www.laden.test/dp/B0XXXXXXXX', (LONG, OTHER)),
+    ('https://www.markt.test/dp/B0C5K2DJZT', (LONG,)),
+    ('https://www.laden.test/dp/B0C5K2DJZT?th=2', (LONG,)),
+    # Two seen pages fit, so nobody can tell which one is meant.
+    ('https://www.laden.test/dp/B0C5K2DJZT', (LONG, 'https://www.laden.test/reviews/dp/B0C5K2DJZT')),
+    # A section or a year is a page of its own, and so is the start page.
+    ('https://blatt.test/news', ('https://blatt.test/news/turm-eröffnet',)),
+    ('https://blatt.test/news/2026', ('https://blatt.test/news/2026/turm-eröffnet',)),
+    ('https://blatt.test/', ('https://blatt.test/news/turm-eröffnet',)),
+    # A number can be a section, too, and a single part can belong to anything.
+    ('https://blatt.test/forum/12345', ('https://blatt.test/forum/12345/thema/678',)),
+    ('https://blatt.test/programm/2026-12-29', ('https://blatt.test/programm/2026-12-29/konzert-7',)),
+    ('https://blatt.test/kinos/10115', ('https://blatt.test/kinos/10115/バビロン',)),
+    ('https://blatt.test/12345', ('https://blatt.test/bestellung/12345/storno', 'https://blatt.test/bestellung/12345')),
+    ('https://blatt.test/events', ('https://blatt.test/events?page=3',)),
+])
+def test_a_link_that_fits_no_seen_one_for_certain_still_goes(written, seen):
+    assert _from_saved_chat(f'- [Turm]({written}) – offen', *seen) == '- Turm – offen'
+
+
+def test_an_opened_page_is_meant_before_a_listed_one():
+    pages = [{'status': 'completed', 'requested_url': LONG, 'page_url': LONG, 'read_kind': 'text'}]
+    read = ToolResult('r', 'browser_read_pages', 'completed', {
+        'result_kind': 'browser_page_collection', 'pages': pages, 'documents': [{'url': LONG, 'text': 'Feder', 'links': [
+            {'text': 'Fragen', 'url': 'https://www.laden.test/fragen/dp/B0C5K2DJZT', 'listing_content_link': True}]}]}, None)
+    shown = ground_research_links('Sie kostet 8 Euro: https://www.laden.test/dp/B0C5K2DJZT', [read], lambda _: True)
+    assert LONG in shown and 'not opened' not in shown and 'fragen' not in shown
+
+
+def test_two_opened_pages_that_fit_leave_the_listed_one_out():
+    opened = [LONG, 'https://www.laden.test/fragen/dp/B0C5K2DJZT']
+    listed = 'https://www.laden.test/angebote/dp/B0C5K2DJZT'
+    read = ToolResult('r', 'browser_read_pages', 'completed', {
+        'result_kind': 'browser_page_collection',
+        'pages': [{'status': 'completed', 'requested_url': url, 'page_url': url, 'read_kind': 'text'} for url in opened],
+        'documents': [{'url': url, 'text': 'Feder', 'links': [
+            {'text': 'Angebote', 'url': listed, 'listing_content_link': True}]} for url in opened]}, None)
+    assert ground_research_links('- [Feder](https://www.laden.test/dp/B0C5K2DJZT) – 8 €', [read], lambda _: True) == '- Feder – 8 €'

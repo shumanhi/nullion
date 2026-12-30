@@ -75,7 +75,7 @@ def test_archive_ui_starts_fresh_without_full_snapshot_and_retains_history(tmp_p
                     if self is runtime:full_calls.append(True);time.sleep(1.5)
                     return original(self,**kwargs)
                 monkeypatch.setattr(PersistentRuntime,'checkpoint',slow_full)
-                started=time.monotonic();page.locator('#composer-archive-btn').click();page.get_by_role('button',name='Archive',exact=True).click()
+                started=time.monotonic();page.locator('#composer-archive-btn').click();page.locator('#confirm-ok').click()
                 expect(page.locator('#messages')).not_to_contain_text(token,timeout=3000)
                 samples.append(time.monotonic()-started)
                 fresh=page.evaluate("localStorage.getItem('nullion_conv_id')");assert fresh and fresh!=cid

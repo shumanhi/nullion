@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from nullion.artifact_workflow_graph import run_pre_chat_artifact_workflow
-from nullion.image_generation_delivery import ImageArtifactRequest, ImageGenerationDeliveryResult
-from nullion.screenshot_delivery import ScreenshotDeliveryResult
 from nullion.tools import ToolResult
 
 
 def test_artifact_workflow_graph_prefers_screenshot_result(monkeypatch) -> None:
+    from nullion.artifact_workflow_graph import run_pre_chat_artifact_workflow
+    from nullion.image_generation_delivery import ImageArtifactRequest, ImageGenerationDeliveryResult
+    from nullion.screenshot_delivery import ScreenshotDeliveryResult
+
     screenshot = ScreenshotDeliveryResult(
         status="completed",
         url="https://example.com",
@@ -35,6 +36,10 @@ def test_artifact_workflow_graph_prefers_screenshot_result(monkeypatch) -> None:
 
 
 def test_artifact_workflow_graph_falls_through_to_image(monkeypatch) -> None:
+    from nullion.artifact_workflow_graph import run_pre_chat_artifact_workflow
+    from nullion.image_generation_delivery import ImageArtifactRequest, ImageGenerationDeliveryResult
+    from nullion.screenshot_delivery import ScreenshotDeliveryResult
+
     image = ImageGenerationDeliveryResult(
         matched=True,
         completed=True,
@@ -59,6 +64,10 @@ def test_artifact_workflow_graph_falls_through_to_image(monkeypatch) -> None:
 
 
 def test_artifact_workflow_graph_reports_not_matched(monkeypatch) -> None:
+    from nullion.artifact_workflow_graph import run_pre_chat_artifact_workflow
+    from nullion.image_generation_delivery import ImageArtifactRequest, ImageGenerationDeliveryResult
+    from nullion.screenshot_delivery import ScreenshotDeliveryResult
+
     monkeypatch.setattr("nullion.artifact_workflow_graph.capture_screenshot_artifact_for_request", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         "nullion.artifact_workflow_graph.generate_image_artifact_for_request",
@@ -78,6 +87,10 @@ def test_artifact_workflow_graph_reports_not_matched(monkeypatch) -> None:
 
 
 def test_artifact_workflow_graph_does_not_infer_image_request_from_text(monkeypatch) -> None:
+    from nullion.artifact_workflow_graph import run_pre_chat_artifact_workflow
+    from nullion.image_generation_delivery import ImageArtifactRequest, ImageGenerationDeliveryResult
+    from nullion.screenshot_delivery import ScreenshotDeliveryResult
+
     seen: dict[str, object] = {}
 
     def fake_generate(*args, **kwargs):
@@ -100,6 +113,10 @@ def test_artifact_workflow_graph_does_not_infer_image_request_from_text(monkeypa
 
 
 def test_artifact_workflow_graph_does_not_infer_screenshot_request_from_text(monkeypatch) -> None:
+    from nullion.artifact_workflow_graph import run_pre_chat_artifact_workflow
+    from nullion.image_generation_delivery import ImageArtifactRequest, ImageGenerationDeliveryResult
+    from nullion.screenshot_delivery import ScreenshotDeliveryResult
+
     seen: dict[str, object] = {}
 
     def fake_capture(*args, **kwargs):

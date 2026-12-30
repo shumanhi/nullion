@@ -35,6 +35,7 @@ from nullion.response_sanitizer import (
     safe_raw_tool_payload_replacement,
 )
 from nullion.scheduler_context_compaction import compact_list_crons_output_for_context
+from nullion.skill_library import SKILL_TOOL
 from nullion.tools import ToolResult, ToolSideEffectClass, normalize_tool_status
 from nullion.workflow_reasoning import deferred_execution_receipts
 
@@ -213,33 +214,6 @@ def daily_forecast_fields(results):
                 yield {"invocation_id": result.invocation_id, "evidence_ref": ref,
                        "local_time": current.get("time") if isinstance(current, dict) else None,
                        "date": day["date"], "forecast": line}
-
-
-def _weather_forecast_completion_text(result: ToolResult) -> str | None:
-    if result.tool_name != "weather_forecast" or result.status != "completed":
-        return None
-    output = result.output if isinstance(result.output, dict) else {}
-    location = output.get("location")
-    current = output.get("current")
-    daily = output.get("daily")
-    if not isinstance(current, dict):
-        return None
-    location_name = str(location.get("name") or "").strip() if isinstance(location, dict) else ""
-    current_temp = _format_weather_temperature(current.get("temperature_2m"))
-    feels_like = _format_weather_temperature(current.get("apparent_temperature"))
-    if not current_temp:
-        return None
-    place = f" in **{location_name}**" if location_name else ""
-    lines = [
-        f"The weather{place} is currently **{current_temp}**"
-        + (f", feeling like **{feels_like}**." if feels_like else ".")
-    ]
-    for day in daily if isinstance(daily, list) else ():
-        if not isinstance(day, dict):
-            continue
-        if line := daily_forecast_text(day):
-            lines.append(line)
-    return "\n\n".join(lines)
 
 
 def _scheduler_cron_row_label(item: Mapping[str, object], *, fallback_index: int) -> str:
@@ -454,6 +428,16 @@ def _is_bare_completion_text(text: str | None) -> bool:
     return normalized in {"done", "complete", "completed", "ok", "ran it"}
 
 
+def _short_answer_stands(tool_results: list[ToolResult]) -> bool:
+    """Whether "Done." is true: every step ended well, and the last one left nothing that only a page or mail says."""
+    steps = [result for result in tool_results if result.tool_name != "request_tool_scope"]
+    return (
+        bool(steps)
+        and all(normalize_tool_status(result.status) == "completed" for result in tool_results)
+        and not is_untrusted_tool_name(steps[-1].tool_name)
+    )
+
+
 def _tool_result_completion_text(tool_results: list[ToolResult]) -> str | None:
     from nullion.response_sanitizer import native_filesystem_receipt_reply
 
@@ -629,6 +613,8 @@ def _repair_raw_tool_payload_final_text(state: "_AgentTurnGraphState", final_tex
         return None
     if is_safe_raw_tool_payload_replacement_reply(reply=repaired, tool_results=tool_results):
         return None
+    if _is_bare_completion_text(repaired) and not _short_answer_stands(tool_results):
+        return None
     return repaired
 
 
@@ -701,7 +687,7 @@ def _manual_cron_has_foreground_work(receipt, results, invocation_metadata):
     """Keep independently executed native work from the current foreground request."""
     if type(invocation_metadata.get(receipt.invocation_id, {}).get("model_iteration")) is not int:
         return False
-    dispatch_support_tools = {"list_crons", "request_tool_scope", "code_mode", "inspect_retained_evidence"}
+    dispatch_support_tools = {"list_crons", "request_tool_scope", "code_mode", "inspect_retained_evidence", SKILL_TOOL}
     return any(
         row.invocation_id != receipt.invocation_id
         and row.tool_name not in dispatch_support_tools

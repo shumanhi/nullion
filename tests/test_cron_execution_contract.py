@@ -112,6 +112,7 @@ def test_failure_notice_promises_a_scheduled_retry_only_when_recurrence_is_enabl
 
 def test_missing_skill_reference_returns_exact_installed_paths_without_guessing(monkeypatch):
     from nullion.tools import _build_skill_pack_read_handler
+    monkeypatch.setattr('nullion.skill_library.pack_is_on', lambda pack_id, owner: True)
     monkeypatch.setattr('nullion.skill_pack_installer.read_skill_pack_reference',
                         lambda *a: (_ for _ in ()).throw(FileNotFoundError('absent')))
     monkeypatch.setattr('nullion.skill_pack_installer.list_skill_pack_reference_paths',

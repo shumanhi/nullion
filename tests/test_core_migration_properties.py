@@ -378,7 +378,8 @@ def test_scheduled_program_loads_unselected_argument_details_locally(scheduled, 
     desc = next(t['description'] for t in offered if t['name'] == 'code_mode')
     signature = json.loads(desc.split('Compact scoped signatures: ')[1])['lookup']
     if scheduled and not selected:
-        assert signature['arguments'] == signature['required'] == [key]
+        assert signature['required'] == [key] == list(signature['arguments'])
+        assert signature['arguments'][key] == 'integer, see describe_tool'
         assert 'input_schema' not in signature
     else:
         assert signature['input_schema'] == schema

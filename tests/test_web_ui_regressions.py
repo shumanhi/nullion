@@ -1978,6 +1978,7 @@ def test_platform_chat_blocks_raw_tool_request_markup_without_tool_results(
     tmp_path, monkeypatch,
 ) -> None:
     from nullion import chat_operator, platform_chat
+    from nullion.response_sanitizer import BROKEN_REPLY
 
     raw_tool_request = (
         '<tool_request>{"tool":"request_tool_scope","data":{"capabilities":["browser"],'
@@ -2007,7 +2008,7 @@ def test_platform_chat_blocks_raw_tool_request_markup_without_tool_results(
     )
 
     assert "<tool_request>" not in (response.text or "")
-    assert "blocked a raw structured payload" in (response.text or "")
+    assert response.text == BROKEN_REPLY
     assert response.artifact_paths == []
 
 
@@ -3259,8 +3260,6 @@ def test_capability_dependency_ui_uses_install_request_language() -> None:
     assert "cfg-dependency-github-url" not in _HTML
     assert "renderCapabilityDependencies" in _HTML
     assert "Request install" in _HTML
-    assert "function uninstallSkillPackFromSettings" in _HTML
-    assert "/api/skill-packs/uninstall" in _HTML
     assert "function uninstallCapabilityDependency" in _HTML
     assert "/api/capabilities/dependencies/uninstall" in _HTML
     assert "function restoreCapabilityDependency" in _HTML
@@ -3275,7 +3274,6 @@ def test_capability_dependency_ui_uses_install_request_language() -> None:
     assert "PyPI package" in _HTML
     assert "GitHub repo" in _HTML
     assert "Advanced details" in _HTML
-    assert "#9cc8ff" in _HTML
     assert "/api/capabilities/custom-dependency/propose" in _HTML
     assert "Core packages are installed with Nullion and kept current by updates" in _HTML
     assert "usage note, optional" in _HTML
@@ -3323,7 +3321,7 @@ def test_builder_proposal_status_and_web_cards_explain_acceptance_benefit(tmp_pa
     assert "builder-benefit" in _HTML
 
 
-def test_lite_status_reconciles_stale_platform_mini_agent_runs(tmp_path) -> None:
+def test_lite_status_reconciles_stale_platform_mini_agent_runs(tmp_path, monkeypatch) -> None:
     from dataclasses import replace
 
     from fastapi.testclient import TestClient
@@ -3348,6 +3346,7 @@ def test_lite_status_reconciles_stale_platform_mini_agent_runs(tmp_path) -> None
     runtime.checkpoint()
 
     app = create_app(runtime, orchestrator=None, registry=ToolRegistry())
+    monkeypatch.setenv("NULLION_WEB_STATUS_SLOW_LOG_MS", "0")  # A slow status writes a log line and still answers.
     payload = TestClient(app).get("/api/status").json()
 
     assert payload["health"]["counts"]["active_mini_agent_runs"] == 0
@@ -3364,7 +3363,7 @@ def test_skill_pack_uninstall_api_removes_pack_and_agent_prompt(tmp_path, monkey
     source = tmp_path / "source"
     skill_dir = source / "skill"
     skill_dir.mkdir(parents=True)
-    (skill_dir / "SKILL.md").write_text("# Local Skill\nUse local-only docs.", encoding="utf-8")
+    (skill_dir / "SKILL.md").write_text("---\nname: Local\ndescription: Use for local docs\n---\nUse local-only docs.", encoding="utf-8")
     pack_root = tmp_path / "packs"
     env_file = tmp_path / ".env"
     monkeypatch.setenv("NULLION_SKILL_PACK_DIR", str(pack_root))
@@ -3393,7 +3392,7 @@ def test_skill_pack_install_api_uses_runtime_home_when_pack_dir_unset(tmp_path, 
     source = tmp_path / "source"
     skill_dir = source / "skill"
     skill_dir.mkdir(parents=True)
-    (skill_dir / "SKILL.md").write_text("# Local Skill\nUse local-only docs.", encoding="utf-8")
+    (skill_dir / "SKILL.md").write_text("---\nname: Local\ndescription: Use for local docs\n---\nUse local-only docs.", encoding="utf-8")
     env_file = tmp_path / ".env"
     runtime_home = tmp_path / "stage-home"
     monkeypatch.delenv("NULLION_SKILL_PACK_DIR", raising=False)
@@ -3620,59 +3619,32 @@ def test_header_exposes_workspace_folder_button() -> None:
     assert 'id="workspace-folder-btn"' in _HTML
     assert 'aria-label="Open workspace folder"' in _HTML
     assert '<svg class="ni" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">' in _HTML
-    assert "#browser-btn .ni,\n  #workspace-folder-btn .ni { width:26px; height:26px; }" in _HTML
-    assert "#browser-btn,\n  #workspace-folder-btn {\n    width: 34px;\n    height: 34px;" in _HTML
+    assert '<span>Files</span>' in _HTML
     assert "async function openWorkspaceFolder()" in _HTML
     assert "fetch('/api/workspace/open', { method: 'POST' })" in _HTML
 
 
-def test_memory_chips_show_value_without_internal_key_prefix() -> None:
-    start = _HTML.index("function memoryChipHtml(m, full = false)")
-    end = _HTML.index("async function deleteMemoryItem", start)
-    body = _HTML[start:end]
+def test_every_element_the_page_looks_up_by_id_exists() -> None:
+    import re
 
-    assert ".dash-section.memory-section { padding: 14px 20px 18px; }" in _HTML
-    assert ".memory-section #memory-list { padding: 2px 4px 6px; }" in _HTML
-    assert ".memory-chip-list { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; padding: 4px 4px 6px; }" in _HTML
-    assert "max-width: min(100%, 260px)" in _HTML
-    assert "font-size: 10.5px; font-weight: 720; line-height: 1.1; min-height: 26px;" in _HTML
-    assert "width: 17px; height: 17px;" in _HTML
-    assert "el.innerHTML = `${visible}${more}`;" in _HTML
-    assert 'View all memories' in _HTML
-    assert "const displayText = value ?" in body
-    assert '${escHtml(displayText)}' in body
-    assert '${escHtml(key)}${labelValue' not in body
-    assert "const title = displayText;" in body
-    assert "memoryPreviewHtml(visibleMemory.slice(0, previewCount))" in _HTML
+    wanted = set(re.findall(r"getElementById\('([\w-]+)'\)\.", _HTML))
+    made = set(re.findall(r"""\bid(?:="| = ')([\w-]+)""", _HTML))
+    assert wanted and not wanted - made
 
 
-def test_memory_full_list_uses_score_weighted_map_with_delete_controls() -> None:
-    assert ".full-list-modal.memory-modal { max-width: 780px; width: min(780px, 96vw); }" in _HTML
-    assert "memory-brain-node score-${level}" in _HTML
-    assert "padding: 6px 6px 6px 12px" in _HTML
-    assert "memory-link-svg" in _HTML
-    assert "memory-link-tier" in _HTML
-    assert "memory-link-score" in _HTML
-    assert "memory-link-fresh" in _HTML
-    assert "memory-map-legend" in _HTML
-    assert "memory-legend-gradient" in _HTML
-    assert "linear-gradient(90deg" in _HTML
-    assert "function memoryMapHtml(items)" in _HTML
-    assert "function memoryNodeLayout(memories, maxScore)" in _HTML
-    assert "function memoryConnectionSvg(layout, links)" in _HTML
-    assert "function memoryConnectionLines(nodes)" in _HTML
-    assert "function memoryBrainNodeHtml(node)" in _HTML
-    assert "body.innerHTML = memoryMapHtml(items);" in _HTML
-    assert "memoryConnectionSvg(layout, links)" in _HTML
-    assert '<svg class="memory-link-svg"' in _HTML
-    assert 'aria-label="Memory score color scale"' in _HTML
-    assert "More permanent</span>" in _HTML
-    assert "Recent</span>" in _HTML
-    assert "memoryScoreLabel(score)" not in _HTML
-    assert "memoryKindLabel(item.kind)" in _HTML
-    assert 'class="memory-node-delete"' in _HTML
-    assert "deleteMemoryItem(decodeURIComponent" in _HTML
-    assert 'data-tooltip="${escAttr(title)}"' in _HTML
+def test_memory_is_a_plain_list_without_the_old_map() -> None:
+    assert '<div id="memory-list">' in _HTML and 'id="memory-search"' in _HTML
+    for gone in ("d3Force", "memory-brain", "memory-map", "memory-chip", "full-list"):
+        assert gone not in _HTML
+
+
+def test_memory_groups_have_the_same_names_everywhere() -> None:
+    from nullion.memory import MEMORY_GROUP_NAMES
+
+    groups = ", ".join(f"{kind.value}: '{name}'" for kind, name in MEMORY_GROUP_NAMES.items())
+    assert "const MEMORY_GROUPS = { " + groups + " };" in _HTML
+    assert all(f"<label>{name}</label>" in _HTML for name in MEMORY_GROUP_NAMES.values())
+    assert not [old for old in ("Long-term", "Mid-term", "Short-term") if old in _HTML]
 
 
 def test_settings_expose_memory_bucket_caps() -> None:
@@ -3680,8 +3652,6 @@ def test_settings_expose_memory_bucket_caps() -> None:
     assert 'id="cfg-memory-long-term-limit"' in _HTML
     assert 'id="cfg-memory-mid-term-limit"' in _HTML
     assert 'id="cfg-memory-short-term-limit"' in _HTML
-    assert "<label>Mid-term</label>" in _HTML
-    assert "<label>Short-term</label>" in _HTML
     assert "cfg.memory_smart_cleanup === true" in _HTML
     assert "cfg.memory_long_term_limit ?? 100" in _HTML
     assert "cfg.memory_mid_term_limit ?? 100" in _HTML
@@ -3690,7 +3660,7 @@ def test_settings_expose_memory_bucket_caps() -> None:
     assert "memory_mid_term_limit: positiveNumberInputValue('cfg-memory-mid-term-limit', 100)" in _HTML
     assert "memory_short_term_limit: positiveNumberInputValue('cfg-memory-short-term-limit', 100)" in _HTML
     assert "memory_smart_cleanup: document.getElementById('cfg-memory-smart-cleanup').checked" in _HTML
-    assert "Maximum saved memories per workspace. Facts you wrote or edited yourself are never cleaned up." in _HTML
+    assert "Maximum saved memories per workspace in each group. Facts you wrote or edited yourself are never cleaned up." in _HTML
 
 
 def test_builder_memory_full_card_and_actions_are_rendered() -> None:
@@ -3704,14 +3674,11 @@ def test_builder_memory_full_card_and_actions_are_rendered() -> None:
     assert "/api/memory/smart-cleanup" in _SOURCE
 
 
-def test_memory_delete_all_rerenders_open_memory_modal() -> None:
+def test_memory_delete_all_rerenders_the_open_list() -> None:
     assert "function updateLocalMemoryList(nextMemory)" in _HTML
     assert "_lastDashboardData = { ...(_lastDashboardData || {}), memory };" in _HTML
     assert "updateLocalMemoryList([]);" in _HTML
     assert "updateLocalMemoryList(current.filter(item => String(item?.entry_id || '') !== id));" in _HTML
-    assert "if (_currentFullListKey === 'memory') renderFullListPage('memory');" in _HTML
-    assert "if (!items.length) {" in _HTML
-    assert "body.innerHTML = '<div class=\"empty\"><strong>Memory quiet</strong>Facts, preferences, and project context will collect here.</div>';" in _HTML
 
 
 def test_web_builder_reflection_skips_scheduler_only_tool_turns(monkeypatch) -> None:
@@ -3724,9 +3691,9 @@ def test_web_builder_reflection_skips_scheduler_only_tool_turns(monkeypatch) -> 
                         lambda *args: calls.append(args))
     chat_operator._try_builder_reflection(
         SimpleNamespace(), SimpleNamespace(model_client=object()),
-        user_message="表示", assistant_reply="完了", tool_names=["run_cron"], tool_error_count=0,
+        user_message="表示", assistant_reply="完了", tool_names=["run_cron"],
         outcome=TurnOutcome.SUCCESS, tool_results=[ToolResult("1", "run_cron", "completed", {"delivery_status": "saved"})],
-        conversation_id="web:test", memory_owner="workspace:workspace_admin",
+        memory_owner="workspace:workspace_admin",
     )
     assert not calls
 
@@ -4162,42 +4129,20 @@ def test_task_status_card_drops_stale_activity_when_group_changes() -> None:
     assert "mergePlannerCard(keepGroupActivity ? plannerCardsByBubble.get(bubble) : null, data.planner_card)" in body
 
 
-def test_web_builder_notices_use_grouped_structured_marker() -> None:
-    assert "function renderBuilderNotice(skills)" in _HTML
-    assert "const BUILDER_SKILL_MARKER = '::builder-skill::';" in _HTML
-    assert '<div class="builder-notice">' in _HTML
-    assert '<span class="builder-notice-icon">${NI.wrench()}</span>' in _HTML
-    assert ".builder-notice {\n    margin-top: 13px;" in _HTML
-    assert "font-size: 11px;" in _HTML
-
-
 def test_resolved_approval_failure_state_wraps_without_squashing_title() -> None:
-    assert ".approval-bubble.approval-resolved .approval-title { font-size: 12px; white-space: nowrap; }" in _HTML
+    assert ".approval-bubble.approval-resolved .approval-title { font-size: var(--text-sm); white-space: nowrap; }" in _HTML
     assert ".approval-bubble.approval-resolved .approval-state.visible" in _HTML
     assert "white-space: normal; overflow-wrap: anywhere;" in _HTML
-    assert ".approval-bubble.approval-resolved .approval-state.visible { font-size: 12px; white-space: nowrap; }" not in _HTML
-
-
-def test_decision_history_header_keeps_status_badge_on_one_line() -> None:
-    assert "grid-template-columns: 24px minmax(0, 1fr) max-content" in _HTML
-    assert ".decision-title {\n    min-width: 0;" in _HTML
-    assert "letter-spacing: 0.06em; white-space: nowrap; border-radius: 999px;" in _HTML
+    assert ".approval-bubble.approval-resolved .approval-state.visible { font-size: var(--text-sm); white-space: nowrap; }" not in _HTML
 
 
 def test_permission_and_decision_cards_render_targets_as_code_blocks() -> None:
     assert "function targetCodeBlockHtml(value, label = 'Target', extraClass = '')" in _HTML
-    assert "Web access · ${target}" in _HTML
-    assert "Web access · ${item.domain}" in _HTML
     assert "Domain access:" not in _HTML
     assert "target-code-block" in _HTML
     assert "target-code-value" in _HTML
-    assert "${targetCodeBlockHtml(item.target, 'URL', 'control-code-block')}" in _HTML
-    assert "${decisionDetailHtml(a)}" in _HTML
-    assert ".control-code-block { margin: 8px 0 0 32px; }" in _HTML
-    assert ".control-meta { color: var(--muted); font-size: 11px; line-height: 1.4; margin: 7px 0 0 32px;" in _HTML
+    assert "targetCodeBlockHtml(detail.target, detail.targetLabel)" in _HTML
     assert "function dashboardTimeLabel(raw)" in _HTML
-    assert "const meta = `Allowed by Allow all${tool}`;" in _HTML
-    assert "${whenLabel ? `<div class=\"control-time\">${escHtml(whenLabel)}</div>` : ''}" in _HTML
 
 
 def test_delivery_receipts_panel_and_api(monkeypatch) -> None:
@@ -4342,8 +4287,7 @@ def test_web_dashboard_refresh_and_profile_placeholders_are_release_safe() -> No
     assert 'placeholder="Your name"' in _HTML
     assert 'placeholder="jane@example.com"' not in _HTML
     assert 'placeholder="+1 555 000 0000"' not in _HTML
-    assert "setInterval(() => readCronInventory().then(renderCronsDash)" in _HTML
-    assert "showCronInventoryError('crons-dash-list', error.message)), 120000);" in _HTML
+    assert "showCronInventoryError('crons-tab-list', error.message);" in _HTML
     cron_reader = _HTML.split("async function readCronInventory()", 1)[1].split("\n}", 1)[0]
     assert "fetch('/api/crons')" in cron_reader and "!response.ok" in cron_reader
     assert "setInterval(refreshDashboard, 30000);" in _HTML
@@ -4354,7 +4298,7 @@ def test_web_dashboard_refresh_and_profile_placeholders_are_release_safe() -> No
 
 def test_web_cron_lists_use_human_schedule_labels() -> None:
     assert "function cronScheduleLabel(job)" in _HTML
-    assert "${escHtml(cronScheduleLabel(j))}" in _HTML
+    assert "escHtml([cronScheduleLabel(j)," in _HTML
     assert "<code>${escHtml(j.schedule)}</code>" not in _HTML
 
 
@@ -4633,12 +4577,12 @@ def test_update_restart_shows_restart_notice_without_waiting_for_websocket() -> 
 def test_settings_close_warns_about_unsaved_changes() -> None:
     assert "function settingsStateSnapshot()" in _HTML
     assert "function settingsHaveUnsavedChanges()" in _HTML
-    assert "async function closeSettings()" in _HTML
+    assert "async function maySettingsClose()" in _HTML
     assert "Discard unsaved settings?" in _HTML
     assert "You have unsaved settings changes. Close Settings and lose those changes?" in _HTML
     assert "confirmText: 'Discard changes'" in _HTML
     assert "cancelText: 'Keep editing'" in _HTML
-    assert "if (!discard) return;" in _HTML
+    assert "if (!discard) return false;" in _HTML
 
 
 def test_settings_dirty_state_is_tracked_and_reset_after_save() -> None:
@@ -4647,8 +4591,8 @@ def test_settings_dirty_state_is_tracked_and_reset_after_save() -> None:
     assert "let settingsSnapshotReady = false;" in _HTML
     assert "refreshSettingsBaseline();" in _HTML
     assert "await refreshSettingsBaseline({force: true});" in _HTML
-    assert "addEventListener('input', markSettingsDirty, true)" in _HTML
-    assert "addEventListener('change', markSettingsDirty, true)" in _HTML
+    assert "addEventListener('input', event => event.target.closest('.limit-field') || markSettingsDirty(), true)" in _HTML
+    assert "addEventListener('change', event => event.target.closest('.limit-field') || markSettingsDirty(), true)" in _HTML
     assert "event.target.closest('.pref-chip')" in _HTML
     assert "markSettingsDirty();" in _HTML
 
@@ -4698,13 +4642,13 @@ def test_doctor_settings_expose_smart_cleanup_default_toggle() -> None:
     assert 'id="cfg-smart-cleanup-enabled" checked' in _HTML
     assert "cfg.smart_cleanup_enabled !== false" in _HTML
     assert "smart_cleanup_enabled: document.getElementById('cfg-smart-cleanup-enabled').checked" in _HTML
-    assert "Automatically remove invalid Doctor records, merge duplicate Builder learnings" in _HTML
+    assert "Automatically remove invalid Doctor records" in _HTML
 
 
 def test_doctor_settings_expose_data_cleanup_controls() -> None:
     assert "Stored data retention" in _HTML
     assert "Chat history" in _HTML
-    assert "Builder learnings" in _HTML
+    assert "Answered suggestions" in _HTML
     assert "Doctor logs" in _HTML
     assert 'value="chat" checked onchange="updateDataRetentionTypeCards()"' in _HTML
     assert "checked disabled" not in _HTML
@@ -4712,7 +4656,7 @@ def test_doctor_settings_expose_data_cleanup_controls() -> None:
     assert '<option value="15">15 days</option>' in _HTML
     assert '<option value="60">60 days</option>' in _HTML
     assert "data_retention_types: dataRetentionTypesPayloadValue()" in _HTML
-    assert "async function runDoctorCleanupNow()" in _HTML
+    assert "async function runDoctorCleanupNow(" in _HTML
     assert "data_retention_days: dataRetentionDaysPayloadValue()" in _HTML
     assert "body: JSON.stringify(payload)" in _HTML
     assert "Cleanup complete" in _HTML
@@ -4744,7 +4688,7 @@ def test_doctor_cleanup_endpoint_uses_visible_retention_payload(tmp_path, monkey
 
     payload = TestClient(app).post(
         "/api/doctor/cleanup",
-        json={"data_retention_days": 7, "data_retention_types": ["chat"]},
+        json={"data_retention_days": 7, "data_retention_types": ["chat"], "chat_retention_confirmed": True},
     ).json()
 
     assert payload["ok"] is True
@@ -4959,26 +4903,24 @@ def test_task_status_cards_use_structured_checklist_renderer() -> None:
 
 
 def test_task_status_cards_use_compact_trace_typography() -> None:
-    assert ".task-status-card {\n    display: flex; flex-direction: column; gap: 6px;\n    font: 12px/1.35 -apple-system" in _HTML
+    assert ".task-status-card {\n    display: flex; flex-direction: column; gap: 6px;\n    font: var(--text-sm)/1.4 var(--font);" in _HTML
     assert "task-status-title-icon" in _HTML
-    assert "color: var(--green); font-size: 12px" in _HTML
-    assert "color: var(--text); font-size: 12px; font-weight: 600; line-height: 1.35;" in _HTML
+    assert "color: var(--text); font-size: var(--text-sm); font-weight: 600; line-height: 1.35;" in _HTML
     assert "const titleIcon = allTerminal ? '✓' : '◐';" in _HTML
     assert ".task-status-list {\n    display: flex; flex-direction: column; gap: 2px;" in _HTML
-    assert "color: var(--muted); font-size: 11px; line-height: 1.35;" in _HTML
+    assert "color: var(--muted); font-size: var(--text-xs); line-height: 1.35;" in _HTML
     assert ".task-status-icon {\n    width: 12px; height: 12px;" in _HTML
     assert "'✕': {cls: 'failed', symbol: '✕'}" in _HTML
     assert "'◐': {cls: 'running', symbol: '◐'}" in _HTML
 
 
-def test_composer_attachment_control_lives_after_textarea() -> None:
+def test_composer_order_and_delete_away_from_the_text() -> None:
     input_row = _HTML[_HTML.index('<div id="input-row">') : _HTML.index('<div id="attachments-bar"')]
 
-    assert input_row.index('id="composer-clear-btn"') < input_row.index('id="user-input"')
-    assert input_row.index('id="user-input"') < input_row.index('id="attach-btn"')
-    assert input_row.index('id="attach-btn"') < input_row.index('id="composer-mode"')
-    assert 'id="user-input" placeholder="Ask Nullion, paste or drag an image, or type / for commands…" rows="1" autofocus' in input_row
-    assert '#input-row {\n    padding: 12px 16px; border-top: 1px solid var(--border);\n    display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto auto;' in _HTML
+    order = [input_row.index(f'id="{name}"') for name in ("attach-btn", "user-input", "composer-mode", "send-btn")]
+    assert order == sorted(order)
+    assert 'id="composer-clear-btn"' not in input_row
+    assert 'id="user-input" placeholder="Ask Nullion" rows="1" autofocus' in input_row
 
 
 def test_composer_accepts_clipboard_images_and_refocuses() -> None:
@@ -5234,14 +5176,11 @@ def test_task_cards_expose_kill_controls_and_doctor_cleanup_copy() -> None:
     assert "aria-busy=\"true\"" in _HTML
     assert "alert(`Could not kill task:" not in _HTML
     assert "alert(`Update failed:" not in _HTML
-    assert ".task-card {\n    display: grid;" in _HTML
     assert "function formatElapsedSince(raw, now = Date.now())" in _HTML
     assert 'class="task-elapsed" data-elapsed-since=' in _HTML
     assert "setInterval(updateElapsedCounters, 1000);" in _HTML
     assert "taskCardMetaHtml(t)" in _HTML
     assert "taskActionButtonHtml(t.killKind, t.id, t.title)" in _HTML
-    assert "const killKind = isMiniAgent ? 'mini-agent' : (isCronDelivery ? 'cron-delivery' : 'frame');" in _HTML
-    assert "taskActionButtonHtml(killKind, id, title)" in _HTML
     assert "/api/tasks/cron-delivery/${encodeURIComponent(id)}/kill" in _HTML
     assert 'data-task-title="${escAttr(title)}"' in _HTML
     assert "onclick=\"killTaskFromButton(this)\"" in _HTML
@@ -5917,20 +5856,27 @@ def test_status_refresh_does_not_read_checkpoint_while_web_turn_is_active(tmp_pa
     app = create_app(runtime, orchestrator=None, registry=ToolRegistry())
     client = TestClient(app)
     read_checkpoints = []
+    card_reads = []
     original_connection = web_app.sqlite_connection
 
     def observe_connection(path, *args, **kwargs):
         if path == str(runtime.checkpoint_path) and kwargs.get("timeout") == 1:
             read_checkpoints.append(app.state.nullion_runtime_turns_active())
+        elif path == str(runtime.checkpoint_path):
+            card_reads.append(kwargs.get("timeout"))
         return original_connection(path, *args, **kwargs)
 
     monkeypatch.setattr(web_app, "sqlite_connection", observe_connection)
 
     with app.state.nullion_runtime_turn_guard():
         response = client.get("/api/status?full=1")
+        for _ in range(3):
+            assert client.get("/api/status/cards").status_code == 200
 
     assert response.status_code == 200
     assert not read_checkpoints
+    # Only the short look at answered cards is allowed, once per change, and it doesn't wait for a busy database.
+    assert card_reads == [0.2]
     assert runtime.store.get_approval_request(approval.approval_id) is not None
 
     client.get("/api/status?full=1")
@@ -5979,6 +5925,9 @@ def test_restart_endpoint_reports_chat_service_failure_after_gateway_notice_with
 
     monkeypatch.setattr(web_app, "_restart_non_web_services", fail_chat_services)
     monkeypatch.setattr(web_app, "_schedule_process_restart", lambda: scheduled.append(True))
+    # These would open a real Nullion window and restart a real browser on the computer that runs the test.
+    monkeypatch.setattr("nullion.desktop_entrypoint.schedule_desktop_reload", lambda *args, **kwargs: None)
+    monkeypatch.setattr("nullion.service_control.restart_browser_for_full_restart", lambda *args, **kwargs: None)
 
     app = create_app(bootstrap_persistent_runtime(tmp_path / "runtime.db"), orchestrator=None, registry=ToolRegistry())
     response = TestClient(app).post("/api/restart")
@@ -6393,7 +6342,7 @@ def test_web_saved_history_prompt_surfaces_recent_structured_targets_over_generi
     assert "verify fresh/current status with live tools" in reference_text
 
 
-def test_web_saved_history_uses_shared_operator_prompt_and_fallback_contract(tmp_path) -> None:
+def test_web_saved_history_uses_shared_operator_prompt(tmp_path) -> None:
     from nullion import chat_operator
     from nullion.runtime import bootstrap_persistent_runtime
 
@@ -6444,17 +6393,6 @@ def test_web_saved_history_uses_shared_operator_prompt_and_fallback_contract(tmp
 
     assert web_prompt == shared_prompt
     assert web_app._web_saved_history_reference_context_message(web_prompt) == chat_operator._saved_history_reference_context_message(web_prompt)
-
-    result = SimpleNamespace(
-        final_text=(
-            "Which packet do you mean?\n"
-            "1. Send a photo\n"
-            "2. Send a tracking link"
-        )
-    )
-    assert chat_operator._apply_saved_history_structured_target_fallback(result, web_prompt) is True
-    assert "conference badge packet courier tracker" in result.final_text
-    assert "BPK-441" in result.final_text
 
 
 def test_web_saved_history_reference_context_does_not_select_multiple_targets() -> None:

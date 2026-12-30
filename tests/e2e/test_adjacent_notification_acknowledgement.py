@@ -51,7 +51,8 @@ def test_plain_format_fallback_never_replays_an_accepted_message(tmp_path, monke
 
 
 def test_uncertain_stream_edit_does_not_create_another_final_message(tmp_path, monkeypatch):
-    from nullion.slack_app import _SlackTextDeltaStreamer
+    from nullion.slack_app import _slack_answer_preview
+    from nullion.turn_dispatch_graph import TurnPublicationGate
     from nullion.messaging_adapters import execute_platform_reply_delivery
     prepared(tmp_path, monkeypatch)
     accepted = []; new = []
@@ -62,10 +63,18 @@ def test_uncertain_stream_edit_does_not_create_another_final_message(tmp_path, m
         new.append(text)
         return True
     async def run():
-        streamer = _SlackTextDeltaStreamer(loop=asyncio.get_running_loop(),
-            client=SimpleNamespace(chat_update=update), channel='fixture', ts='123')
+        shown = asyncio.Event()
+        async def post(**kw):
+            shown.set()
+            return {'ok': True, 'ts': '123'}
+        # The beginning can't be removed here, so a second message could repeat the answer.
+        preview = _slack_answer_preview(loop=asyncio.get_running_loop(), channel='fixture', topic={},
+            client=SimpleNamespace(chat_postMessage=post, chat_update=update, chat_delete=None),
+            publication_gate=TurnPublicationGate())
+        preview.show('確認')
+        await shown.wait()
         return await execute_platform_reply_delivery('確認結果', channel='slack', target_id='fixture',
-            send_text=send, finalize_stream=streamer.finish)
+            send_text=send, finalize_stream=preview.finish)
     result = asyncio.run(run())
     assert len(accepted) == 1 and accepted[0]['text'] == '確認結果' and not new
     assert result.unconfirmed is not None and result.receipt.status == 'unknown'

@@ -1,6 +1,6 @@
 import pytest
 from types import SimpleNamespace
-from nullion.cron_delivery import _apply_cron_alert_delivery_policy, _cron_alert_delivery_decision
+from nullion.cron_delivery import _UNDECIDED_NOTICE, _apply_cron_alert_delivery_policy, _cron_alert_delivery_decision
 from nullion.tools import ToolResult
 
 
@@ -76,7 +76,12 @@ def test_alert_classifier_sees_selected_current_source_field(change):
             })}]}
 
     _apply_cron_alert_delivery_policy(job, result, model_client=Provider(), workflow_checkpoint={'outcomes': outcomes})
-    assert result['response_fulfilled'] is (change in {None, 'account_batch'})
+    # A proof that changed, came from an earlier run or was never confirmed leaves a failed check. One that only can't be
+    # shown leaves a finished check, and the person is told.
+    assert result['response_fulfilled'] is (change not in {'output', 'retained', 'unverified'})
+    if change in {'account', 'account_secret', 'script', 'secret'}:
+        assert result['text'].startswith(_UNDECIDED_NOTICE) and 'aren’t shown here' in result['text']
+        assert 'fixture-secret-value' not in result['text'] and 'Verified current condition' not in result['text']
 
 
 @pytest.mark.parametrize('tool', ['browser_read_pages', 'browser_run_task'])

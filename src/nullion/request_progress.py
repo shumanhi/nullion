@@ -1,17 +1,21 @@
 """Request-local progress facts and best-effort transport, shared by all clients.
 
 This builds the existing UserMessage contract. It never interprets prompts,
-copies source prose, changes execution, or starts another model call.
+copies source prose, changes execution, or starts another model call. A chat with
+one reader also sees the site names and search words of the reads in progress.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
+from urllib.parse import urlsplit
 
 from nullion.chat_streaming import LatestTextUpdateQueue
 
 logger = logging.getLogger(__name__)
+_MARKUP = re.compile(r'[*_`~<>|\[\]\\\x00-\x1f]')
 PROGRESS_KIND = 'request_progress'
 # Long enough to read that the change took over. Then only the notice of the changed request is left.
 STOPPED_STATUS_SECONDS = 6
@@ -93,20 +97,71 @@ def tool_operation_progress(result, spec):
     }}
 
 
-def publish_source_progress(invocation, *, unit, completed, failed, total, records):
+def publish_source_progress(invocation, *, unit, completed, failed, total, records, current=None):
+    _publish(invocation, {'pages_checked':completed + failed, 'findings_found':records,
+        'source_progress':{'unit':unit,'completed':completed,'failed':failed,'total':total,'records':records},
+        **({'current_sources':current} if _current_sources_label(current) else {})})
+
+
+def publish_current_sources(invocation, current):
+    """Name what is being read right now, before the first count exists."""
+    if _current_sources_label(current):
+        _publish(invocation, {'pages_checked':0, 'findings_found':0, 'current_sources':current})
+
+
+def _publish(invocation, facts):
     from nullion.tools import tool_execution_cancelled
     if invocation.progress_callback is None or tool_execution_cancelled():
         return
     try:
-        invocation.progress_callback({'pages_checked':completed + failed, 'findings_found':records,
-            'source_progress':{'unit':unit,'completed':completed,'failed':failed,'total':total,'records':records}})
+        invocation.progress_callback(facts)
     except Exception:
         logger.debug('Progress callback failed; preserving observed evidence', exc_info=True)
 
 
+def current_sources(urls=(), searches=()):
+    """The public sites and search words of reads that are still running, each once.
+
+    A result link of a search engine names no site yet, so it is left out.
+    """
+    from nullion.plugins.browser_plugin.browser_config import search_link_engine, web_search_term
+    from nullion.search_coverage import public_source_url
+
+    words, sites = list(searches), []
+    for url in urls:
+        if not public_source_url(url):
+            continue
+        if term := web_search_term(url):
+            words.append(term)
+        elif not search_link_engine(url):
+            sites.append((urlsplit(url).hostname or '').removeprefix('www.'))
+    return {'searches': list(dict.fromkeys(filter(None, words))), 'sites': list(dict.fromkeys(filter(None, sites)))}
+
+
+def _current_sources_label(current):
+    """One short line about the work of this moment, or nothing."""
+    if not isinstance(current, dict):
+        return ''
+    for key, verb, shown in (('searches', 'Searching for', 1), ('sites', 'Reading', 2)):
+        values = current.get(key)
+        # The words come from a model or an address, so they never bring their own formatting.
+        names = [name for value in (values if isinstance(values, (list, tuple)) else ())
+                 if isinstance(value, str) and (name := ' '.join(_MARKUP.sub(' ', value).split()))]
+        if not names:
+            continue
+        first = [name if len(name) <= 60 else name[:59].rstrip() + '…' for name in names[:shown]]
+        if key == 'searches':
+            first = [f'“{name}”' for name in first]
+        rest = len(names) - len(first)
+        return f'{verb} ' + (f'{", ".join(first)} and {rest} more' if rest else ' and '.join(first))
+    return ''
+
+
 class RequestProgress:
-    def __init__(self, callback):
+    def __init__(self, callback, *, names_sources=False):
         self.callback = callback
+        # Searches and sites are named only where nobody else reads along.
+        self.names_sources = names_sources
         self.batches = {}
         self.operations = {}
         self.operation_facts = {}
@@ -124,6 +179,9 @@ class RequestProgress:
             self._emit(event)
 
     def _emit(self, event):
+        current = event.get('current_sources')
+        event = {key: value for key, value in event.items() if key != 'current_sources'}
+        reading = _current_sources_label(current) if self.names_sources else ''
         # Preserve verbose activity as its own optional rendering of the same
         # execution. Native counts, not activity labels/prose, establish facts.
         if event.get('status_kind') != OPERATION_KIND:
@@ -147,11 +205,15 @@ class RequestProgress:
                 if isinstance(key, str) and key:
                     self.batches[key] = dict(progress)
                     self.completion_fact = ''
-                    self.phase = 'Checking sources.'
+                    self.phase = reading or 'Checking sources.'
                     self.phase_id = 'source'
+        elif reading:
+            self.completion_fact = ''
+            self.phase = reading
+            self.phase_id = 'source'
         operation = event.get('operation_progress')
         observed = event.get('observed_progress')
-        if not isinstance(progress, dict) and isinstance(observed, dict):
+        if not isinstance(progress, dict) and current is None and isinstance(observed, dict):
             key = event.get('operation_id')
             if (isinstance(key, str) and key and all(type(observed.get(k)) is int
                     and 0 <= observed[k] <= 100000 for k in ('pages_checked', 'findings_found'))):

@@ -160,7 +160,7 @@ class _GatewayNotificationState(TypedDict, total=False):
     text: str
     settings: NullionSettings | None
     async_delivery: bool
-    operator_only: bool
+    to: str
     bot_token: str
     chat_ids: tuple[str, ...]
     skip_reason: str
@@ -189,7 +189,10 @@ def _gateway_notification_targets_node(state: _GatewayNotificationState) -> dict
     if not bot_token or not settings.telegram.chat_enabled:
         return {"skip_reason": "telegram_disabled"}
     operator = str(settings.telegram.operator_chat_id or "").strip()
-    chat_ids = ((operator,) if operator else ()) if state.get("operator_only") else _telegram_chat_ids(settings)
+    if (to := state.get("to", "all")) == "owner":
+        chat_ids = (operator,) if operator else ()
+    else:
+        chat_ids = tuple(chat_id for chat_id in _telegram_chat_ids(settings) if to == "all" or chat_id != operator)
     if not chat_ids:
         return {"skip_reason": "no_telegram_targets"}
     return {"bot_token": bot_token, "chat_ids": chat_ids, "skip_reason": ""}
@@ -230,10 +233,11 @@ def notify_telegram_gateway_event(
     *,
     settings: NullionSettings | None = None,
     async_delivery: bool = True,
-    operator_only: bool = False,
+    to: str = "all",
 ) -> None:
+    """``to`` is "all", "owner" or "others", which is everyone except the owner of this installation."""
     _compiled_gateway_notification_graph().invoke(
-        {"text": text, "settings": settings, "async_delivery": async_delivery, "operator_only": operator_only},
+        {"text": text, "settings": settings, "async_delivery": async_delivery, "to": to},
         config={"configurable": {"thread_id": "gateway-notification"}},
     )
 

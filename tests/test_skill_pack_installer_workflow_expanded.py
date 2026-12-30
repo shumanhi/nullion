@@ -10,7 +10,8 @@ import pytest
 def _skill_pack(root, *, text: str = "# Skill\nUse carefully.") -> None:
     skill_dir = root / "skill"
     skill_dir.mkdir(parents=True)
-    (skill_dir / "SKILL.md").write_text(text, encoding="utf-8")
+    head = "---\nname: Demo\ndescription: Use for demos\n---\n"
+    (skill_dir / "SKILL.md").write_text(head + text, encoding="utf-8")
     (skill_dir / "notes.txt").write_text("reference", encoding="utf-8")
     (skill_dir / "binary.bin").write_bytes(b"\x00")
 

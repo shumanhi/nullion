@@ -402,7 +402,7 @@ async def run_telegram_recovery_bot(*, checkpoint: Path = DEFAULT_CHECKPOINT, wa
 def create_recovery_app(*, checkpoint: Path = DEFAULT_CHECKPOINT, web_port: int = DEFAULT_WEB_PORT):
     try:
         from fastapi import FastAPI
-        from fastapi.responses import JSONResponse, PlainTextResponse
+        from fastapi.responses import JSONResponse
     except ImportError as exc:
         raise RuntimeError("fastapi is required for recovery HTTP mode.") from exc
 
@@ -411,8 +411,12 @@ def create_recovery_app(*, checkpoint: Path = DEFAULT_CHECKPOINT, web_port: int 
     from nullion.plugins.browser_plugin.own_pages import OWN_PAGE_HEADER
 
     @app.middleware("http")
-    async def name_this_server(request, call_next):
-        response = await call_next(request)
+    async def only_local_programs(request, call_next):
+        # A web page has no business here. A browser names itself with one of these two, also for a picture or a script.
+        if request.headers.get("origin") or request.headers.get("sec-fetch-site", "none") != "none":
+            response = JSONResponse({"ok": False, "error": "Web pages can't use the recovery server."}, status_code=403)
+        else:
+            response = await call_next(request)
         response.headers[OWN_PAGE_HEADER] = "1"
         return response
 
@@ -429,10 +433,6 @@ def create_recovery_app(*, checkpoint: Path = DEFAULT_CHECKPOINT, web_port: int 
         text = str(payload.get("command") or "")
         reply = handle_recovery_command(text, checkpoint=checkpoint)
         return JSONResponse({"ok": not reply.startswith("Recovery command failed:"), "reply": reply})
-
-    @app.get("/command")
-    async def command_get(q: str = "/status"):
-        return PlainTextResponse(handle_recovery_command(q, checkpoint=checkpoint))
 
     return app
 

@@ -238,6 +238,7 @@ class BrowserTask(BaseModel):
     interaction_reason: str | None = Field(default=None, min_length=1, max_length=1000,
         description='Required for adaptive_interaction: identify the remaining requested interaction and the observed page control, visual state or native access failure requiring it. More research or more sources alone is not an interaction requirement.')
 
+    fills_cart: bool = False
     user_input: BrowserInputQuestion | None = Field(default=None,
         description="For clarify only: ask for one missing input supported by an exact quote on the current native read. "
         "Use the URL of that read. Keep all parameters the user already supplied.")
@@ -601,8 +602,10 @@ class PageEvidence:
 
     @staticmethod
     def _items(view):
-        return {(kind, row[index]) for kind, index in (("text_lines", "index"), ("controls", "control_index"))
-                for row in view.get(kind, ()) if row.get("text") or kind == "controls"}
+        items = {(kind, row[index]) for kind, index in (("text_lines", "index"), ("controls", "control_index"))
+                 for row in view.get(kind, ()) if row.get("text") or kind == "controls"}
+        return items | {("choices", (row["control_index"], option["value"])) for row in view.get("controls", ())
+                        for option in row.get("matching_options", ())}
 
     def read_again(self, source_id):
         """What the model read of this page in several looks, and then the rest of it, in one view.

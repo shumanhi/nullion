@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from nullion.agent_orchestrator import TurnResult
-from nullion.completion_pipeline import publish_completion, published_completion, recovery_closed
+from nullion.completion_pipeline import publish_completion, published_completion
 from nullion.tools import ToolResult
 
 
@@ -13,10 +13,10 @@ def test_terminal_ownership_is_not_a_completion_or_delivery_certificate(prompt, 
     result = TurnResult('turn', 'Observed value: 7.', response_fulfilled=fulfilled,
         tool_results=[ToolResult('read', 'sensor_read', 'completed', {'value': 7})])
     assert publish_completion(result, prompt, reason='producer_finalized')
-    assert recovery_closed(result, prompt)
+    assert published_completion(result, prompt)
     assert result.response_fulfilled is fulfilled
     assert not hasattr(result, 'delivery_succeeded')
-    assert not recovery_closed(result, prompt + '?')
+    assert not published_completion(result, prompt + '?')
 
 
 @pytest.mark.parametrize('prompt', ['選択してください。', 'Elige el destino.', 'اختر الوجهة.'])
@@ -26,10 +26,10 @@ def test_typed_input_requirement_is_terminal_until_the_user_replies(prompt):
         tool_results=[ToolResult('proposal', 'opaque_write', 'failed', {'reason': 'request_plan_conflict',
             'review_decision': 'clarify', 'executed': False})])
     assert publish_completion(result, prompt)
-    assert recovery_closed(result, prompt, pending_tool_names=('opaque_write',))
+    assert published_completion(result, prompt)
     assert result.response_fulfilled is False
     result.response_presentation['needs_input'] = False
-    assert not recovery_closed(result, prompt)
+    assert not published_completion(result, prompt)
 
 
 @pytest.mark.parametrize('change', ['draft', 'evidence', 'fulfillment', 'approval', 'selection', 'bytes'])
@@ -39,7 +39,7 @@ def test_a_changed_result_cannot_keep_a_stale_terminal_decision(tmp_path, change
         response_fulfilled=False, response_presentation={'recovery_exhausted': True},
         tool_results=[ToolResult('read', 'sensor_read', 'completed', {'value': 7})])
     publish_completion(result, 'request')
-    assert recovery_closed(result, 'request')
+    assert published_completion(result, 'request')
     if change == 'draft': result.final_text = 'Different answer'
     elif change == 'evidence': result.tool_results[0].output['value'] = 8
     elif change == 'fulfillment': result.response_fulfilled = True
@@ -51,15 +51,13 @@ def test_a_changed_result_cannot_keep_a_stale_terminal_decision(tmp_path, change
         path.write_text('value: 8')
         os.utime(path, ns=(timestamp, timestamp))
     assert published_completion(result, 'request') is None
-    # Legacy flags remain, but cannot authorize using a stale checkpoint.
-    assert not recovery_closed(result, 'request')
 
 
 def test_transport_annotations_do_not_reopen_finished_work():
     result = TurnResult('turn', '7', tool_results=[ToolResult('r', 'read', 'completed', {'value': 7})])
     publish_completion(result, 'request', reason='producer_finalized')
     result.tool_results[0].output['artifact_delivery_manifest'] = {'paths': []}
-    assert recovery_closed(result, 'request')
+    assert published_completion(result, 'request')
 
 
 def test_a_completed_lookup_does_not_discharge_a_registered_pending_action():
@@ -73,13 +71,13 @@ def test_a_completed_lookup_does_not_discharge_a_registered_pending_action():
 def test_unfinished_execution_does_not_get_a_checkpoint_from_a_usable_draft():
     result = TurnResult('turn', 'Found it.', tool_results=[ToolResult('r', 'read', 'completed', {'value': 7})])
     assert publish_completion(result, 'request') is None
-    assert not recovery_closed(result, 'request')
+    assert not published_completion(result, 'request')
 
 
 def test_checkpoint_is_runtime_owned_not_a_tool_output_or_presentation_flag():
     result = TurnResult('turn', '7', tool_results=[ToolResult('r', 'read', 'completed', {
         'completion_checkpoint': {'request': 'request', 'reason': 'producer_finalized'}})])
-    assert not recovery_closed(result, 'request')
+    assert not published_completion(result, 'request')
 
 
 def test_completion_checkpoint_is_owned_by_the_original_user_and_conversation():
@@ -268,10 +266,9 @@ def test_retained_answer_is_only_valid_across_unchanged_or_new_read_evidence(tmp
 def test_invalid_serialized_checkpoint_cannot_close_recovery_through_old_flags(change):
     result = {'final_text': 'Elige una opción.', 'response_presentation': {'needs_input': True}}
     publish_completion(result, '¿Cuál?')
-    assert recovery_closed(result, '¿Cuál?')
+    assert published_completion(result, '¿Cuál?')
     if change:
         result['completion_checkpoint'].update(change)
     else:
         del result['completion_checkpoint']['reason']
     assert published_completion(result, '¿Cuál?') is None
-    assert not recovery_closed(result, '¿Cuál?')

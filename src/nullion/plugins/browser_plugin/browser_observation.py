@@ -43,6 +43,22 @@ _DOM_VISIBILITY = """
         && getComputedStyle(el).visibility === 'visible'
         && (!el.checkVisibility || el.checkVisibility({opacityProperty:true, visibilityProperty:true}));
 """
+# What an entry of a list says about itself only in its markup. Needs textOf.
+ENTRY_NOTE = """  // A list can state an entry's condition only in its markup, such as a closed
+  // ticket whose reason sits in a data attribute. Report it next to the text.
+  const entryNote = (el) => {
+    for (const {name, value} of el.attributes) {
+      const note = (name === 'title' || name.startsWith('data-')) ? textOf(value) : '';
+      // Prose only: separate words, or a script that is written without spaces.
+      if (note && note.length <= 160 && !/[{}<>\\[\\]=\\/]/.test(note)
+          && (/\\p{L}\\s+\\p{L}/u.test(note) || /[^\\u0000-\\u024F]/.test(note))
+          && !textOf(el.innerText).includes(note)) return note;
+    }
+    return '';
+  };
+  const entryTag = 'li,tr,[role="listitem"],[role="row"]';
+"""
+
 RENDERED_TEXT = """
   const renderedBlock = (body, node) => {
       // Slotted siblings can render under different shadow-root blocks.

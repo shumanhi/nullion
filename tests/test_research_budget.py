@@ -644,6 +644,19 @@ def test_answer_reserve_retains_slower_model_latency_and_preserves_production_to
         assert artifact['tools'] == [{'name': 'local_write'}] and artifact['timeout'] == 45.
 
 
+def test_a_step_that_still_writes_may_go_on_but_leaves_time_for_a_shorter_answer(monkeypatch):
+    monkeypatch.setenv('NULLION_RESEARCH_WRITING_SECONDS', '100')
+    with research_context() as budget:
+        budget.activate()
+        budget.finish_research('native_call_limit')
+        first = prepare_model_request({'tools': [], 'system': '', 'timeout': 100}, protect_answer=True)
+        assert first.phase == 'writing' and first.time_limit < 50 and 74 < first.writing_limit <= 75
+        budget.writing_started -= 75
+        last = prepare_model_request({'tools': [], 'system': '', 'timeout': 100}, protect_answer=True, force_answer=True)
+        assert last.phase == 'final_answer' and last.writing_limit == last.time_limit > 20
+        assert prepare_model_request({'tools': [], 'system': ''}, production=True).writing_limit is None
+
+
 def test_uncooperative_client_without_timeout_cannot_spend_answer_reserve(monkeypatch):
     from threading import Event
 
@@ -1729,23 +1742,21 @@ def test_planned_browser_discovery_reuses_only_scoped_fresh_reads():
     checkpoint = SimpleNamespace(outcomes={"結果": {"required": True, "kind": "fact", "status": "pending"}})
 
     @given(st.sampled_from(["عرض", "展示", "époque"]), st.booleans(), st.booleans(), st.booleans(),
-           st.sampled_from([None, "https://127.0.0.1/private", "https://[bad#x"]), st.sampled_from([None, "browser_extract_items", "change", "unknown", "browser_extract_text"]), st.sampled_from([None, "same", "different"]))
-    def check(prompt, restricted, selected, fresh, denied, sibling, skill):
+           st.sampled_from([None, "https://127.0.0.1/private", "https://[bad#x"]), st.sampled_from([None, "browser_extract_items", "change", "unknown", "browser_extract_text"]))
+    def check(prompt, restricted, selected, fresh, denied, sibling):
         urls = ["https://a.test/one", denied or "https://b.test/two"]
         names = ["browser_read_pages"] + ([sibling] if sibling else [])
-        if skill == "same" and not denied:
-            urls = urls[:1]
         scope = ToolResult("scope", "request_tool_scope", "completed", {"capabilities": ["web"],
             "required_tool_names": names, "selected_tool_names": names if selected else [],
             "public_source_scope": "supplied_only" if restricted else None,
-            "evidence_policy": "fresh" if fresh else "retained", "learned_browser_skill": {"start_url": urls[0]} if skill else None, "initial_public_pages": urls})
+            "evidence_policy": "fresh" if fresh else "retained", "initial_public_pages": urls})
         with research_context():
             batches = _planned_explicit_read_batches({"user_message": prompt, "tool_registry": tools,
                 "tool_results": [scope]}, [scope], checkpoint)
         assert [page["url"] for batch in batches for page in batch["input"]["pages"]] == (
             # An address that must not be opened is left out. The public one beside it is still read.
-            [url for url in urls if url != denied] if skill != "different" and sibling in (None, "browser_extract_items")
-            and selected and fresh and not restricted and not (denied and skill) else [])
+            [url for url in urls if url != denied] if sibling in (None, "browser_extract_items")
+            and selected and fresh and not restricted else [])
         for batch in batches:
             assert all(page["read_kind"] == ("items" if sibling else "text") for page in batch["input"]["pages"])
     check()

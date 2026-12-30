@@ -2203,3 +2203,30 @@ def test_an_already_met_condition_completes_the_request_with_the_current_result(
     made.output.pop("source_preparation")
     refresh(checkpoint.outcomes, state["tool_results"], registry=f.registry)
     assert ("setup" in pending(checkpoint.outcomes)) == preparation
+
+
+def test_a_tracker_status_the_answer_already_gives_is_not_repeated(monkeypatch):
+    from nullion.live_tracking import interval_text, schedule_numbers
+    from nullion.response_sanitizer import _required_action_receipt_reply
+    from nullion.tools import _action_receipt
+
+    monkeypatch.setenv("NULLION_TIMEZONE", "UTC")
+    job = {"interval_seconds": 600, "expires_at": "2027-01-01T15:00:00+00:00"}
+    numbers = schedule_numbers(job)
+    status = "Checking every 10 minutes until later."
+    changed = ToolResult("change", "update_live_tracker", "completed", {"action_receipt": _action_receipt(
+        action="updated", object_type="live_tracker", object_id="a", summary=status, delivery_required=True,
+        restated_by=numbers)})
+
+    def plan(call, state="verified"):
+        return ToolResult("plan", "request_tool_scope", "completed", {"request_outcomes": {"outcomes": [
+            {"id": "g", "status": state, "evidence": [{"invocation_id": call}]}]}})
+
+    said = f"10分ごとに{numbers[1][0]}時まで確認します。"
+    assert _required_action_receipt_reply(said, [plan("change"), changed]) is None
+    # Without the proof, or with one number missing, the saved status stays below the answer.
+    for answer, results in ((said, [changed]), (said, [plan("other"), changed]), (said, [plan("change", "pending"), changed]),
+                            ("完了しました。", [plan("change"), changed]), ("10分ごと", [plan("change"), changed])):
+        assert _required_action_receipt_reply(answer, results) == f"{answer}\n\n{status}"
+    assert [interval_text(n) for n in (5, 60, 90, 600, 3600, 5400, 21600)] == [
+        "5 seconds", "minute", "90 seconds", "10 minutes", "hour", "90 minutes", "6 hours"]

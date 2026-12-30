@@ -7,8 +7,7 @@ import pytest
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('pooled', [False, True])
-async def test_cancellation_at_indicator_completion_never_restarts_keepalive(monkeypatch, pooled):
+async def test_cancellation_at_indicator_completion_never_restarts_keepalive(monkeypatch):
     from nullion import telegram_app
     target=None
     calls=[]
@@ -17,14 +16,8 @@ async def test_cancellation_at_indicator_completion_never_restarts_keepalive(mon
         # Complete the send at the same boundary as its owner's cancellation.
         # wait_for can consume that cancellation when its child is already done.
         asyncio.get_running_loop().call_soon(target.cancel)
-    class BotContext:
-        async def __aenter__(self):return SimpleNamespace()
-        async def __aexit__(self,*args):pass
-    monkeypatch.setattr(telegram_app,'build_telegram_bot',lambda *a,**kw:BotContext())
     monkeypatch.setattr(telegram_app,'_send_typing_indicator',completed_send)
-    monkeypatch.setattr(telegram_app,'_send_telegram_chat_typing_indicator',completed_send)
-    coroutine=(telegram_app._run_telegram_chat_typing_keepalive('synthetic',chat_id='77',runtime=SimpleNamespace(),text='1')
-               if pooled else telegram_app._run_typing_keepalive(SimpleNamespace(),runtime=SimpleNamespace(),text='1'))
+    coroutine=telegram_app._run_typing_keepalive(SimpleNamespace(),runtime=SimpleNamespace(),text='1')
     target=asyncio.create_task(coroutine)
     try:
         done,_=await asyncio.wait({target},timeout=.2)
@@ -83,9 +76,9 @@ async def test_task_status_active_work_does_not_keep_platform_typing_alive(monke
         refresh_calls.append("called")
         return None
 
-    monkeypatch.setattr(telegram_app, "_run_telegram_chat_typing_keepalive", fake_keepalive)
+    monkeypatch.setattr(telegram_app, "_run_typing_keepalive", fake_keepalive)
     monkeypatch.setattr(telegram_app, "_send_or_edit_telegram_status_message", fake_status_message)
-    monkeypatch.setattr(telegram_app, "_send_telegram_chat_typing_indicator_by_token", fake_typing_refresh)
+    monkeypatch.setattr(telegram_app, "_send_typing_indicator", fake_typing_refresh)
 
     typing_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
     await telegram_app._send_or_edit_telegram_task_status_message(

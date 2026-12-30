@@ -2,16 +2,18 @@
 
 The plan names the site and the kind of page, both from the user's own request or
 saved preference. Nothing here knows any particular kind of item, page or site. A plan
-without such a link starts no work. A link on no particular site stays with the normal
-search, because a page title alone cannot tell two items with one name apart.
+without such a link starts no work. A saved wish can name a site that the plan gives no
+address for. Then the addresses on the pages that were read, or else the results of the
+first search, show which site that is. If none does, the link stays with the normal search.
 The plan can also give the site's own search address. It is asked beside the search
 engine, and the first page that fits is used, so it can add a link but never cost one.
 
-Names come from records already dated inside the requested window, so the reads
-can overlap the writer. Other picks are looked up once they are known, within a
-short limit. No model call is involved. A link is used only if the page is on that site
+Names come from records already dated inside the requested window, and from the answer
+as it is being written, so the reads can overlap the writer. Other picks are looked up
+once they are known, within a short limit. No model call is involved. A link is used only if the page is on that site
 and its title is just the item's name with that word. The title must also repeat a detail
-of the item, such as the service it was found on, or its year. A conflicting year rejects
+of the item, such as the service it was found on, or its year. Without any of that the link
+is shown with a mark, because another item can have the same name. A conflicting year rejects
 the page. The title comes from the opened page, or from a heading in the site's own
 results. A search engine's result is always opened. Failure leaves the answer as it was.
 """
@@ -20,13 +22,14 @@ from __future__ import annotations
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+import json
 import logging
 import re
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 import time
 from urllib.parse import quote_plus, unquote, urlsplit
 
-from nullion.research_item_review import Work, link_matches, names_link_target
+from nullion.research_item_review import Work, link_matches, link_target_on, names_link_target
 
 logger = logging.getLogger(__name__)
 
@@ -47,11 +50,32 @@ COMMON_CELL_SHARE = .8
 
 
 def lookup_fields(outcomes):
-    """Links whose site and kind of page the plan names, by outcome."""
+    """Links whose site and kind of page the plan names, or can still name, by outcome."""
     return {key: fields for key, row in outcomes.items()
             if row.get('required') and (fields := [
                 field for field in (row.get('itemized') or {}).get('fields', ())
-                if field.get('kind') == 'source_link' and names_link_target(field)])}
+                if field.get('kind') == 'source_link' and (names_link_target(field) or _can_name_a_site(field))])}
+
+
+def _can_name_a_site(field):
+    """A saved or stated wish for a separate page, with a label that has room for a site and a title word."""
+    return bool(field.get('lookup_preference') and field.get('link_authority') == 'publisher' and not field.get('required', True)
+                and 2 <= len(re.findall(r'[\w-]+', field.get('label') or '')) <= 4)
+
+
+def _seen_addresses(results):
+    """Every address on the pages that were read, each publisher once."""
+    from nullion.evidence_alignment import publisher_key
+
+    seen = {}
+    for result in results:
+        output = result.output if result.status == 'completed' and isinstance(result.output, dict) else {}
+        for document in output.get('documents') or ():
+            if isinstance(document, dict):
+                for url in (document.get('url'), *(link.get('url') for link in document.get('links') or () if isinstance(link, dict))):
+                    if isinstance(url, str) and url.startswith('https://'):
+                        seen.setdefault(publisher_key(url), url)
+    return tuple(seen.values())
 
 
 def _detail(value, name):
@@ -158,6 +182,7 @@ def start_lookup(prepared, attempt):
     The writer owns that permission. An answer that also used an account must not
     send its details to a search page. A failure here never affects the answer.
     """
+    from nullion.agent_turn.own_page_lookup import OwnPages
     from nullion.request_outcomes import research_has_account_reads
 
     turn, writer = prepared.turn, prepared.writer
@@ -165,9 +190,39 @@ def start_lookup(prepared, attempt):
         return
     try:
         if not research_has_account_reads(turn.results, turn.budget.source_completed, turn.registry):
-            attempt.preferred_links = PreferredLinks(turn, prepared.source.scope).start()
+            lookup = PreferredLinks if lookup_fields(turn.checkpoint.outcomes) else OwnPages
+            attempt.preferred_links = lookup(turn, prepared.source.scope).start()
     except Exception:
         logger.warning('Preferred link lookup could not start', exc_info=True)
+
+
+def _without_year(title):
+    return re.sub(r'\s*[(（]\s*\d{4}\s*[)）]\s*$', '', ' '.join(title.split()))
+
+
+class WrittenNames:
+    """Follows the answer form and hands on the name of each item as soon as it is written."""
+
+    _NAME = re.compile(r'"name"\s*:\s*("(?:[^"\\]|\\.)*")')
+
+    def __init__(self, form_name, add):
+        self._form_name, self._add, self._text, self._read, self.closed = form_name, add, '', 0, False
+
+    def start(self):
+        self._text, self._read = '', 0
+
+    def feed(self, name, delta):
+        if self.closed or name != self._form_name:
+            return
+        self._text += delta
+        if '"' not in delta:
+            return
+        while match := self._NAME.search(self._text, self._read):
+            self._read = match.end()
+            self._add(json.loads(match[1]))
+
+    def close(self):
+        self.closed = True
 
 
 class LookupRecord:
@@ -180,7 +235,11 @@ class LookupRecord:
         self.headed = {}
         # Names whose search and page read both finished, with or without a link.
         self.finished = set()
+        # The wanted links with the site that their label turned out to name, or None. By label and saved words.
+        self.targets = {}
         self.waited = 0.0
+        # The pages found for an entry that only a search engine's list showed, by name, see own_page_lookup.
+        self.own_pages = {}
 
 
 class PreferredLinks:
@@ -201,6 +260,10 @@ class PreferredLinks:
         self.deadline = time.monotonic() + LOOKUP_SECONDS
         self.closed = False
         self.executor = self.future = None
+        self.naming = Lock()  # The first search settles the site for all names.
+        self.naming_queue = Lock()
+        self.written, self.known = deque(), set()
+        self.following = self.seen = None
 
     def start(self):
         from nullion.research_budget import current_budget
@@ -213,6 +276,59 @@ class PreferredLinks:
         self.executor = ThreadPoolExecutor(max_workers=2 * (OWN_SEARCHES + 1), thread_name_prefix='nullion-preferred-link')
         self.future = self.executor.submit(copy_context().run, self._look_up_dated)
         return self
+
+    def add_name(self, name):
+        """Look up an item that the writer just named. Names that come while a search runs share the next one."""
+        with self.naming_queue:
+            if (self.executor is None or self.closed or not (name := _without_year(name)) or name in self.known
+                    or len(self.known) >= MAX_LOOKUP_NAMES):
+                return
+            self.known.add(name)
+            self.written.append(name)
+            if self.following is None or self.following.done():
+                self.following = self.executor.submit(copy_context().run, self._look_up_written)
+
+    def _look_up_written(self):
+        self._wait(self.future, LOOKUP_SECONDS)  # Names from a dated list may be the same.
+        while not self.closed and time.monotonic() < self.deadline:
+            with self.naming_queue:
+                names = [self.written.popleft() for _ in range(len(self.written))]
+                if not names:
+                    self.following = None
+                    return
+            dated = {work.name for works in self.works.values() for work in works}
+            self._look_up([(Work(name), field) for name in names if name not in dated
+                           for fields in self.fields.values() for field in fields], self.deadline)
+
+    def _target(self, field):
+        """The wanted link with its site, if the plan, a page that was read or an earlier search gives it."""
+        if names_link_target(field):
+            return field
+        key = (field['label'], field['lookup_request_excerpt'])
+        if key not in self.record.targets:
+            if self.seen is None:
+                self.seen = _seen_addresses(self.results)
+            if found := link_target_on(field, self.seen):
+                self.record.targets[key] = found
+        return self.record.targets.get(key)
+
+    def _find_target(self, work, field, deadline):
+        """Settle which site a label names by one search for this item, when no page that was read shows it."""
+        from nullion.plugins.browser_plugin.browser_config import browser_search_page
+        from nullion.search_coverage import browser_search_hits, search_result_sites
+
+        key = (field['label'], field['lookup_request_excerpt'])
+        with self.naming:
+            if key not in self.record.targets:
+                found = None
+                if page := browser_search_page(f"{work.name} {field['label']}"):
+                    if not (searched := self._read([page], deadline, [(work, field)], lane=None)):
+                        return None  # Nothing was read, so nothing is settled.
+                    hits = [hit['url'] for hit in browser_search_hits(searched.output, include_directories=False)]
+                    sites = search_result_sites([searched], hits)
+                    found = link_target_on(field, [f'https://{sites[url]}/' if sites.get(url) else url for url in hits])
+                self.record.targets[key] = found
+            return self.record.targets[key]
 
     def _look_up_dated(self):
         # Reading the dates of a long table takes seconds, so it belongs beside the writer too.
@@ -279,6 +395,8 @@ class PreferredLinks:
 
     def _look_up(self, wanted, deadline):
         """Ask the search engine, and beside it the site itself. No search waits for another."""
+        wanted = [(work, target) for work, field in wanted
+                  if (target := self._target(field) or self._find_target(work, field, deadline))]
         names = deque(dict.fromkeys(work.name for work, field in wanted if field.get('link_search')))
         # The page reader opens two pages of one site at a time.
         together = 1 if len(names) <= OWN_SEARCHES else 2
@@ -339,7 +457,9 @@ class PreferredLinks:
                 if link_matches(work, field, page[1], page[0]) and not (own and _own_search_page(field, page[0])):
                     self.record.found[identity] = page
                 elif own:
-                    # The site's own search settles nothing with a page that does not fit.
+                    # The site's own search settles nothing with a page that does not fit. One with only the name can still help.
+                    if link_matches(work, field, page[1], page[0], proven=False):
+                        self.record.found.setdefault(identity, page)
                     continue
                 else:
                     self.record.found.setdefault(identity, page)
@@ -397,7 +517,7 @@ class PreferredLinks:
         years.update(_YEAR.findall(title))
         # Prose can mention the year of another version.
         years.update(field.value for field in fields if isinstance(field.value, str) and _YEAR.fullmatch(field.value))
-        name = re.sub(r'\s*[(（]\s*\d{4}\s*[)）]\s*$', '', title)
+        name = _without_year(title)
         details = {field.value.strip() for field in fields
                    if field.kind == 'fact' and not field.included_in_listing and _detail(field.value, name)}
         details.update(self._service(item, details))
@@ -435,13 +555,14 @@ class PreferredLinks:
                 wanted = {field['id'] for field in self.fields[item.outcome_id]}
                 if slots := {spec['id']: (position, spec) for position, (spec, field) in enumerate(
                         zip(plan['fields'], item.presentation.fields, strict=True))
-                        if spec['id'] in wanted and field.value is None and not field.statement}:
+                        if spec['id'] in wanted and not field.statement and (field.value is None or self._elsewhere(spec, field.value))}:
                     empty[index] = slots
         if not empty:
             return items
         started = time.monotonic()
         deadline = started + max(0, LATE_SECONDS - self.record.waited)
-        self._wait(self.future, min(FINISH_SECONDS, deadline - started))
+        for running in filter(None, (self.future, self.following)):
+            self._wait(running, max(0, min(FINISH_SECONDS, deadline - started) - (time.monotonic() - started)))
         works = {index: self._work(items[index]) for index in empty}
         # A service cannot tell two items with one name apart. Only the year in the title can.
         # One captured record shown in two lists is still one item.
@@ -451,12 +572,21 @@ class PreferredLinks:
                  for index, (work, more) in works.items()}
         # A page can prove nothing about an item without a year or a detail to compare.
         def link(work, key, spec):
+            """(address, whether only the name says that it fits), or None."""
             url, title = self.record.found.get((work.name, key), (None, None))
-            return url if url and link_matches(work, spec, title, url) else None
+            if not url or not (spec := self._target(spec)):
+                return None
+            if link_matches(work, spec, title, url):
+                return url, False
+            # Two picks with one name cannot both have it, and any year in the title would speak for another item.
+            alike = names[title_key(work.name)] == 1 and link_matches(
+                replace(work, years=frozenset({''})), spec, title, url, proven=False)
+            return (url, True) if alike else None
 
         # A page opened before the item's own facts were known can turn out not to fit.
-        late = [index for index, (work, more) in works.items() if more and not all(
-                link(work, key, spec) for key, (_, spec) in empty[index].items())][:MAX_LOOKUP_NAMES]
+        late = [index for index, (work, more) in works.items() if any(
+                (more or (work.name, key) not in self.record.finished) and not ((found := link(work, key, spec)) and not found[1])
+                for key, (_, spec) in empty[index].items())][:MAX_LOOKUP_NAMES]
         if late and time.monotonic() < deadline:
             self._wait(self.executor.submit(
                 copy_context().run, self._look_up,
@@ -464,15 +594,23 @@ class PreferredLinks:
                 deadline), max(0, deadline - time.monotonic()))
         self.record.waited += time.monotonic() - started
         attached, links = list(items), []
+        # An ordinary word of the label can also be the name of some site. Such a site decides nothing before a page on it fits.
+        sure = {(items[index].outcome_id, key) for index, slots in empty.items() for key, (_, spec) in slots.items()
+                if names_link_target(spec) or link(works[index][0], key, spec)}
         for index, slots in empty.items():
             work, item = works[index][0], items[index]
             fields = list(item.presentation.fields)
             for key, (position, spec) in slots.items():
+                if (item.outcome_id, key) not in sure:
+                    continue
                 if (work.name, key) in self.record.finished:
                     self.settled.add((item.identity, item.presentation.title, key))
-                if url := link(work, key, spec):
-                    fields[position] = replace(fields[position], value=url, source_url=url, link_authority='publisher')
-                    links.append(url)
+                if found := link(work, key, spec):
+                    fields[position] = replace(fields[position], value=found[0], source_url=found[0], link_authority='publisher',
+                                               included_in_listing=False, named_alike=found[1])
+                    links.append(found[0])
+                elif fields[position].value is not None:
+                    fields[position] = replace(fields[position], value=None, source_url=None, included_in_listing=False)
             if fields != list(item.presentation.fields):
                 attached[index] = replace(item, presentation=replace(item.presentation, fields=tuple(fields))).for_plan(
                     outcomes[item.outcome_id]['itemized'])
@@ -483,6 +621,12 @@ class PreferredLinks:
             checkpoint.discovered_sources = {**ledger, 'preferred_links': list(dict.fromkeys(
                 (*ledger.get('preferred_links', ()), *links)))}
         return attached
+
+    def _elsewhere(self, spec, url):
+        """Whether a link that was filled in leads to another site than the wanted one."""
+        from nullion.evidence_alignment import same_publisher
+
+        return bool((target := self._target(spec)) and not same_publisher(f"https://{target['link_site']}/", url))
 
     def close(self):
         """Stop reads that no longer have an answer to join."""

@@ -41,9 +41,9 @@ def _itemized_field_qualifies(definition):
 
 
 def contradiction_excludes(plan, definition):
-    """A negative comparison detail cannot retire a recommendation. A failed condition or another kind of item can."""
+    """A negative comparison detail cannot retire a recommendation. A failed condition can."""
     return bool(_open_itemized_shortlist(plan) and definition.get('kind') == 'fact'
-                and (_itemized_field_qualifies(definition) or definition.get('requested_kind')))
+                and _itemized_field_qualifies(definition))
 
 
 class _ItemizedFieldStatus(BaseModel):
@@ -299,7 +299,8 @@ def reviewed_gaps(items):
             else:
                 # A compared item names its own open details (`with_open_details`).
                 compared = review.plan.get('requested_subjects') and item.requested_subject is not None
-                report = (item.supports_follow_up and not compared
+                # An item that no page said anything about counts too, so the answer tells what is missing for it.
+                report = (item.publishable and not compared and (item.eligible or not review.status.missing_eligibility)
                           and (spec.get('required', True) or spec.get('order_by_date')))
             if report:
                 key = spec['kind'], spec['label']
@@ -412,6 +413,7 @@ def subjects_without_items(outcomes, items, submitted=()):
     The plan names what is compared. In any other list of named things, the writer hands in one that no page showed anything
     about with its name alone (``submitted``), so it is never left out silently. In a list of picks, such an entry is just no pick.
     """
+    from nullion.evidence_alignment import requested_names
     from nullion.item_values import names_same
 
     shown = {}
@@ -426,7 +428,8 @@ def subjects_without_items(outcomes, items, submitted=()):
     titles = [item.presentation.title for item in items]
     for entry in submitted:
         name, key = (entry.get('name') or '')[:120], entry.get('outcome')
-        if name and key in shown and not _open_itemized_shortlist(outcomes[key]['itemized']) and not (entry.get('facts') or entry.get('links') or entry.get('retained_item')) and not any(
+        if name and key in shown and not _open_itemized_shortlist(outcomes[key]['itemized']) and not requested_names(
+                outcomes[key]['itemized'].get('requested_subjects') or (), name) and not (entry.get('facts') or entry.get('links') or entry.get('retained_item')) and not any(
                 names_same(name, other) for other in (*titles, *missing)):
             missing[name] = {spec['label']: None for spec in _comparison_details(outcomes[key]['itemized'], name)}
     anywhere = set().union(*shown.values()) if shown else set()
@@ -612,10 +615,12 @@ def reviewed_selection(items, outcomes, *, diagnostics=None, ranking_reviews=Non
         if not item.publishable:
             omissions['discovery_only_items'] += 1
         elif item.review.status.outside_required_time or (
-                item.outcome_id in filled and _open_itemized_shortlist(item.review.plan) and any(
-                    field.other_day and not field.confirmed and _itemized_field_qualifies(spec)
+                anchors[item.outcome_id] and _open_itemized_shortlist(item.review.plan) and any(
+                    (field.surely_other_day or field.other_day and item.outcome_id in filled) and not field.confirmed
+                    and _itemized_field_qualifies(spec)
                     for spec, field in zip(item.review.plan['fields'], item.presentation.fields, strict=True))):
-            # Without a year a day stays open, but a full list does not need an item of another day.
+            # Without a year a day stays open, but a full list does not need an item of another day. One that the writer
+            # says is on other days only fills the list up, as soon as another item fits.
             omissions['outside_window_items'] += 1
         elif (item.outcome_id in filled and _open_itemized_shortlist(item.review.plan)
               and not item.complete and not item.review.status.has_fact and not any(
@@ -678,6 +683,25 @@ def names_link_target(field):
     return bool(field.get('link_site') and field.get('link_word'))
 
 
+def link_target_on(field, urls):
+    """The wanted link with its site and title word, when its own label names the site of one of these addresses.
+
+    The saved words can name a site that the plan gave no address for. An address that was really seen on it settles which
+    site is meant, so no name is ever turned into an address. The words beside the site's name are what the page title shows.
+    """
+    from nullion.evidence_alignment import publisher_domain_matches, publisher_key, title_span
+
+    label = re.findall(r'[\w-]+', field.get('label') or '')
+    excerpt = field.get('lookup_request_excerpt') or ''
+    spans = [(start, end) for size in (3, 2, 1) for start in range(len(label) - size + 1) for end in [start + size]
+             if size < len(label) <= 4 and title_span(' '.join(label[start:end]), excerpt)]
+    for start, end in spans if urls else ():
+        if url := next((url for url in urls if publisher_domain_matches(url, ' '.join(label[start:end]))), None):
+            *others, word = label[:start] + label[end:]
+            return {**field, 'link_site': publisher_key(url), 'link_word': word, **({'link_qualifier': others[0]} if len(others) == 1 else {})}
+    return None
+
+
 def link_matches(work, field, title, url, *, proven=True):
     """Every part of the page title has to be about this item. One unexplained part rejects the page.
 
@@ -698,8 +722,8 @@ def link_matches(work, field, title, url, *, proven=True):
     # An older work can share the name. Ignore years that are part of the name.
     rest = title[:span[0]] + '\0' + title[span[1]:]
     shown = set(_YEAR.findall(rest))
-    if not shown <= work.years:
-        return False
+    if not shown <= work.years and (proven or work.years):
+        return False  # Before anything is known about the item, a year says nothing against it.
     if proven and not shown and not any(title_span(detail, rest) for detail in details):
         return False
     worded = False

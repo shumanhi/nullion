@@ -1,7 +1,9 @@
 """At its limit a request asks once. Continue adds one portion and repeats no finished action."""
 import asyncio
 import os
+import re
 import sqlite3
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -248,7 +250,7 @@ def test_telegram_buttons_continue_once_or_stop(tmp_path, monkeypatch, choice):
         assert model.creates == 2 and sum(FINAL in text for text in sent) == 1
 
 
-@pytest.mark.parametrize("ending", ["handed_in", "text", "broken_form", "text_beside_tools", "cut_off"])
+@pytest.mark.parametrize("ending", ["handed_in", "text", "broken_form", "text_beside_tools", "cut_off", "long_answer", "too_long_answer"])
 def test_an_answer_written_at_a_call_limit_is_delivered(tmp_path, monkeypatch, ending):
     """The reads ran out, the answer did not. Only without one is there a question."""
     from fastapi.testclient import TestClient
@@ -263,9 +265,13 @@ def test_an_answer_written_at_a_call_limit_is_delivered(tmp_path, monkeypatch, e
     runtime = isolate(tmp_path, monkeypatch)
     monkeypatch.setenv("NULLION_CODE_MODE", "off")
     monkeypatch.setenv("NULLION_RESEARCH_TOOL_CALLS", "2")
-    if ending != "text_beside_tools":  # No time for more tools: the next call may only answer.
+    beside_tools = ending in ("text_beside_tools", "long_answer", "too_long_answer")
+    if ending.endswith("long_answer"):
+        # This step gets 2 seconds if nothing arrives, 6 while it writes, and the rest is for a shorter answer.
+        monkeypatch.setenv("NULLION_RESEARCH_WRITING_SECONDS", "8")
+    if not beside_tools:  # No time for more tools: the next call may only answer.
         monkeypatch.setattr(ResearchBudget, "discretionary_writing_seconds", lambda self, *args, **options: None)
-    refs, calls, phases = [], [], []
+    refs, calls, phases, slow = [], [], [], []
     written = "Reçu 1 : 41 €\nReçu 2 : 42 €\nLe reçu 3 n’a pas pu être ouvert."
 
     def read(invocation):
@@ -281,6 +287,8 @@ def test_an_answer_written_at_a_call_limit_is_delivered(tmp_path, monkeypatch, e
                                capability_tags=("web",)), read)
 
     class Reader:
+        ends_when_silent = ending.endswith("long_answer")
+
         def create(self, **request):
             if reply := workflow_provider_reply(request, completion=False):
                 return reply
@@ -294,7 +302,11 @@ def test_an_answer_written_at_a_call_limit_is_delivered(tmp_path, monkeypatch, e
             elif len(calls) < 5 and "letters_read" in names:
                 reply = call("letters_read", {"number": len(calls)})
                 reply["content"].append({"type": "text", "text": "J’ouvre la suite."})
-            elif ending == "handed_in":
+            elif ending == "handed_in" or ending.endswith("long_answer"):
+                if ending != "handed_in":
+                    slow.append("much shorter" in request["system"])
+                    if len(slow) == 1:
+                        time.sleep(3.5 if ending == "long_answer" else 7)
                 reply = call("present_research_answer", {
                     "answer": written,
                     "findings": [{"text": refs[0][1], "evidence": [{"evidence_ref": refs[0][0]}]}],
@@ -321,7 +333,8 @@ def test_an_answer_written_at_a_call_limit_is_delivered(tmp_path, monkeypatch, e
     assert "ouvre la suite" not in shown, "A note beside another step is not the answer"
     assert ("not confirmed" in shown) is ending.startswith("text") and '"answer"' not in shown, shown
     assert shown.count("Tous les reçus") == 1, shown
-    assert all(only_answer is (ending != "text_beside_tools") for only_answer in phases)
+    assert all(only_answer is not beside_tools for only_answer in phases)
+    assert slow == {"long_answer": [False], "too_long_answer": [False, True]}.get(ending, [])
 
 
 def test_a_finished_action_is_never_called_undone(tmp_path, monkeypatch):
@@ -385,4 +398,125 @@ def test_a_request_goes_on_by_itself_and_never_asks(tmp_path, monkeypatch, new, 
     with TestClient(create_app(runtime, AgentOrchestrator(model_client=Reader()), registry)) as client:
         reply = client.post("/api/chat", json={"text": "Lis mes lettres", "conversation_id": "web:letters"}).json()
     assert len(opened) == reads and reply["type"] == "message" and "Voici les lettres lues." in reply["text"], reply
+    assert not runtime.store.list_approval_requests()
+
+
+@pytest.mark.parametrize("done, asks, pick", [(False, False, "1"), (False, True, "2"), (True, True, None)])
+def test_a_limit_passed_after_the_reading_ended_still_names_the_open_action(tmp_path, monkeypatch, done, asks, pick):
+    """The model never says that the task is missing, so the reply itself has to. Then the person picks Continue or Stop."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fastapi.testclient import TestClient
+
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.chat_operator import handle_chat_operator_message
+    from nullion.tools import ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import call, text
+
+    runtime, model, _, _ = _app(tmp_path, monkeypatch, "personal_task_save")
+    registry, asked = runtime.active_tool_registry, []
+    monkeypatch.setenv("NULLION_RESEARCH_TOOL_CALLS", "1")
+
+    def read(invocation):
+        return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {"text": f"Lettre {len(asked)}"})
+
+    registry.register(ToolSpec("letters_read", "Read one letter", ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 2,
+                               capability_tags=("web",)), read)
+
+    class Reader:
+        created = confirmed = False
+        continued = 0
+        second = None
+
+        def create(self, **request):
+            if reply := workflow_provider_reply(request, completion=False):
+                return reply
+            if self.continued:
+                self.continued += 1
+                names = {tool["name"] for tool in request.get("tools") or ()}
+                assert self.continued < 12, "The continued request never ended"
+                if self.continued == 2:
+                    # The same pick again while this one is at work.
+                    pool = ThreadPoolExecutor(1)
+                    waiting = pool.submit(client.post, "/api/chat", json={"text": "1", "conversation_id": "web:late"})
+                    pool.shutdown(wait=False)
+                    self.second = waiting.result(timeout=20).json()
+                if not self.created and "personal_task_save" in names:
+                    self.created = True
+                    reply = call("personal_task_save", {"operation": "create", "title": "Météo"})
+                elif not self.created:
+                    reply = call("request_tool_scope", {
+                        "capabilities": ["personal_tasks"], "tool_names": ["personal_task_save"],
+                        "required_tool_names": ["personal_task_save"],
+                        "required_outcomes": [{"id": "job", "kind": "action", "description": "Météo"}]})
+                elif not self.confirmed and "request_tool_scope" in names:
+                    self.confirmed = True
+                    saved = re.findall(r'"invocation_id": "([^"]+)", "output": \{"action_receipt"', str(request["messages"]))[-1]
+                    reply = call("request_tool_scope", {"capabilities": [], "outcome_updates": [{
+                        "id": "job", "status": "verified", "evidence": [
+                            {"invocation_id": saved, "json_pointer": "/persisted", "value": True}]}]})
+                else:
+                    return text("La tâche est notée.")
+                reply["content"][0]["id"] += f"c{self.continued}"
+                return reply
+            asked.append(request)
+            assert len(asked) < 30, "The request never ended"
+            names = {tool["name"] for tool in request.get("tools") or ()}
+            if len(asked) == 1:
+                reply = call("request_tool_scope", {
+                    "capabilities": ["web", "personal_tasks"],
+                    "tool_names": ["letters_read", "personal_task_save", "personal_tasks_list"],
+                    "required_tool_names": ["letters_read", "personal_task_save"],
+                    "required_outcomes": [{"id": "job", "kind": "action", "description": "Météo"},
+                                          *([{"id": "rest", "kind": "fact", "description": "Les lettres"}] if asks else [])]})
+            elif "letters_read" in names:
+                reply = call("letters_read", {"number": len(asked)})
+            elif done and not self.created and "personal_task_save" in names:
+                self.created = True
+                reply = call("personal_task_save", {"operation": "create", "title": "Météo"})
+            elif not done and "personal_task_save" in names:
+                # It keeps looking things up, although the action is all that is left.
+                reply = call("memory_search", {"query": f"Météo {len(asked)}"})
+            elif "personal_tasks_list" in names:
+                reply = call("personal_tasks_list", {"status": ("pending", "completed", "archived", "all")[len(asked) % 4]})
+            else:
+                return text("Voici les lettres lues.")
+            reply["content"][0]["id"] += str(len(asked))
+            return reply
+
+    reader = Reader()
+    with TestClient(create_app(runtime, AgentOrchestrator(model_client=reader), registry)) as client:
+        reply = client.post("/api/chat", json={"text": "Lis mes lettres et note la tâche Météo",
+                                               "conversation_id": "web:late"}).json()
+        before = len(_effects(runtime, model))
+        if pick:
+            reader.continued = int(pick == "1")
+            picked = client.post("/api/chat", json={"text": pick, "conversation_id": "web:late"}).json()
+            assert picked["type"] == "message", picked
+            assert len(_effects(runtime, model)) == (pick == "1"), picked
+            assert ("I’ll stop here" in picked["text"]) is (pick == "2"), picked
+        if pick == "1":
+            # The same pick counts once: during the work, afterwards, and as a reply to the old message.
+            assert "already continuing" in reader.second["text"], reader.second
+            asked_before = reader.continued
+            again = client.post("/api/chat", json={"text": "1", "conversation_id": "web:late"}).json()["text"]
+            old = next(row for row in runtime.store.list_recent_conversation_events("web:late", event_type="conversation.chat_turn")
+                       if (row.get("pending_request") or {}).get("research_stop_option"))
+            quoted = handle_chat_operator_message(
+                runtime, "1", chat_id="web:late", agent_orchestrator=AgentOrchestrator(model_client=reader), turn_id="web:late:quoted",
+                reply_context={"platform": "web", "reply_to_turn_id": old["turn_id"], "reply_to_text": old["assistant_reply"],
+                               "reply_to_from_bot": True})
+            assert len(_effects(runtime, model)) == 1 and reader.continued == asked_before, (again, quoted)
+            assert "already continued" in again and "La tâche est notée." in again and "already continued" in quoted, (again, quoted)
+    # Going on would start the request again, so there is no choice once something was done.
+    assert ("1. Continue with the same requirements\n2. Stop here" in reply["text"]) is not done, reply
+    assert before == done and reply["type"] == "message" and "Voici les lettres lues." in reply["text"], reply
+    assert ("Not done: Météo" in reply["text"]) is not done, reply
+    assert ("not confirmed against the sources" in reply["text"]) is asks, reply
+    if not done:
+        assert "what was not done and why" in asked[-1]["system"]
+        ended = [row for row in runtime.store.list_recent_conversation_events(
+            "web:late", event_type="conversation.research_budget")]
+        assert ended[0]["reason"] == "question_limit", ended  # Of the first request. A continued one has its own.
     assert not runtime.store.list_approval_requests()

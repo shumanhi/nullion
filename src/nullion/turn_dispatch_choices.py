@@ -8,6 +8,7 @@ the selected conversation/turn has been revalidated.
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
 
 from pydantic import AwareDatetime, BaseModel, StrictStr, ValidationError
 
@@ -15,6 +16,8 @@ from .conversation_runtime import ConversationTurnDisposition
 
 
 CHOICE_EVENT = "conversation.dispatch_choice"
+CONTINUED_EVENT = "conversation.request_continued"
+_CONTINUED_LOCK = Lock()
 
 
 class _PendingDispatchChoice(BaseModel):
@@ -710,6 +713,35 @@ def recorded_choice_label(question, option):
     return None
 
 
+def last_answer(store, conversation_id):
+    """The last reply as the person got it, with its recorded menu."""
+    latest = _events(store, conversation_id, "conversation.chat_turn", 1) if store is not None else ()
+    return _as_shown(store, conversation_id, latest[-1]) if latest else {}
+
+
+def accepted_words(message, answer, menu=()):
+    """What a message takes from the last answer: the option behind its number, or else what was offered.
+
+    Offered are the options of the recorded menu ("1 and 2", "both") and a question that ends the answer ("yes").
+    Nothing else of an earlier answer was asked for, above all not the facts in a numbered result list.
+    """
+    from nullion.intent_router import _matching_numbered_options
+    from nullion.markdown_tables import markdown_numbered_groups
+    from nullion.turn_performance import without_performance
+
+    answer = without_performance(str(answer or ""))
+    selected, blocks, _ = _matching_numbered_options(message, answer)
+    if menu and selected is not None:
+        picked = recorded_choice_label({"numbered_choices": menu}, int(selected)) or ""
+    else:
+        picked = "\n".join(blocks[0][selected]) if len(blocks) == 1 else ""
+    if picked:
+        return picked
+    last = markdown_numbered_groups(answer)[1].rpartition("\n")[2].strip()
+    offer = last if last.rstrip("*_ )").endswith(("?", "\uff1f", "\u061f")) else ""
+    return "\n".join(part for part in (*map(str, menu or ()), offer) if part)
+
+
 def repeated_choice_card(store, conversation_id, parent_turn_id, message):
     """The card opened by the same number for the same menu, if it is open or running: (approval id, running).
 
@@ -732,6 +764,40 @@ def repeated_choice_card(store, conversation_id, parent_turn_id, message):
             if card_id is not None:
                 return card_id, running
     return None, False
+
+
+def continue_once(store, conversation_id, turn, message, *, offered):
+    """Note that this turn picked "Continue", so the same menu never starts its request a second time.
+
+    None: this turn may go on. Else what the first pick brought: its saved turn, or an empty one while it is still at work.
+    `offered` says that the message picks Continue from the menu of its parent turn. Without it, the same number again
+    right after the continued request ended also counts, but only if that reply is finished and does not offer the number itself.
+    Otherwise the number can answer what it asked.
+    """
+    picked = str(message or "").strip()
+    if not picked.isdecimal() or len(picked) > 2:
+        return None
+    with _CONTINUED_LOCK:
+        parent = turn.parent_turn_id
+        if not offered and not parent:
+            parent = next((row.get("turn_id") for row in _events(store, conversation_id, "conversation.chat_turn", 1)), None)
+        marks = [row for row in _events(store, conversation_id, CONTINUED_EVENT, 50) if row.get("number") == int(picked)]
+        mark = next((row for row in marks if row.get("menu_turn_id" if offered else "turn_id") == parent), None)
+        if mark is None and not offered or mark is not None and mark.get("turn_id") == turn.turn_id:
+            return None
+        first = mark.get("first_turn_id") if mark else turn.turn_id
+        reply = {}
+        if mark is not None:
+            rows = {row.get("turn_id"): row for row in _events(store, conversation_id, "conversation.chat_turn", 50)}
+            before = rows.get(parent) or {}
+            if not offered and (before.get("response_fulfilled") is not True or before.get("needs_input") or _has_option(before, picked)):
+                return None
+            reply = rows.get(first) or {}
+        store.add_conversation_event({
+            "event_type": CONTINUED_EVENT, "conversation_id": conversation_id, "turn_id": turn.turn_id, "number": int(picked),
+            "menu_turn_id": mark.get("menu_turn_id") if mark else parent, "first_turn_id": first,
+            "created_at": datetime.now(timezone.utc).isoformat()})
+        return None if mark is None else reply
 
 
 def tracking_choice_answer(store, conversation_id, turn, *, option=None, label=None):

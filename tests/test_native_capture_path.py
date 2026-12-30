@@ -144,27 +144,26 @@ def test_mixed_scope_waits_for_item_index_and_dispatches_only_offered_inspection
     assert source.inspection_available == (INSPECT_TOOL in offered) == ((existing or compact) and not stalled)
 
 
-@given(batch=st.booleans(), inspectable=st.booleans(), missing=st.booleans(), stalled=st.booleans())
-def test_section_scope_uses_the_same_inspection_policy(batch, inspectable, missing, stalled):
+@given(read=st.booleans(), recovering=st.booleans(), shown=st.booleans(), stalled=st.booleans(),
+       untried=st.booleans(), visiting=st.booleans())
+def test_the_writer_follows_at_once_when_every_named_page_is_read(read, recovering, shown, stalled, untried, visiting):
     from nullion.agent_turn.request import (
-        _ModelAttempt, _ModelPrompt, _ModelProvider, _ModelRequest, _PreparedModel, _SourceContext, _WriterPlan,
+        _ControlHandoff, _ModelAttempt, _ModelPrompt, _ModelProvider, _ModelRequest, _PreparedModel, _SourceContext,
+        _WriterPlan,
     )
-    from nullion.agent_turn.research_workflow import _route_research
+    from nullion.agent_turn.research_workflow import _research_tools
+    from nullion.page_answer import PageEvidence
     from nullion.retained_work_context import INSPECT_DEFINITION
 
-    urls = ["https://example.test/a"] + (["https://example.test/b"] if batch else [])
-    submit = {"name": "present_research_answer", "input_schema": {"properties": {"sections": {}}}}
-    source = _SourceContext(repeated_without_new_evidence=stalled)
-    writer = _WriterPlan(tool=submit, cited_scope=({"項目": {}}, ["参照"], urls))
+    submit = {"name": "present_research_answer", "input_schema": {"properties": {"answer": {}}}}
+    source = _SourceContext(repeated_without_new_evidence=stalled, supplied_pages_read=read, public_read_ready=True,
+                            recovery_pending=recovering, untried_source=untried,
+                            control_handoff=_ControlHandoff("controls", "besuch") if visiting else None, inspection_available=not stalled)
     plan = _PreparedModel(_ModelRequest({}, None, None, None, None, 1, None), source,
-                          _ModelPrompt(), writer, _ModelProvider())
+                          _ModelPrompt(), _WriterPlan(tool=submit, prose_pages=True), _ModelProvider())
     reader = {"name": "browser_read_pages"}
     attempt = _ModelAttempt(phase="research", options={"tools": [reader, INSPECT_DEFINITION], "system": ""})
-    attempt.evidence.displayed = {"段落": "本文"}
-    attempt.evidence.metrics["inspectable_pages"] = int(inspectable)
-    attempt.evidence.catalog = {str(i): {"kind": "source_link", "url": url}
-                                for i, url in enumerate(urls[1:] if missing else urls)}
-    _route_research(plan, attempt, 1)
-    assert (attempt.evidence.section_refs is None) == missing
-    assert (reader in attempt.options["tools"]) == missing
-    assert source.inspection_available == (not stalled and (missing or batch or inspectable))
+    attempt.evidence.pages = PageEvidence(()) if shown else None
+    tools = _research_tools(plan, attempt)
+    assert submit in tools and (reader not in tools) == (read and shown and not (recovering or untried or visiting))
+    assert (INSPECT_DEFINITION in tools) == source.can_inspect

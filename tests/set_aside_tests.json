@@ -2,7 +2,11 @@
   "groups": {
     "main-model-decides": "The model that answers now picks its tools itself for every follow-up, link and photo, so no rule decides that before it.",
     "separate-guess-removed": "No separate guess picks a tool before the model that answers does.",
-    "chat-analysis-removed": "The route that analysed a chat for skills was removed with general skill learning. /auto-skill stays."
+    "chat-analysis-removed": "The route that analysed a chat for skills was removed, and learning skills from chats is gone.",
+    "chat-rounds-removed": "The chat no longer runs a finished request again, so the functions these tests call are gone.",
+    "picture-shortcut-removed": "The web chat has no shortcut for pictures before the model answers, so the function these tests call is gone.",
+    "short-section-form-removed": "An answer about given addresses is written from the whole pages like any other, so the form with short sections that these tests call is gone.",
+    "chat-shortcuts-removed": "The chat opens pages, takes pictures and reads one source through the model's own steps, so the shortcuts that these tests call are gone."
   },
   "faults": {},
   "tests": {
@@ -17,10 +21,336 @@
     },
     "tests/test_high_coverage_operator_telegram_helpers.py": {
       "test_safe_direct_read_preflight_does_not_choose_between_calendar_and_weather": "separate-guess-removed",
-      "test_safe_direct_read_preflight_uses_memory_only_connector_snapshot": "separate-guess-removed"
+      "test_safe_direct_read_preflight_uses_memory_only_connector_snapshot": "separate-guess-removed",
+      "test_account_read_retry_includes_source_selection_scope_context": "chat-rounds-removed",
+      "test_artifact_browser_followup_extracts_page_directly_from_session": "chat-rounds-removed",
+      "test_chat_operator_account_read_direct_fallback_does_not_pick_tool_from_reply_text": "chat-rounds-removed",
+      "test_chat_operator_account_read_empty_retry_does_not_invent_arguments_even_with_structured_scope": "chat-rounds-removed",
+      "test_chat_operator_account_read_retry_rejects_structured_calendar_tool_without_connector_flag": "chat-rounds-removed",
+      "test_chat_operator_ambiguous_scope_markup_forces_typed_scope_decision": "chat-rounds-removed",
+      "test_chat_operator_connector_skill_retry_does_not_require_scope_tool": "chat-rounds-removed",
+      "test_chat_operator_connector_skill_scope_retry_reuses_accepted_skill": "chat-rounds-removed",
+      "test_chat_operator_local_system_fallback_does_not_override_declined_scope": "chat-rounds-removed",
+      "test_chat_operator_local_system_fallback_does_not_retry_after_discovery_matches": "chat-rounds-removed",
+      "test_chat_operator_local_system_fallback_does_not_retry_read_failure_after_write_tool": "chat-rounds-removed",
+      "test_chat_operator_local_system_fallback_does_not_retry_when_scope_declines_terminal": "chat-rounds-removed",
+      "test_chat_operator_local_system_fallback_preserves_discovery_after_empty_terminal_retry": "chat-rounds-removed",
+      "test_chat_operator_local_system_fallback_recovers_approval_command_draft": "chat-rounds-removed",
+      "test_chat_operator_local_system_fallback_recovers_no_tool_shell_denial": "chat-rounds-removed",
+      "test_chat_operator_local_system_fallback_retries_after_local_pdf_read_failure": "chat-rounds-removed",
+      "test_chat_operator_loose_tool_use_json_body_runs_safe_read_directly": "chat-rounds-removed",
+      "test_chat_operator_media_directive_without_tools_recovers_file_scope": "chat-rounds-removed",
+      "test_chat_operator_missing_scope_retry_wraps_raw_base_registry": "chat-rounds-removed",
+      "test_chat_operator_missing_tool_scope_retry_does_not_slow_plain_reply": "chat-rounds-removed",
+      "test_chat_operator_missing_tool_scope_retry_exposes_scope_request_from_base_registry": "chat-rounds-removed",
+      "test_chat_operator_missing_tool_scope_retry_forces_structured_scope_after_scope_tool": "chat-rounds-removed",
+      "test_chat_operator_missing_tool_scope_retry_ignores_reply_phrase_without_scope_gateway": "chat-rounds-removed",
+      "test_chat_operator_missing_tool_scope_retry_preserves_reply_when_scope_tool_not_used": "chat-rounds-removed",
+      "test_chat_operator_missing_tool_scope_retry_recovers_capability_denial_scheduler": "chat-rounds-removed",
+      "test_chat_operator_missing_tool_scope_retry_recovers_local_shell_denial": "chat-rounds-removed",
+      "test_chat_operator_missing_tool_scope_retry_recovers_scheduler_clarification": "chat-rounds-removed",
+      "test_chat_operator_missing_tool_scope_retry_uses_scheduler_action_defaults": "chat-rounds-removed",
+      "test_chat_operator_model_request_scope_markup_retries_scheduler_tools": "chat-rounds-removed",
+      "test_chat_operator_model_tool_call_attribute_body_retries_with_named_tool": "chat-rounds-removed",
+      "test_chat_operator_model_tool_request_direct_json_body_retries_with_named_tool": "chat-rounds-removed",
+      "test_chat_operator_model_tool_request_json_body_retries_with_calendar_tool": "chat-rounds-removed",
+      "test_chat_operator_model_tool_request_retries_even_after_context_tool_result": "chat-rounds-removed",
+      "test_chat_operator_model_tool_request_tag_retries_with_calendar_tool": "chat-rounds-removed",
+      "test_chat_operator_model_tool_retry_preserves_active_required_source_contract": "chat-rounds-removed",
+      "test_chat_operator_model_tool_use_input_body_retries_with_named_tool": "chat-rounds-removed",
+      "test_chat_operator_model_tool_use_self_closing_retries_with_named_tool": "chat-rounds-removed",
+      "test_chat_operator_no_tool_retry_clarifies_unanchored_local_discovery_request": "chat-rounds-removed",
+      "test_chat_operator_no_tool_retry_continues_after_partial_tool_unfulfilled_draft": "chat-rounds-removed",
+      "test_chat_operator_no_tool_retry_keeps_complete_plain_reply_on_fast_path": "chat-rounds-removed",
+      "test_chat_operator_no_tool_retry_reports_image_generation_setup_when_tool_absent": "chat-rounds-removed",
+      "test_chat_operator_no_tool_retry_skips_completed_scheduler_read_only": "chat-rounds-removed",
+      "test_chat_operator_no_tool_retry_uses_filename_extension_signal_without_media": "chat-rounds-removed",
+      "test_chat_operator_no_tool_retry_verifies_model_media_path_before_delivery": "chat-rounds-removed",
+      "test_chat_operator_no_tool_scope_retry_uses_explicit_connector_identifier": "chat-rounds-removed",
+      "test_chat_operator_no_tool_second_chance_uses_structured_scheduler_scope": "chat-rounds-removed",
+      "test_chat_operator_numbered_no_tool_clarification_retries_structured_scheduler_scope": "chat-rounds-removed",
+      "test_chat_operator_raw_payload_block_recovers_from_typed_tool_scope_decision": "chat-rounds-removed",
+      "test_chat_operator_request_scope_markup_retries_even_with_unverified_media_artifact": "chat-rounds-removed",
+      "test_chat_operator_request_scope_markup_retries_singular_file_family": "chat-rounds-removed",
+      "test_chat_operator_request_scope_markup_retries_web_scope_without_exact_tools": "chat-rounds-removed",
+      "test_chat_operator_saved_history_structured_target_fallback_is_single_target_only": "chat-rounds-removed",
+      "test_chat_operator_scheduler_mutation_fallback_allows_history_when_scope_is_not_scheduler": "chat-rounds-removed",
+      "test_chat_operator_scheduler_mutation_fallback_recovers_after_history_misroute": "chat-rounds-removed",
+      "test_chat_operator_scheduler_mutation_fallback_recovers_after_read_only_listing": "chat-rounds-removed",
+      "test_chat_operator_scheduler_mutation_fallback_recovers_after_unfulfilled_read_only_listing": "chat-rounds-removed",
+      "test_chat_operator_scheduler_mutation_fallback_uses_active_retry_scope_after_model_directive": "chat-rounds-removed",
+      "test_chat_operator_scheduler_object_schema_cannot_authorize_mutation": "chat-rounds-removed",
+      "test_chat_operator_scheduler_read_verification_covers_manual_run_once": "chat-rounds-removed",
+      "test_chat_operator_scheduler_read_verification_uses_base_registry_after_action": "chat-rounds-removed",
+      "test_chat_operator_scheduler_run_fallback_does_not_retry_plain_no_tool_reply": "chat-rounds-removed",
+      "test_chat_operator_scheduler_run_fallback_recovers_after_browser_misroute": "chat-rounds-removed",
+      "test_chat_operator_scheduler_run_fallback_recovers_from_structured_no_tool_scheduler_scope": "chat-rounds-removed",
+      "test_chat_operator_scheduler_run_fallback_requires_structured_scheduler_decision": "chat-rounds-removed",
+      "test_chat_operator_schema_followup_retry_does_not_add_browser_screenshot_without_artifact_evidence": "chat-rounds-removed",
+      "test_chat_operator_schema_followup_retry_keeps_open_url_continuations_read_only": "chat-rounds-removed",
+      "test_chat_operator_schema_followup_retry_narrows_to_named_tool": "chat-rounds-removed",
+      "test_chat_operator_schema_followup_retry_preserves_initial_result_on_backend_failure": "chat-rounds-removed",
+      "test_chat_operator_schema_followup_retry_preserves_substantive_result_when_retry_has_no_tools": "chat-rounds-removed",
+      "test_chat_operator_schema_followup_retry_refreshes_saved_history_account_read": "chat-rounds-removed",
+      "test_chat_operator_schema_followup_retry_skips_after_requested_artifact": "chat-rounds-removed",
+      "test_chat_operator_schema_followup_retry_skips_browser_continuation_after_verified_answer": "chat-rounds-removed",
+      "test_chat_operator_schema_followup_retry_skips_browser_metadata_after_read_answer": "chat-rounds-removed",
+      "test_chat_operator_schema_followup_retry_uses_continuation_metadata_without_reply_phrase": "chat-rounds-removed",
+      "test_chat_operator_schema_followup_retry_uses_source_search_after_invalid_email_read": "chat-rounds-removed",
+      "test_chat_operator_schema_followup_retry_uses_tool_continuation_metadata": "chat-rounds-removed",
+      "test_chat_operator_schema_followup_skips_model_retry_after_required_sources_are_complete": "chat-rounds-removed",
+      "test_chat_operator_tool_alias_markup_retries_scheduler_mutation_tools": "chat-rounds-removed",
+      "test_common_retries_do_not_reset_an_exhausted_agent_iteration_budget": "chat-rounds-removed",
+      "test_deferred_run_cron_receipt_stops_common_retry_chain": "chat-rounds-removed",
+      "test_failed_browser_plus_file_search_result_allows_exact_account_read_recovery": "chat-rounds-removed",
+      "test_model_tool_request_weather_recovery_invokes_direct_read_without_retry_model": "chat-rounds-removed",
+      "test_no_tool_scope_retry_keeps_weather_interpretation_with_primary": "chat-rounds-removed",
+      "test_no_tool_scope_retry_skips_when_requested_artifact_already_exists": "chat-rounds-removed",
+      "test_numeric_source_selection_retries_visible_account_read_tools": "chat-rounds-removed",
+      "test_plain_complete_reply_bypasses_recovery_with_safe_direct_read_tools_visible": "chat-rounds-removed",
+      "test_required_attachment_repair_does_not_run_before_required_sources_complete": "chat-rounds-removed",
+      "test_schema_followup_does_not_expand_completed_requested_url_open": "chat-rounds-removed",
+      "test_schema_followup_retry_resolves_structured_email_links": "chat-rounds-removed",
+      "test_scope_only_plain_reply_bypasses_common_retry_chain": "chat-rounds-removed",
+      "test_shared_account_read_retry_does_not_override_structured_web_scope": "chat-rounds-removed",
+      "test_shared_account_read_retry_does_not_promote_numbered_draft_when_scope_classifier_is_empty": "chat-rounds-removed",
+      "test_shared_account_read_retry_does_not_read_single_option_source_picker_without_selection": "chat-rounds-removed",
+      "test_shared_account_read_retry_forces_scope_after_context_discovery_misroute": "chat-rounds-removed",
+      "test_shared_account_read_retry_leaves_no_tool_drafts_to_general_recovery": "chat-rounds-removed",
+      "test_shared_account_read_retry_recovers_after_history_only_account_miss": "chat-rounds-removed",
+      "test_shared_account_read_retry_requires_structured_connector_scope_after_discovery": "chat-rounds-removed",
+      "test_shared_account_read_retry_skips_without_visible_read_tool": "chat-rounds-removed",
+      "test_shared_account_read_retry_uses_visible_read_tool_after_option_prompt": "chat-rounds-removed",
+      "test_shared_saved_history_retry_can_skip_history_search_for_unanchored_vague_reference": "chat-rounds-removed",
+      "test_shared_saved_history_retry_does_not_retry_complete_no_tool_numbered_reply": "chat-rounds-removed",
+      "test_shared_saved_history_retry_preserves_clarification_for_unanchored_vague_reference": "chat-rounds-removed",
+      "test_shared_saved_history_retry_requires_structured_anchor_even_after_history_search": "chat-rounds-removed",
+      "test_shared_saved_history_retry_runs_platform_callback_and_applies_fallback": "chat-rounds-removed",
+      "test_shared_saved_history_retry_skips_after_substantive_tool_work": "chat-rounds-removed",
+      "test_shared_saved_history_retry_skips_independent_no_tool_ambiguity": "chat-rounds-removed",
+      "test_source_selection_scope_result_does_not_read_email_family_without_selection": "chat-rounds-removed",
+      "test_source_selection_scope_result_stops_before_exact_account_read_without_selection": "chat-rounds-removed",
+      "test_source_selection_scope_result_stops_common_retry_chain": "chat-rounds-removed",
+      "test_source_selection_single_account_source_stops_before_account_tools": "chat-rounds-removed",
+      "test_chat_operator_retries_history_only_answer_with_saved_evidence_tool": "chat-rounds-removed",
+      "test_plain_no_tool_direct_model_reply_uses_compact_no_tool_prompt": "chat-shortcuts-removed",
+      "test_scoped_safe_read_direct_weather_uses_structured_arguments": "chat-shortcuts-removed",
+      "test_scoped_safe_read_timeout_does_not_substitute_profile_weather": "chat-shortcuts-removed",
+      "test_direct_open_url_uses_browser_navigate_without_agent_loop": "chat-shortcuts-removed",
+      "test_direct_open_url_finishes_without_automatic_read_verification": "chat-shortcuts-removed",
+      "test_direct_open_url_allows_typed_validation_tools_without_agent_loop": "chat-shortcuts-removed",
+      "test_direct_open_url_allows_narrow_browser_interaction_navigation": "chat-shortcuts-removed",
+      "test_direct_open_url_rejects_broad_browser_interaction_without_typed_navigation": "chat-shortcuts-removed",
+      "test_direct_browser_screenshot_defers_without_a_verified_url_target": "chat-shortcuts-removed",
+      "test_direct_browser_screenshot_does_not_run_for_requested_only_continuation": "chat-shortcuts-removed"
     },
     "tests/e2e/test_reviewed_failure_boundaries.py": {
       "test_analysis_storage_failure_returns_controlled_http_error": "chat-analysis-removed"
+    },
+    "tests/e2e/test_memory_and_document_recall_contract.py": {
+      "test_retrieval_repair_delivers_original_bytes_without_exposing_writers": "chat-rounds-removed"
+    },
+    "tests/test_agent_orchestrator_failures.py": {
+      "test_common_retries_bypass_completed_request_scope_scheduler_inspect": "chat-rounds-removed",
+      "test_common_retries_execute_scheduler_all_workspace_after_scope_only_result": "chat-rounds-removed",
+      "test_common_retries_execute_scheduler_read_after_scope_only_result": "chat-rounds-removed",
+      "test_common_retries_keep_model_scheduler_read_within_declared_effects": "chat-rounds-removed",
+      "test_common_retries_never_promote_unplanned_read_only_to_mutation": "chat-rounds-removed",
+      "test_common_retries_recover_scheduler_inventory_failure_draft": "chat-rounds-removed",
+      "test_common_retries_recover_scheduler_setup_clarification_to_mutation": "chat-rounds-removed",
+      "test_common_retries_recover_unverified_empty_scheduler_inventory": "chat-rounds-removed",
+      "test_common_retries_run_scheduler_action_before_generic_retries": "chat-rounds-removed",
+      "test_common_retries_scheduler_unfulfilled_mutation_runs_before_missing_scope": "chat-rounds-removed",
+      "test_completed_inspect_scope_with_resolved_target_cannot_gain_run_authority": "chat-rounds-removed",
+      "test_completed_inspect_scope_with_resolved_target_preserves_read_only_when_classifier_declines": "chat-rounds-removed",
+      "test_missing_tool_scope_one_shot_scheduler_mutation_scope_directly_toggles": "chat-rounds-removed",
+      "test_model_tool_request_scheduler_mutation_directly_toggles_all_current_workspace": "chat-rounds-removed",
+      "test_model_tool_request_scheduler_run_directly_invokes_run_cron": "chat-rounds-removed",
+      "test_scheduler_common_retries_stop_after_completed_inspect_result": "chat-rounds-removed",
+      "test_scheduler_inspect_list_reclassifies_to_delegate_run": "chat-rounds-removed",
+      "test_scheduler_inspect_list_single_candidate_direct_runs_when_classifier_selects_run": "chat-rounds-removed",
+      "test_scheduler_inventory_bypasses_mutation_retry_for_read_only_scope": "chat-rounds-removed",
+      "test_scheduler_mutation_recovery_unwraps_read_only_scope_without_base_registry": "chat-rounds-removed",
+      "test_scheduler_mutation_retry_directly_toggles_exact_listed_cron": "chat-rounds-removed",
+      "test_scheduler_mutation_retry_scopes_after_read_only_list_then_toggles": "chat-rounds-removed",
+      "test_scheduler_mutation_retry_toggles_all_current_workspace_from_typed_target": "chat-rounds-removed",
+      "test_scheduler_run_contract_does_not_bypass_after_only_inventory_match": "chat-rounds-removed",
+      "test_scheduler_run_recovery_unwraps_read_only_scope_without_base_registry": "chat-rounds-removed",
+      "test_scheduler_run_retry_respects_active_read_only_scope": "chat-rounds-removed",
+      "test_scheduler_run_scope_retry_exposes_run_cron_after_listing_failure": "chat-rounds-removed",
+      "test_scheduler_run_scope_retry_promotes_exact_listed_target_after_structured_run_decision": "chat-rounds-removed",
+      "test_scheduler_run_scope_retry_promotes_unique_target_after_structured_run_decision": "chat-rounds-removed",
+      "test_scheduler_run_scope_retry_recovers_contextual_telegram_claim_without_same_turn_list": "chat-rounds-removed",
+      "test_scheduler_run_scope_retry_runs_delegated_enabled_cron_without_listing_loop": "chat-rounds-removed",
+      "test_scheduler_run_scope_retry_uses_structured_recovery_after_read_only_listing": "chat-rounds-removed",
+      "test_weather_forecast_completed_result_has_direct_summary": "chat-shortcuts-removed"
+    },
+    "tests/test_browser_answer_delivery.py": {
+      "test_completed_scope_requirement_does_not_force_optional_browser_continuations": "chat-rounds-removed"
+    },
+    "tests/test_browser_terminal_recovery.py": {
+      "test_failed_read_after_page_action_does_not_force_optional_continuations": "chat-rounds-removed",
+      "test_optional_continuations_are_not_all_mandatory": "chat-rounds-removed"
+    },
+    "tests/test_code_mode.py": {
+      "test_repair_capabilities_in_code_diagnostics_are_not_completion_obligations": "chat-rounds-removed",
+      "test_shared_request_retains_heap_across_recovery_then_closes": "chat-rounds-removed"
+    },
+    "tests/test_completed_review_retry_ownership.py": {
+      "test_common_retry_bypass_requires_current_complete_bound_evidence": "chat-rounds-removed",
+      "test_reviewed_partial_answer_retires_adapter_recovery_without_granting_completion": "chat-rounds-removed"
+    },
+    "tests/test_completion_pipeline.py": {
+      "test_saved_history_cannot_restart_a_published_partial_answer": "chat-rounds-removed",
+      "test_scope_retry_refreshes_latest_work_without_nesting_or_resetting_recovery": "chat-rounds-removed",
+      "test_a_completed_lookup_does_not_discharge_a_registered_pending_action": "chat-rounds-removed"
+    },
+    "tests/test_core_execution_and_scheduler_answers.py": {
+      "test_scope_read_retry_keeps_untrusted_evidence_and_survives_backend_failure": "chat-rounds-removed"
+    },
+    "tests/test_followup_context_recovery.py": {
+      "test_common_retries_do_not_reclassify_unchanged_scheduler_state": "chat-rounds-removed",
+      "test_history_alone_never_selects_scheduler_recovery": "chat-rounds-removed"
+    },
+    "tests/test_history_exact_read.py": {
+      "test_exact_read_skips_discovery_restart_without_suppressing_material_failure": "chat-rounds-removed"
+    },
+    "tests/test_identity_flow.py": {
+      "test_direct_retry_respects_selected_id_and_provider": "chat-rounds-removed"
+    },
+    "tests/test_image_render.py": {
+      "test_missing_source_capture_cannot_be_repaired_with_a_generated_image": "chat-rounds-removed"
+    },
+    "tests/test_initial_scope_routes.py": {
+      "test_direct_recovery_keeps_receipts_and_latest_answer": "chat-rounds-removed",
+      "test_scope_clarification_cannot_erase_completed_work": "chat-rounds-removed"
+    },
+    "tests/test_memory_recall_and_discovery_contract.py": {
+      "test_last_mile_retrieval_repair_keeps_read_scope_and_human_evidence": "chat-rounds-removed"
+    },
+    "tests/test_request_outcomes.py": {
+      "test_a_prompt_gets_the_sources_without_the_references_of_earlier_reads": "chat-rounds-removed"
+    },
+    "tests/test_request_recovery_contract.py": {
+      "test_completed_scope_reconstruction_does_not_invent_account_consent": "chat-rounds-removed",
+      "test_core_exec_discovery_is_not_a_terminal_work_requirement": "chat-rounds-removed"
+    },
+    "tests/test_request_retry_evidence_scope.py": {
+      "test_link_hint_requires_a_typed_obligation": "chat-rounds-removed"
+    },
+    "tests/test_response_contract_and_mini_agent_helpers.py": {
+      "test_chat_repair_reply_drops_stale_media_failure_after_embedded_pdf_success": "chat-rounds-removed",
+      "test_missing_attachment_repair_prompt_preserves_verified_source_evidence": "chat-rounds-removed",
+      "test_missing_attachment_repair_scope_only_exposes_missing_format_tools": "chat-rounds-removed",
+      "test_no_tool_scope_retry_does_not_duplicate_completed_email_search_summary": "chat-rounds-removed",
+      "test_no_tool_scope_retry_skips_tool_backed_browser_verification_blocker": "chat-rounds-removed",
+      "test_plain_no_tool_account_source_prompt_does_not_use_delegate_recovery_tools": "chat-rounds-removed",
+      "test_plain_no_tool_common_retries_bypass_recovery_stack": "chat-rounds-removed",
+      "test_plain_no_tool_common_retries_bypass_wrapped_empty_registry": "chat-rounds-removed",
+      "test_plain_no_tool_common_retries_do_not_bypass_structured_connector_scope": "chat-rounds-removed",
+      "test_plain_no_tool_common_retries_do_not_bypass_structured_recovery_signal": "chat-rounds-removed",
+      "test_plain_no_tool_common_retries_do_not_bypass_structured_scheduler_scope": "chat-rounds-removed",
+      "test_plain_numbered_reply_does_not_trigger_generic_tool_recovery": "chat-rounds-removed",
+      "test_saved_history_short_pr_reference_uses_structured_github_target": "chat-rounds-removed",
+      "test_scheduler_direct_toggle_uses_structured_all_scope_over_literal_id": "chat-rounds-removed",
+      "test_scheduler_inspection_bypasses_mutation_reclassification": "chat-rounds-removed",
+      "test_scheduler_read_only_inspect_result_bypasses_extra_retries": "chat-rounds-removed",
+      "test_schema_followup_direct_recovery_uses_active_scoped_registry_when_base_lacks_tool": "chat-rounds-removed",
+      "test_schema_followup_directly_recovers_failed_read_from_compacted_source_preview": "chat-rounds-removed",
+      "test_schema_followup_directly_recovers_failed_read_from_completed_source_results": "chat-rounds-removed",
+      "test_schema_followup_does_not_browse_links_after_completed_account_read_without_web_evidence": "chat-rounds-removed",
+      "test_schema_followup_does_not_browser_retry_after_completed_email_read": "chat-rounds-removed",
+      "test_schema_followup_does_not_browser_retry_completed_email_search_and_read_with_noisy_url_signal": "chat-rounds-removed",
+      "test_schema_followup_does_not_duplicate_completed_email_search_summary": "chat-rounds-removed",
+      "test_schema_followup_retries_page_read_after_completed_open_without_evidence": "chat-rounds-removed",
+      "test_schema_followup_retries_page_read_after_internal_browser_blocker": "chat-rounds-removed",
+      "test_schema_followup_retry_preserves_initial_tool_context": "chat-rounds-removed",
+      "test_schema_followup_retry_uses_source_record_id_for_missing_email_read_id": "chat-rounds-removed",
+      "test_schema_followup_synthesizes_completed_account_read_without_final_text": "chat-rounds-removed",
+      "test_scoped_numbered_source_prompt_keeps_recovery_path_open": "chat-rounds-removed",
+      "test_direct_open_url_respects_structured_read_request": "chat-shortcuts-removed",
+      "test_direct_browser_screenshot_uses_requested_tool_scope_and_opens_url": "chat-shortcuts-removed"
+    },
+    "tests/test_retained_followup_evidence.py": {
+      "test_common_schema_recovery_does_not_reopen_an_external_read": "chat-rounds-removed",
+      "test_retry_preserves_only_request_owned_observation_timestamps": "chat-rounds-removed"
+    },
+    "tests/test_scheduler_effect_contract.py": {
+      "test_mutation_recovery_never_reclassifies_inspection_or_schema": "chat-rounds-removed",
+      "test_old_registry_mutation_plan_does_not_override_current_inspection": "chat-rounds-removed",
+      "test_unscoped_object_metadata_is_not_a_mutation_plan": "chat-rounds-removed"
+    },
+    "tests/test_source_failure_preservation.py": {
+      "test_schema_followup_cannot_restart_a_terminal_partial_source_answer": "chat-rounds-removed"
+    },
+    "tests/test_source_optional_retries.py": {
+      "test_an_explicit_unfinished_source_read_still_runs_its_continuation": "chat-rounds-removed",
+      "test_completed_public_research_does_not_follow_optional_browser_metadata": "chat-rounds-removed",
+      "test_public_source_fast_completion_does_not_override_pending_work_or_invalid_evidence": "chat-rounds-removed"
+    },
+    "tests/test_source_selection_continuity.py": {
+      "test_pending_source_does_not_start_artifact_repair": "chat-rounds-removed",
+      "test_saved_target_fallback_preserves_pending_source_question": "chat-rounds-removed"
+    },
+    "tests/test_status_and_source_delivery.py": {
+      "test_completed_source_report_is_not_retried_as_missing_history": "chat-rounds-removed"
+    },
+    "tests/test_terminal_answer_completion.py": {
+      "test_plain_answer_does_not_invoke_recovery_classifier_or_shell": "chat-rounds-removed",
+      "test_scope_without_shell_never_forces_shell_from_draft_words": "chat-rounds-removed",
+      "test_structured_shell_scope_still_recovers_without_another_classifier": "chat-rounds-removed"
+    },
+    "tests/test_web_artifact_shortcuts.py": {
+      "test_web_screenshot_shortcut_does_not_run_for_image_generation": "picture-shortcut-removed",
+      "test_web_screenshot_shortcut_does_not_parse_free_text": "picture-shortcut-removed"
+    },
+    "tests/test_llama_research_writer.py": {
+      "test_section_writer_reports_missing_references_without_exposing_prose": "short-section-form-removed",
+      "test_section_writer_keeps_inspections_separate_and_only_uses_selected_links": "short-section-form-removed"
+    },
+    "tests/test_research_submission_contract.py": {
+      "test_mixed_inspection_keeps_supported_publication": "short-section-form-removed",
+      "test_mixed_publication_persists_findings_while_inspecting": "short-section-form-removed"
+    },
+    "tests/test_retained_work_context.py": {
+      "test_citation_fallback_keeps_id_order_with_or_without_a_search_hit": "short-section-form-removed"
+    },
+    "tests/test_artifact_workflow_graph.py": {
+      "test_artifact_workflow_graph_prefers_screenshot_result": "chat-shortcuts-removed",
+      "test_artifact_workflow_graph_falls_through_to_image": "chat-shortcuts-removed",
+      "test_artifact_workflow_graph_reports_not_matched": "chat-shortcuts-removed",
+      "test_artifact_workflow_graph_does_not_infer_image_request_from_text": "chat-shortcuts-removed",
+      "test_artifact_workflow_graph_does_not_infer_screenshot_request_from_text": "chat-shortcuts-removed"
+    },
+    "tests/test_browser_capture_extent.py": {
+      "test_direct_capture_uses_selected_full_page_extent": "chat-shortcuts-removed"
+    },
+    "tests/test_browser_screenshot_completion.py": {
+      "test_structured_screenshot_request_does_not_require_redundant_extension": "chat-shortcuts-removed",
+      "test_capture_fast_path_preserves_other_requested_work": "chat-shortcuts-removed",
+      "test_direct_capture_binds_runtime_navigation_session": "chat-shortcuts-removed",
+      "test_url_fast_path_preserves_required_work": "chat-shortcuts-removed"
+    },
+    "tests/test_read_continuation_scope.py": {
+      "test_research_scope_is_never_satisfied_by_a_navigation_receipt": "chat-shortcuts-removed"
+    },
+    "tests/test_screenshot_delivery_workflow.py": {
+      "test_parse_screenshot_request_requires_capture_intent_and_normalizes_url": "chat-shortcuts-removed",
+      "test_screenshot_result_helpers_extract_approval_and_session": "chat-shortcuts-removed",
+      "test_materialize_png_decodes_base64_and_removes_inline_payload": "chat-shortcuts-removed",
+      "test_invoke_tool_bounded_returns_result_and_converts_handler_exception": "chat-shortcuts-removed",
+      "test_invoke_tool_bounded_reports_timeout": "chat-shortcuts-removed",
+      "test_capture_screenshot_handles_missing_tools_and_approval": "chat-shortcuts-removed",
+      "test_capture_screenshot_reports_navigation_and_capture_failures": "chat-shortcuts-removed",
+      "test_capture_screenshot_handles_capture_approval_and_missing_image": "chat-shortcuts-removed",
+      "test_capture_screenshot_materializes_completed_artifact": "chat-shortcuts-removed",
+      "test_capture_screenshot_returns_none_when_prompt_is_not_a_request": "chat-shortcuts-removed"
+    },
+    "tests/test_small_process_modules_workflow.py": {
+      "test_image_generation_delivery_paths": "chat-shortcuts-removed"
+    },
+    "tests/test_weather_current_observation.py": {
+      "test_no_model_weather_fallback_preserves_every_dated_forecast": "chat-shortcuts-removed"
     }
   }
 }

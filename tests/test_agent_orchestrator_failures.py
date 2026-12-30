@@ -15,17 +15,12 @@ from nullion.agent_turn.planning import (_expand_planner_group_tool_scopes, _exp
 from nullion.agent_turn.finalize import _agent_turn_finalize_node
 from nullion.agent_turn.model_step import _agent_turn_model_node
 from nullion.agent_turn.policy import (_missing_scope_action_nudge, _scheduler_action_contract_missing, _scope_request_stalled, _recoverable_tool_contract_failure, _scheduler_scope_guard_result)
-from nullion.agent_turn.receipts import (_scheduler_read_completion_text, _weather_forecast_completion_text, _deferred_background_tool_completion_text, _repeated_tool_failure_message, _terminal_tool_failure_text)
+from nullion.agent_turn.receipts import (_scheduler_read_completion_text, _deferred_background_tool_completion_text, _repeated_tool_failure_message, _terminal_tool_failure_text)
 from nullion.agent_turn.telemetry import _message_payload_shape
 from nullion.agent_turn.listings import _browser_extract_evidence_completion_text
 from nullion.task_queue import TaskDependencies
 from nullion.chat_operator import (
     _deferred_run_cron_receipt_reply,
-    _run_chat_turn_common_retries,
-    _run_chat_turn_model_tool_request_retry,
-    _run_chat_turn_scheduler_mutation_fallback_retry,
-    _run_chat_turn_scheduler_run_scope_retry,
-    _scheduler_common_retries_may_bypass_before_mutation_recovery,
 )
 from nullion.chat_operator import _turn_still_needs_scoped_email_send as _chat_turn_still_needs_scoped_email_send
 from nullion.task_decomposer import DagPlan, DecomposedTask, TaskDecomposer
@@ -848,6 +843,8 @@ def test_weather_forecast_failure_is_terminal_after_bounded_retries() -> None:
 
 
 def test_weather_forecast_completed_result_has_direct_summary() -> None:
+    from nullion.agent_turn.receipts import _weather_forecast_completion_text
+
     text = _weather_forecast_completion_text(
         ToolResult(
             "weather-1",

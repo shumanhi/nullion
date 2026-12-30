@@ -40,6 +40,8 @@ def test_search_batch_is_bounded_preserves_all_results_and_partial_failures(quer
         {'queries':queries,'independent_queries':True}, progress_callback=progress.append))
     assert result.status == 'completed' and result.output['completed_queries'] == 2
     assert peak == 2 and active == 0
+    assert progress[0] == {'pages_checked': 0, 'findings_found': 0,
+                           'current_sources': {'searches': queries, 'sites': []}}
     assert [row['query_index'] for row in result.output['results']] == [0,2]
     assert [row['status'] for row in result.output['query_outcomes']] == ['completed','failed','completed']
     assert progress[-1] == {'pages_checked':3,'findings_found':2,

@@ -158,7 +158,6 @@ def run_chat_startup_warmup(
     step("cron_metadata", lambda: __import__("nullion.crons", fromlist=["list_crons"]).list_crons(refresh_next_runs=False))
 
     def warm_graph_modules() -> None:
-        import nullion.artifact_workflow_graph  # noqa: F401
         import nullion.attachment_format_graph  # noqa: F401
         import nullion.task_frames  # noqa: F401
         import nullion.task_planner  # noqa: F401

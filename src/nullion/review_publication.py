@@ -6,15 +6,6 @@ source-backed detail. No language detector or additional model call is needed.
 """
 
 
-def finding_layout(row):
-    """Malformed display hints cannot invalidate otherwise grounded findings."""
-    presentation = row.get('presentation')
-    section = row.get('section')
-    return (presentation if presentation in ('paragraph', 'item') else None,
-        section.strip() if isinstance(section, str) and section.strip()
-        and len(section) <= 80 and not any(char in section for char in '\r\n') else None)
-
-
 def render_supported_findings(findings, *, message_kind=None):
     """Adapt certified rows to the common content contract, without new review."""
     from nullion.chat_text import ReplyBlock, UserMessage, render_user_message
@@ -28,18 +19,6 @@ def render_supported_findings(findings, *, message_kind=None):
         previous_section=section
         blocks.append(ReplyBlock(body,'item' if getattr(row,'presentation',None)=='item' else 'paragraph'))
     return render_user_message(UserMessage(blocks=tuple(blocks), kind=message_kind))
-
-
-def operational_failure_notice(review):
-    """Safe copy for a runtime-attributed failure, never a critic's prose."""
-    if (review is None or getattr(review, 'review_error', None)
-            or getattr(review, 'runtime_failure_code', None) not in {
-                'network_error', 'browser_timeout', 'browser_action_failed', 'browser_operation_failed',
-                'action_denied', 'source_connection_required', 'scope_selection_stalled',
-                'preflight_revision_stalled'}):
-        return None
-    from dataclasses import replace
-    return render_incomplete_review(replace(review, disposition='blocked', supported_findings=()))
 
 
 def comparison_material_gap(review):

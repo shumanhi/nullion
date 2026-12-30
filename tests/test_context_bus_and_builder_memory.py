@@ -913,7 +913,7 @@ def test_memory_pressure_and_smart_cleanup_preserve_recalled_items() -> None:
 
     pressure = builder_memory.memory_pressure_for_owner(store, "workspace:one", policy=policy)
     assert pressure["full"] is True
-    assert pressure["full_buckets"][0]["label"] == "Long-term"
+    assert pressure["full_buckets"][0]["label"] == "Preferences"
 
     result = builder_memory.smart_cleanup_owner_memory(store, "workspace:one", policy=policy)
 
@@ -982,3 +982,16 @@ def test_manage_turn_memory_does_not_wipe_existing_memory_on_empty_rewrite() -> 
     assert result.skipped == "empty"
     assert existing.entry_id in store.preferences
     assert store.removed == []
+
+
+def test_the_memory_command_names_the_group_and_the_end_of_an_entry() -> None:
+    from dataclasses import replace
+
+    from nullion.memory import UserMemoryEntry, UserMemoryKind
+    from nullion.operator_commands import _format_memory_entry
+
+    entry = UserMemoryEntry(entry_id="one", owner="o", kind=UserMemoryKind.ENVIRONMENT_FACT, key="shed", value="Blue shed",
+                            source="app_edit", created_at=datetime(2026, 1, 1, tzinfo=UTC), updated_at=datetime(2026, 1, 1, tzinfo=UTC))
+    assert "[Setup and projects, no end date]" in _format_memory_entry(entry, 1)
+    ends = _format_memory_entry(replace(entry, expires_at=datetime(2099, 3, 4, 12, tzinfo=UTC)), 1)
+    assert "[Setup and projects, until " in ends and "2099" in ends

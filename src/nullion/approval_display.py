@@ -867,6 +867,14 @@ def approval_display_from_request(approval: Any) -> ApprovalDisplay:
         request_kind=request_kind,
         side_effect=side_effect,
     )
+    if context.get("asks_each_time") is True:
+        flow = context.get("trigger_flow")
+        waits = ("This scheduled job waits for your answer. " if isinstance(flow, dict) and flow.get("scheduled_task_run") is True
+                 else "")
+        return ApprovalDisplay(
+            label=label, detail=detail or label, title=title, is_web_request=False, choices=("Allow once", "Deny"),
+            copy=waits + "This command runs without Nullion's own limits. It could change Nullion's settings, read its keys or "
+                 "answer a request like this one for you. Allow only a command you would run yourself.")
     copy = (
         "Nullion may need a few external sites to finish this request. Choose the web access scope to continue."
         if is_web

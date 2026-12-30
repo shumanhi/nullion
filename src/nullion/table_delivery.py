@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 _choice_lock = Lock()
 _NUMBERED_FORMATS = ("chat", "html", "csv", "xlsx", "pdf")
+_OTHER_FORMATS = "You can also reply with a format such as .docx, .json, .md, .tsv, or .txt."
 _CHOICE_LIFETIME = timedelta(hours=1)
 _OFFER_EVENTS = "conversation.table_delivery."
 
@@ -50,9 +51,13 @@ class TableDeliveryState:
     request_id: str | None
     extension: str | None = None
     claim_event: dict[str, object] | None = None
+    # Set if the whole answer is shown with the file formats below it. Their numbers go on after its own menu.
+    first_file_number: int | None = None
+    # For a question: the whole answer with its first file number, if a table of it is already on the screen.
+    whole: tuple[str, int] | None = None
 
 
-_pending_offers: dict[tuple[int, TableDeliveryScope, str], tuple[Event, str]] = {}
+_pending_offers: dict[tuple[int, TableDeliveryScope, str], tuple[Event, list[str]]] = {}
 
 
 def table_choice_prompt(answer) -> str:
@@ -62,17 +67,44 @@ def table_choice_prompt(answer) -> str:
     paragraphs.append(f"The results table has {answer.row_count} {noun}. How would you like to see it?")
     if answer.first_row_preview:
         paragraphs.append(f"Preview: {answer.first_row_preview}")
-    paragraphs.extend((
-        "1. Show the rows in chat\n2. HTML file\n3. CSV file\n4. Excel file\n5. PDF",
-        "You can also reply with a format such as .docx, .json, .md, .tsv, or .txt.",
-    ))
+    paragraphs.extend(("1. Show the rows in chat\n" + _file_choices(2), _OTHER_FORMATS))
     return "\n\n".join(paragraphs)
 
 
-def table_delivery_selection(text: str) -> str | None:
+def _file_choices(first: int) -> str:
+    return "\n".join(f"{number}. {label}" for number, label in enumerate(("HTML file", "CSV file", "Excel file", "PDF"), first))
+
+
+def with_file_choices(answer: str) -> tuple[str, int] | None:
+    """The answer with the file formats below it and the first of their numbers.
+
+    They go on after every numbered list of the answer, so that no number means two things. None if they get too high to pick.
+    """
+    from nullion.markdown_tables import markdown_numbered_groups
+
+    groups, _ = markdown_numbered_groups(answer)
+    first = max((int(number) for group in groups for number in group), default=0) + 1
+    if first + len(_NUMBERED_FORMATS) - 2 > 99:
+        return None
+    return "\n\n".join((answer, "You can also get this table as a file:", _file_choices(first), _OTHER_FORMATS)), first
+
+
+def answer_for_screen(text: str, state: TableDeliveryState | None, shown: str) -> tuple[str, TableDeliveryState | None]:
+    """What to send when ``shown`` is already on the screen. No question takes the place of a table the person sees."""
+    from nullion.table_presentation import inspect_table_answer
+
+    if state is None or state.whole is None or inspect_table_answer(shown) is None:
+        return text, state
+    whole, first = state.whole
+    return whole, replace(state, first_file_number=first, whole=None)
+
+
+def table_delivery_selection(text: str, first_file_number: int | None = None) -> str | None:
     value = str(text or "").strip().lower()
-    if value in {"1", "2", "3", "4", "5"}:
-        return _NUMBERED_FORMATS[int(value) - 1]
+    if value.isdecimal() and len(value) <= 2:
+        # Without a first number, the list starts with showing the rows.
+        at = int(value) - (1 if first_file_number is None else first_file_number - 1)
+        return _NUMBERED_FORMATS[at] if (0 if first_file_number is None else 1) <= at < len(_NUMBERED_FORMATS) else None
     if value.startswith("/table "):
         try:
             command = shlex.split(value)
@@ -90,16 +122,21 @@ def table_delivery_selection(text: str) -> str | None:
 
 def propose_table_delivery(
     *, scope: TableDeliveryScope, conversation_id: str, source_turn_id: str,
-    markdown: str, request_id: str | None,
+    markdown: str, request_id: str | None, first_file_number: int | None = None,
+    whole: tuple[str, int] | None = None,
 ) -> TableDeliveryState:
-    return TableDeliveryState(scope, conversation_id, uuid4().hex, source_turn_id, markdown, request_id)
+    return TableDeliveryState(scope, conversation_id, uuid4().hex, source_turn_id, markdown, request_id,
+                              first_file_number=first_file_number, whole=whole)
 
 
 def replace_answer_with_offer(store, state: TableDeliveryState, prompt: str) -> None:
     """Save that the person gets this question instead of the full answer, before it is sent.
 
     The saved answer can end with a numbered list of its own. Nobody saw that list, so no number may pick from it.
+    An answer that is shown whole is not replaced.
     """
+    if state.first_file_number is not None:
+        return
     store.add_conversation_event({
         "event_type": state.scope.event_type(), "conversation_id": state.conversation_id,
         "event_id": uuid4().hex, "offer_id": state.offer_id, "source_turn_id": state.source_turn_id,
@@ -131,7 +168,7 @@ def text_shown_instead(store, conversation_id, turn_id):
     """The question the person got in place of this answer, until they chose to see its rows in the chat."""
     offer = next((offer for offer in reversed(_offers(store, conversation_id))
                   if offer.get("source_turn_id") == turn_id), None)
-    if offer is None or offer.get("status") == "delivered" and offer.get("extension") == "chat":
+    if offer is None or offer.get("first_file_number") is not None or offer.get("status") == "delivered" and offer.get("extension") == "chat":
         return None
     return offer["shown_text"]
 
@@ -153,12 +190,18 @@ def _newest_offer(offers, store, conversation_id, text):
     return offer
 
 
+def _can_pick(text):
+    value = str(text or "").strip()
+    return value.isdecimal() and len(value) <= 2 or table_delivery_selection(value) is not None
+
+
 def is_table_choice(store, conversation_id, text) -> bool:
     """Whether this message picks a format, so that nobody has to be asked which request it belongs to."""
-    if not table_delivery_selection(text):
+    if not _can_pick(text):
         return False
     offer = _newest_offer(_offers(store, conversation_id), store, conversation_id, text)
-    return offer is not None and (offer["status"] == "prepared" or offer["status"] == "offered" and not _expired(offer))
+    return offer is not None and table_delivery_selection(text, offer.get("first_file_number")) is not None and (
+        offer["status"] == "prepared" or offer["status"] == "offered" and not _expired(offer))
 
 
 def _offer_source(store, conversation_id, source_turn_id):
@@ -178,7 +221,12 @@ def table_offer_was_saved(runtime, state: TableDeliveryState) -> bool:
 
 def _reply_matches(choice, reply_context):
     return (reply_context.get("reply_to_own_bot") is True
-            and str(reply_context.get("reply_to_message_id") or "") == choice["message_id"])
+            and str(reply_context.get("reply_to_message_id") or "") in (choice.get("message_ids") or [choice["message_id"]]))
+
+
+def _receipt_ids(receipt):
+    """Every message of a long answer. The person can quote any of them."""
+    return [str(each) for each in (receipt.delivery_progress or {}).get("message_ids") or (receipt.message_id,)]
 
 
 def _sent_offers(store, scope, conversation_id):
@@ -189,13 +237,12 @@ def claim_table_delivery(
     runtime, *, scope: TableDeliveryScope, conversation_id: str, text: str,
     request_id: str | None, reply_context: dict | None,
 ) -> TableDeliveryState | None:
-    extension = table_delivery_selection(text)
     store = getattr(runtime, "store", None)
-    if not extension or store is None or not request_id:
+    if not _can_pick(text) or store is None or not request_id:
         return None
     with _choice_lock:
         pending = _pending_offers.get((id(runtime), scope, conversation_id))
-    if pending and (not reply_context or _reply_matches({"message_id": pending[1]}, reply_context)):
+    if pending and (not reply_context or _reply_matches({"message_ids": pending[1]}, reply_context)):
         # The prompt may already be visible while its acknowledgement is
         # committing. This worker can wait for that bounded write off-loop.
         pending[0].wait()
@@ -210,7 +257,7 @@ def claim_table_delivery(
             # The first reply in a Slack thread answers the message that the thread hangs on.
             choice = next((offer for offer in _sent_offers(store, replace(scope, topic_id=None), conversation_id)
                            if offer["message_id"] == scope.topic_id), None)
-        if not choice:
+        if not choice or not (extension := table_delivery_selection(text, choice.get("first_file_number"))):
             return None
         if choice.get("request_id") == request_id:
             raise TableChoiceAlreadyHandled
@@ -235,7 +282,7 @@ def claim_table_delivery(
         raise TableChoiceUnavailable from None
     _remember_committed_choice(runtime, fields)
     return TableDeliveryState(scope, conversation_id, choice["offer_id"], choice["source_turn_id"],
-                              choice["markdown"], request_id, extension, fields)
+                              choice["markdown"], request_id, extension, fields, choice.get("first_file_number"))
 
 
 def _commit_choice(runtime, event, *, expected_previous=None, allow_pending_previous=False,
@@ -303,8 +350,10 @@ def settle_table_delivery(runtime, state: TableDeliveryState | None, receipt) ->
                 "source_turn_id": state.source_turn_id,
                 "markdown": state.markdown,
                 "message_id": str(receipt.message_id),
+                "message_ids": _receipt_ids(receipt),
                 "request_id": state.request_id,
                 "status": "offered",
+                **({"first_file_number": state.first_file_number} if state.first_file_number is not None else {}),
                 "expires_at": (now + _CHOICE_LIFETIME).isoformat(),
             }
         else:
@@ -330,7 +379,7 @@ def settle_table_delivery(runtime, state: TableDeliveryState | None, receipt) ->
         record = {**event, "event_id": state.offer_id if expected is None else uuid4().hex,
                   "created_at": now.isoformat()}
         if expected is None:
-            pending = (Event(), str(event["message_id"]))
+            pending = (Event(), event["message_ids"])
             _pending_offers[scope_key] = pending
     try:
         _commit_choice(runtime, record, expected_previous=expected, expected_source=source,

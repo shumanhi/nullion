@@ -170,7 +170,9 @@ def finish_check(path: Path, job: object, run_id: str, result: dict, *, now: dat
         reason = result.get("cron_alert_delivery_reason")
         decision = result.get("cron_alert_delivery_decision")
         status = ("match" if decision == "send" and reason == "verified_match" else
-                  "no_match" if decision == "silent" and reason == "no_verified_match" else "incomplete")
+                  "no_match" if decision == "silent" and reason == "no_verified_match" else
+                  # The message itself says that the check stayed undecided, so Doctor doesn't report it a second time.
+                  "delivered" if decision == "send" and reason == "insufficient_evidence" else "incomplete")
     else:
         status = "succeeded" if verified else "incomplete"
     mode = result.get("cron_delivery_mode") or result.get("cron_alert_delivery_mode")

@@ -260,7 +260,9 @@ def test_batched_literal_search_preserves_exact_lines_and_control_indexes():
     assert matches["19:30"]["matched_line_indices"] == [0]
     assert matches["20:30"]["matched_line_indices"] == [131]
     assert matches["Personas"]["matched_control_indices"] == [1, 2]
-    assert matches["ausente"]["matched_line_indices"] == matches["ausente"]["matched_control_indices"] == []
+    # The hidden control of that name stays out. The visible list offers it as a choice.
+    assert matches["ausente"]["matched_line_indices"] == [] and matches["ausente"]["matched_control_indices"] == [3]
+    assert matches["ausente"]["only_among_choices"] is True
     assert matches["reservado"]["matched_control_indices"] == [3]
     assert [row["control_index"] for row in result["controls"]] == [2, 1, 3]
     assert result["controls"][-1]["selected_options"] == [{"text": "reservado", "value": "2", "selected": True}]

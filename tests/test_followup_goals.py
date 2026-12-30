@@ -82,14 +82,15 @@ def listing(name, description, label, **extra):
         "fields": [{"id": "ou", "label": label, "kind": "fact", "required": True}]}, **extra}
 
 
-def follow(*plans, day=None):
+def follow(*plans, day=None, **stored):
     """The open list of an earlier message, and the plans of the message that narrows it."""
     from nullion.workflow_recovery import checkpoint_for_state
 
     earlier = listing("soirees", "Cinq soirées", "Lieu")
+    earlier["itemized"].update(stored)
     if day:
         earlier["itemized"]["fields"].append(when(day))
-    context = {"required_outcomes": [earlier, goal("send", "action")]}
+    context = {"required_outcomes": [earlier, goal("send", "action")], "original_request": "Cinq soirées sur Eventbrite et chez Dice"}
     checkpoint = checkpoint_for_state({"tool_flow_context": {"selected_request_context": context}, "principal_id": "u",
         "conversation_id": "web:a", "cleanup_scope": "fresh", "user_message": "1", "tool_registry": ToolRegistry()})
     results, metadata = [], {}
@@ -107,6 +108,18 @@ def test_a_new_message_can_narrow_the_open_list_under_its_own_id():
     assert (row["description"], row["required"], row["status"]) == ("Soirées gratuites", True, "pending")
     assert [field["label"] for field in row["itemized"]["fields"]] == ["Prix"]
     assert outcomes["send"]["required"] and outcomes["send"]["description"] == "質問 send"
+
+
+def test_more_items_than_a_list_holds_become_one_table_that_keeps_the_day():
+    longer = listing("soirees", "Une table sous 150 euros", "Prix")
+    del longer["itemized"]["minimum"]
+    longer["itemized"].update(requested_count={"count": 50, "quote": "50"}, named_sources=[])
+    outcomes, results = follow([longer], day=DAY, named_sources=[
+        {"quote": "Eventbrite", "name": "Eventbrite"}, {"quote": "chez Dice", "name": "Dice"}])
+    assert "outcome_validation_errors" not in results[0].output
+    assert "itemized" not in outcomes["soirees"] and outcomes["soirees"]["required"]
+    for words in ("Une table", "(50, ", "Prix", DAY["start"], "Eventbrite", "Dice"):
+        assert words in outcomes["soirees"]["description"]
 
 
 @pytest.mark.parametrize("changed", [

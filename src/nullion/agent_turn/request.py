@@ -10,6 +10,7 @@ from nullion.agent_turn.policy import _state_is_scheduled_task_run
 from nullion.agent_turn.state import _AgentTurnGraphState, _ControlHandoff, _ItemizedSearchGap, _ListingSelection
 from nullion.public_reading import only_reads_public_pages
 from nullion.research_budget import ResearchBudget
+from nullion.skill_library import is_skill_read
 from nullion.tools import ToolRegistry, ToolResult
 
 
@@ -50,6 +51,11 @@ class _ModelRequest:
         self.usage = self.state.setdefault("work_usage", {})
 
     @property
+    def steps(self):
+        """The results without skills that were read: those say how to work and are no step of it."""
+        return [row for row in self.results if not is_skill_read(row)]
+
+    @property
     def compact_listing(self):
         return self.listing if self.listing is not None and not self.listing.optional else None
 
@@ -86,6 +92,7 @@ class _SourceContext:
     item_pending: bool = False
     requested_link_pending: bool = False
     control_handoff: _ControlHandoff | None = None
+    untried_source: bool = False  # The plan selected a source that no step has used yet.
     next_site: str | None = None
     publish_after_controls: bool = False
     stalled_reads: bool = False
@@ -149,7 +156,6 @@ class _WriterPlan:
     listing: bool = False
     batch_recovery: bool = False
     discovery_ready: bool = False
-    cited_scope: tuple | None = None
 
     @property
     def browser_lookup(self) -> bool:
@@ -163,7 +169,6 @@ class _WriterEvidence:
     compact: bool = False
     inspectable: bool = False
     pending_subjects: tuple[str, ...] = ()
-    section_refs: list[str] | None = None
     skip: str | None = None
     metrics: dict = field(default_factory=dict)
     excerpts: dict = field(default_factory=dict)
@@ -192,6 +197,8 @@ class _ModelAttempt:
     options: dict = field(default_factory=dict)
     phase: str | None = None
     timeout: float | None = None
+    # Longer than timeout, for a call that is still sending its answer. None if the connection can't tell.
+    writing_limit: float | None = None
     planning_lookup: bool = False
     review_alternatives: bool = False
     reviewed_evidence: set = field(default_factory=set)

@@ -450,14 +450,96 @@ TAGGED = '<tool_request>{"tool":"request_tool_scope","data":{"tool_names":["brow
 
 
 @pytest.mark.parametrize("again", [False, True])
-def test_an_undecided_follow_up_asks_once_more_after_a_tagged_tool_request(again):
-    flow = {"related_observation_scope_deferred": True}
+@pytest.mark.parametrize("flow", [{}, {"related_observation_scope_deferred": True}])
+def test_every_request_asks_once_more_after_a_tagged_tool_request(again, flow):
     result, asked = _run([TAGGED, TAGGED if again else "营业到18点。"], tool_flow_context=flow)
     assert len(asked) == 2 and "tool_request" not in str(asked[1]["messages"])
     assert result.final_text == (BROKEN_REPLY if again else "营业到18点。")
 
 
-def test_a_tagged_example_and_other_turns_keep_their_own_handling():
-    assert holds_written_tool_call(TAGGED, tags=True) and not holds_written_tool_call(TAGGED)
-    assert not holds_written_tool_call("```\n" + TAGGED + "\n```", tags=True)
-    assert not holds_written_tool_call("Ein <b>tool_request</b> ist eine Anfrage.", tags=True)
+CUT_OFF = ['<tool_use name="opaque" />', '<tool_use name="calendar_list">', '<tool_use name="calendar_list">\n{"day": 1}',
+           '<tool_call>\n{"name": "web_search", "query": "公园"', '<tool:scheduler_read/>', '<request_tool_scope/>',
+           '<tool_use name="find" when="a > b" />']
+
+
+@pytest.mark.parametrize("raw", CUT_OFF)
+def test_a_cut_off_or_short_tagged_call_is_asked_for_again(raw):
+    result, asked = _run([raw, "营业到18点。"])
+    assert len(asked) == 2 and result.final_text == "营业到18点。"
+
+
+@pytest.mark.parametrize("text", [
+    f"```\n{TAGGED}\n```", "Ein <b>tool_request</b> ist eine Anfrage.", "Wrap it in <tool_call> tags.",
+    "The <tool_use/> element is empty.", 'Use <button type="submit"/> or <input name="tool_call">.', "若 a<b 且 c>d"])
+def test_a_tagged_example_is_not_a_tool_call(text):
+    assert not holds_written_tool_call(text)
+
+
+@pytest.mark.parametrize("first", ["planned_reads_complete", "native_call_limit", "verified_public_outcomes"])
+@pytest.mark.parametrize("owed", [True, False])
+@pytest.mark.parametrize("passed", [True, False])
+def test_a_limit_passed_after_the_reading_ended_is_explained_only_if_something_is_owed(first, owed, passed):
+    budget = ResearchBudget()
+    budget.activate()
+    budget.finish_research(first)
+    if passed:
+        _spend(budget, "tokens", 2)
+    request = {"tools": [{"name": "file_write"}], "timeout": 60, "system": ""}
+    attempt = prepare_model_request(request, budget, protect_answer=True, force_answer=True, open_work=lambda: owed)
+    explained = "what was not done and why" in request["system"] and "stopped early" in request["system"]
+    assert attempt.phase == "final_answer" and explained is budget.explains_a_stop() is (owed and passed)
+    # What ended the reading also decides about Continue, so it only changes if the limit left something undone.
+    assert budget.reason == ("question_limit" if owed and passed else first)
+    prepare_model_request(dict(request), budget, protect_answer=True, force_answer=True, open_work=lambda: owed)
+    assert budget.left_unfinished is (owed and passed), "A second attempt keeps it"
+
+
+@pytest.mark.parametrize("first", ["scope_selection_stalled", "proof_refused"])
+def test_a_request_that_went_in_circles_explains_itself_but_is_not_offered_more(first):
+    budget = ResearchBudget()
+    budget.activate()
+    budget.finish_research(first)
+    _spend(budget, "tokens", 2)
+    prepare_model_request({"tools": [], "timeout": 60}, budget, protect_answer=True, open_work=lambda: True)
+    assert budget.explains_a_stop() and budget.reason == first and not budget.reached_call_limit
+
+
+def test_an_open_action_that_keeps_its_tools_is_not_called_undone():
+    budget = ResearchBudget()
+    budget.activate()
+    budget.finish_research("planned_reads_complete")
+    _spend(budget, "tokens", 2)
+    request = {"tools": [{"name": "file_write"}], "timeout": 60, "system": ""}
+    attempt = prepare_model_request(request, budget, protect_answer=True, required_action=True, open_work=lambda: True)
+    assert attempt.phase == "writing" and request["tools"] and not budget.explains_a_stop()
+
+
+@pytest.mark.parametrize("goals,owed", [
+    ({"fact": "pending"}, False), ({"action": "verified"}, False), ({"action": "pending"}, True),
+    ({"artifact": "unavailable"}, True), ({}, False),
+    # The final step can still write a draft itself.
+    ({"inline_draft": "pending"}, False), ({"inline_draft": "pending", "action": "pending"}, True)])
+def test_the_final_step_says_what_the_request_still_owes(monkeypatch, goals, owed):
+    from types import SimpleNamespace
+    from nullion.agent_turn import prepare
+
+    seen = {}
+
+    class Seen(Exception):
+        pass
+
+    def prepare_model_request(options, budget, **given):
+        seen.update(given)
+        raise Seen
+
+    monkeypatch.setattr(research_budget, "prepare_model_request", prepare_model_request)
+    outcomes = {kind: {"kind": kind, "status": status, "required": True} for kind, status in goals.items()}
+    turn = SimpleNamespace(checkpoint=SimpleNamespace(outcomes=outcomes) if goals else None, max_iterations=None,
+                           budget=None, state={}, results=[], registry=SimpleNamespace(list_specs=lambda: ()))
+    prepared = SimpleNamespace(turn=turn, source=SimpleNamespace(scope=None),
+                               prompt=SimpleNamespace(options={}, production=False),
+                               writer=SimpleNamespace(required_action=False, tool=None,
+                                                      inline_draft={} if "inline_draft" in goals else None))
+    with pytest.raises(Seen):
+        prepare._configure_attempt(prepared, SimpleNamespace(), 5, 1, False)
+    assert seen["open_work"]() is owed
