@@ -261,6 +261,8 @@ class _AgentTurnGraphState(TypedDict, total=False):
     refused_alert_proof: dict[str, object]
     public_destination_recovery_attempted: bool
     destination_research_draft: str
+    # The last answer that was handed in, until the request ends. See `held_answer.py`.
+    held_answer: dict | None
     # What the writer has already asked for before it wrote: linked pages, a search, its one website.
     extra_looks: tuple[str, ...]
     # What it wanted from the website, while the pages already read are checked for it.
@@ -414,8 +416,8 @@ def _workflow_model_client(orchestrator):
 def _messaging_target_from_conversation_id(conversation_id: str) -> str | None:
     from nullion.users import parse_messaging_chat
 
-    if (chat := parse_messaging_chat(conversation_id)) is not None and chat.place is not None:
-        # The chat stays the full conversation, so an approval returns to the channel it came from.
+    if (chat := parse_messaging_chat(conversation_id)) is not None and (chat.place or chat.chat):
+        # The chat stays the full conversation, so an approval returns to the one it came from.
         return conversation_id
     if ":" in conversation_id:
         return conversation_id.split(":", 1)[1] or None

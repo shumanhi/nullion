@@ -339,8 +339,10 @@ def test_people_and_connections_that_did_not_load_are_not_emptied(environment):
             page.route('**/api/' + name, refuse)
         page.locator('#settings-btn').click()
         page.locator('#cfg-memory-long-term-limit').click()
-        for tab in ('Profile', 'Preferences', 'Users'):
+        for tab in ('Profile', 'Preferences', 'Accounts and APIs', 'Users'):
             page.locator('.settings-nav button', has_text=tab).click()
+        expect(page.locator('#accounts-list')).to_contain_text('could not be loaded')
+        expect(page.locator('#accounts-add-btn')).to_be_disabled()
         expect(page.locator('#users-list')).to_contain_text('Could not load users')
         page.locator('#settings-overlay').get_by_role('button', name='Save changes', exact=True).click()
         expect(page.locator('#save-feedback')).to_contain_text('✓ Saved')

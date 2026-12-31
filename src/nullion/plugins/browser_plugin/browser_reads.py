@@ -19,7 +19,7 @@ from uuid import uuid4
 from langgraph.runtime import Runtime
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, ValidationError, ValidationInfo, field_validator, model_validator
 
-from .browser_observation import DOCUMENT_READY_SECONDS, VISIBLE_TEXT_PREDICATE
+from .browser_observation import DOCUMENT_READY_SECONDS, SET_ASIDE, VISIBLE_TEXT_PREDICATE
 from .crawl4ai_records import (
     CAPTURE_TIMES, RenderedDetailSchema, RenderedItemSchema, extract_item_schema, item_schema_snapshot, listing_layout_matches,
     parse_linked_listing, parse_page_references, read_semantic_listing, recall_detail_layout,
@@ -229,7 +229,7 @@ def text_links_script(selector=None, *, capture_text=False, include_links=True, 
         let shell = false;
         const references = document.createElement('div');
         const visible = node => node.getClientRects().length > 0
-            && !node.closest('[hidden],[inert],[aria-hidden="true" i]')
+            && !setAside(node)
             && (node.checkVisibility ? node.checkVisibility({opacityProperty:true,visibilityProperty:true})
                                      : getComputedStyle(node).visibility === 'visible');
         if (readySelector || readyText) {
@@ -306,7 +306,7 @@ def text_links_script(selector=None, *, capture_text=False, include_links=True, 
                 }
             }
             const disclosed = cell => {
-                if (cell.childElementCount || cell.closest('[hidden],[inert],[aria-hidden="true" i]')) return false;
+                if (cell.childElementCount || setAside(cell)) return false;
                 for (let node = cell; node; node = node.parentElement) {
                     const style = getComputedStyle(node);
                     if (style.visibility !== 'visible' || style.opacity === '0' || style.contentVisibility === 'hidden') return false;
@@ -342,8 +342,8 @@ def text_links_script(selector=None, *, capture_text=False, include_links=True, 
             if (rows) captured.has_tables = true;
         }
         const headingSelector = 'h1,h2,h3,h4,h5,h6,[role="heading"]';
-        const headings = [...(root.matches(headingSelector) ? [root] : []), ...root.querySelectorAll(headingSelector)]
-            .filter(visible);
+        const headings = usableFirst([...(root.matches(headingSelector) ? [root] : []), ...root.querySelectorAll(headingSelector)]
+            .filter(visible));
         captured.document_title = document.title;
         headings.slice(0,24).forEach(node => {
             const heading = references.appendChild(document.createElement('span'));
@@ -353,12 +353,12 @@ def text_links_script(selector=None, *, capture_text=False, include_links=True, 
         });
         captured.heading_coverage = {scope_found:true,observed_count:headings.length,returned_count:Math.min(24,headings.length),truncated:headings.length>24};
         if (!includeLinks) return {...captured, reference_markup:references.innerHTML};
-        const anchors = [...(root.matches('a[href]') ? [root] : []), ...root.querySelectorAll('a[href]')]
-            .filter(node => !shell && visible(node) && ['http:', 'https:'].includes(node.protocol));
+        const anchors = usableFirst([...(root.matches('a[href]') ? [root] : []), ...root.querySelectorAll('a[href]')]
+            .filter(node => !shell && visible(node) && ['http:', 'https:'].includes(node.protocol)));
         const eligible = new Set(listingCandidates ? anchors.filter(node =>
             (selector || node.closest('main,[role="main"],article,[role="article"]'))
             && !node.hasAttribute('download')
-            && !node.closest('nav,aside,footer,[role="navigation"],[role="dialog"],[hidden],[inert],[aria-hidden="true" i]')
+            && !node.closest('nav,aside,footer,[role="navigation"],[role="dialog"]')
             && (!node.checkVisibility || node.checkVisibility({opacityProperty:true,visibilityProperty:true})))
             : []);
         const orderedAnchors = listingCandidates
@@ -677,7 +677,8 @@ def listing_snapshot_script(selector: str | None) -> str:
         const root = selector ? document.querySelector(selector) :
             document.querySelector('main,[role="main"]') || document.body;
         if (!root) return null;
-        const visible = node => !node.closest('[hidden],[inert],[aria-hidden="true" i]')
+        $set_aside
+        const visible = node => !setAside(node)
             && (node.checkVisibility
                 ? node.checkVisibility({opacityProperty: true, visibilityProperty: true})
                 : node.getClientRects().length && getComputedStyle(node).visibility === 'visible');
@@ -725,7 +726,7 @@ def listing_snapshot_script(selector: str | None) -> str:
             if (lead) row.setAttribute('data-lead', '1');
         }
         return {url: location.href, listing_references:captured.innerHTML};
-    }""").substitute(options=json.dumps({"selector": selector}))
+    }""").substitute(options=json.dumps({"selector": selector}), set_aside=SET_ASIDE)
 
 
 def observed_link_script(text: str) -> str:

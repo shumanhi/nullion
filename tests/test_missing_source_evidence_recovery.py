@@ -1,4 +1,5 @@
 """Recover incomplete scope proposals through the existing source decision owner."""
+import json
 from types import SimpleNamespace
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -6,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from hypothesis import example, given, settings, strategies as st
+import pytest
 from pytest import MonkeyPatch
 
 from nullion import turn_context_policy
@@ -154,6 +156,45 @@ def test_missing_quote_reuses_source_owner_without_granting_unverified_reads(pro
             assert route in recovered["required_tool_names"]
             assert "invented meeting" not in result.final_text
         assert not any(row.tool_name == "email_send" for row in result.tool_results)
+
+
+@pytest.mark.parametrize("known_elsewhere", [True, False])
+@pytest.mark.parametrize("decision", ["selected", "ambiguous"])
+def test_words_of_another_chat_never_open_an_account_by_themselves(monkeypatch, tmp_path, decision, known_elsewhere):
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path))
+    monkeypatch.setenv("NULLION_ENV_FILE", str(tmp_path / "missing.env"))
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    runtime.store.add_permission_grant(create_permission_grant(
+        approval_id="fixture", principal_id=OPERATOR_PERMISSION_PRINCIPAL,
+        permission="tool:calendar_list", granted_by="fixture", granted_at=datetime.now(UTC)))
+    runtime.store.add_boundary_policy_rule(BoundaryPolicyRule(
+        "fixture", OPERATOR_PERMISSION_PRINCIPAL, BoundaryKind.ACCOUNT_ACCESS,
+        PolicyMode.ALLOW, "*", "fixture", datetime.now(UTC)))
+    earlier, current = "Was steht morgen im Kalender?", "Und am Freitag?"
+    case = scope_recovery_case(monkeypatch, current, "calendar_list", decision)
+    scoped = ScopedTurnToolRegistry(case.tools, evidence=replace(
+        build_turn_tool_evidence(user_message=current, conversation_result=None), submitted_user_message=current,
+        other_chat_requests=(earlier,) if known_elsewhere else ()))
+    checks = []
+
+    class Quotes:
+        """A weaker model that quotes the request of the other chat for the account."""
+        def create(self, **kwargs):
+            if {row["name"] for row in kwargs.get("tools", ())} == {"resolve_account_source_choice"}:
+                checks.append(json.loads(kwargs["messages"][0]["content"][0]["text"]))
+            reply = case.provider.create(**kwargs)
+            for block in reply["content"]:
+                if block.get("id") == "missing-source-evidence":
+                    block["input"].update(source_user_requested=True, source_evidence=earlier)
+            return reply
+
+    AgentOrchestrator(model_client=Quotes()).run_turn(
+        conversation_id="web:other", principal_id=OPERATOR_PERMISSION_PRINCIPAL, user_message=current,
+        conversation_history=[], tool_registry=scoped, policy_store=runtime.store, approval_store=runtime.store,
+        max_iterations=6)
+    assert [(row["current_request"], row.get("earlier_request_in_another_chat")) for row in checks] == [
+        (current, earlier if known_elsewhere else None)]
+    assert case.reads == (["calendar_list"] if decision == "selected" else [])
 
 
 @given(st.lists(st.sampled_from(["email_search", "calendar_list", "email_send", None]), max_size=5),

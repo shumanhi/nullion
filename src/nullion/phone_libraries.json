@@ -1,0 +1,194 @@
+{
+ "aiortc": [
+  {
+   "file": "aiortc-1.18.1-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/3b/2f/e989dd9b10f277bdb53e87501d42a0f98667f2f583537cdcb8032382caf6/aiortc-1.18.1-py3-none-any.whl",
+   "size": 120774,
+   "sha256": "ea9d00851dd8d032ec2f296a818cfead60d69c167b63470fd724b3cd4a5b36cc"
+  }
+ ],
+ "aioice": [
+  {
+   "file": "aioice-0.15.1-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/af/37/66a9f0298c5e4012bc5f71ef05b541d3d33eed76999db4e78fc7507f5282/aioice-0.15.1-py3-none-any.whl",
+   "size": 31023,
+   "sha256": "f1830fde71051f2cd91405c8a306a263be55967c65da248495380f53c56aca55"
+  }
+ ],
+ "pylibsrtp": [
+  {
+   "file": "pylibsrtp-1.2.0-cp311-abi3-macosx_10_9_x86_64.whl",
+   "url": "https://files.pythonhosted.org/packages/47/3e/0a3d935849301562b845f1b2ca04f2c9403eedb718195748e4b99c4648a9/pylibsrtp-1.2.0-cp311-abi3-macosx_10_9_x86_64.whl",
+   "size": 979231,
+   "sha256": "00311e49f16bbcbb8f4756eeecd7902fd9559e106a375e15ff621ec0774498a5"
+  },
+  {
+   "file": "pylibsrtp-1.2.0-cp311-abi3-macosx_11_0_arm64.whl",
+   "url": "https://files.pythonhosted.org/packages/63/56/3904b8832b3a2d4fd8cc9549644ae82aebbbe963e231d45457e13a04100e/pylibsrtp-1.2.0-cp311-abi3-macosx_11_0_arm64.whl",
+   "size": 809482,
+   "sha256": "fc2f210cb9142391f7faad3a0c02db6e25d4a8643d22ee1fb3434e21e9b3d76d"
+  },
+  {
+   "file": "pylibsrtp-1.2.0-cp311-abi3-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl",
+   "url": "https://files.pythonhosted.org/packages/72/14/2ba8e6f4bdc72eb50ddfb522411e78254074aca7bb66c33c254c1483cac0/pylibsrtp-1.2.0-cp311-abi3-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl",
+   "size": 1115806,
+   "sha256": "0719262c2bba5a6e72728bb90a209b48680be2be6a6f3571b34ab81c8cb229fc"
+  },
+  {
+   "file": "pylibsrtp-1.2.0-cp311-abi3-manylinux_2_26_i686.manylinux_2_28_i686.whl",
+   "url": "https://files.pythonhosted.org/packages/45/a1/a52b895a0c639202dad1117f3b564698f36b06d5f7278d189572a98aadb5/pylibsrtp-1.2.0-cp311-abi3-manylinux_2_26_i686.manylinux_2_28_i686.whl",
+   "size": 1198368,
+   "sha256": "26c0f1918e0c73536176e6a116ed19a1d773ffbbf44b2559a10a767ae2adfa27"
+  },
+  {
+   "file": "pylibsrtp-1.2.0-cp311-abi3-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl",
+   "url": "https://files.pythonhosted.org/packages/ce/fd/4eba8547c5f8ae00cb9a8a12cb946fd7770aa4c58a9db9361365f76aeec2/pylibsrtp-1.2.0-cp311-abi3-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl",
+   "size": 1273542,
+   "sha256": "46967b12d0608d7a24a9e069bd62c6fc853ff6b77770d6bb0ea8df281f85aacd"
+  },
+  {
+   "file": "pylibsrtp-1.2.0-cp311-abi3-musllinux_1_2_aarch64.whl",
+   "url": "https://files.pythonhosted.org/packages/30/a0/230557fea4a5053ee979b24f054d525675d7a65331ab56ffe94cf1dac749/pylibsrtp-1.2.0-cp311-abi3-musllinux_1_2_aarch64.whl",
+   "size": 1142365,
+   "sha256": "9ab6f60c98610d3ca60d0045761830236947ba81c7fb9c1f351aa0308106ca05"
+  },
+  {
+   "file": "pylibsrtp-1.2.0-cp311-abi3-musllinux_1_2_i686.whl",
+   "url": "https://files.pythonhosted.org/packages/f8/79/c7b3066ae9145e27e4351c9c48354760794d559eb1a177dc1f8c75d1c490/pylibsrtp-1.2.0-cp311-abi3-musllinux_1_2_i686.whl",
+   "size": 1216514,
+   "sha256": "06050514dbb6427239e0cbf02618cdb78e8c7008d867a55c036b6e6724cbfa00"
+  },
+  {
+   "file": "pylibsrtp-1.2.0-cp311-abi3-musllinux_1_2_x86_64.whl",
+   "url": "https://files.pythonhosted.org/packages/38/73/0a6aad236389b4274680fc5c12dd57f10408cac692d51e0b97e715c94e63/pylibsrtp-1.2.0-cp311-abi3-musllinux_1_2_x86_64.whl",
+   "size": 1285891,
+   "sha256": "9dca0a419ffe8d6ed811dcdb3e8225d9cdf6d9a71d7c10662b5be44efcb4db9a"
+  },
+  {
+   "file": "pylibsrtp-1.2.0-cp311-abi3-win32.whl",
+   "url": "https://files.pythonhosted.org/packages/28/05/adfcbeba207a5bd4afb2852ef6188aa26a5bd95719a01e3439e3adbcf889/pylibsrtp-1.2.0-cp311-abi3-win32.whl",
+   "size": 516778,
+   "sha256": "6774443c956b8cccebe81bebf97159d0a41ea057438f5cc97e00ae3f249e73fb"
+  },
+  {
+   "file": "pylibsrtp-1.2.0-cp311-abi3-win_amd64.whl",
+   "url": "https://files.pythonhosted.org/packages/64/5b/5db65a63b8cc7c1c5899e5bc003db877508d7b1e09ff025f6b93173defa9/pylibsrtp-1.2.0-cp311-abi3-win_amd64.whl",
+   "size": 739661,
+   "sha256": "8b8c5e49b21665228182d1dbe0c847a5da978fa9c9a3859d6a3019a6f735ef14"
+  },
+  {
+   "file": "pylibsrtp-1.2.0-cp311-abi3-win_arm64.whl",
+   "url": "https://files.pythonhosted.org/packages/d8/5d/582bfa90cd52dcdc3bc6b365561a3a9d9b89d2fb3e73659e088a790f1c7b/pylibsrtp-1.2.0-cp311-abi3-win_arm64.whl",
+   "size": 576824,
+   "sha256": "85cc0414cb703da84cedfd3d3717361f6a541afe1bc968bb236c1e34d173905d"
+  }
+ ],
+ "google-crc32c": [
+  {
+   "file": "google_crc32c-1.9.1-cp311-cp311-macosx_12_0_arm64.whl",
+   "url": "https://files.pythonhosted.org/packages/ed/a3/9e639a3e7603301f5bb887ba96ed1bb61671110a1e22dcefe3bd0549d732/google_crc32c-1.9.1-cp311-cp311-macosx_12_0_arm64.whl",
+   "size": 32807,
+   "sha256": "ffacea635d4970dfee5bb895ef40e3634b0703ed71e7a837fc46584ca07ceffb"
+  },
+  {
+   "file": "google_crc32c-1.9.1-cp311-cp311-macosx_12_0_x86_64.whl",
+   "url": "https://files.pythonhosted.org/packages/6b/e3/1b0aadf7f9496af2d105b41f10b017817718118ecd0a85954772908ecb70/google_crc32c-1.9.1-cp311-cp311-macosx_12_0_x86_64.whl",
+   "size": 32631,
+   "sha256": "66dab8e1feb119428aaf2e96df1e71ad33bce489956b2473c1756ed07767c1c3"
+  },
+  {
+   "file": "google_crc32c-1.9.1-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+   "url": "https://files.pythonhosted.org/packages/9b/bd/0a14456c348dd278349044e40c1b35e4bc2218bfb94d012077195afa1853/google_crc32c-1.9.1-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+   "size": 39897,
+   "sha256": "df57415b2c332c53a4abd9ff23107684987aef53a17c2d8b41803549d763b193"
+  },
+  {
+   "file": "google_crc32c-1.9.1-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+   "url": "https://files.pythonhosted.org/packages/3b/c9/526faa55d2c2853d0e544ac2064aa641927653f4413ec7ca924f5d6bf7de/google_crc32c-1.9.1-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+   "size": 38321,
+   "sha256": "07f444a92e0f75dda21fa73f3e4489c5690370cb5e0300190adab50ec65409a9"
+  },
+  {
+   "file": "google_crc32c-1.9.1-cp311-cp311-win_amd64.whl",
+   "url": "https://files.pythonhosted.org/packages/67/d0/30c14393fe00862103af3383144ebe5c080453a77dc6c1a4adc6b9eb4d95/google_crc32c-1.9.1-cp311-cp311-win_amd64.whl",
+   "size": 35832,
+   "sha256": "a88b435f621ef5a13cd1e5ba56031ee817ab298d62cae2f2ba5435d894d40603"
+  },
+  {
+   "file": "google_crc32c-1.9.1-cp312-cp312-macosx_12_0_arm64.whl",
+   "url": "https://files.pythonhosted.org/packages/4b/4c/7a7c3e96f2e72382ff2e60cdaafc0c3644079b388141e7c45228a625f30f/google_crc32c-1.9.1-cp312-cp312-macosx_12_0_arm64.whl",
+   "size": 32809,
+   "sha256": "cbd73c88f95df2c78e8ed9189c70c32d9fd4660906268767ebd0937a0e4dfc6b"
+  },
+  {
+   "file": "google_crc32c-1.9.1-cp312-cp312-macosx_12_0_x86_64.whl",
+   "url": "https://files.pythonhosted.org/packages/24/c8/39979ccc44db75eeb8e137a7fe901a1d39a153c0cb7416bf2c29bac2f693/google_crc32c-1.9.1-cp312-cp312-macosx_12_0_x86_64.whl",
+   "size": 32648,
+   "sha256": "7ba392e652c141fd2e3af4c068e398521219ac8870f5f515b0e5338d51db84a9"
+  },
+  {
+   "file": "google_crc32c-1.9.1-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+   "url": "https://files.pythonhosted.org/packages/d2/b9/a886af65554d7822b539db9ca002a09f7a46e46f89954340e5cbf744fa7d/google_crc32c-1.9.1-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+   "size": 39751,
+   "sha256": "9d97071f0e4d2b148a17c090a64c613ea28b89bd29332c7c4a2233423f1ae3d2"
+  },
+  {
+   "file": "google_crc32c-1.9.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+   "url": "https://files.pythonhosted.org/packages/4d/35/0e41f0f35471ac3cedbc40e18963df05cdd46f8c2fb5939b500c3c0b123b/google_crc32c-1.9.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+   "size": 38207,
+   "sha256": "b2372ace4ce7947677e4fed33d779f6453f8f924ba55091ece544048c026a02d"
+  },
+  {
+   "file": "google_crc32c-1.9.1-cp312-cp312-win_amd64.whl",
+   "url": "https://files.pythonhosted.org/packages/ce/e9/28b2dc36dd795941e40846109e9770f3cb7c8b93333ceab6ebd0c6842d7f/google_crc32c-1.9.1-cp312-cp312-win_amd64.whl",
+   "size": 35834,
+   "sha256": "0064698c7e3610f6ddbe957095891bea4b17cc74a72fa0f080c91938eb823f90"
+  },
+  {
+   "file": "google_crc32c-1.9.1-cp313-cp313-macosx_12_0_arm64.whl",
+   "url": "https://files.pythonhosted.org/packages/45/4b/d4a8958d31fcff9f4974baf16f99d570e90b68de87c9f46b4cc6d1eeba3f/google_crc32c-1.9.1-cp313-cp313-macosx_12_0_arm64.whl",
+   "size": 32799,
+   "sha256": "d489c365c53482e527357ab34d206a43f85abb3ec13bcf8c79c4bb86f510a364"
+  },
+  {
+   "file": "google_crc32c-1.9.1-cp313-cp313-macosx_12_0_x86_64.whl",
+   "url": "https://files.pythonhosted.org/packages/7d/c1/b249a46eaba9e5f76303506bf946062583b656e1406284d13c18e3fc9def/google_crc32c-1.9.1-cp313-cp313-macosx_12_0_x86_64.whl",
+   "size": 32644,
+   "sha256": "0e69b53fdfd2416d39b360707f1272a5783afc8e342fff04140c541c7bb42c17"
+  },
+  {
+   "file": "google_crc32c-1.9.1-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+   "url": "https://files.pythonhosted.org/packages/50/cb/e63fa4f987eb3e3c24cbdf4867a1efeddba20819a23202a8df3320e40844/google_crc32c-1.9.1-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+   "size": 39753,
+   "sha256": "0384ff7a0ffe14efc6d11f69e0e793f35ab0932a4dc424f5ed25b0e0a324fc68"
+  },
+  {
+   "file": "google_crc32c-1.9.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+   "url": "https://files.pythonhosted.org/packages/f1/97/eb9af696fedb27bac538d699600528001e877bf175670c75465492d6e0db/google_crc32c-1.9.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+   "size": 38217,
+   "sha256": "5c24d7a7def3722aa5f888187e760dd4c5a679642970755236a4ebe814b8c1b3"
+  },
+  {
+   "file": "google_crc32c-1.9.1-cp313-cp313-win_amd64.whl",
+   "url": "https://files.pythonhosted.org/packages/80/00/c333d32e78fdf4ccf3cf43e5ae4d56e84d034b0d73f66e23305a89e2920c/google_crc32c-1.9.1-cp313-cp313-win_amd64.whl",
+   "size": 35833,
+   "sha256": "0fb674353f0fcfacebd2c3813bc2d782a03e95c96819ef1a0d23752ee65c1815"
+  }
+ ],
+ "ifaddr": [
+  {
+   "file": "ifaddr-0.2.0-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/9c/1f/19ebc343cc71a7ffa78f17018535adc5cbdd87afb31d7c34874680148b32/ifaddr-0.2.0-py3-none-any.whl",
+   "size": 12314,
+   "sha256": "085e0305cfe6f16ab12d72e2024030f5d52674afad6911bb1eee207177b8a748"
+  }
+ ],
+ "dnspython": [
+  {
+   "file": "dnspython-2.9.2-py3-none-any.whl",
+   "url": "https://files.pythonhosted.org/packages/1e/0c/5346358b3a20275d256978c35203ddc2c8617f78c1b23795b79ba22ced6d/dnspython-2.9.2-py3-none-any.whl",
+   "size": 360455,
+   "sha256": "af15f7d385a6ae2fb35a796fde2138004c8c42c7389090e2addc83e3b3340fd8"
+  }
+ ]
+}

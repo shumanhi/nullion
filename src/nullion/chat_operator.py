@@ -67,7 +67,6 @@ from nullion.artifacts import (
 )
 from nullion.attachment_format_graph import (
     ATTACHMENT_TOKEN_EXTENSIONS,
-    EMBEDDED_MEDIA_ATTACHMENT_EXTENSIONS,
     VALID_ATTACHMENT_EXTENSIONS,
     has_unambiguous_attachment_extension_context,
     plan_attachment_format,
@@ -79,6 +78,7 @@ from nullion.chat_attachments import (
     chat_attachment_content_blocks,
     has_unavailable_chat_attachments,
     normalize_chat_attachments,
+    only_unread_audio,
     unavailable_chat_attachment_count,
     unavailable_chat_attachment_names,
 )
@@ -100,6 +100,8 @@ from nullion.config import NullionSettings
 from nullion.config import normalize_reasoning_effort
 from nullion.connector_prompt_context import (
     active_connector_provider_context_snapshot,
+    connectors_for_tools,
+    connected_services_note,
     format_active_connector_provider_context_for_prompt,
     possible_app_names_hint,
 )
@@ -231,7 +233,6 @@ from nullion.turn_relationship_evidence import has_structured_turn_relationship_
 from nullion.turn_context_policy import (
     ScopedTurnToolRegistry,
     TurnToolScopeDecision,
-    build_turn_tool_scope_decision,
     build_turn_tool_evidence,
     is_slash_prefixed_literal_message,
     materialize_mini_agent_tool_scope_registry,
@@ -242,7 +243,6 @@ from nullion.turn_context_policy import (
     turn_tool_registry_for_evidence,
     tool_registry_allows_connector_context,
     turn_tool_scope_decision_may_apply,
-    _tool_scope_decision_has_substantive_scope,
     turn_tool_evidence_needs_model_scope_decision,
     turn_is_context_linked,
 )
@@ -952,50 +952,6 @@ def _requested_attachment_extension(
     return plan_attachment_format(planning_prompt, model_client=planner_model_client).extension
 
 
-def _requested_embedded_media_extensions(
-    prompt: str,
-    *,
-    model_client: object | None = None,
-    allow_model_planning: bool = False,
-    source_attachment_names: Iterable[str] | None = None,
-) -> tuple[str, ...]:
-    if is_slash_prefixed_literal_message(prompt):
-        return ()
-    has_format_candidate = _has_attachment_format_candidate(prompt)
-    has_planner = callable(getattr(model_client, "create", None))
-    should_plan = has_planner and (has_format_candidate or allow_model_planning)
-    if not should_plan:
-        return ()
-    if _is_internal_scheduled_task_context(prompt):
-        return ()
-    planning_prompt = str(prompt or "")
-    for raw_name in source_attachment_names or ():
-        name = Path(str(raw_name or "").strip()).name
-        if name:
-            planning_prompt = planning_prompt.replace(name, "attached file")
-    plan = plan_attachment_format(
-        planning_prompt,
-        model_client=model_client,
-        include_media_requirements=True,
-    )
-    if plan.extension is None and plan.embedded_media_extensions:
-        return ()
-    requested_extensions = set(_requested_attachment_extensions(
-        prompt,
-        model_client=None,
-        allow_model_planning=False,
-        source_attachment_names=source_attachment_names,
-    ))
-    if plan.extension:
-        requested_extensions.add(plan.extension)
-    return tuple(
-        extension
-        for extension in plan.embedded_media_extensions
-        if extension in EMBEDDED_MEDIA_ATTACHMENT_EXTENSIONS
-        and (not requested_extensions or extension in requested_extensions)
-    )
-
-
 def _token_has_url_boundary(token: str) -> bool:
     return "://" in str(token or "")
 
@@ -1255,8 +1211,7 @@ def _tool_flow_context_for_required_media(
     required_embedded_media_extensions: Iterable[str] | None,
     *,
     required_artifact_extensions: Iterable[str] | None = None,
-    requires_new_artifact_content: bool = False,
-) -> dict[str, object] | None:
+) -> dict[str, object]:
     media_extensions = normalize_artifact_media_required_extensions(required_embedded_media_extensions)
     artifact_extensions_list: list[str] = []
     for item in required_artifact_extensions or ():
@@ -1274,9 +1229,9 @@ def _tool_flow_context_for_required_media(
     if artifact_extensions:
         context["required_artifact_extensions"] = list(artifact_extensions)
         context["requires_artifact_delivery"] = True
-    if requires_new_artifact_content:
-        context["requires_new_artifact_content"] = True
-    return context or None
+    # Finding a file with the requested name is no proof that the requested file was made.
+    context["requires_new_artifact_content"] = True
+    return context
 
 
 def _planner_clarification_reply(question: str | None, choices: tuple[str, ...] = ()) -> str:
@@ -2173,11 +2128,12 @@ def approved_continuation(runtime, suspended_turn, *, tool_registry, orchestrato
     identity = checkpoint_reference(rows)
     approval = approval or runtime.store.get_approval_request(suspended_turn.approval_id)
     context = (approval.context or {}) if approval is not None else {}
-    from nullion.approval_resume import report_flow_context, scheduled_calendar_flow, scheduled_report_flow
+    from nullion.approval_resume import (
+        report_flow_context, resumed_job_flow, scheduled_calendar_flow, scheduled_report_flow)
 
+    if job := resumed_job_flow(approval, suspended_turn.conversation_id):
+        continuation["tool_flow_context"] = report_flow_context(job)
     flow = scheduled_report_flow(approval, suspended_turn.conversation_id)
-    if flow:
-        continuation["tool_flow_context"] = report_flow_context(flow)
     if identity:
         return {**continuation, "selected_approval_id": suspended_turn.approval_id}
     if context.get("delegated_resume"):
@@ -2416,22 +2372,36 @@ def _approved_pending_tool_resume_reply(result: ToolResult, *, store=None, appro
     return f"I could not complete the approved {result.tool_name} action: {result.error or 'unknown error'}"
 
 
-def _calendar_choice_command(runtime, message: str, *, chat_id, reply_context=None) -> str | None:
-    """Bind a bare number to the calendar card this chat's latest turn is waiting on."""
-    from nullion.approvals import CALENDAR_CHANGE_TOOLS, is_calendar_change_approval
+def _numbered_choice_command(runtime, message: str, *, chat_id, reply_context=None) -> str | None:
+    """Bind a bare number to the card with named choices that this chat's latest turn is waiting on."""
+    from nullion.approval_decisions import card_modes
+    from nullion.approvals import CALENDAR_CHANGE_TOOLS, has_numbered_choices
 
-    if message not in {"1", "2", "3"}:
+    if message not in {"1", "2", "3", "4"}:
         return None
-    turn = runtime.store.latest_conversation_event_after_reset(
-        _conversation_id_for_chat(chat_id), "conversation.chat_turn") or {}
+    waiting = _card_of_latest_turn(runtime, chat_id=chat_id, reply_context=reply_context,
+                                   tools={*CALENDAR_CHANGE_TOOLS, "connector_request"}, is_card=has_numbered_choices)
+    if waiting is None or int(message) > len(card_modes(runtime.store.get_approval_request(waiting))):
+        return None
+    return f"/approve {waiting} {message}"
+
+
+def _card_of_latest_turn(runtime, *, chat_id, reply_context, tools, is_card) -> str | None:
+    """The one card of this kind that this chat's latest turn is waiting on, so a bare number can only mean that card."""
+    conversation_id = _conversation_id_for_chat(chat_id)
+    turn = runtime.store.latest_conversation_event_after_reset(conversation_id, "conversation.chat_turn") or {}
+    asked = [output.get("approval_id") for row in turn.get("tool_results") or ()
+             if isinstance(row, Mapping) and row.get("tool_name") in tools
+             and isinstance(output := row.get("output"), Mapping)]
+    if turn.get("turn_id"):
+        # A saved program keeps the card with its paused turn, not in the shortened result of the call.
+        asked += [held.approval_id for held in runtime.store.list_suspended_turns()
+                  if held.conversation_id == conversation_id
+                  and (held.resume_token or {}).get("conversation_turn_id") == turn["turn_id"]]
     waiting = []
-    for row in turn.get("tool_results") or ():
-        if not isinstance(row, Mapping) or row.get("tool_name") not in CALENDAR_CHANGE_TOOLS:
-            continue
-        output = row.get("output")
-        approval_id = output.get("approval_id") if isinstance(output, Mapping) else None
+    for approval_id in asked:
         approval = runtime.store.get_approval_request(approval_id) if isinstance(approval_id, str) else None
-        if is_calendar_change_approval(approval) and approval.status is ApprovalStatus.PENDING:
+        if is_card(approval) and approval.status is ApprovalStatus.PENDING:
             waiting.append(approval_id)
     if len(set(waiting)) != 1:
         return None
@@ -2443,7 +2413,7 @@ def _calendar_choice_command(runtime, message: str, *, chat_id, reply_context=No
         if context.get("reply_to_from_bot") is not True or turn.get("turn_id") not in (
                 _reply_context_dependency_turn_ids(chat_id=identity, reply_context=context)):
             return None
-    return f"/approve {waiting[0]} {message}"
+    return waiting[0]
 
 
 def _auto_approval_command_for_message(runtime: PersistentRuntime, message: str, *, chat_id: str | None = None) -> str | None:
@@ -2683,10 +2653,10 @@ def _approval_resume_source(runtime, approval, suspended_turn) -> _ApprovalResum
 
 def _replay_would_change_owner(approval, chat_id: str | None, settings: NullionSettings | None) -> bool:
     """A replay takes its permissions from the chat, so a member's request may only start over in their own."""
-    from nullion.member_approvals import approval_member
+    from nullion.member_approvals import approval_member, own_memory_member
     from nullion.users import member_principal
 
-    member = approval_member(approval)
+    member = approval_member(approval) or own_memory_member(approval)
     return member is not None and member_principal(_principal_id_for_chat(chat_id, settings)) != member
 
 
@@ -3302,163 +3272,6 @@ def _scheduled_task_name_from_reply_context(reply_context: dict[str, object] | N
     return None
 
 
-def _user_turn_mentions_current_cron_reference(user_message: str, *, principal_id: str | None) -> bool:
-    """Return true when the turn names an existing cron from the caller's workspace."""
-    text = str(user_message or "").strip()
-    if not text:
-        return False
-    text_casefold = text.casefold()
-    try:
-        from nullion.connections import workspace_id_for_principal
-        from nullion.crons import list_crons
-    except Exception:
-        logger.debug("Could not import cron lookup helpers for tool-scope gating", exc_info=True)
-        return False
-    try:
-        workspace_id = workspace_id_for_principal(principal_id)
-        jobs = list_crons(workspace_id=workspace_id, refresh_next_runs=False)
-    except Exception:
-        logger.debug("Could not list crons for tool-scope gating", exc_info=True)
-        return False
-    for job in jobs:
-        name = str(getattr(job, "name", "") or "").strip()
-        if len(name) >= 3 and name.casefold() in text_casefold:
-            return True
-        cron_id = str(getattr(job, "id", "") or "").strip()
-        if len(cron_id) >= 6 and cron_id.casefold() in text_casefold:
-            return True
-    return False
-
-
-def _turn_scope_requests_delete_cron(tool_registry: object) -> bool:
-    return _turn_scope_requests_scheduler_tool(tool_registry, "delete_cron")
-
-
-def _turn_scope_requests_toggle_cron(tool_registry: object) -> bool:
-    return _turn_scope_requests_scheduler_tool(tool_registry, "toggle_cron")
-
-
-def _turn_scope_requests_any_scheduler_action(tool_registry: object) -> bool:
-    decision = getattr(tool_registry, "turn_tool_scope_decision", None)
-    if decision is None:
-        return False
-    scheduler_action = str(getattr(decision, "scheduler_action", "") or "").strip().lower()
-    if scheduler_action in {"inspect", "run", "mutate"}:
-        return True
-    selected_tools = {
-        str(tool_name or "").strip()
-        for tool_name in (
-            tuple(getattr(decision, "requested_tool_names", ()) or ())
-            + tuple(getattr(decision, "required_tool_names", ()) or ())
-        )
-        if str(tool_name or "").strip()
-    }
-    return bool(selected_tools.intersection({
-        "create_cron",
-        "delete_cron",
-        "list_crons",
-        "run_cron",
-        "toggle_cron",
-        "update_cron",
-        "list_reminders",
-        "set_reminder",
-        "delete_reminder",
-        "update_reminder",
-    }))
-
-
-def _turn_scope_requests_scheduler_tool(tool_registry: object, tool_name: str) -> bool:
-    decision = getattr(tool_registry, "turn_tool_scope_decision", None)
-    if decision is None:
-        return False
-    scheduler_action = str(getattr(decision, "scheduler_action", "") or "").strip().lower()
-    if scheduler_action != "mutate":
-        return False
-    target_tool_name = str(tool_name or "").strip()
-    if not target_tool_name:
-        return False
-    selected_tools = {
-        str(tool_name or "").strip()
-        for tool_name in (
-            tuple(getattr(decision, "requested_tool_names", ()) or ())
-            + tuple(getattr(decision, "required_tool_names", ()) or ())
-        )
-        if str(tool_name or "").strip()
-    }
-    return target_tool_name in selected_tools
-
-
-def _turn_scope_toggle_cron_enabled(tool_registry: object) -> bool | None:
-    decision = getattr(tool_registry, "turn_tool_scope_decision", None)
-    if decision is None:
-        return None
-    value = getattr(decision, "scheduler_toggle_enabled", None)
-    return value if isinstance(value, bool) else None
-
-
-def _delete_cron_reply_from_result(result: ToolResult, cron_name: str) -> str:
-    if normalize_tool_status(result.status) == "completed":
-        output_name = ""
-        if isinstance(result.output, dict):
-            output_name = str(result.output.get("name") or "").strip()
-        name = output_name or cron_name
-        return f"Done - I deleted the **{name}** cron.\n\nIt will no longer run."
-    if normalize_tool_status(result.status) in {"denied", "approval_required"}:
-        output = result.output if isinstance(result.output, dict) else {}
-        approval_id = str(output.get("approval_id") or "").strip()
-        suffix = f"\n\nApproval id: `{approval_id}`" if approval_id else ""
-        return (
-            f"I need your approval before deleting the **{cron_name}** cron."
-            f"{suffix}"
-        )
-    return result.error or f"I could not delete the **{cron_name}** cron."
-
-
-def _toggle_cron_reply_from_result(result: ToolResult, cron_name: str, requested_enabled: bool) -> str:
-    if normalize_tool_status(result.status) == "completed":
-        output = result.output if isinstance(result.output, dict) else {}
-        name = str(output.get("name") or "").strip() or cron_name
-        enabled = output.get("enabled")
-        state_enabled = enabled if isinstance(enabled, bool) else requested_enabled
-        action = "enabled" if state_enabled else "disabled"
-        run_line = "It will run on schedule again." if state_enabled else "It will not run until you re-enable it."
-        return f"Done - I {action} the **{name}** cron.\n\n{run_line}"
-    return result.error or f"I could not update the **{cron_name}** cron."
-
-
-def _delete_cron_args_for_quoted_name(principal_id: str, cron_name: str) -> tuple[dict[str, str] | None, str | None]:
-    try:
-        from nullion.connections import workspace_id_for_principal
-        from nullion.crons import list_crons
-    except Exception:
-        logger.debug("Could not import cron lookup helpers for reply-context delete", exc_info=True)
-        return None, "I could not inspect your scheduled tasks right now."
-    workspace_id = workspace_id_for_principal(principal_id)
-    target = str(cron_name or "").strip()
-    if not target:
-        return None, "I could not identify the scheduled task from the quoted message."
-    try:
-        jobs = list_crons(workspace_id=workspace_id)
-    except Exception:
-        logger.debug("Could not list crons for reply-context delete", exc_info=True)
-        return None, "I could not inspect your scheduled tasks right now."
-    matches = [
-        job
-        for job in jobs
-        if str(getattr(job, "name", "") or "").strip().casefold() == target.casefold()
-    ]
-    if len(matches) != 1:
-        return None, (
-            f"I found the quoted scheduled task name **{target}**, but could not match it to one current cron."
-            if not matches
-            else f"I found more than one current cron named **{target}**."
-        )
-    cron_id = str(getattr(matches[0], "id", "") or "").strip()
-    if not cron_id:
-        return None, f"I found **{target}**, but it does not have a usable cron id."
-    return {"id": cron_id}, None
-
-
 def _reply_context_history_anchor(reply_context_text: str | None) -> list[dict[str, object]]:
     text = str(reply_context_text or "").strip()
     if not text:
@@ -3486,19 +3299,21 @@ def _messaging_channel_and_identity_for_chat(chat_id: str | None) -> tuple[str, 
     if chat_id is None:
         return ("telegram", None)
     text = str(chat_id).strip()
-    from nullion.users import parse_messaging_chat
+    from nullion.users import MESSAGING_CHANNELS, parse_messaging_chat
     chat = parse_messaging_chat(text)
-    if chat is not None and chat.place is not None:
+    if chat is not None and (chat.place is not None or chat.chat is not None):
         return (chat.channel, chat.person)
     channel, separator, identity = text.partition(":")
-    if separator and channel.lower() in {"telegram", "slack", "discord", "web"}:
+    if separator and channel.lower() in {*MESSAGING_CHANNELS, "web"}:
         return (channel.lower(), identity.strip() or None)
     return ("telegram", text or None)
 
 
 def _conversation_id_for_chat(chat_id: str | None) -> str:
-    from nullion.users import parse_messaging_chat, shared_chat_id
+    from nullion.users import parse_messaging_chat, phone_chat_id, shared_chat_id
     chat = parse_messaging_chat(chat_id)
+    if chat is not None and chat.chat is not None:
+        return phone_chat_id(chat.person, chat.chat)
     if chat is not None and chat.place is not None:
         return shared_chat_id(chat.channel, chat.place, chat.person)
     channel_name, identity = _messaging_channel_and_identity_for_chat(chat_id)
@@ -4065,6 +3880,24 @@ def _earlier_messages_prompt(runtime, conversation_id: str, *, shown: int, separ
         "Then they count as messages of this chat for the routing context above. "
         "Open a file by its path. chat_history_search finds the answers:\n"
         + json.dumps(said, ensure_ascii=False))
+
+
+def _exchanges_in_other_chats(runtime, conversation_id: str, *, settings, principal_id: str | None,
+                              turn_id: str | None = None) -> tuple:
+    from nullion.other_chats import recent_exchanges
+    from nullion.users import is_same_persons_private_chat
+
+    return recent_exchanges(runtime, conversation_id, is_theirs=lambda other: is_same_persons_private_chat(
+        other, settings, principal_id=principal_id), current_turn_id=turn_id)
+
+
+def _other_chats_prompt(exchanges: tuple, message: str) -> str | None:
+    from nullion.other_chats import other_chats_prompt
+    from nullion.research_page_dates import local_zone
+
+    return other_chats_prompt(
+        exchanges, message, zone=local_zone(_current_user_timezone_name(), "UTC"),
+        trim=lambda text, size: _trim_context_text(_strip_media_directives_from_context(text), size))
 
 
 def _conversation_parent_is_visible(
@@ -4830,56 +4663,6 @@ def _compact_unstructured_followup_guard_prompt(
     )
 
 
-def _compact_unstructured_target_clarification_reply(
-    *,
-    prompt: object,
-    model_client: object | None,
-) -> str | None:
-    if model_client is None:
-        return None
-    create = getattr(model_client, "create", None)
-    if not callable(create):
-        return None
-    system = (
-        "Decide whether a short user request is actionable by itself or is missing the target/set/object "
-        "needed to answer without guessing. Return only JSON with keys needs_clarification, question, "
-        "and confidence. Use semantic understanding across languages. Do not use prior chat context. "
-        "needs_clarification must be true when the request asks for an action or selection but does not "
-        "specify what object, target, set, account item, file, task, or domain the action applies to. It must "
-        "also be true when the message refers to prior work or an earlier object but does not identify which "
-        "one, and choosing from history would require guessing. "
-        "For greetings, thanks, small talk, or complete requests, set needs_clarification false."
-    )
-    user = json.dumps({"current_message": str(prompt or "")}, ensure_ascii=False, sort_keys=True)
-    try:
-        response = create(
-            messages=[{"role": "user", "content": [{"type": "text", "text": user}]}],
-            tools=[],
-            max_tokens=120,
-            system=system,
-            timeout=8,
-        )
-        from nullion.model_json import parse_model_json
-        from nullion.turn_dispatch_graph import _text_from_model_response
-
-        payload = parse_model_json(_text_from_model_response(response), container=dict)
-    except Exception:
-        logger.debug("Compact follow-up ambiguity classifier failed", exc_info=True)
-        return None
-    if not isinstance(payload, dict) or payload.get("needs_clarification") is not True:
-        return None
-    try:
-        confidence = float(payload.get("confidence", 0))
-    except Exception:
-        confidence = 0.0
-    if confidence < 0.6:
-        return None
-    question = str(payload.get("question") or "").strip()
-    if not question:
-        question = "What should I use for that?"
-    return _trim_context_text(question, 240)
-
-
 def _compact_clarification_followup_history_context(
     *,
     prompt: object,
@@ -5056,13 +4839,6 @@ def _saved_history_reference_context_message(history_context: str | None) -> dic
     return {"role": "assistant", "content": [{"type": "text", "text": text}]}
 
 
-def _turn_result_has_substantive_tools(result: object) -> bool:
-    return any(
-        _tool_result_name(tool_result) not in {"request_tool_scope", CHAT_HISTORY_SEARCH_TOOL_NAME}
-        for tool_result in list(getattr(result, "tool_results", None) or [])
-    )
-
-
 _READ_ONLY_ACCOUNT_TOOL_NAMES = frozenset({"email_search", "email_read", "email_attachment_read", "calendar_list"})
 _MODEL_SCOPE_FILE_TOOLS = ("file_search", "file_read", "workspace_summary")
 _MODEL_SCOPE_FILE_WRITE_ARTIFACT_EXTENSIONS = frozenset({
@@ -5138,15 +4914,15 @@ def _local_file_reference_scope_decision_from_message(
 
 
 def _active_connector_structured_tools_for_retry(
+    registry: object | None = None,
     *,
     allow_runtime_load: bool = True,
 ) -> tuple[str, ...]:
     try:
         from nullion.connector_prompt_context import active_connector_provider_context_snapshot
 
-        active_context = active_connector_provider_context_snapshot(
-            allow_runtime_load=allow_runtime_load,
-        )
+        active_context = connectors_for_tools(
+            active_connector_provider_context_snapshot(allow_runtime_load=allow_runtime_load), registry)
     except Exception:
         return ()
     names: list[str] = []
@@ -5167,7 +4943,7 @@ def _retry_available_tool_names(registry: object | None) -> frozenset[str]:
     return frozenset(
         {
             *_registry_tool_names(registry),
-            *_active_connector_structured_tools_for_retry(),
+            *_active_connector_structured_tools_for_retry(registry),
         }
     )
 
@@ -5399,43 +5175,6 @@ def _merge_active_artifact_contract_into_scope_decision(
         required_embedded_media_extensions=tuple(
             getattr(active_decision, "required_embedded_media_extensions", ()) or ()
         ),
-    )
-
-
-def _scope_decision_with_planned_embedded_media(
-    existing_decision: TurnToolScopeDecision,
-    *,
-    requested_attachment_extensions: Iterable[str] | None,
-    planned_embedded_media_extensions: Iterable[str] | None,
-) -> TurnToolScopeDecision:
-    scoped_extensions = _turn_scoped_attachment_extensions_for_registry(
-        requested_attachment_extensions,
-        SimpleNamespace(turn_tool_scope_decision=existing_decision),
-    )
-    excluded_extensions = set(existing_decision.excluded_artifact_extensions)
-    planned_media_extensions = tuple(
-        dict.fromkeys(
-            str(extension or "").strip().lower()
-            for extension in (planned_embedded_media_extensions or ())
-            if str(extension or "").strip()
-            and str(extension or "").strip().lower() not in excluded_extensions
-        )
-    )
-    return replace(
-        existing_decision,
-        requested_artifact_extensions=tuple(
-            dict.fromkeys([*scoped_extensions, *planned_media_extensions])
-        ),
-        required_embedded_media_extensions=tuple(
-            dict.fromkeys(
-                [
-                    *existing_decision.required_embedded_media_extensions,
-                    *planned_media_extensions,
-                ]
-            )
-        ),
-        confidence=max(float(existing_decision.confidence or 0.0), 1.0),
-        valid=True,
     )
 
 
@@ -5886,17 +5625,6 @@ def _connector_scope_builder_fallback(
             proposal=proposal,
         )
     return None
-
-
-def _compact_unstructured_clarification_fallback(
-    tool_results: Iterable[object] | None = None,
-    *,
-    runtime: PersistentRuntime | None = None,
-) -> str:
-    connector_reply = _connector_scope_builder_fallback(tool_results, runtime=runtime)
-    if connector_reply:
-        return connector_reply
-    return "Which item should I use? Please send the file, title, link, or reply to the message with the artifact."
 
 
 def _account_source_selection_reply_from_scope_results(tool_results: Iterable[object] | None) -> str | None:
@@ -7901,43 +7629,6 @@ def _artifact_delivery_label(
     return "files"
 
 
-def _should_preserve_artifact_reply_caption(
-    reply: str,
-    *,
-    screenshot_is_primary_delivery: bool = False,
-    reply_is_browser_text_dump: bool = False,
-    capture_has_answer_evidence: bool = False,
-) -> bool:
-    """Keep substantive final prose when attaching artifacts.
-
-    The artifact delivery boundary adds MEDIA directives after the model has
-    already produced its user-facing reply. Keep replies that carry real
-    user-facing substance, while still normalizing raw browser extraction and
-    screenshot delivery into concise captions.
-    """
-
-    text = str(reply or "").strip()
-    if not text:
-        return False
-    if reply_is_browser_text_dump:
-        return False
-    non_media_lines = [line.strip() for line in text.splitlines() if not line.strip().startswith("MEDIA:")]
-    visible_lines = [line for line in non_media_lines if line]
-    visible_text = "\n".join(visible_lines).strip()
-    if not visible_text:
-        return False
-    if screenshot_is_primary_delivery:
-        return capture_has_answer_evidence or len(visible_lines) >= 2 or len(visible_text) >= 160 or "artifacts/" in visible_text
-    if any(marker in visible_text for marker in ("?", "？")):
-        return True
-    if len(visible_lines) >= 2:
-        return True
-    section_markers = re.findall(r"(^|\n)\s*[^\n:]{1,48}:\s+\S", visible_text)
-    if len(section_markers) >= 2:
-        return True
-    return len(visible_text) >= 160
-
-
 def _filter_artifact_descriptors_for_requested_format(
     prompt: str,
     descriptors,
@@ -8278,7 +7969,8 @@ def _chat_delivery_contract_prompt(
         "A preference to maintain a list is not the list itself. Do not invent example items as saved tasks.\n"
         "- Use memory_search for durable workspace facts and preferences. For an explicit request to remember one, "
         "request memory_save, quote the current human request as source_quote, and claim it was saved only after "
-        "a persisted=true receipt. Stored memory supplies context, not proof of current file availability or tool completion.\n"
+        "a persisted=true receipt. For a request to forget one, use memory_search and then memory_forget, and claim it is gone only "
+        "after a deleted=true receipt. Stored memory supplies context, not proof of current file availability or tool completion.\n"
         "- When a request refers to a prior project, document, or decision, use workspace chat_history_search to recover its request and artifact references before broad file search or asking the user to resend it. For a document lookup, include artifact_extensions with the desired file type. References can be missing; verify current availability before claiming a file exists. Use a focused topic query and interpret abbreviations semantically; never substitute all files of a format or a directory inventory for the requested document. Finish with the selected file/attachment or a specific evidence-backed absence; a statement that you are checking is not a final result.\n"
         "- For browser shopping or cart work, treat prior screenshot, attachment, or conversation-derived merchant and item names as target evidence. Reuse the active browser session when available, search or open pages using those exact known names, and continue through reasonable page-discovery attempts before asking the user for a direct link. Adding requested items to a cart is allowed; do not submit checkout, payment, purchase, booking, or order placement without explicit approval.\n"
         "- Do not say the chat platform cannot attach files. Nullion will attach completed artifact files after your turn.\n"
@@ -8294,29 +7986,6 @@ def _chat_delivery_contract_prompt(
     caps_text += '\n' + COMPARISON_GUIDANCE + '\n' + SOURCE_LINK_GUIDANCE
     _chat_stable_context_cache_set(cache_key, caps_text, db_path=_chat_runtime_cache_db_path(runtime))
     return caps_text
-
-
-def _extract_direct_model_text(response: object) -> str:
-    try:
-        from nullion.turn_dispatch_graph import _text_from_model_response
-
-        text = str(_text_from_model_response(response) or "").strip()
-        if text:
-            return text
-    except Exception:
-        pass
-    if not isinstance(response, dict):
-        return ""
-    content = response.get("content")
-    if isinstance(content, str):
-        return content.strip()
-    if isinstance(content, list):
-        return "\n".join(
-            str(block.get("text") or "")
-            for block in content
-            if isinstance(block, dict) and block.get("type") == "text"
-        ).strip()
-    return ""
 
 
 def _load_settings_if_available() -> object | None:
@@ -8379,7 +8048,8 @@ def _chat_capability_inventory_prompt(
     discovery_registry = getattr(runtime, "active_tool_registry", None) or tool_registry
     from nullion.web_research_policy import format_web_research_guidance
 
-    active_connector_context = active_connector_provider_context_snapshot(allow_runtime_load=False)
+    active_connector_context = tuple(connectors_for_tools(
+        active_connector_provider_context_snapshot(allow_runtime_load=False), tool_registry))
     settings = _load_settings_if_available()
     cache_key = (
         "direct_scope_routes_v12_search_availability",
@@ -9519,7 +9189,8 @@ def _file_read_artifact_results_are_identity_only(
         output = result.output if isinstance(result.output, dict) else {}
         if output.get("visual_preview_delivered") is True:
             return False
-        content = str(output.get("content") or "").lstrip()
+        # A saved result of a long file only keeps its start, as `preview`.
+        content = str(output.get("content") or output.get("preview") or "").lstrip()
         if not content:
             continue
         if content.startswith(("%PDF-", "\x89PNG", "\xff\xd8\xff", "PK\x03\x04")):
@@ -10122,11 +9793,156 @@ def _filter_local_discovery_candidate_paths(
     return tuple(path for path in paths if not _path_matches_identity_set(path, discovered))
 
 
-def _local_discovery_results_reply(reply: str, paths: tuple[str, ...]) -> str:
-    if str(reply or "").strip() in {Path(path).name for path in paths}:
-        return str(reply).strip()
-    selected = _referenced_local_discovery_paths(reply, paths)
-    paths = selected or paths
+def _with_files_named_instead_of_sent(text: str, label: str = "") -> str:
+    """The text with its attachment lines taken out, and `label` with the file's name in their place.
+
+    Words in front of an attachment on the same line stay.
+    """
+    lines: list[str] = []
+    for line in text.splitlines():
+        directive = parse_media_directive_line(line)
+        if directive is None:
+            lines.append(line)
+            continue
+        words, name = directive.prefix.rstrip(), directive.path.name
+        mark = re.search(r"[`*_]*$", words)[0]
+        if mark and words.count(mark) % 2:
+            # Opened around the attachment and closed behind it.
+            words, name = words[:-len(mark)].rstrip(), name.removesuffix(mark)
+        lines.extend(part for part in (words, label.format(name) if label else "") if part)
+    return "\n".join(lines).strip()
+
+
+def _is_composed_answer(reply: str | None, tool_results) -> bool:
+    """Whether the reply has words of its own, and is not only a text that Nullion puts in the place of an answer.
+
+    Compared with exactly those texts, never with the words of an answer.
+    """
+    from nullion.response_fulfillment_contract import EMPTY_USER_VISIBLE_TEXTS
+    from nullion.messaging_turn_graph import _ATTACHMENT_FAILURE_TEXTS
+    from nullion.response_sanitizer import (
+        is_raw_tool_payload_reply, is_safe_raw_tool_payload_replacement_reply, is_structured_tool_evidence_replacement_reply,
+    )
+
+    words = _with_files_named_instead_of_sent(str(reply or ""))
+    if (not words or words in EMPTY_USER_VISIBLE_TEXTS or words in _ATTACHMENT_FAILURE_TEXTS
+            or _is_internal_artifact_delivery_receipt(words) or is_raw_tool_payload_reply(reply=words, tool_results=tool_results)):
+        return False
+    # What was read from a file says more than the file's name, also in Nullion's own words.
+    return not _local_discovery_only_has_file_identities(tool_results) or not (
+        is_safe_raw_tool_payload_replacement_reply(reply=words, tool_results=tool_results)
+        or is_structured_tool_evidence_replacement_reply(reply=words, tool_results=tool_results))
+
+
+_UNVERIFIED_SCREENSHOT_REPLY = (
+    "I couldn't attach a verified browser screenshot. "
+    "The browser was not on a loaded page when the screenshot was captured."
+)
+
+
+def _split_file_note(words: str) -> tuple[str, str]:
+    """An answer and Nullion's own note about a missing file that closes it, if there is one."""
+    from nullion.messaging_turn_graph import _ATTACHMENT_FAILURE_TEXTS
+    from nullion.response_fulfillment_contract import _MISSING_FILE_REPLIES
+
+    answer, _, last = words.rpartition("\n\n")
+    if answer.strip() and last.strip() in {*_ATTACHMENT_FAILURE_TEXTS, *_MISSING_FILE_REPLIES}:
+        return answer.strip(), last.strip()
+    return words, ""
+
+
+def _own_words(reply: str | None, tool_results, *, found: Iterable[str] = (), sent: Iterable[str] = (),
+               required: Iterable[str] = ()) -> str:
+    """The words of an answer without its attachment lines, or nothing if there is only a text of Nullion.
+
+    Every step after the loop asks here before it writes a text of its own. An answer always stands: a file, a receipt
+    or a missing file is added below it. A copied page and the list of the `found` files are no answer.
+    A note about a missing file stays with the answer, until every required kind of file is among the `sent` ones.
+    """
+    from nullion.response_fulfillment_contract import _MISSING_FILE_REPLIES
+
+    words = _with_files_named_instead_of_sent(str(reply or ""))
+    answer, note = _split_file_note(words)
+    if (not _is_composed_answer(answer, tool_results) or answer in _MISSING_FILE_REPLIES
+            or _reply_is_browser_extract_text_dump(answer, tool_results)
+            or answer == _local_discovery_results_reply("", found)):
+        return ""
+    kinds = {str(suffix).lower() for suffix in required}
+    # A note about several files can still be true beside one of them.
+    settled = bool(kinds) and note not in _NOTES_ABOUT_SEVERAL_FILES and kinds <= {Path(str(path)).suffix.lower() for path in sent}
+    return answer if settled else words
+
+
+_NOTES_ABOUT_SEVERAL_FILES = frozenset({
+    "Some requested files are not available for delivery.",
+    "I couldn't attach all of the requested files.",
+    "I couldn't attach all of the requested files. The task is still open.",
+})
+
+
+def _answer_without_its_file(reply: str | None, tool_results, *, prompt: str | None, default: str | None = None) -> str:
+    """The answer with the reason why its file is missing below it, or only the reason."""
+    from nullion.response_fulfillment_contract import answer_with_missing_file
+
+    failure = default or artifact_delivery_failure_reply(tool_results)
+    # The reason is written again from what is known now.
+    answer = _split_file_note(_own_words(reply, tool_results))[0]
+    return answer_with_missing_file(answer, tool_results, user_message=prompt, default=failure) or failure
+
+
+def _with_attachment_failure(reply: str | None, failure: str, tool_results, *, prompt: str, attachments) -> str:
+    """What could not be read from an uploaded file stands below the answer to the rest of the message.
+
+    A message of nothing but unread audio has no rest, so an answer to it could only be a guess.
+    """
+    words = "" if only_unread_audio(prompt, attachments) else _own_words(reply, tool_results)
+    return "\n\n".join(part for part in (str(reply or "").strip() if words else "", failure) if part)
+
+
+def _command_outcome_reply(reply: str | None, tool_results, *, found: Iterable[str] = ()) -> str | None:
+    """What a command did: a receipt for a real change below the answer, its output only without an answer.
+
+    A receipt with a deletion that was not confirmed goes above, so that nothing below "I deleted both" says otherwise.
+    """
+    words = _own_words(reply, tool_results, found=found)
+    if not words:
+        return _terminal_exec_outcome_reply(tool_results)
+    from nullion.response_sanitizer import _reply_contains_action_receipt, native_filesystem_receipt_reply
+
+    for result in reversed(tool_results or ()):
+        if receipt := native_filesystem_receipt_reply(result):
+            if _reply_contains_action_receipt(words, receipt):
+                return words
+            above = any(row.get("status") == "unconfirmed" for row in result.output["action_receipt"].get("changes") or ())
+            return "\n\n".join((receipt, words) if above else (words, receipt))
+    return None
+
+
+def _page_text_without_an_answer(reply: str | None, tool_results, *, summarize: bool = False) -> str | None:
+    """The short text of the page when a reply holds nothing but a picture that nobody asked for, for every app."""
+    if _own_words(reply, tool_results):
+        return None
+    from nullion.response_sanitizer import _browser_raw_extract_dump_replacement, _latest_completed_browser_extract_text
+
+    results = list(tool_results or ())
+    text = _latest_completed_browser_extract_text(results)
+    if text and len(text) <= 1000:
+        return text
+    return _browser_raw_extract_dump_replacement(results, extracted_text=text) if summarize else None
+
+
+def _local_discovery_results_reply(reply: str | None, paths: Iterable[str], tool_results=()) -> str:
+    """The answer, or the names of the found files if there is none. The one place for that, for every app.
+
+    An answer always stands. A file that it wanted to send but only found is named in it, as not attached.
+    """
+    paths = tuple(dict.fromkeys(str(path) for path in paths if str(path or "").strip()))
+    text = str(reply or "").strip()
+    if text in {Path(path).name for path in paths}:
+        return text
+    if _is_composed_answer(text, tool_results):
+        return _with_files_named_instead_of_sent(text, "`{}` (not attached)")
+    paths = _referenced_local_discovery_paths(text, paths) or paths
     count = len(paths)
     heading = f"I found {count} file{'s' if count != 1 else ''}:"
     lines = [heading, *(f"- {Path(path).name or path}" for path in paths[:8])]
@@ -10152,24 +9968,6 @@ def _inspected_local_discovery_paths(paths: tuple[str, ...], tool_results) -> tu
         and not _file_read_artifact_results_are_identity_only([result])
     }
     return tuple(path for path in paths if _normalize_path_identity(path) in inspected)
-
-
-def _composed_local_discovery_reply_paths(reply: str, paths: tuple[str, ...], tool_results) -> tuple[str, ...]:
-    selected = _referenced_local_discovery_paths(reply, paths)
-    if not selected and str(reply or "").strip():
-        # A source-based explanation need not repeat the name of the file.
-        selected = _inspected_local_discovery_paths(paths, tool_results)
-    if not selected:
-        return ()
-    from nullion.response_sanitizer import (
-        is_safe_raw_tool_payload_replacement_reply, is_structured_tool_evidence_replacement_reply,
-    )
-    # These compare against runtime-generated fallbacks from these exact
-    # receipts; no user wording or natural-language intent is classified.
-    if (is_safe_raw_tool_payload_replacement_reply(reply=reply, tool_results=tool_results)
-            or is_structured_tool_evidence_replacement_reply(reply=reply, tool_results=tool_results)):
-        return ()
-    return selected
 
 
 def _completed_email_attachment_paths(
@@ -10274,8 +10072,11 @@ def _latest_completed_email_read_summary(
 
 
 def _is_internal_artifact_delivery_receipt(reply: str) -> bool:
-    text = re.sub(r"\s+", " ", str(reply or "")).strip()
-    return text.startswith("Done — attached the requested ") or text.startswith("Done -- attached the requested ")
+    """Whether the reply is only Nullion's own sentence about an attached file."""
+    from nullion.response_fulfillment_contract import _DELIVERED_FILE_TEXT
+
+    text = _with_files_named_instead_of_sent(str(reply or "")).replace("Done -- ", "Done - ")
+    return bool(text) and not _DELIVERED_FILE_TEXT.sub("", text).strip()
 
 
 _EMAIL_ATTACHMENT_READ_SOURCE_BENIGN_TOOLS = frozenset(
@@ -10437,222 +10238,6 @@ def _existing_named_workspace_artifact_paths(
     return tuple(resolved_paths)
 
 
-def _existing_named_workspace_artifact_extensions(
-    runtime: PersistentRuntime,
-    *,
-    prompt: str | None,
-    principal_id: str | None,
-) -> tuple[str, ...]:
-    return tuple(
-        dict.fromkeys(
-            suffix
-            for suffix in (
-                Path(path).suffix.lower()
-                for path in _existing_named_workspace_artifact_paths(
-                    runtime,
-                    prompt=prompt,
-                    principal_id=principal_id,
-                )
-            )
-            if suffix in VALID_ATTACHMENT_EXTENSIONS
-        )
-    )
-
-
-def _should_direct_deliver_existing_named_workspace_artifacts(
-    *,
-    existing_named_artifact_paths: Iterable[str] | None,
-    effective_prompt: str | None,
-    attachment_context_present: bool,
-    saved_history_available: bool = False,
-    conversation_result: object | None,
-    numbered_option_context: str | None,
-    reply_context_prompt: str | None,
-    planner_requested: bool,
-    model_client: object | None = None,
-    structured_context_available: bool = False,
-) -> bool:
-    return _direct_existing_named_workspace_artifact_action(
-        existing_named_artifact_paths=existing_named_artifact_paths,
-        effective_prompt=effective_prompt,
-        attachment_context_present=attachment_context_present,
-        saved_history_available=saved_history_available,
-        conversation_result=conversation_result,
-        numbered_option_context=numbered_option_context,
-        reply_context_prompt=reply_context_prompt,
-        planner_requested=planner_requested,
-        model_client=model_client,
-        structured_context_available=structured_context_available,
-    ) == "deliver"
-
-
-def _direct_existing_named_workspace_artifact_action(
-    *,
-    existing_named_artifact_paths: Iterable[str] | None,
-    effective_prompt: str | None,
-    attachment_context_present: bool,
-    saved_history_available: bool = False,
-    conversation_result: object | None,
-    numbered_option_context: str | None,
-    reply_context_prompt: str | None,
-    planner_requested: bool,
-    model_client: object | None = None,
-    structured_context_available: bool = False,
-) -> str:
-    """Directly attach exact existing artifacts only for self-contained file turns."""
-    paths = tuple(str(path or "").strip() for path in (existing_named_artifact_paths or ()) if str(path or "").strip())
-    if not paths:
-        return "use_tools"
-    # A structured relationship to the previous turn means the request is not
-    # self-contained.  Keep it on the normal tool path so source artifacts can
-    # be read and stale output filenames can be regenerated instead of letting
-    # the direct-delivery optimization attach an older file.
-    if structured_context_available:
-        return "use_tools"
-    if (
-        attachment_context_present
-        or planner_requested
-        or extract_url_target(effective_prompt) is not None
-    ):
-        return "use_tools"
-    for path_text in paths:
-        path = Path(path_text).expanduser()
-        if path.suffix.lower() not in VALID_ATTACHMENT_EXTENSIONS:
-            return "use_tools"
-        try:
-            if not path.is_file() or path.stat().st_size <= 0:
-                return "use_tools"
-        except (OSError, RuntimeError, ValueError):
-            return "use_tools"
-    action = _model_classifies_existing_named_artifact_action(
-        model_client=model_client,
-        user_message=effective_prompt,
-        artifact_names=tuple(Path(path).name for path in paths),
-    )
-    return action
-
-
-def _model_classifies_existing_named_artifact_action(
-    *,
-    model_client: object | None,
-    user_message: str | None,
-    artifact_names: Iterable[str],
-) -> str:
-    create = getattr(model_client, "create", None)
-    if not callable(create):
-        return "use_tools"
-    names = tuple(str(name or "").strip() for name in artifact_names if str(name or "").strip())
-    if not names:
-        return "use_tools"
-    system = (
-        "Classify the user's requested outcome for exact existing workspace artifact file(s). Use only the user's "
-        "message and the verified artifact filenames. Return JSON only with this schema: "
-        "{\"action\":\"deliver|list|use_tools\",\"requires_new_or_modified_content\":false}. "
-        "The user message can be in any language; classify the semantic intent, not particular English words. "
-        "Use deliver only when the final answer should attach/send/provide the named file(s) as downloadable files. "
-        "Use list when the final answer should only confirm, identify, or list the matching filename(s), without "
-        "opening, reading, summarizing, comparing, transforming, uploading, or attaching them. "
-        "Use use_tools when the request requires file contents, inspection, summary, comparison, transformation, "
-        "creation of new file contents, changing rows, adding data, regenerating output, or any other operation beyond "
-        "delivering or listing the verified exact filenames. Set requires_new_or_modified_content true whenever the "
-        "requested outcome depends on new/generated/modified file contents; in that case action must be use_tools. "
-        "Do not infer delivery from a filename extension alone."
-    )
-    prompt = json.dumps(
-        {
-            "user_message": str(user_message or ""),
-            "verified_existing_artifact_names": list(names),
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-    )
-    try:
-        profiled_client = _model_client_with_interactive_fast_profile(model_client) or model_client
-        response = profiled_client.create(
-            messages=[{"role": "user", "content": [{"type": "text", "text": prompt}]}],
-            tools=[],
-            max_tokens=80,
-            system=system,
-            timeout=12,
-        )
-    except Exception:
-        logger.debug("Existing artifact action classifier failed", exc_info=True)
-        return "use_tools"
-    text = _extract_direct_model_text(response)
-    if not text:
-        return "use_tools"
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end < start:
-        return "use_tools"
-    try:
-        payload = json.loads(text[start : end + 1])
-    except Exception:
-        logger.debug("Existing artifact action classifier returned invalid JSON: %r", text)
-        return "use_tools"
-    if payload.get("requires_new_or_modified_content") is True:
-        return "use_tools"
-    action = str(payload.get("action") or "").strip().lower()
-    if action in {"deliver", "list", "use_tools"}:
-        return action
-    if payload.get("direct_delivery") is True:
-        return "deliver"
-    return "use_tools"
-
-
-def _existing_named_workspace_artifact_listing_reply(paths: Iterable[str]) -> str:
-    names = tuple(Path(str(path or "")).name for path in paths if str(path or "").strip())
-    if not names:
-        return "I did not find a matching file."
-    if len(names) == 1:
-        return f"I found 1 file:\n- {names[0]}"
-    lines = "\n".join(f"- {name}" for name in names)
-    return f"I found {len(names)} files:\n{lines}"
-
-
-def _direct_existing_named_workspace_artifact_tool_result(paths: Iterable[str], *, action: str) -> ToolResult | None:
-    matches: list[dict[str, object]] = []
-    for path_text in paths:
-        path = Path(str(path_text or "")).expanduser()
-        if not str(path_text or "").strip():
-            continue
-        matches.append(
-            {
-                "name": path.name,
-                "path": str(path),
-                "extension": path.suffix.lower(),
-                "artifact": True,
-            }
-        )
-    if not matches:
-        return None
-    return ToolResult(
-        f"direct-existing-artifact-{uuid4().hex[:12]}",
-        "file_search",
-        "completed",
-        {
-            "matches": matches,
-            "count": len(matches),
-            "action": action,
-            "direct_existing_artifact": True,
-        },
-    )
-
-
-def _tool_results_include_direct_existing_artifact_delivery(
-    tool_results: list[ToolResult] | tuple[ToolResult, ...] | None,
-) -> bool:
-    for result in tool_results or ():
-        if _tool_result_name(result) != "file_search":
-            continue
-        if normalize_tool_status(_tool_result_status(result)) != "completed":
-            continue
-        output = _tool_result_output(result)
-        if output.get("direct_existing_artifact") is True and str(output.get("action") or "") == "deliver":
-            return True
-    return False
-
-
 def _latest_browser_extract_text_excerpt(
     tool_results: list[ToolResult] | tuple[ToolResult, ...] | None,
     *,
@@ -10697,6 +10282,9 @@ def _reply_is_browser_extract_text_dump(
     reply_text = normalize(reply)
     extracted_text = normalize(extracted)
     if not reply_text or not extracted_text:
+        return False
+    if len(reply_text) < min(500, len(extracted_text)):
+        # A few lines of the page, such as a name and its address, can be exactly what was asked for.
         return False
     return extracted_text.startswith(reply_text[: min(len(reply_text), 500)]) or reply_text.startswith(
         extracted_text[: min(len(extracted_text), 500)]
@@ -11039,9 +10627,9 @@ def _email_send_transport_values(
 ) -> tuple[str, ...]:
     values: list[str] = []
 
-    def add_value(value: object, *, min_length: int = 1) -> None:
+    def add_value(value: object) -> None:
         text = str(value or "").strip()
-        if len(text) >= min_length and text not in values:
+        if len(text) >= 6 and text not in values:
             values.append(text)
 
     for result in tool_results or ():
@@ -11050,21 +10638,13 @@ def _email_send_transport_values(
         output = result.get("output") if isinstance(result, Mapping) else getattr(result, "output", None)
         if not isinstance(output, Mapping):
             continue
-        for key in ("id", "message_id", "thread_id", "status_code"):
-            add_value(output.get(key), min_length=3 if key == "status_code" else 6)
+        for key in ("id", "message_id", "thread_id"):
+            add_value(output.get(key))
         nested_json = output.get("json")
         if isinstance(nested_json, Mapping):
-            for key in ("id", "message_id", "threadId", "thread_id", "status_code"):
-                add_value(nested_json.get(key), min_length=3 if key == "status_code" else 6)
+            for key in ("id", "message_id", "threadId", "thread_id"):
+                add_value(nested_json.get(key))
     return tuple(values)
-
-
-def _reply_contains_email_transport_values(
-    reply: str,
-    tool_results: list[ToolResult] | tuple[ToolResult, ...] | None,
-) -> bool:
-    reply_text = str(reply or "")
-    return any(value in reply_text for value in _email_send_transport_values(tool_results))
 
 
 def _prepend_completed_email_send_summaries(
@@ -11077,8 +10657,12 @@ def _prepend_completed_email_send_summaries(
     reply_text = str(reply or "")
     if any(summary in reply_text for summary in summaries):
         return reply_text
-    if _reply_contains_email_transport_values(reply_text, tool_results):
-        return "\n\n".join(summaries).strip()
+    from nullion.response_sanitizer import _sanitize_email_send_transport_details
+
+    # Only the ids of the mail service go, not the answer around them. A link keeps its id, or it would not open.
+    reply_text = _sanitize_email_send_transport_details(reply_text)
+    for value in sorted(_email_send_transport_values(tool_results), key=len, reverse=True):
+        reply_text = re.sub(rf"[ \t]*(?<![\w/=.%-])[`<]?(?<![\w/=.%-]){re.escape(value)}(?![\w-])[`>]?", "", reply_text)
     return "\n\n".join([*summaries, reply_text]).strip()
 
 
@@ -11118,11 +10702,10 @@ def _append_chat_artifacts_to_reply(
     if (not artifact_paths and not required_attachment_extensions and not source_attachment_paths
             and not _reply_media_candidate_paths(reply)
             and not _merge_required_attachment_extensions((), tool_results)
-            and not _tool_results_include_direct_existing_artifact_delivery(tool_results)
             and _completed_tools_are_only_local_discovery(tool_results)):
         inspected = _inspected_local_discovery_paths(
             _local_discovery_paths_from_tool_results(tool_results), tool_results)
-        if inspected and _composed_local_discovery_reply_paths(reply, inspected, tool_results):
+        if inspected and _is_composed_answer(reply, tool_results):
             return sanitize_user_visible_reply(
                 user_message=prompt, reply=reply, tool_results=tool_results, source="agent") or reply
     can_resolve_reply_named_artifacts = bool(required_attachment_extensions or source_attachment_paths
@@ -11214,15 +10797,9 @@ def _append_chat_artifacts_to_reply(
             for result in tool_results or ()
         )
         and _reply_media_candidate_paths(reply)
+        and (page_text := _page_text_without_an_answer(reply, tool_results))
     ):
-        try:
-            from nullion.response_sanitizer import _latest_completed_browser_extract_text
-
-            extracted_text = _latest_completed_browser_extract_text(list(tool_results or ()))
-            if extracted_text and len(extracted_text) <= 1000:
-                return extracted_text
-        except Exception:
-            pass
+        return page_text
     source_paths = {str(Path(path).expanduser()) for path in source_attachment_paths or () if str(path or "").strip()}
     non_deliverable_descriptor_paths = _non_deliverable_artifact_descriptor_paths(tool_results)
     email_attachment_source_paths = set(_email_attachment_read_source_paths(tool_results))
@@ -11337,16 +10914,12 @@ def _append_chat_artifacts_to_reply(
             if not _path_matches_identity_set(path, requested_file_search_delivery_identities)
         )
     terminal_stdout_discovery_paths = _terminal_stdout_discovery_paths_from_tool_results(tool_results)
-    terminal_receipt_reply = _terminal_exec_native_receipt_reply(tool_results)
-    terminal_outcome_reply = terminal_receipt_reply or _terminal_exec_output_reply(tool_results)
-    # Give verified action results precedence over the draft. Use command
-    # output to fill an empty reply or replace the runtime's own inventory.
+    terminal_outcome_reply = _command_outcome_reply(reply, tool_results, found=discovery_paths)
     if (
         terminal_outcome_reply
         and discovery_paths
         and not requested_file_search_delivery_paths
         and not _merge_required_attachment_extensions(required_attachment_extensions, tool_results)
-        and (terminal_receipt_reply or not reply.strip() or reply.strip() == _local_discovery_results_reply("", discovery_paths))
     ):
         return terminal_outcome_reply
     local_discovery_only = _completed_tools_are_only_local_discovery(tool_results)
@@ -11424,12 +10997,9 @@ def _append_chat_artifacts_to_reply(
         reply = re.sub(r"(?m)\[([^\[\]\n]+)\]\([ \t]*(?=\s*\Z|\n\s*(?:MEDIA:|ARTIFACT:))", r"\1", reply)
     if selected == ():
         from nullion.artifact_lifecycle import artifact_terminal_failure_reply
-        from nullion.response_fulfillment_contract import answer_with_missing_file
-        failure = artifact_delivery_failure_reply(tool_results)
-        answer = _strip_media_directives_from_context(reply).strip()
         if required_attachment_extensions or artifact_terminal_failure_reply(tool_results, user_message=prompt):
-            return answer_with_missing_file(answer, tool_results, user_message=prompt, default=failure)
-        return answer or failure
+            return _answer_without_its_file(reply, tool_results, prompt=prompt)
+        return _own_words(reply, tool_results) or artifact_delivery_failure_reply(tool_results)
     has_deliverable_artifact_descriptors = bool(deliverable_artifact_descriptor_paths or selected)
     descriptor_only_delivery = (
         has_deliverable_artifact_descriptors
@@ -11481,7 +11051,7 @@ def _append_chat_artifacts_to_reply(
             if not _path_matches_identity_set(path, suppressed_non_delivery_identities)
         )
     if requested_extensions and suppressed_media_directive_removed and not explicit_artifact_paths:
-        return artifact_delivery_failure_reply(tool_results)
+        return _answer_without_its_file(reply, tool_results, prompt=prompt)
     if suppress_unrequested_image_delivery:
         explicit_artifact_paths = tuple(
             path
@@ -11496,7 +11066,7 @@ def _append_chat_artifacts_to_reply(
         and suppressed_non_delivery_paths
     ):
         if requested_extensions:
-            return artifact_delivery_failure_reply(tool_results)
+            return _answer_without_its_file(reply, tool_results, prompt=prompt)
         reply = _strip_media_directives_from_context(reply).strip() or reply
         reply_has_media_directives = False
     initial_reply_media_paths = tuple(str(path) for path in initial_reply_candidate_paths)
@@ -11538,7 +11108,7 @@ def _append_chat_artifacts_to_reply(
             # A file_read result is inspected evidence. It is not a new
             # deliverable unless a tool returns a structured deliverable
             # descriptor for it.
-            return _local_discovery_results_reply(reply, file_read_artifact_paths)
+            return _local_discovery_results_reply(reply, file_read_artifact_paths, tool_results)
     if (
         not reply_has_media_directives
         and file_read_artifact_paths
@@ -11547,7 +11117,7 @@ def _append_chat_artifacts_to_reply(
         and _file_read_artifact_results_are_identity_only(tool_results)
         and not any(Path(path).name and Path(path).name in str(reply or "") for path in file_read_artifact_paths)
     ):
-        return _local_discovery_results_reply(reply, file_read_artifact_paths)
+        return _local_discovery_results_reply(reply, file_read_artifact_paths, tool_results)
     if (
         reply_has_media_directives
         and initial_reply_media_paths
@@ -11579,7 +11149,7 @@ def _append_chat_artifacts_to_reply(
             return terminal_outcome_reply
         if not local_discovery_only:
             return _strip_media_directives_from_context(reply).strip() or reply
-        return _local_discovery_results_reply(reply, initial_reply_media_paths)
+        return _local_discovery_results_reply(reply, initial_reply_media_paths, tool_results)
     if (
         reply_has_media_directives
         and initial_reply_media_paths
@@ -11595,7 +11165,7 @@ def _append_chat_artifacts_to_reply(
             return terminal_outcome_reply
         if not local_discovery_only:
             return _strip_media_directives_from_context(reply).strip() or reply
-        return _local_discovery_results_reply(reply, initial_reply_media_paths)
+        return _local_discovery_results_reply(reply, initial_reply_media_paths, tool_results)
     if (
         discovery_paths
         and explicit_artifact_paths
@@ -11613,17 +11183,17 @@ def _append_chat_artifacts_to_reply(
     ):
         if terminal_outcome_reply:
             return terminal_outcome_reply
-        return _local_discovery_results_reply(reply, discovery_paths)
+        return _local_discovery_results_reply(reply, discovery_paths, tool_results)
     if (
         discovery_paths
         and not explicit_artifact_paths
         and not reply_has_media_directives
-        and not _composed_local_discovery_reply_paths(reply, discovery_paths, tool_results)
+        and not _is_composed_answer(reply, tool_results)
         and local_discovery_only
     ):
         if terminal_outcome_reply:
             return terminal_outcome_reply
-        return _local_discovery_results_reply(reply, discovery_paths)
+        return _local_discovery_results_reply(reply, discovery_paths, tool_results)
     if (
         reply_has_media_directives
         and initial_reply_media_paths
@@ -11636,7 +11206,7 @@ def _append_chat_artifacts_to_reply(
         )
         and not any(Path(str(path or "")).suffix.lower() in _IMAGE_ARTIFACT_SUFFIXES for path in explicit_artifact_paths)
     ):
-        return "Done."
+        return _own_words(reply, tool_results) or "Done."
     initially_referenced_browser_screenshot_paths = {
         path
         for path in verified_browser_screenshot_paths
@@ -11663,23 +11233,8 @@ def _append_chat_artifacts_to_reply(
             initial_reply_candidate_paths = ()
             initial_reply_media_paths = ()
         if requested_extension is None and not requested_extensions and not tuple(artifact_paths or ()) and browser_screenshot_paths:
-            try:
-                from nullion.response_sanitizer import (
-                    _browser_raw_extract_dump_replacement,
-                    _latest_completed_browser_extract_text,
-                )
-
-                result_list = list(tool_results or ())
-                extracted_text = _latest_completed_browser_extract_text(result_list)
-                if extracted_text and len(extracted_text) <= 1000:
-                    return extracted_text
-                replacement = _browser_raw_extract_dump_replacement(result_list, extracted_text=extracted_text)
-                if replacement:
-                    return replacement
-                if extracted_text:
-                    return extracted_text
-            except Exception:
-                pass
+            if page_text := _page_text_without_an_answer(reply, tool_results, summarize=True):
+                return page_text
     reply_candidate_paths = _artifact_candidate_paths_from_reply(
         reply,
         principal_id=principal_id,
@@ -11776,10 +11331,7 @@ def _append_chat_artifacts_to_reply(
         and not verified_browser_screenshot_paths
         and not non_screenshot_candidate_paths
     ):
-        return (
-            "I couldn't attach a verified browser screenshot. "
-            "The browser was not on a loaded page when the screenshot was captured."
-        )
+        return _answer_without_its_file(reply, tool_results, prompt=prompt, default=_UNVERIFIED_SCREENSHOT_REPLY)
     suppressed_screenshot_paths = (
         set(unverified_browser_screenshot_paths)
         if screenshot_is_primary_delivery
@@ -12109,10 +11661,8 @@ def _append_chat_artifacts_to_reply(
         requested_extensions=requested_extensions,
     )
     if not descriptors:
-        if requested_extensions and reply_has_media_directives:
-            return artifact_delivery_failure_reply(tool_results)
-        if requested_extensions and partial_last_mile_paths:
-            return artifact_delivery_failure_reply(tool_results)
+        if requested_extensions and (reply_has_media_directives or partial_last_mile_paths):
+            return _answer_without_its_file(reply, tool_results, prompt=prompt)
         if reply_is_browser_text_dump:
             completed_requested_paths = _completed_requested_artifact_paths_from_tool_results(
                 tool_results,
@@ -12127,40 +11677,18 @@ def _append_chat_artifacts_to_reply(
             and browser_screenshot_paths
             and not verified_browser_screenshot_paths
         ):
-            return (
-                "I couldn't attach a verified browser screenshot. "
-                "The browser was not on a loaded page when the screenshot was captured."
-            )
+            return _answer_without_its_file(reply, tool_results, prompt=prompt, default=_UNVERIFIED_SCREENSHOT_REPLY)
         if requested_extension is None and browser_screenshot_paths:
-            try:
-                from nullion.response_sanitizer import _latest_completed_browser_extract_text
-
-                extracted_text = _latest_completed_browser_extract_text(list(tool_results or ()))
-                if extracted_text and len(extracted_text) <= 1000:
-                    return extracted_text
-            except Exception:
-                pass
+            if page_text := _page_text_without_an_answer(reply, tool_results):
+                return page_text
         browser_text_dump_reply = _browser_extract_text_dump_fallback_reply(
             reply,
             tool_results,
             requested_extensions=requested_extensions,
         )
-        if requested_extensions and browser_text_dump_reply:
-            return browser_text_dump_reply
         if browser_text_dump_reply:
             return browser_text_dump_reply
         return reply
-    if not reply_is_browser_text_dump and any(
-        normalize_tool_status(result.status) == "completed"
-        and isinstance(result.output, dict)
-        and result.output.get("result_kind") == "source_observations"
-        for result in tool_results or ()
-    ):
-        # Evidence attachments accompany a source-based answer. A generic file
-        # receipt must not erase the comparison or its unresolved requirements.
-        visible_reply = _clean_undeliverable_media_reply(runtime, reply, principal_id=principal_id)
-        media_lines = "\n".join(f"MEDIA:{descriptor.path}" for descriptor in descriptors)
-        return "\n\n".join([visible_reply.strip(), media_lines])
     if requested_extensions and reply_has_media_directives and reply_media_paths:
         required_suffixes = {
             extension if str(extension).startswith(".") else f".{extension}"
@@ -12224,7 +11752,8 @@ def _append_chat_artifacts_to_reply(
                 ]
                 attachment_label = _artifact_delivery_label(descriptors, tool_results=tool_results)
                 visible_reply = _prepend_completed_email_send_summaries(
-                    f"Done — attached the requested {attachment_label}.",
+                    _own_words(reply, tool_results, sent=selected_required_paths, required=required_suffixes)
+                    or f"Done — attached the requested {attachment_label}.",
                     tool_results,
                 )
                 return "\n\n".join([visible_reply, "\n".join(media_lines)])
@@ -12233,85 +11762,16 @@ def _append_chat_artifacts_to_reply(
         raw_reply_media_paths = tuple(str(path) for path in _reply_media_candidate_paths(reply))
         if selected_paths == reply_media_paths and raw_reply_media_paths == reply_media_paths:
             return reply
-        preserve_reply_caption = False
-    elif (
-        (has_deliverable_artifact_descriptors and not selected)
-        or requested_file_search_delivery_paths
-        or terminal_stdout_artifact_paths
-    ):
-        preserve_reply_caption = False
-    else:
-        preserve_reply_caption = True
     media_lines = [f"MEDIA:{descriptor.path}" for descriptor in descriptors]
-    selected_descriptor_paths = tuple(str(getattr(descriptor, "path", "") or "") for descriptor in descriptors)
-    selected_descriptor_identities = {
-        identity
-        for path in selected_descriptor_paths
-        for identity in _path_identity_variants(path)
-    }
-    reply_names_selected_artifacts = _reply_visible_text_references_all_artifact_paths(
-        reply,
-        selected_descriptor_paths,
-        artifact_roots=artifact_roots,
-    )
-    reply_names_suppressed_artifacts = any(
-        _reply_visible_text_references_artifact_path(
-            reply,
-            path,
-            artifact_roots=artifact_roots,
-        )
-        for path in suppressed_non_delivery_paths
-    )
-    reply_names_suppressed_artifacts = reply_names_suppressed_artifacts or any(
-        not _path_matches_identity_set(path, selected_descriptor_identities)
-        and _reply_visible_text_references_artifact_path(
-            reply,
-            path,
-            artifact_roots=artifact_roots,
-        )
-        for path in file_write_paths
-    )
-    reply_names_suppressed_artifacts = reply_names_suppressed_artifacts or any(
-        not _path_matches_identity_set(path, selected_descriptor_identities)
-        for path in _artifact_candidate_paths_from_reply(
-            reply,
-            principal_id=principal_id,
-            runtime=runtime,
-        )
-    )
-    if (
-        (preserve_reply_caption and not reply_names_suppressed_artifacts)
-        or (
-            reply_names_selected_artifacts
-            and not reply_names_suppressed_artifacts
-            and not terminal_stdout_artifact_paths
-            and not requested_file_search_delivery_paths
-        )
-    ) and ((selected and not screenshot_is_primary_delivery and not reply_is_browser_text_dump
-            and _strip_media_directives_from_context(reply).strip())
-           or _should_preserve_artifact_reply_caption(
-        reply,
-        screenshot_is_primary_delivery=screenshot_is_primary_delivery,
-        reply_is_browser_text_dump=reply_is_browser_text_dump,
-        capture_has_answer_evidence=any(
-            r.tool_name in {"browser_extract_text", "browser_extract_items", "browser_extract_detail", "browser_read_pages"}
-            and normalize_tool_status(r.status) == "completed" for r in tool_results or ()
-        ),
-    )):
-        visible_reply = (
-            _clean_undeliverable_media_reply(runtime, reply, principal_id=principal_id)
-            if reply_has_media_directives
-            else str(reply or "").strip()
-        )
-        visible_reply = _prepend_completed_email_send_summaries(visible_reply, tool_results)
-        return "\n\n".join([visible_reply, "\n".join(media_lines)])
     attachment_label = _artifact_delivery_label(descriptors, tool_results=tool_results)
-    visible_reply = f"Done — attached the requested {attachment_label}."
+    visible_reply = (_own_words(reply, tool_results, found=discovery_paths, required=requested_extensions,
+                                sent=[str(descriptor.path) for descriptor in descriptors])
+                     or f"Done — attached the requested {attachment_label}.")
     if _image_generation_setup_failed(tool_results) or _local_image_fallback_artifact_used(descriptors, tool_results):
-        visible_reply += (
-            "\n\nI created the images with a local fallback because API image generation is not configured.\n\n"
-            f"{format_setup_tip(IMAGE_GENERATION_SETUP_TIP)}"
-        )
+        note = ("I created the images with a local fallback because API image generation is not configured.\n\n"
+                f"{format_setup_tip(IMAGE_GENERATION_SETUP_TIP)}")
+        if note not in visible_reply:
+            visible_reply += f"\n\n{note}"
     visible_reply = _prepend_completed_email_send_summaries(visible_reply, tool_results)
     return "\n\n".join([visible_reply, "\n".join(media_lines)])
 
@@ -14413,7 +13873,6 @@ def _sanitize_chat_reply(
         return sanitize_user_visible_reply(user_message=prompt, reply=reply, tool_results=tool_results, source=source) or reply
     if any(text_references_file_path(reply, path) for path in history_artifact_reference_paths(tool_results)):
         return sanitize_user_visible_reply(user_message=prompt, reply=reply, tool_results=tool_results, source=source) or reply
-    direct_existing_artifact_delivery = _tool_results_include_direct_existing_artifact_delivery(tool_results)
     if _reply_media_candidate_paths(reply):
         discovery_paths = _local_discovery_paths_from_tool_results(tool_results)
         generated_cleanup_paths = _generated_local_discovery_alias_cleanup_paths(
@@ -14422,14 +13881,13 @@ def _sanitize_chat_reply(
         )
         if (
             discovery_paths
-            and not direct_existing_artifact_delivery
             and (generated_cleanup_paths or not _merge_required_attachment_extensions((), tool_results))
             and (
                 _completed_tools_are_only_local_discovery_or_file_write(tool_results)
                 or generated_cleanup_paths
             )
         ):
-            return _local_discovery_results_reply(reply, discovery_paths)
+            return _local_discovery_results_reply(reply, discovery_paths, tool_results)
         return reply
     sanitized = sanitize_user_visible_reply(
         user_message=prompt,
@@ -14475,12 +13933,7 @@ def _sanitize_chat_reply(
         return terminal_outcome_reply
     if (discovery_paths and not requested_file_search_delivery_identities
             and _local_discovery_only_has_file_identities(tool_results)):
-        # Sanitization already removed raw payloads. Preserve the composed
-        # answer when it references an actually discovered file identity;
-        # earlier broad inventories cannot replace that selected answer.
-        if _composed_local_discovery_reply_paths(sanitized, discovery_paths, tool_results):
-            return sanitized
-        return _local_discovery_results_reply(sanitized, discovery_paths)
+        return _local_discovery_results_reply(sanitized, discovery_paths, tool_results)
     # Inspected source content can answer the request. A read path alone must
     # not replace that composed answer with a filename inventory.
     return sanitized
@@ -15022,76 +14475,38 @@ def _recent_tool_context_prompt(
     )
 
 
-def _pending_run_cron_numbered_selection_args(
+def _chosen_cron_id(
     runtime: PersistentRuntime,
     *,
     conversation_id: str,
-    prompt: str,
-    previous_assistant_message: str | None = None,
-    previous_assistant_turn_id: str | None = None,
-) -> dict[str, object] | None:
-    selection = str(prompt or "").strip()
-    if not selection.isdecimal() or not 1 <= len(selection) <= 3:
+    number: int | str | None,
+    option: str | None,
+    asked_in: str | None,
+    asked_with: str | None,
+) -> str | None:
+    """The saved ID of the job behind a chosen number, if the text of that option is exactly the name of the job."""
+    if not option or not (asked_in or str(asked_with or "").strip()):
         return None
-    anchored_reply = str(previous_assistant_message or "").strip()
-    if not (previous_assistant_turn_id or anchored_reply):
-        return None
-    selected_index = int(selection)
     try:
         events = runtime.store.list_recent_conversation_events_after_reset(
-            conversation_id,
-            event_type="conversation.chat_turn",
-            limit=_MAX_RECENT_TOOL_CONTEXT_TURNS,
-        )
+            conversation_id, event_type="conversation.chat_turn", limit=_MAX_RECENT_TOOL_CONTEXT_TURNS)
     except Exception:
-        events = []
-    for event in reversed(events):
-        if not isinstance(event, dict):
-            continue
-        if previous_assistant_turn_id:
-            if event.get("turn_id") != previous_assistant_turn_id:
-                continue
-        elif str(event.get("assistant_reply") or "").strip() != anchored_reply:
-            continue
-        tool_results = event.get("tool_results")
-        if not isinstance(tool_results, list):
-            return None
-        for result in reversed(tool_results):
-            if not isinstance(result, dict) or result.get("tool_name") != "run_cron":
-                continue
-            output = result.get("output")
-            if not isinstance(output, dict) or output.get("reason") != "cron_selection_required":
-                return None
-            matches = output.get("matches")
-            if not isinstance(matches, list):
-                return None
-            for item in matches:
-                if not isinstance(item, dict):
-                    continue
-                if item.get("selection_index") != selected_index:
-                    continue
-                cron_id = str(item.get("id") or "").strip()
-                if cron_id:
-                    return {"id": cron_id}
-            return None
         return None
-    return None
-
-
-def _run_cron_numbered_selection_reply(result: ToolResult) -> str:
-    output = result.output if isinstance(result.output, dict) else {}
-    if normalize_tool_status(result.status) != "completed":
-        if output.get("reason") == "cron_selection_required":
-            return output["message"]
-        return result.error or "I couldn't run that scheduled task."
-    for key in ("message", "result_text", "text", "final_text"):
-        value = output.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    delivery_status = str(output.get("delivery_status") or output.get("cron_delivery_status") or "").strip()
-    if delivery_status:
-        return "Manual scheduled task run started. The result will be delivered to the configured destination."
-    return "Manual scheduled task run started."
+    event = next((row for row in reversed(events) if isinstance(row, dict) and (
+        row.get("turn_id") == asked_in if asked_in
+        else str(row.get("assistant_reply") or "").strip() == str(asked_with).strip())), {})
+    rows = event.get("tool_results")
+    run = next((row for row in reversed(rows if isinstance(rows, list) else [])
+                if isinstance(row, dict) and row.get("tool_name") == "run_cron"), {})
+    output = run.get("output")
+    if not isinstance(output, dict) or output.get("reason") != "cron_selection_required":
+        return None
+    shown = {str(option).strip(), str(option).strip().strip("*_`").strip()}
+    named = [row for row in output.get("matches") or () if isinstance(row, dict) and row.get("id")
+             and (name := str(row.get("name") or "").strip()) and shown & {name, f"{name} (turned off)"}]
+    if len(named) > 1:
+        named = [row for row in named if str(row.get("selection_index")) == str(number)]
+    return str(named[0]["id"]) if len(named) == 1 else None
 
 
 def _deferred_run_cron_receipt_reply(
@@ -15136,7 +14551,10 @@ def _completed_run_cron_receipt_reply(
             return None
         if result.tool_name != "run_cron" or normalize_tool_status(result.status) != "completed":
             continue
-        return _run_cron_numbered_selection_reply(result)
+        output = result.output if isinstance(result.output, dict) else {}
+        said = next((value.strip() for key in ("message", "result_text", "text", "final_text", "summary", "result")
+                     if isinstance(value := output.get(key), str) and value.strip()), None)
+        return said or "Manual scheduled task run started."
     return None
 
 
@@ -15947,11 +15365,17 @@ def _render_chat_turn(
     thread = _get_chat_thread(runtime, chat_id) if thread_allowed else []
     reply_context_prompt = _reply_context_prompt(reply_context)
     explicit_reply_anchor = _reply_context_is_explicit_anchor(reply_context)
+    # A reply to a message and an allowed run have their subject already.
+    elsewhere = (_exchanges_in_other_chats(runtime, conversation_id, settings=settings, principal_id=principal_id,
+                                           turn_id=turn_id)
+                 if history_allowed and not explicit_reply_anchor and approval_resume_projection is None else ())
+    _mark_timing("other_chats")
     reply_context_text = (
         str(reply_context.get("reply_to_text") or "").strip()
         if isinstance(reply_context, dict)
         else ""
     )
+    from nullion.intent_router import _matching_numbered_options
     from nullion.turn_dispatch_choices import accepted_words, conversation_choice_event, last_answer, recorded_choice_label
 
     choice_event, choice_number = conversation_choice_event(runtime.store, conversation_id, prompt)
@@ -15977,6 +15401,17 @@ def _render_chat_turn(
             numbered_option_context = f"Structured numbered-option selection {choice_number}:\n{selected_label}"
     else:
         numbered_option_context = selected_numbered_option_context(prompt, previous_assistant_message)
+    if recorded_choice_turn_id is not None:
+        option_number, option_text = choice_number, selected_label
+    else:
+        option_number, option_groups, _ = _matching_numbered_options(prompt, previous_assistant_message)
+        option_text = "\n".join(option_groups[0][option_number]) if len(option_groups) == 1 else None
+    chosen_cron_id = None if not numbered_option_context else _chosen_cron_id(
+        runtime, conversation_id=conversation_id, number=option_number, option=option_text,
+        asked_in=recorded_choice_turn_id or str((reply_context or {}).get("reply_to_turn_id") or "") or None,
+        asked_with=previous_assistant_message)
+    if chosen_cron_id:
+        numbered_option_context += f"\nSaved ID of this scheduled task for run_cron: {chosen_cron_id}"
     ambiguity_fallback, ambiguity_fallback_reason = _chat_ambiguity_fallback(runtime, chat_id=chat_id, prompt=prompt)
     unanchored_numeric_reply = _chat_message_is_unanchored_numeric_reply(
         prompt,
@@ -16080,6 +15515,7 @@ def _render_chat_turn(
         from nullion.turn_dispatch_choices import (
             completed_browser_dispatch_candidates, continue_only_candidate, dispatch_candidate_contexts,
             first_targets_only, needs_no_question, other_recent_requests, waits_with_open_page)
+        from nullion.other_chats import for_relationship_check
         from nullion.turn_dispatch_graph import route_turn_dispatch_with_context
 
         contexts, last_only = (), False
@@ -16123,6 +15559,7 @@ def _render_chat_turn(
                 target_context_selected=bool(unfinished_execution_context or last_only) and (
                     _assistant_reply_has_numbered_choice_prompt(previous_assistant_message)
                     or waits_with_open_page(runtime.store, conversation_id, ids[0])),
+                elsewhere=for_relationship_check(elsewhere),
             )
             candidate = continue_only_candidate(first_targets_only(candidate, ids), runtime.store, conversation_id,
                                                 runtime.active_tool_registry)
@@ -16362,19 +15799,9 @@ def _render_chat_turn(
     )
     prompt_attachment_format_candidate = _has_attachment_format_candidate(effective_prompt)
     filename_reference_present = bool(_requested_output_filenames_from_texts(effective_prompt))
-    allow_attachment_model_planning = (
-        planner_requested
-        or attachment_context_present
-        or prompt_attachment_format_candidate
-    ) and not filename_reference_present and not callable(getattr(agent_orchestrator, "review_turn_result", None))
-    # The primary selects output/media requirements through its typed scope.
-    # Separate format/media classifiers before that decision add model trips.
+    # The primary selects output and media requirements through its typed scope.
     requested_attachment_extensions = _requested_attachment_extensions(
-        effective_prompt,
-        model_client=model_client if allow_attachment_model_planning else None,
-        allow_model_planning=allow_attachment_model_planning,
-        source_attachment_names=source_attachment_names,
-    )
+        effective_prompt, source_attachment_names=source_attachment_names)
     requested_attachment_extensions = _merge_current_prompt_attachment_extensions(
         requested_attachment_extensions,
         prompt=prompt,
@@ -16401,16 +15828,6 @@ def _render_chat_turn(
             prompt=effective_prompt,
             requested_extensions=requested_attachment_extensions,
         )
-        planned_embedded_media_extensions = (
-            ()
-            if literal_multi_artifact_contract
-            else _requested_embedded_media_extensions(
-                effective_prompt,
-                model_client=model_client if allow_attachment_model_planning else None,
-                allow_model_planning=allow_attachment_model_planning,
-                source_attachment_names=source_attachment_names,
-            )
-        )
         scope_requested_extensions = _inferred_scope_extensions_from_recent_artifacts(
             runtime,
             conversation_id=conversation_id,
@@ -16419,14 +15836,12 @@ def _render_chat_turn(
             explicit_requested_extensions=requested_attachment_extensions,
         )
     else:
-        planned_embedded_media_extensions = ()
         scope_requested_extensions = ()
     if filename_reference_present:
         # A concrete source/output name supplies file identity, not an action
         # or delivery requirement. The primary's structured scope selects
         # creation, conversion or delivery when the current request needs it.
         requested_attachment_extensions = ()
-        planned_embedded_media_extensions = ()
         scope_requested_extensions = ()
     source_attachment_paths = _source_attachment_paths(normalized_attachments)
     existing_named_artifact_paths = _existing_named_workspace_artifact_paths(
@@ -16448,18 +15863,6 @@ def _render_chat_turn(
         else None
     )
     saved_history_available = _saved_conversation_history_available(runtime, conversation_id)
-    existing_named_artifact_action = _direct_existing_named_workspace_artifact_action(
-        existing_named_artifact_paths=existing_named_artifact_paths,
-        effective_prompt=effective_prompt,
-        attachment_context_present=attachment_context_present,
-        saved_history_available=saved_history_available,
-        conversation_result=conversation_result,
-        numbered_option_context=numbered_option_context,
-        reply_context_prompt=reply_context_prompt,
-        planner_requested=planner_requested,
-        model_client=model_client,
-        structured_context_available=structured_followup_evidence,
-    )
     prior_tool_scopes = _recent_tool_scopes_for_context(
         runtime, conversation_id, anchor_turn_id=conversation_result.turn.parent_turn_id)
     retained_read_available = bool(
@@ -16471,7 +15874,6 @@ def _render_chat_turn(
         requested_extensions=scope_requested_extensions,
         existing_named_artifact_extensions=existing_named_artifact_extensions,
         existing_named_artifact_paths=existing_named_artifact_paths,
-        existing_named_artifact_requires_new_content=existing_named_artifact_action == "use_tools",
         saved_history_available=saved_history_available,
         numbered_option_selected=bool(numbered_option_context),
         prior_tool_scopes=prior_tool_scopes,
@@ -16483,6 +15885,16 @@ def _render_chat_turn(
     recent_items, previous_exchange = recent_saved_items(runtime.store, conversation_id)
     turn_tool_evidence = replace(turn_tool_evidence, quoted_message=bool(explicit_reply_anchor),
                                  recent_saved_items=recent_items, previous_exchange=previous_exchange)
+    # A message that the check found separate goes on elsewhere only if the person was there last.
+    if (turn_is_context_linked(conversation_result) or numbered_option_context
+            or not (elsewhere and (elsewhere[0].newer or not _starts_a_new_request(conversation_result)))):
+        elsewhere = ()
+    elif any(char.isalpha() for char in prompt):
+        from nullion.other_chats import MESSAGE_CHARS
+
+        # Only as much of each as the model is shown.
+        turn_tool_evidence = replace(turn_tool_evidence, other_chat_requests=tuple(
+            row.message[:MESSAGE_CHARS] for row in elsewhere))
     if memory_context:
         turn_tool_evidence = replace(turn_tool_evidence, saved_context_available=True)
     if activity_callback is not None and (
@@ -16512,26 +15924,6 @@ def _render_chat_turn(
         _broadcast_new_workspace_approvals(runtime, before_ids=approval_ids_before, settings=settings)
         return _append_runtime_nudges(runtime, prompt=prompt, reply=reply, conversation_id=conversation_id)
 
-    if (existing_named_artifact_action in {"deliver", "list"}
-            and not callable(getattr(agent_orchestrator, "review_turn_result", None))):
-        direct_artifact_tool_result = _direct_existing_named_workspace_artifact_tool_result(
-            existing_named_artifact_paths,
-            action=existing_named_artifact_action,
-        )
-        direct_artifact_tool_results = (
-            [direct_artifact_tool_result]
-            if direct_artifact_tool_result is not None
-            else []
-        )
-        reply = (
-            _completed_requested_artifact_reply(tuple(existing_named_artifact_paths))
-            if existing_named_artifact_action == "deliver"
-            else _existing_named_workspace_artifact_listing_reply(existing_named_artifact_paths)
-        )
-        return finish_direct_reply(
-            f"direct_existing_artifact_{existing_named_artifact_action}", reply, direct_artifact_tool_results,
-            artifacts=existing_named_artifact_paths if existing_named_artifact_action == "deliver" else (),
-        )
     quoted_cron_name = _scheduled_task_name_from_reply_context(reply_context)
     inherited_reply_references = (selected_request or {}).get("reply_references")
     reply_references_prompt = (
@@ -16543,11 +15935,6 @@ def _render_chat_turn(
     tool_scope_user_message = "\n\n".join(
         part for part in (effective_prompt, reply_context_prompt, reply_references_prompt) if part
     )
-    # Explicit reply state can select a job. Ordinary requests let the primary
-    # scope scheduler tools when needed, without scanning all jobs for names.
-    mentions_current_cron_reference = bool(quoted_cron_name) if callable(
-        getattr(agent_orchestrator, "review_turn_result", None)
-    ) else _user_turn_mentions_current_cron_reference(tool_scope_user_message, principal_id=principal_id)
     fast_profile_candidate = _messaging_turn_fast_profile_candidate(
         evidence=turn_tool_evidence,
         user_message=tool_scope_user_message,
@@ -16571,7 +15958,7 @@ def _render_chat_turn(
         # contract. Expose their exact producer tools without spending a
         # classifier/planner call before the agent sees the request.
         skip_tool_scope_decision = True
-    if quoted_cron_name or mentions_current_cron_reference:
+    if quoted_cron_name:
         skip_tool_scope_decision = False
     if turn_tool_evidence.retained_read_available:
         skip_tool_scope_decision = False
@@ -16676,7 +16063,7 @@ def _render_chat_turn(
                               and not turn_tool_evidence.numbered_option_selected)
     if new_research_reply:
         pending_request = None
-    from nullion.turn_context_policy import tracking_choice_registry
+    from nullion.turn_context_policy import picked_job_registry, tracking_choice_registry
     from nullion.turn_dispatch_choices import tracking_choice_answer
 
     tracking_question, tracking_answer = tracking_choice_answer(runtime.store, conversation_id,
@@ -16684,13 +16071,11 @@ def _render_chat_turn(
         label=selected_label if recorded_choice_turn_id is not None else None)
     # The answer to a question about a page that was kept open goes on in that page. The main model selects
     # the browser tools again and names the action, as in the first message.
-    kept_browser_page = bool(browser_page or browser_confirmation) and not (
-        quoted_cron_name or mentions_current_cron_reference)
+    kept_browser_page = bool(browser_page or browser_confirmation) and not quoted_cron_name
     pending_effect_choice = False
     earlier_web_registry = web_answer = None
     if not (kept_browser_page or new_research_reply or artifact_reference_followup
-            or tracking_answer is not None or quoted_cron_name or mentions_current_cron_reference
-            ):
+            or tracking_answer is not None or quoted_cron_name):
         web_answer = _continued_web_answer(runtime, turn_tool_evidence, conversation_result.turn)
     if web_answer == "open_parts" or web_answer and not pending_request:
         from nullion.turn_context_policy import earlier_web_answer_registry
@@ -16706,6 +16091,7 @@ def _render_chat_turn(
             if pending_effect_choice:
                 break
     # A picked number never opens the waiting action by itself, and nor does what was used before it.
+    # The one exception is a job picked from the question which job to start (`chosen_cron_id`). Its permission check stays.
     preserve_current_choice_scope = pending_effect_choice
     if artifact_reference_followup:
         # An earlier attachment and a current format reference identify context,
@@ -16726,6 +16112,10 @@ def _render_chat_turn(
             "tool_names": list(current_decision.requested_tool_names), "source": "current_artifact_followup",
             "resolution": "pending_model_scope"})
         _mark_timing("artifact_followup_scope")
+    elif chosen_cron_id and (job_registry := picked_job_registry(
+            base_tool_registry, evidence=turn_tool_evidence, principal_id=principal_id)) is not None:
+        active_turn_tool_registry = job_registry
+        _mark_timing("job_choice_scope")
     elif (picked_tracking_registry := tracking_choice_registry(
             base_tool_registry, evidence=turn_tool_evidence, answer=tracking_answer or {},
             prior_results=tracking_question.get("tool_results"), principal_id=principal_id)
@@ -16760,33 +16150,12 @@ def _render_chat_turn(
     related_observation_scope_deferred = kept_browser_page or bool(
         turn_tool_evidence.retained_read_available and not artifact_reference_followup
         and not getattr(getattr(active_turn_tool_registry, "turn_tool_scope_decision", None), "valid", False))
-    if (
-        mentions_current_cron_reference
-        and not callable(getattr(agent_orchestrator, "review_turn_result", None))
-        and not _turn_scope_requests_any_scheduler_action(active_turn_tool_registry)
-    ):
-        forced_scope_client = getattr(agent_orchestrator, "model_client", None) or model_client
-        if fast_profile_candidate:
-            forced_scope_client = _model_client_with_interactive_fast_profile(forced_scope_client)
-        forced_decision = build_turn_tool_scope_decision(
-            model_client=forced_scope_client,
-            user_message=tool_scope_user_message,
-            evidence=turn_tool_evidence,
-            registry=base_tool_registry,
-            force_model_decision=True,
-        )
-        if _tool_scope_decision_has_substantive_scope(forced_decision):
-            active_turn_tool_registry = ScopedTurnToolRegistry(
-                base_tool_registry,
-                evidence=turn_tool_evidence,
-                tool_scope_decision=forced_decision,
-            )
     if existing_named_artifact_extensions and not artifact_reference_followup:
         existing_file_decision = _local_file_reference_scope_decision_from_message(
             effective_prompt,
             registry=base_tool_registry,
-            allow_file_write_artifacts=existing_named_artifact_action == "use_tools",
-            allow_dedicated_artifact_tools=existing_named_artifact_action == "use_tools",
+            allow_file_write_artifacts=True,
+            allow_dedicated_artifact_tools=True,
         )
         if existing_file_decision is not None:
             existing_file_decision = replace(existing_file_decision, required_tool_names=(),
@@ -16818,18 +16187,6 @@ def _render_chat_turn(
                 tool_scope_decision=replace(named_file_decision, required_tool_names=(),
                     requested_artifact_extensions=()),
             )
-    if planned_embedded_media_extensions:
-        existing_decision = getattr(active_turn_tool_registry, "turn_tool_scope_decision", None) or TurnToolScopeDecision()
-        planned_decision = _scope_decision_with_planned_embedded_media(
-            existing_decision,
-            requested_attachment_extensions=requested_attachment_extensions,
-            planned_embedded_media_extensions=planned_embedded_media_extensions,
-        )
-        active_turn_tool_registry = ScopedTurnToolRegistry(
-            base_tool_registry,
-            evidence=turn_tool_evidence,
-            tool_scope_decision=planned_decision,
-        )
     active_scope_decision = getattr(active_turn_tool_registry, "turn_tool_scope_decision", None)
     picture_without_image_model = (
         getattr(active_scope_decision, "requested_outcome", "unspecified") == "generated_media"
@@ -16875,9 +16232,7 @@ def _render_chat_turn(
     turn_tool_flow_context = _tool_flow_context_for_required_media(
         turn_required_embedded_media_extensions,
         required_artifact_extensions=turn_scoped_attachment_extensions,
-        requires_new_artifact_content=turn_tool_evidence.existing_named_artifact_requires_new_content,
     )
-    turn_tool_flow_context = dict(turn_tool_flow_context or {})
     turn_tool_flow_context["owner_details_allowed"] = owner_details_allowed
     if related_observation_scope_deferred:
         turn_tool_flow_context["related_observation_scope_deferred"] = True
@@ -16987,6 +16342,8 @@ def _render_chat_turn(
             'requested_tool_names': list(getattr(observation_scope, 'requested_tool_names', ())),
             'retained_read_count': len(getattr(observation_continuation, 'tool_results', ())),
         })
+    if chosen_cron_id:
+        turn_tool_flow_context["scheduler_target_id"] = chosen_cron_id
     if memory_context:
         # Reuse context already loaded for this turn. Outcome review must not
         # forget known profile facts or durable restrictions and ask again.
@@ -17011,205 +16368,6 @@ def _render_chat_turn(
         enabled=fast_profile_candidate,
         tool_registry=active_turn_tool_registry,
     )
-    if (quoted_cron_name and _turn_scope_requests_toggle_cron(active_turn_tool_registry)
-            and not callable(getattr(agent_orchestrator, "review_turn_result", None))):
-        toggle_enabled = _turn_scope_toggle_cron_enabled(active_turn_tool_registry)
-        if isinstance(toggle_enabled, bool):
-            if activity_callback is not None:
-                activity_callback({
-                    "id": "toggle-cron-reply-context",
-                    "label": "Updating quoted cron",
-                    "status": "running",
-                })
-            toggle_cron_args, toggle_cron_arg_error = _delete_cron_args_for_quoted_name(
-                principal_id,
-                quoted_cron_name,
-            )
-            if toggle_cron_args is None:
-                toggle_cron_result = ToolResult(
-                    invocation_id=f"reply-context-toggle-cron-{request_id or uuid4().hex}",
-                    tool_name="toggle_cron",
-                    status="failed",
-                    output={"name": quoted_cron_name},
-                    error=toggle_cron_arg_error or "Could not resolve the quoted cron.",
-                )
-            else:
-                toggle_cron_result = invoke_tool_with_boundary_policy(
-                    runtime.store,
-                    ToolInvocation(
-                        invocation_id=f"reply-context-toggle-cron-{request_id or uuid4().hex}",
-                        tool_name="toggle_cron",
-                        principal_id=principal_id,
-                        arguments={**toggle_cron_args, "enabled": toggle_enabled},
-                        capsule_id=None,
-                    ),
-                    registry=active_turn_tool_registry,
-                )
-            if activity_callback is not None:
-                detail = toggle_cron_result.error or (
-                    str(toggle_cron_result.output.get("message") or "")[:140]
-                    if isinstance(toggle_cron_result.output, dict)
-                    else ""
-                )
-                activity_callback({
-                    "id": "toggle-cron-reply-context",
-                    "label": "Updating quoted cron",
-                    "status": "done" if normalize_tool_status(toggle_cron_result.status) == "completed" else "failed",
-                    **({"detail": detail} if detail else {}),
-                })
-            reply = _toggle_cron_reply_from_result(toggle_cron_result, quoted_cron_name, toggle_enabled)
-            _remember_chat_turn(
-                runtime,
-                chat_id=chat_id,
-                user_message=prompt,
-                assistant_reply=reply,
-                conversation_turn_id=conversation_result.turn.turn_id,
-                tool_results=[toggle_cron_result],
-            )
-            _remember_explicit_memory(runtime, chat_id=chat_id, settings=settings, prompt=prompt)
-            runtime.checkpoint()
-            _broadcast_new_workspace_approvals(runtime, before_ids=approval_ids_before, settings=settings)
-            _mark_timing("toggle_cron_reply_context")
-            _log_timing_if_slow(
-                "toggle_cron_reply_context",
-                conversation_id_value=conversation_id,
-                conversation_result_value=conversation_result,
-                tool_count=1,
-            )
-            _finish_latency("toggle_cron_reply_context", tool_count=1)
-            return _append_runtime_nudges(runtime, prompt=prompt, reply=reply, conversation_id=conversation_id)
-    if (quoted_cron_name and _turn_scope_requests_delete_cron(active_turn_tool_registry)
-            and not callable(getattr(agent_orchestrator, "review_turn_result", None))):
-        if activity_callback is not None:
-            activity_callback({
-                "id": "delete-cron-reply-context",
-                "label": "Deleting quoted cron",
-                "status": "running",
-            })
-        delete_cron_args, delete_cron_arg_error = _delete_cron_args_for_quoted_name(principal_id, quoted_cron_name)
-        if delete_cron_args is None:
-            delete_cron_result = ToolResult(
-                invocation_id=f"reply-context-delete-cron-{request_id or uuid4().hex}",
-                tool_name="delete_cron",
-                status="failed",
-                output={"name": quoted_cron_name},
-                error=delete_cron_arg_error or "Could not resolve the quoted cron.",
-            )
-        else:
-            delete_cron_result = invoke_tool_with_boundary_policy(
-                runtime.store,
-                ToolInvocation(
-                    invocation_id=f"reply-context-delete-cron-{request_id or uuid4().hex}",
-                    tool_name="delete_cron",
-                    principal_id=principal_id,
-                    arguments=delete_cron_args,
-                    capsule_id=None,
-                ),
-                registry=active_turn_tool_registry,
-            )
-        if activity_callback is not None:
-            detail = delete_cron_result.error or (
-                str(delete_cron_result.output.get("message") or "")[:140]
-                if isinstance(delete_cron_result.output, dict)
-                else ""
-            )
-            activity_callback({
-                "id": "delete-cron-reply-context",
-                "label": "Deleting quoted cron",
-                "status": "done" if normalize_tool_status(delete_cron_result.status) == "completed" else "failed",
-                **({"detail": detail} if detail else {}),
-            })
-        reply = _delete_cron_reply_from_result(delete_cron_result, quoted_cron_name)
-        _remember_chat_turn(
-            runtime,
-            chat_id=chat_id,
-            user_message=prompt,
-            assistant_reply=reply,
-            conversation_turn_id=conversation_result.turn.turn_id,
-            tool_results=[delete_cron_result],
-        )
-        _remember_explicit_memory(runtime, chat_id=chat_id, settings=settings, prompt=prompt)
-        runtime.checkpoint()
-        _broadcast_new_workspace_approvals(runtime, before_ids=approval_ids_before, settings=settings)
-        _mark_timing("delete_cron_reply_context")
-        _log_timing_if_slow(
-            "delete_cron_reply_context",
-            conversation_id_value=conversation_id,
-            conversation_result_value=conversation_result,
-            tool_count=1,
-        )
-        _finish_latency("delete_cron_reply_context", tool_count=1)
-        return _append_runtime_nudges(runtime, prompt=prompt, reply=reply, conversation_id=conversation_id)
-    cron_selection_args = _pending_run_cron_numbered_selection_args(
-        runtime,
-        conversation_id=conversation_id,
-        prompt=prompt,
-        previous_assistant_message=previous_assistant_message,
-        previous_assistant_turn_id=str((reply_context or {}).get("reply_to_turn_id") or "") or None,
-    )
-    if cron_selection_args is not None:
-        if activity_callback is not None:
-            activity_callback({
-                "id": "run-cron-selection",
-                "label": "Running selected cron",
-                "status": "running",
-            })
-        cron_selection_registry = ScopedTurnToolRegistry(
-            base_tool_registry,
-            evidence=turn_tool_evidence,
-            tool_scope_decision=TurnToolScopeDecision(
-                scheduler_action="run",
-                scheduler_selection_policy="user_selected",
-                requested_tool_names=("run_cron", "list_crons"),
-                required_tool_names=("run_cron",),
-                confidence=1.0,
-                valid=True,
-            ),
-        )
-        cron_selection_result = invoke_tool_with_boundary_policy(
-            runtime.store,
-            ToolInvocation(
-                invocation_id=f"numbered-run-cron-{request_id or uuid4().hex}",
-                tool_name="run_cron",
-                principal_id=principal_id,
-                arguments=cron_selection_args,
-                capsule_id=None,
-            ),
-            registry=cron_selection_registry,
-        )
-        if activity_callback is not None:
-            detail = cron_selection_result.error or (
-                str(cron_selection_result.output.get("message") or "")[:140]
-                if isinstance(cron_selection_result.output, dict)
-                else ""
-            )
-            activity_callback({
-                "id": "run-cron-selection",
-                "label": "Running selected cron",
-                "status": "done" if normalize_tool_status(cron_selection_result.status) == "completed" else "failed",
-                **({"detail": detail} if detail else {}),
-            })
-        reply = _run_cron_numbered_selection_reply(cron_selection_result)
-        _remember_chat_turn(
-            runtime,
-            chat_id=chat_id,
-            user_message=prompt,
-            assistant_reply=reply,
-            conversation_turn_id=conversation_result.turn.turn_id,
-            tool_results=[cron_selection_result],
-        )
-        _remember_explicit_memory(runtime, chat_id=chat_id, settings=settings, prompt=prompt)
-        runtime.checkpoint()
-        _broadcast_new_workspace_approvals(runtime, before_ids=approval_ids_before, settings=settings)
-        _mark_timing("run_cron_numbered_selection")
-        _log_timing_if_slow(
-            "run_cron_numbered_selection",
-            conversation_id_value=conversation_id,
-            conversation_result_value=conversation_result,
-            tool_count=1,
-        )
-        _finish_latency("run_cron_numbered_selection", tool_count=1)
-        return _append_runtime_nudges(runtime, prompt=prompt, reply=reply, conversation_id=conversation_id)
     phase_tracker.done(PHASE_CHECK_TASK_STATE, "task_state")
     tool_activity_count = 0
     tool_activity_ids: dict[str, str] = {}
@@ -17345,6 +16503,14 @@ def _render_chat_turn(
                     "role": "system",
                     "content": [{"type": "text", "text": _capability_inventory}],
                 })
+            # The full inventory names them already. A shared channel doesn't hear what someone connected.
+            if (plain_no_user_tool_fast_path and history_allowed and tool_registry_allows_connector_context(base_tool_registry)
+                    and not tool_blocked_for_principal(principal_id, "connector_request")
+                    and (_services_note := connected_services_note(base_tool_registry))):
+                orchestrator_conversation_history.append({
+                    "role": "system",
+                    "content": [{"type": "text", "text": _services_note}],
+                })
             if _skills_text := _skills_prompt(principal_id, runtime.active_tool_registry or base_tool_registry):
                 orchestrator_conversation_history.append({
                     "role": "system",
@@ -17428,9 +16594,11 @@ def _render_chat_turn(
                 pass
             _mark_timing("context_preferences_connections")
             if memory_context:
+                from nullion.memory import SAVED_NOT_LIVE
+
                 orchestrator_conversation_history.append({
                     "role": "system",
-                    "content": [{"type": "text", "text": f"Known user memory:\n{memory_context}"}],
+                    "content": [{"type": "text", "text": f"Known user memory:\n{memory_context}\n\n{SAVED_NOT_LIVE}"}],
                 })
             if known_items := _known_items_context_for_chat(runtime, chat_id=chat_id, settings=settings, query=prompt):
                 orchestrator_conversation_history.append({
@@ -17579,15 +16747,6 @@ def _render_chat_turn(
                 if durable_tool_context_recovery
                 else visible_conversation_turns
             )
-            compact_followup_clarification = (
-                _compact_unstructured_target_clarification_reply(
-                    prompt=effective_prompt,
-                    model_client=getattr(agent_orchestrator, "model_client", None),
-                )
-                if compact_followup_guard and structured_followup_evidence
-                else None
-            )
-            _mark_timing("context_target_clarification")
             auto_include_saved_history = _should_auto_include_saved_chat_history(
                 conversation_result,
                 reply_context_prompt=reply_context_prompt,
@@ -17669,6 +16828,11 @@ def _render_chat_turn(
                     "role": "system",
                     "content": [{"type": "text", "text": earlier_messages}],
                 })
+            if elsewhere and not automatic_history_context and (other_chats := _other_chats_prompt(elsewhere, prompt)):
+                orchestrator_conversation_history.append({
+                    "role": "system",
+                    "content": [{"type": "text", "text": other_chats}],
+                })
             if reply_context_prompt:
                 orchestrator_conversation_history.append({
                     "role": "system",
@@ -17747,7 +16911,7 @@ def _render_chat_turn(
             # After the earlier messages, so that it never moves what the provider has cached.
             if (history_allowed and tool_registry_allows_connector_context(base_tool_registry)
                     and not tool_blocked_for_principal(principal_id, "connector_request")
-                    and (app_names_hint := possible_app_names_hint(prompt))):
+                    and (app_names_hint := possible_app_names_hint(prompt, base_tool_registry))):
                 orchestrator_conversation_history.append({
                     "role": "system",
                     "content": [{"type": "text", "text": app_names_hint}],
@@ -18128,7 +17292,8 @@ def _render_chat_turn(
                         mission_result.tool_results,
                     )
                     if attachment_failure is not None:
-                        reply = attachment_failure
+                        reply = _with_attachment_failure(reply, attachment_failure, mission_result.tool_results,
+                                                         prompt=prompt, attachments=normalized_attachments)
                 # Builder: observe the whole mission as a single compound turn without blocking delivery.
                 _schedule_builder_reflection(
                     runtime,
@@ -18240,52 +17405,18 @@ def _render_chat_turn(
                     if not completed_paths:
                         return False
                     turn_result.artifacts = list(completed_paths)
-                    completed_path_tuple = tuple(completed_paths)
-                    source_observations = any(
-                        normalize_tool_status(result.status) == "completed"
-                        and isinstance(result.output, dict)
-                        and result.output.get("result_kind") == "source_observations"
-                        for result in turn_result.tool_results or ()
-                    )
                     from nullion.execution_outcome import owned_prepared_answer
                     producer_content = (owned_prepared_answer(turn_result, effective_prompt) is not None
                         and bool(str(reply or '').strip()))
-                    from nullion.response_sanitizer import is_raw_tool_payload_reply
-                    outcomes = (getattr(turn_result, "workflow_checkpoint", None) or {}).get("outcomes") or {}
-                    requested_saved_file_answer = (
-                        getattr(turn_result, "response_fulfilled", None) is True
-                        and bool(_strip_media_directives_from_context(reply or "").strip())
-                        and any(isinstance(row, dict) and row.get("required") is True
-                                and row.get("kind") == "fact" and row.get("status") == "verified"
-                                for row in outcomes.values())
-                        and any((getattr(row, "response_requirements", None) or {}).get("_linked_artifact_reuse", {}).get("path")
-                                in completed_path_tuple for row in turn_result.tool_results or ())
-                        and not is_raw_tool_payload_reply(reply=reply, tool_results=turn_result.tool_results)
-                    )
-                    if producer_content or requested_saved_file_answer or (source_observations and str(reply or "").strip()) or (
-                        _reply_visible_text_references_all_artifact_paths(
-                            reply,
-                            completed_path_tuple,
-                            artifact_roots=tuple(dict.fromkeys(_artifact_roots_for_delivery(runtime, principal_id))),
-                        )
-                        and _should_preserve_artifact_reply_caption(
-                            reply,
-                            screenshot_is_primary_delivery=False,
-                            reply_is_browser_text_dump=False,
-                        )
-                    ):
-                        existing_media_identities = {
-                            identity
-                            for path in _reply_media_candidate_paths(reply)
-                            for identity in _path_identity_variants(path)
-                        }
-                        missing_media_lines = [
-                            f"MEDIA:{path}"
-                            for path in completed_path_tuple
-                            if not _path_matches_identity_set(path, existing_media_identities)
-                        ]
-                        if missing_media_lines:
-                            reply = "\n\n".join([str(reply or "").strip(), "\n".join(missing_media_lines)]).strip()
+                    words = str(reply or "").strip() if producer_content else _own_words(
+                        reply, turn_result.tool_results, sent=completed_paths, required=turn_requested_attachment_extensions or ())
+                    if words:
+                        attached = _reply_media_candidate_paths(reply)
+                        identities = {identity for path in attached for identity in _path_identity_variants(path)}
+                        missing = [path for path in completed_paths if not _path_matches_identity_set(path, identities)]
+                        # A prepared answer still holds its attachment lines.
+                        files = missing if producer_content else [*attached, *missing]
+                        reply = "\n\n".join(part for part in (words, "\n".join(f"MEDIA:{path}" for path in files)) if part)
                     else:
                         reply = _completed_requested_artifact_reply(completed_paths, tool_results=turn_result.tool_results)
                     reply_artifact_rendered = True
@@ -18364,7 +17495,8 @@ def _render_chat_turn(
                         if account_source_selection_reply is not None
                         else ""
                         if suppress_foreground_reply
-                        else completed_run_cron_receipt_reply or turn_result.final_text or "Done."
+                        else (_own_words(turn_result.final_text, turn_result.tool_results) and turn_result.final_text)
+                        or completed_run_cron_receipt_reply or turn_result.final_text or "Done."
                     )
                     connector_scope_only_fallback = (
                         _connector_scope_builder_fallback(turn_result.tool_results, runtime=runtime)
@@ -18372,20 +17504,13 @@ def _render_chat_turn(
                             account_source_selection_reply is None
                             and not suppress_foreground_reply
                             and not numbered_option_context
+                            and not _own_words(turn_result.final_text, turn_result.tool_results)
                             and _turn_result_used_only_scope_or_history_search(turn_result)
                         )
                         else None
                     )
                     if connector_scope_only_fallback:
                         reply = connector_scope_only_fallback
-                    elif account_source_selection_reply is None and compact_followup_clarification and (
-                        not _turn_result_has_substantive_tools(turn_result)
-                        or _turn_result_used_only_scope_or_history_search(turn_result)
-                    ):
-                        reply = _compact_unstructured_clarification_fallback(
-                            turn_result.tool_results,
-                            runtime=runtime,
-                        )
                     if not suppress_foreground_reply:
                         reply = _append_chat_artifacts_to_reply(
                             runtime,
@@ -18701,7 +17826,8 @@ def _render_chat_turn(
                         turn_result.tool_results,
                     )
                     if attachment_failure is not None:
-                        reply = attachment_failure
+                        reply = _with_attachment_failure(reply, attachment_failure, turn_result.tool_results,
+                                                         prompt=prompt, attachments=normalized_attachments)
                 if not deferred_scheduler_receipt_reply:
                     # Builder: observe this turn to detect reusable skills / patterns after delivery.
                     _schedule_builder_reflection(
@@ -19220,7 +18346,8 @@ def _render_chat_turn(
                 live_tool_results,
             )
             if attachment_failure is not None:
-                reply = attachment_failure
+                reply = _with_attachment_failure(reply, attachment_failure, live_tool_results,
+                                                 prompt=prompt, attachments=normalized_attachments)
             reply = _sanitize_chat_reply(
                 prompt=prompt,
                 reply=reply,
@@ -19416,7 +18543,7 @@ def handle_chat_operator_message(
     command_text = is_operator_command_text(message)
     # Members use their own chat; decisions and Nullion itself stay with the admin.
     member_chat = _principal_id_for_chat(chat_id, settings).startswith("user:")
-    if (channel_name in {"slack", "discord"} and not attachments
+    if (channel_name in {"slack", "discord", "phone"} and not attachments
             and getattr(turn_dispatch_decision, "resolved_message", None) is None):
         conversation_id = _conversation_id_for_chat(chat_id)
         selection = _messaging_hard_limit_choice(runtime, channel=channel_name,
@@ -19479,10 +18606,30 @@ def handle_chat_operator_message(
                 ) or "This settings approval has already been handled."
             except ValueError as error:
                 return str(error)
+    if message in {"1", "2"} and channel_name != "web" and getattr(turn_dispatch_decision, "resolved_message", None) is None:
+        from nullion.member_approvals import answering_as, is_memory_card
+
+        memory_card = _card_of_latest_turn(
+            runtime, chat_id=chat_id, reply_context=reply_context, tools={"memory_forget"}, is_card=is_memory_card)
+        if memory_card is not None:
+            from nullion.approval_decisions import approve_request_with_mode
+
+            try:
+                with answering_as(_principal_id_for_chat(chat_id, settings)):
+                    if message == "2":
+                        runtime.deny_approval_request(memory_card, actor="operator")
+                        return "Canceled. Nothing was deleted from memory."
+                    approve_request_with_mode(runtime, memory_card, source=channel_name, mode="once")
+            except ValueError as error:
+                return str(error)
+            return resume_approved_telegram_request(
+                runtime, approval_id=memory_card, chat_id=chat_id, settings=settings, request_id=request_id,
+                message_id=message_id, model_client=model_client, agent_orchestrator=agent_orchestrator,
+                activity_callback=activity_callback) or "This question has already been answered."
     if not message.startswith("/") or not command_text:
         if not message.startswith("/"):
             auto_approval_command = None if member_chat else (
-                _calendar_choice_command(runtime, message, chat_id=chat_id, reply_context=reply_context)
+                _numbered_choice_command(runtime, message, chat_id=chat_id, reply_context=reply_context)
                 if getattr(turn_dispatch_decision, "resolved_message", None) is None else None
             ) or _auto_approval_command_for_message(runtime, message, chat_id=chat_id)
             if auto_approval_command is not None:
@@ -19539,7 +18686,7 @@ def handle_chat_operator_message(
             # All chat transports use the bounded durable conversation-event
             # checkpoint in the renderer. A generated file is already on disk;
             # a full runtime snapshot must not block its Web delivery either.
-            defer_checkpoint=(channel_name in {"telegram", "slack", "discord", "web"}
+            defer_checkpoint=(channel_name in {"telegram", "slack", "discord", "phone", "web"}
                 and not _should_force_checkpoint_after_chat_turn(
                     tool_results=(), artifact_count=0, suspended_for_approval=False)),
         )
@@ -19597,7 +18744,7 @@ def handle_chat_operator_message(
             runtime,
             conversation_id,
             chat_id=chat_id,
-            checkpoint=channel_name not in {"telegram", "slack", "discord"},
+            checkpoint=channel_name not in {"telegram", "slack", "discord", "phone"},
             history_retained=True,
         )
         reply = "Starting fresh."

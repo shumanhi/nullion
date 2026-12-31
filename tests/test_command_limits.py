@@ -142,7 +142,7 @@ def test_the_record_names_the_programs_but_not_the_command(terminal):
 
 @pytest.mark.parametrize("name,own", [
     (".env", True), (".ENV.backup", True), ("chat.key", True), ("config-backups/1/.env", True), ("runtime.db", True),
-    ("Config-Backups/1/.env", True),
+    ("Config-Backups/1/.env", True), ("phone-libraries/a/b.whl", True), ("Phone-Libraries/a", True),
     ("users.json", True), ("", False), ("workspaces", False), ("workspaces/a.txt", False),
 ])
 def test_own_files(home, name, own):

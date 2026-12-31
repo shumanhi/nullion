@@ -949,7 +949,11 @@ def _probe_messaging_platform_bootstrap(
                 "        from nullion.discord_app import _require_discord_settings\n"
                 "        _require_discord_settings(settings)\n"
                 "        checked.append('discord')\n"
-                "    if settings.slack.enabled or settings.discord.enabled:\n"
+                "    if settings.phone.enabled:\n"
+                # Not phone_link: its packages are loaded only by the running phone app, and may not be here yet.
+                "        import nullion.phone_app\n"
+                "        checked.append('phone')\n"
+                "    if settings.slack.enabled or settings.discord.enabled or settings.phone.enabled:\n"
                 "        build_messaging_runtime_service_from_settings(**kwargs)\n"
                 "print('ok:' + (','.join(checked) if checked else 'none'))\n"
             ),

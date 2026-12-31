@@ -279,6 +279,10 @@ Rules:
 - Every entry except worked_page needs source_quote, copied exactly from the user message. Never save a preference or
   fact that only the assistant, a tool or a page stated.
 - What a scheduled job, reminder, tracker or calendar entry holds is kept there. Do not save it.
+- Set content_type to "connection_state" for which apps, services, accounts or servers are connected to Nullion and what
+  they provide, also when the user said it. That is read live. How the user wants a connection to be used is a preference.
+- Set content_type to "forget_request" for anything the user asks to forget, delete or no longer remember, also when that
+  did not work yet.
 - Use temporary_memory for context stated by the user that has future value for a limited period.
   Set kept_for to "week" when useful for up to a week, such as a selected document or a decision for this week, and to
   "month" when useful over multiple weeks, such as an active project, a move, or an ongoing purchase decision.
@@ -334,6 +338,10 @@ Rules:
 - Every entry except worked_page needs source_quote, copied exactly from the user message. Never save a preference or
   fact that only the assistant, a tool or a page stated.
 - What a scheduled job, reminder, tracker or calendar entry holds is kept there. Do not save it.
+- Set content_type to "connection_state" for which apps, services, accounts or servers are connected to Nullion and what
+  they provide, also when the user said it. That is read live. How the user wants a connection to be used is a preference.
+- Set content_type to "forget_request" for anything the user asks to forget, delete or no longer remember, also when that
+  did not work yet.
 - Use temporary_memory for context stated by the user that has future value for a limited period.
   Set kept_for to "week" when useful for up to a week, such as a selected document or a decision for this week, and to
   "month" when useful over multiple weeks, such as an active project, a move, or an ongoing purchase decision.
@@ -515,6 +523,9 @@ def _memory_precheck_node(state: _BuilderMemoryState) -> dict[str, object]:
     model_client = state.get("model_client")
     if store is None or model_client is None or not owner:
         return {"should_call_model": False, "result": BuilderMemoryResult(skipped="missing_context")}
+    if any(getattr(result, "tool_name", "") == "memory_forget" for result in state.get("tool_results") or ()):
+        # The request repeats what has to go, so it could be saved again under another name.
+        return {"should_call_model": False, "result": BuilderMemoryResult(skipped="forget_request")}
     existing = _entries_for_owner(store, owner)
     return {"existing": existing, "baseline": memory_write_baseline(store, owner), "should_call_model": True}
 

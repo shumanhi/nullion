@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from uuid import uuid4
 
+from nullion.agent_turn import held_answer
 from nullion.agent_turn.artifacts import (
     _artifact_roots_for_agent_turn,
     _artifact_verification_roots,
@@ -71,6 +72,7 @@ from nullion.tools import ToolRegistry, ToolResult, normalize_tool_status
 from nullion.workflow_reasoning import deferred_execution_receipts
 
 logger = logging.getLogger(__name__)
+_FILE_WITHHELD = "A prepared file changed before delivery and was withheld."
 
 
 def _cancelled_agent_turn_update(state: _AgentTurnGraphState) -> dict[str, object]:
@@ -253,6 +255,7 @@ def _complete_agent_turn(
     native_confirmation_only: bool = False,
     research_fallback: bool = False,
     retain_verified_partial: bool = False,
+    last_text_written: bool = False,
 ) -> dict[str, object]:
     return _TurnCompletion(
         state=state,
@@ -271,6 +274,7 @@ def _complete_agent_turn(
         native_confirmation_only=native_confirmation_only,
         research_fallback=research_fallback,
         retain_verified_partial=retain_verified_partial,
+        last_text_written=last_text_written,
     ).resolve()
 
 
@@ -340,6 +344,9 @@ class _TurnCompletion:
     native_confirmation_only: bool
     research_fallback: bool
     retain_verified_partial: bool
+    last_text_written: bool  # The model wrote it, although the request ended early.
+    answer_brought_back: bool = field(init=False, default=False)
+    composes_first: bool = field(init=False, default=False)  # A stopped report is composed before its kept answer counts.
     native_failure_reply: str | None = field(init=False)
     scheduled_verified: bool = field(init=False)
     ready_paths: tuple[str, ...] = field(init=False)
@@ -353,7 +360,6 @@ class _TurnCompletion:
     required_artifact_extensions: list[str] = field(init=False)
     artifact_delivery_required: bool = field(init=False)
     artifact_delivery_satisfied: bool = field(init=False)
-    retained_destination_reply: str | None = field(init=False)
     budget_continuation_scope: dict = field(init=False)
     stopped_with_open_work: bool = field(init=False, default=False)
     results: list[ToolResult] = field(init=False)
@@ -364,7 +370,10 @@ class _TurnCompletion:
         return (self.state.get("response_presentation") or {}).get("needs_input") is True
 
     def resolve(self):
+        self._bring_back_held_answer()
         self._prepare_content()
+        if self.composes_first:
+            self._bring_back_held_answer()
         self._hold_back_found_files()
         self._apply_producer_status()
         self._apply_action_receipts()
@@ -378,6 +387,77 @@ class _TurnCompletion:
         self._prepare_continuation()
         self._publish()
         return self._result()
+
+    def _bring_back_held_answer(self):
+        """End with the answer that was handed in, if the request would otherwise end with less.
+
+        From here on it counts as handed in now, so a limit or an error after it changes nothing about it. A stopped report
+        with open goals is first composed from everything it read. It gets this answer only if no model wrote that text.
+        """
+        from nullion.read_delivery import has_current_account_reads
+        from nullion.request_outcomes import RESEARCH_ANSWER_OUTCOME_KINDS, append_verified_source_links, satisfied
+
+        held, workflow = self.state.get(held_answer.FIELD), self.state.get("workflow_checkpoint")
+        presentation, results = self.state.get("response_presentation") or {}, self.state.get("tool_results") or ()
+        if (
+            not held or self.answer_brought_back or workflow is None or self.suspended_for_approval or self.awaiting_input
+            or self.native_confirmation_only or self.state.get("scheduled_verified_delivery")
+            or _agent_turn_was_cancelled(self.state)
+            or pending_source_selection(results)
+            or _turn_has_artifact_delivery_contract(self.state)
+        ):
+            return
+        job = _state_is_scheduled_task_run(self.state)
+        account_reads = job and has_current_account_reads(results, self.state["tool_registry"])
+        if account_reads and held_answer.is_only_a_search(held["text"], results):
+            return
+        prepared = _current_prepared_answer(self.state)
+        if not self.composes_first and prepared and prepared.outcome.user_visible_message == self.final_text and (
+                prepared.binding != held["after"]):
+            return  # It was composed after this answer.
+        interrupted = bool(self.model_timed_out or self.model_response_failed or self.reached_iteration_limit
+                           or self.raw_tool_payload_blocked or self.state.get("terminal_recovery_code"))
+        # The last text is Nullion's own: a notice, or single findings in place of the answer.
+        stopped = self.composes_first or interrupted or bool(presentation.get("empty_answer") or self.research_fallback or (
+            self.retain_verified_partial and not self.last_text_written))
+        # The text after a finished action tells of the action.
+        only_findings = all(row["kind"] in RESEARCH_ANSWER_OUTCOME_KINDS for row in workflow.outcomes.values() if row["required"])
+        if not stopped and (self.state.get("research_answer_applied") or not only_findings):
+            return
+        proven = satisfied(workflow.outcomes)
+        alert = job and (self.state.get("tool_flow_context") or {}).get("scheduled_alert_delivery_mode") == "verified_matches_only"
+        actions = presentation.get("report_actions_beside_findings")
+        if self.composes_first:
+            if self.normal_finalization and actions is None:
+                return  # A model wrote the report.
+        elif job and not alert and not proven and (interrupted or self.research_fallback and account_reads):
+            self.composes_first, self.normal_finalization = True, False
+            return
+        ending = held_answer.at_the_end(held, self.final_text, workflow.outcomes, stopped=stopped, alert=alert)
+        if ending is None:
+            return
+        text, below = ending
+        text = append_verified_source_links(text, workflow, results)
+        if not proven and not alert:  # An alert names its open parts itself.
+            text = self._with_open_goals(text, workflow, heading="Not confirmed")
+        text = "\n\n".join([text, *(line for line in actions or () if line not in text)])
+        if presentation.get("report_file_conflict") and _FILE_WITHHELD in (self.final_text or ""):
+            below = "\n\n".join(filter(None, (below, _FILE_WITHHELD)))
+        logger.warning("The answer that was handed in took the place of the last text conversation_id=%s stopped=%s",
+                       self.state.get("conversation_id"), stopped)
+        self.final_text, self.answer_brought_back = "\n\n".join(filter(None, (text, below))), True
+        # Every goal is proven, but the usual checks still look for a step that never ran.
+        self.response_fulfilled = False if not proven else None if stopped else self.response_fulfilled
+        self.completion_failure_reply = self.final_text if self.response_fulfilled is False else None
+        self.model_timed_out = self.model_response_failed = self.reached_iteration_limit = self.raw_tool_payload_blocked = False
+        self.research_fallback, self.retain_verified_partial, self.normal_finalization = False, not proven, proven
+        self.native_failure_reply, self.retained_terminal_output = None, False
+        dropped = {"empty_answer", "report_actions_beside_findings", "report_recovered_source_findings"}
+        self.state = {**self.state, "research_answer_applied": True, "research_evidence_incomplete": False,
+                      "terminal_recovery_code": None,
+                      "response_presentation": {key: value for key, value in presentation.items() if key not in dropped}}
+        if self.composes_first:
+            self.state["completion_interruption"] = dict.fromkeys(self.state["completion_interruption"], False)
 
     def _hold_back_found_files(self):
         """A turn that ends early skips the normal finish. A file it only found still stays where it is."""
@@ -514,7 +594,7 @@ class _TurnCompletion:
                 candidates = list(self.state.get("artifacts") or ())
                 excluded = set(exc.paths) or {str(Path(path).resolve()) for path in candidates}
                 kept = [path for path in candidates if str(Path(path).resolve()) not in excluded]
-                notice = "A prepared file changed before delivery and was withheld."
+                notice = _FILE_WITHHELD
                 record_delivery_manifest(
                     self.state.get("tool_results") or (),
                     kept,
@@ -825,6 +905,7 @@ class _TurnCompletion:
             and not self.suspended_for_approval
             and not _agent_turn_was_cancelled(self.state)
             and not self.awaiting_input
+            and not self.answer_brought_back
             and self.response_fulfilled is not True
             and (
                 self.response_fulfilled is False
@@ -883,6 +964,14 @@ class _TurnCompletion:
                     kept = None if receipts and receipts.startswith(text.strip()) else text
                     setattr(self, field_name, "\n\n".join(filter(None, (kept, receipts, line))))
             self.response_fulfilled = False
+
+    def _name_the_started_job(self, started):
+        """The answer to the other part of the message may leave out that the job was started."""
+        name, line = str(started.output.get("name") or ""), str(started.output.get("message") or "").strip()
+        for field_name in ("final_text", "completion_failure_reply"):
+            if line and (text := getattr(self, field_name)) and line not in text and (
+                    not name or name.casefold() not in text.casefold()):
+                setattr(self, field_name, f"{text}\n\n{line}")
 
     def _possible_submission_warnings(self):
         from nullion.source_observation_contract import POSSIBLY_SUBMITTED, failed_sites, failed_sites_text
@@ -1230,50 +1319,6 @@ class _TurnCompletion:
                         "tool_limit_evidence": "\n\n".join(parts),
                     },
                 }
-        self.retained_destination_reply = None
-        if (
-            self.response_fulfilled is False
-            and self.state.get("destination_research_draft")
-            and (
-                self.model_timed_out
-                or self.model_response_failed
-                or self.reached_iteration_limit
-                or self.research_fallback
-            )
-            and not self.suspended_for_approval
-            and self.source_selection is None
-            and not _agent_turn_was_cancelled(self.state)
-            and not self.awaiting_input
-            and self.workflow is not None
-            and self.budget is not None
-            and not self.artifact_delivery_required
-            and not _state_is_scheduled_task_run(self.state)
-        ):
-            from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
-            from nullion.request_outcomes import (
-                append_verified_source_links,
-                ground_research_links,
-                incomplete_research_reply,
-            )
-
-            remaining = [
-                row for row in self.workflow.outcomes.values() if row["required"] and row["status"] != "verified"
-            ]
-            if all(row["kind"] in {"source_link", "listed_link"} for row in remaining):
-                self.results = self.state.get("tool_results") or ()
-                self.final_text = append_verified_source_links(
-                    self.state["destination_research_draft"], self.workflow, self.results
-                )
-                self.final_text = ground_research_links(
-                    self.final_text,
-                    self.results,
-                    self.budget.source_completed,
-                    self.workflow.discovered_sources,
-                    url_allowed=BrowserPolicy().is_allowed,
-                )
-                if limitations := incomplete_research_reply(self.workflow, ()):
-                    self.final_text += "\n\n" + limitations
-                self.retained_destination_reply = self.completion_failure_reply = self.final_text
         if (
             self.model_timed_out
             and self.artifact_delivery_required
@@ -1438,9 +1483,7 @@ class _TurnCompletion:
             )
 
             policy = BrowserPolicy()
-            partial = self.retained_destination_reply or (
-                self.final_text if self.retain_verified_partial else None
-            )
+            partial = self.final_text if self.retain_verified_partial else None
             if not partial:
                 passages = self._public_excerpts()
                 if not passages:
@@ -1471,15 +1514,12 @@ class _TurnCompletion:
                     )
                     partial = checked_reply + "\n\n" + incomplete_research_reply(self.workflow, ())
             if partial:
-                self.final_text = self.completion_failure_reply = (
-                    self.retained_destination_reply
-                    or ground_research_links(
-                        partial,
-                        self.results,
-                        self.budget.source_completed,
-                        self.workflow.discovered_sources,
-                        url_allowed=policy.is_allowed,
-                    )
+                self.final_text = self.completion_failure_reply = ground_research_links(
+                    partial,
+                    self.results,
+                    self.budget.source_completed,
+                    self.workflow.discovered_sources,
+                    url_allowed=policy.is_allowed,
                 )
                 # A delivered partial is terminal for this turn. Keep the limit in
                 # telemetry without asking a platform to replace the answer with a card.
@@ -1518,10 +1558,10 @@ class _TurnCompletion:
 
     def _reply_at_a_limit(self):
         """The answer in hand, or the proven findings, with what is missing. An action that was not done comes first."""
-        from nullion.code_mode import _changes_so_far
-        from nullion.request_outcomes import (
-            RESEARCH_ANSWER_OUTCOME_KINDS, _observed_browser_blocker_findings, incomplete_research_reply, pending,
-        )
+        from nullion.request_outcomes import RESEARCH_ANSWER_OUTCOME_KINDS, _observed_browser_blocker_findings, pending
+
+        if self.answer_brought_back:
+            return self.final_text  # It names what is open.
 
         answer = self.final_text.strip() if isinstance(self.final_text, str) else ""
         # The answer is what the writer handed in, or the text that ended the request. A text beside another step is
@@ -1541,18 +1581,23 @@ class _TurnCompletion:
         # What stopped a site is worth telling, but it is no result.
         if not (answer or set(findings) - set(_observed_browser_blocker_findings(self.state.get("tool_results") or ()))):
             return None
-        open_goals = {key: row for key, row in self.workflow.outcomes.items()
-                      if row["required"] and row["status"] != "verified"}
+        return self._with_open_goals(answer, self.workflow, heading="Still missing", findings=findings)
+
+    def _with_open_goals(self, answer, workflow, *, heading, findings=()):
+        """The answer or the findings, with what was not done above and what is not known below."""
+        from nullion.code_mode import _changes_so_far
+        from nullion.request_outcomes import RESEARCH_ANSWER_OUTCOME_KINDS, incomplete_research_reply
+
+        open_goals = {key: row for key, row in workflow.outcomes.items() if row["required"] and row["status"] != "verified"}
         undone = {key: row for key, row in open_goals.items() if row["kind"] not in RESEARCH_ANSWER_OUTCOME_KINDS}
         # A change that ran may be the action of a goal that was never closed. Nothing says which one, if there are more.
         changed = any(row["status"] == "pending" for row in undone.values()) and any(_changes_so_far(
-            self.state.get("tool_results"), self.tool_registry, self.state.get("invocation_metadata")))
+            self.state.get("tool_results"), self.state["tool_registry"], self.state.get("invocation_metadata")))
         doubt = ("Not confirmed" if len(undone) == 1 else "Not done or not confirmed") if changed else "Not done"
         parts = [f"{doubt}: " + "; ".join(" ".join(row["description"].split())[:240] for row in undone.values())
                  if undone else "", answer]
         if findings or len(open_goals) > len(undone):
-            parts.append(incomplete_research_reply(self.workflow, findings, omit_outcomes=undone,
-                                                   unresolved_heading="Still missing"))
+            parts.append(incomplete_research_reply(workflow, findings, omit_outcomes=undone, unresolved_heading=heading))
         return "\n\n".join(filter(None, parts))
 
     def _warn_on_limit_card(self):
@@ -1595,7 +1640,7 @@ class _TurnCompletion:
         preserve = (self.state.get("research_answer_applied") or self.retain_verified_partial or self.normal_finalization
                     or any(presentation.get(key) for key in ("source_answer_preserved",
                            "retained_research_findings", "reviewed_source_recovery", "verified_browser_results")))
-        answer = self.retained_destination_reply or (self.final_text if preserve else None)
+        answer = self.final_text if preserve else None
         if not answer:
             answer = "\n".join(self._public_excerpts())
         if answer and self.state.get("research_answer_applied"):
@@ -1769,7 +1814,8 @@ class _TurnCompletion:
         self._warn_about_a_possible_submission()
         self._name_failed_sites()
         self._name_what_was_not_created()
-        if _mixed_manual_cron_receipt(self.state, self.state.get("tool_results") or ()):
+        if started := _mixed_manual_cron_receipt(self.state, self.state.get("tool_results") or ()):
+            self._name_the_started_job(started)
             self.state = {
                 **self.state,
                 "response_presentation": {

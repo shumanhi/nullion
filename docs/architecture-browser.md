@@ -13,7 +13,8 @@ operations. A worker attached to the managed browser borrows the session and
 its sign-in state. Cleanup releases task-owned targets and leaves unrelated
 tabs and the browser profile in place.
 
-Browser tools never open Nullion's own pages, for any user. Settings and approvals there
+Browser tools never open Nullion's own pages, for any user. The page of the phone app
+is one of them, at the usual server and at the person's own. Settings and approvals there
 belong to a person. `own_pages.py` alone decides this. It asks the server at a local address
 whether it is Nullion, so the port and the way the address is written don't matter. Other
 local pages stay available to the admin. `BrowserPolicy` applies it to every address a tool
@@ -447,6 +448,11 @@ Several steps on a live page belong to code, so they work the same with any conf
   and nothing but links to its own place is looked at again for up to `DOCUMENT_READY_SECONDS`. If only such a link stays,
   as "skip to content" does, the read fails with `source_empty`. A sentence that stays is kept, so the answer can say what
   the site reported about itself. A note to wait that never goes away can't be told from that, so it is kept too.
+- **A window in front of the page** (`SET_ASIDE` in `browser_observation.py`, for page reads). A consent notice and other
+  windows make the page behind them unusable, with `inert` or with aria-hidden on the part that has the main content. Its
+  text is still read, so its links and headings are read too, after the ones that can be used. Nothing is agreed to or
+  closed for that, and nothing behind the window becomes pressable. Limits: if the window sits inside the main content, the parts beside it that have aria-hidden stay out. Reads by a layout of rows and fields leave
+  that part out, and the page read then gives its text and links.
 - **Which item a value belongs to** (`captured_rows.py`, the only owner of this decision).
   It uses only what the live page marks: table and list rows, cards, the columns of a table
   with one header row, the one main heading, and links to other pages of the site. The text alone never decides, because in a plain list the next item's price looks the same. The same marked row

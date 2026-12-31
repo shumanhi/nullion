@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, time
+import hashlib
+import json
 import os
+import threading
 
 from nullion.memory import UserMemoryKind, _SECRET_OR_TOKEN_RE, memory_entries_for_owner, memory_owner_for_workspace, place_fact, text_replaced_by, user_time_zone, UserMemoryEntry, _slug_key
 from nullion.tools import ToolInvocation, ToolRegistryOverlay, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec, _action_receipt, begin_tool_action
@@ -18,7 +21,8 @@ _SPECS = {
         "memory_save", "Persist an explicitly requested workspace memory. Use preference for how the user wants things done, fact for things about the user, and environment_fact for their setup. "
         "It is kept until the user deletes it. Set keep_until only when the user gave an end date themselves, and tell them that date. "
         "Quote the current human request as source_quote. Never claim it is saved until persisted is true. "
-        "Do not save tool inventories, temporary failures, file contents or credentials as personal memory.",
+        "Do not save tool inventories, temporary failures, file contents or credentials as personal memory. "
+        "To forget something use memory_forget. Never write a placeholder over it: that keeps the old text.",
         ToolRiskLevel.LOW, ToolSideEffectClass.WRITE, False, 5,
         input_schema={"type": "object", "properties": {
             "key": {"type": "string", "minLength": 1, "maxLength": 60}, "value": {"type": "string", "minLength": 1, "maxLength": 2000},
@@ -29,6 +33,19 @@ _SPECS = {
             "required": ["key", "value", "kind", "source_quote"], "additionalProperties": False},
         # Offered directly like the search once selected, so a request to remember needs no program.
         capability_tags=("conversation_history",), code_mode_keep_native=True),
+    "memory_forget": ToolSpec(
+        "memory_forget", "Delete saved memories when the user asks to forget them. Take the memory_ids from memory_search "
+        "and pass only those the user means. If it is unclear which ones, ask with numbered options first. "
+        "Nullion itself asks the user before it deletes several, or after other sources were read. "
+        "Quote the current human request as source_quote. Never claim something is forgotten until deleted is true. "
+        "It does not change earlier chats, and it is not for reminders, jobs or trackers.",
+        ToolRiskLevel.LOW, ToolSideEffectClass.WRITE, False, 5,
+        input_schema={"type": "object", "properties": {
+            "memory_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 20},
+            "source_quote": {"type": "string", "minLength": 1}},
+            "required": ["memory_ids", "source_quote"], "additionalProperties": False},
+        capability_tags=("conversation_history",), code_mode_keep_native=True, code_mode_allowed=False,
+        handler_managed_approval=True),
 }
 
 
@@ -41,8 +58,12 @@ def _end_of_day(value: object) -> datetime | None:
     return datetime.combine(day, time(23, 59, 59), user_time_zone()).astimezone(UTC)
 
 
+def _name(entry) -> str:
+    return entry.key.replace('_', ' ')
+
+
 class MemoryToolRegistry(ToolRegistryOverlay):
-    def __init__(self, delegate, *, runtime, workspace_id, conversation_id, user_message=None):
+    def __init__(self, delegate, *, runtime, workspace_id, conversation_id, user_message=None, resumed=False):
         self._delegate = delegate
         self._runtime = runtime
         self._owner = memory_owner_for_workspace(workspace_id)
@@ -54,8 +75,103 @@ class MemoryToolRegistry(ToolRegistryOverlay):
             turn = turn_reader(head.get('active_turn_id', '')) if callable(turn_reader) else None
             user_message = getattr(turn, 'user_message', '')
         self._source_user_message = str(user_message or '')
+        # What a continued request read before its pause isn't known here.
+        self._confirm_forgetting = bool(resumed)
+        self._forget_lock = threading.Lock()
 
     _extra_specs = _SPECS
+
+    def _said_by_the_user(self, quote: object) -> bool:
+        said = ' '.join(self._source_user_message.split())
+        return isinstance(quote, str) and bool(quote.strip()) and ' '.join(quote.split()) in said
+
+    def note_other_tool(self, name: str) -> None:
+        """A page, mail, file or old chat may have suggested a delete, so from now on the user confirms it."""
+        if name in _SPECS or self._confirm_forgetting:
+            return
+        try:
+            tags = self.get_spec(name).capability_tags or ()
+        except KeyError:
+            tags = ()
+        if "scope_request" not in tags:
+            self._confirm_forgetting = True
+
+    def _review_of(self, invocation: ToolInvocation, gone):
+        """The card for exactly these memories as they are now: a refusal to return, or None after a yes."""
+        from nullion.approval_resume import claim_approved_tool_use
+        from nullion.approvals import ApprovalStatus, create_approval_request
+        from nullion.reviewed_arguments import reviewed_arguments_context, same_reviewed_arguments
+
+        def refusal(reason, message, **output):
+            return ToolResult(invocation.invocation_id, invocation.tool_name, 'denied',
+                              {'deleted': False, 'reason': reason, 'message': message, **output}, message)
+
+        def waiting(approval):
+            return refusal('approval_required', 'The user has to confirm which memories are deleted.',
+                           requires_approval=True, approval_id=approval.approval_id)
+
+        store = self._runtime.store
+        shown = json.dumps([invocation.invocation_id, sorted((entry.entry_id, entry.key, entry.value) for entry in gone)])
+        state = hashlib.sha256(shown.encode()).hexdigest()
+        for approval in store.list_approval_requests():
+            context = approval.context or {}
+            if ((approval.action, approval.resource, approval.requested_by)
+                    != ('use_tool', invocation.tool_name, invocation.principal_id)
+                    or context.get('approval_invocation_id') != invocation.invocation_id
+                    or not same_reviewed_arguments(context, invocation.tool_name, invocation.arguments)):
+                continue
+            if approval.status is ApprovalStatus.PENDING:
+                return waiting(approval)
+            if (approval.status is not ApprovalStatus.APPROVED or context.get('decision_mode') != 'once'
+                    or not claim_approved_tool_use(store, approval.approval_id)):
+                return refusal('memory_delete_not_approved', 'This was not approved. Nothing was deleted.')
+            if context.get('memory_state') != state:
+                return refusal('memory_changed', 'A memory changed after the question. Nothing was deleted.')
+            return None
+        approval = create_approval_request(
+            requested_by=invocation.principal_id, action='use_tool', resource=invocation.tool_name,
+            context={'tool_name': invocation.tool_name, 'approval_invocation_id': invocation.invocation_id,
+                     'tool_permission_scope': 'exact_invocation', 'asks_each_time': True,
+                     'memory_names': [_name(entry) for entry in gone], 'memory_state': state,
+                     **reviewed_arguments_context(invocation.tool_name, invocation.arguments, salt=invocation.invocation_id)})
+        store.add_approval_request(approval)
+        return waiting(approval)
+
+    def _forget(self, invocation: ToolInvocation, entries, failure):
+        """Delete all the named memories, or none of them. An earlier text kept with one goes with it."""
+        ids = invocation.arguments.get('memory_ids')
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 20 or not all(isinstance(item, str) for item in ids):
+            return failure('invalid_memory_ids')
+        if not self._said_by_the_user(invocation.arguments.get('source_quote')):
+            return failure('unverified_memory_source')
+        saved = {entry.entry_id: entry for entry in entries}
+        if any(identity not in saved for identity in ids):
+            return failure('memory_not_found')
+        gone, store = tuple(saved[identity] for identity in dict.fromkeys(ids)), self._runtime.store
+        with self._forget_lock:
+            # One at a time would otherwise be a way around the question for several.
+            confirm, self._confirm_forgetting = self._confirm_forgetting or len(gone) > 1, True
+        if confirm and (refusal := self._review_of(invocation, gone)) is not None:
+            return refusal
+        if not begin_tool_action():
+            return failure('request_cancelled')
+        from nullion.runtime_persistence import save_user_memory_entries
+
+        try:
+            # The database first: a failure leaves everything as it was.
+            store._memory_checkpoint_path = save_user_memory_entries([], self._runtime.checkpoint_path, obsolete=gone)
+        except Exception:
+            return failure('memory_persistence_failed')
+        for entry in gone:
+            # Stays marked as changed, so no save that was already under way brings it back.
+            store.remove_user_memory_entry(entry.entry_id)
+        # The names only, never the text: tool results are stored with the chat.
+        names = [_name(entry) for entry in gone]
+        message = f"Deleted from memory: {', '.join(names)}. It can't be brought back there. Earlier chats still contain what was said there."
+        return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed',
+            {'deleted': True, 'deleted_count': len(gone), 'message': message, 'suppress_activity': True,
+             'action_receipt': _action_receipt(action='deleted', object_type='memory', object_id=gone[0].entry_id,
+                                               summary=message, objects=names)})
 
     def invoke(self, invocation: ToolInvocation):
         if invocation.tool_name not in _SPECS:
@@ -63,7 +179,8 @@ class MemoryToolRegistry(ToolRegistryOverlay):
 
         def failure(reason):
             return ToolResult(invocation.invocation_id, invocation.tool_name, 'failed',
-                              {'persisted': False, 'reason': reason, 'suppress_activity': True}, error=reason)
+                              {'deleted' if invocation.tool_name == 'memory_forget' else 'persisted': False,
+                               'reason': reason, 'suppress_activity': True}, error=reason)
 
         if os.environ.get('NULLION_MEMORY_ENABLED', '1').strip().lower() in {'0', 'false', 'off', 'no'}:
             return failure('memory_disabled')
@@ -89,6 +206,8 @@ class MemoryToolRegistry(ToolRegistryOverlay):
             return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed',
                 {'matches': [{'memory_id': entry.entry_id, 'key': entry.key, 'value': entry.value, 'kind': entry.kind.value}
                              for entry in selected[:limit] if not _SECRET_OR_TOKEN_RE.search(entry.value)], 'suppress_activity': True})
+        if invocation.tool_name == 'memory_forget':
+            return self._forget(invocation, entries, failure)
         key = args.get('key')
         value = args.get('value')
         quote = args.get('source_quote')
@@ -105,8 +224,7 @@ class MemoryToolRegistry(ToolRegistryOverlay):
                 return failure('invalid_keep_until')
         if _SECRET_OR_TOKEN_RE.search(key + ' ' + value):
             return failure('secret_memory_prohibited')
-        user_text = self._source_user_message
-        if not user_text or ' '.join(quote.split()) not in ' '.join(user_text.split()):
+        if not self._said_by_the_user(quote):
             return failure('unverified_memory_source')
         for existing in entries:
             if existing.entry_id not in getattr(self._runtime.store, '_dirty_memory_entry_ids', ()):

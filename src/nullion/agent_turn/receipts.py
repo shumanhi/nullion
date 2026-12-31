@@ -706,9 +706,13 @@ def _mixed_manual_cron_receipt(state, results):
     from nullion.request_outcomes import accepted_manual_cron_handoff
 
     receipt = accepted_manual_cron_handoff(results)
-    if receipt is not None and _manual_cron_has_foreground_work(
-        receipt, results, state.get("invocation_metadata") or {}
-    ):
+    if receipt is None:
+        return None
+    # A calculation leaves no receipt of a source, so its goal tells that the message asked for more than the start.
+    checkpoint = state.get("workflow_checkpoint")
+    calculates = checkpoint is not None and any(
+        row["required"] and row["kind"] == "computation" for row in checkpoint.outcomes.values())
+    if calculates or _manual_cron_has_foreground_work(receipt, results, state.get("invocation_metadata") or {}):
         return receipt
     return None
 
@@ -720,6 +724,14 @@ def _delegated_scheduler_run_arguments_from_list_result(
     tool_registry: object | None,
     tool_results: Iterable[ToolResult] | None,
 ) -> tuple[dict[str, object], str] | None:
+    output = result.output if isinstance(result.output, dict) else {}
+    context = state.get("tool_flow_context")
+    chosen = context.get("scheduler_target_id") if isinstance(context, Mapping) else None
+    if (chosen and result.tool_name == "run_cron" and output.get("reason") == "cron_selection_required"
+            and "run_cron" not in _completed_tool_names(tool_results)
+            and any(isinstance(row, Mapping) and row.get("id") == chosen for row in output.get("matches") or ())):
+        # The person has already picked one of the jobs with this name, so the same question isn't asked again.
+        return {"id": chosen}, "user_selected"
     if result.tool_name != "list_crons" or normalize_tool_status(result.status) != "completed":
         return None
     decision = getattr(tool_registry, "turn_tool_scope_decision", None)
@@ -735,40 +747,34 @@ def _delegated_scheduler_run_arguments_from_list_result(
     selection_policy = str(getattr(decision, "scheduler_selection_policy", "") or "").strip().lower()
     if selection_policy not in {"user_selected", "delegate_one"}:
         return None
-    output = result.output if isinstance(result.output, dict) else {}
     crons = output.get("crons")
     if not isinstance(crons, list):
         return None
     if selection_policy == "user_selected":
-        flow_context = state.get("tool_flow_context")
+        # A job that was picked from a shown list is known by its saved ID.
+        if chosen:
+            return {"id": chosen}, selection_policy
         reference = ""
-        if isinstance(flow_context, Mapping):
-            for key in ("scheduler_target_reference", "scheduler_target_name", "scheduler_reference"):
-                value = flow_context.get(key)
-                if isinstance(value, str) and value.strip():
-                    reference = value.strip()
-                    break
-        if not reference:
-            # The model's structured lookup query can identify a paused task too.
-            # Use the verified row id instead of passing the whole request as a name.
-            query = output.get("query")
-            if isinstance(query, str) and query.strip():
-                reference = query.strip().casefold()
-                matches = {
-                    str(row.get("id") or "").strip()
-                    for row in crons
-                    if isinstance(row, Mapping)
-                    and row.get("has_task") is not False
-                    and any(
-                        str(row.get(key) or "").strip().casefold() == reference
-                        for key in ("id", "name", "display_name")
-                    )
-                }
-                matches.discard("")
-                if len(matches) == 1:
-                    return {"id": matches.pop()}, selection_policy
-                # The runner presents candidates without claiming a job.
-                reference = query.strip()
+        # The model's structured lookup query can identify a paused task too.
+        # Use the verified row id instead of passing the whole request as a name.
+        query = output.get("query")
+        if isinstance(query, str) and query.strip():
+            reference = query.strip().casefold()
+            matches = {
+                str(row.get("id") or "").strip()
+                for row in crons
+                if isinstance(row, Mapping)
+                and row.get("has_task") is not False
+                and any(
+                    str(row.get(key) or "").strip().casefold() == reference
+                    for key in ("id", "name", "display_name")
+                )
+            }
+            matches.discard("")
+            if len(matches) == 1:
+                return {"id": matches.pop()}, selection_policy
+            # The runner presents candidates without claiming a job.
+            reference = query.strip()
         if reference and len(reference) <= 512:
             return {"name": reference}, selection_policy
         return None

@@ -47,8 +47,8 @@ from nullion.approvals import (
 )
 from nullion.approval_markers import split_tool_approval_marker, strip_tool_approval_marker
 from nullion.chat_attachments import (
+    FILES_WITHOUT_WORDS,
     VIDEO_EXTENSIONS,
-    is_supported_audio_attachment,
     is_supported_chat_file,
     normalize_chat_attachments,
 )
@@ -69,6 +69,7 @@ from nullion.messaging_adapters import (
     sanitize_external_inline_markup,
     save_messaging_attachment,
     telegram_attachment_upload_limit_bytes,
+    split_reply_for_platform,
 )
 from nullion.messaging_delivery_contract import (
     deferred_cron_status_owned_by_background_from_event,
@@ -125,8 +126,8 @@ from nullion.operator_commands import (
     telegram_bot_command_menu,
 )
 from nullion.session_stop import stop_session_async, stop_session_reply
-from nullion.tools import ToolInvocation
 from nullion.users import is_owner_chat, resolve_messaging_user
+from nullion.voice_messages import show_voice_message_text, voice_message_text
 from nullion.model_clients import (
     ModelClientConfigurationError,
     build_model_client_from_settings,
@@ -159,6 +160,7 @@ from nullion.chat_operator import (
     chat_streaming_enabled_for_chat,
     chat_streaming_status_text_for_chat,
     _is_authorized_chat,
+    _principal_id_for_chat,
     _local_chat_reply_body,
     resume_approved_telegram_request,
     set_chat_streaming_enabled_for_chat,
@@ -263,49 +265,6 @@ def _telegram_location_scope(message) -> tuple[int, int, int | None] | None:
             or getattr(sender, "is_bot", False) or getattr(message, "sender_chat", None) is not None):
         return None
     return chat_id, sender_id, getattr(message, "message_thread_id", None)
-
-
-def _voice_instruction_transcript(
-    attachments: list[dict[str, str]] | None,
-    *,
-    registry: object | None,
-    principal_id: str = "telegram_chat",
-) -> str | None:
-    """Return a transcript to use as the turn text for a Telegram voice message."""
-    if not attachments or len(attachments) != 1:
-        return None
-    raw_attachment = attachments[0]
-    if not isinstance(raw_attachment, dict) or str(raw_attachment.get("source_kind") or "") != "voice":
-        return None
-    normalized = normalize_chat_attachments([raw_attachment])
-    if len(normalized) != 1 or not is_supported_audio_attachment(normalized[0]):
-        return None
-    if registry is None or not callable(getattr(registry, "invoke", None)):
-        return None
-    try:
-        registry.get_spec("audio_transcribe")
-    except Exception:
-        return None
-    attachment = normalized[0]
-    try:
-        result = registry.invoke(
-            ToolInvocation(
-                invocation_id=f"telegram-voice-instruction-{uuid.uuid4().hex[:12]}",
-                tool_name="audio_transcribe",
-                principal_id=principal_id,
-                arguments={"path": attachment.path},
-            )
-        )
-    except Exception:
-        logger.debug("Telegram voice instruction transcription failed", exc_info=True)
-        return None
-    if str(getattr(result, "status", "") or "").strip().lower() != "completed":
-        return None
-    output = getattr(result, "output", None)
-    if not isinstance(output, dict):
-        return None
-    transcript = str(output.get("text") or output.get("transcript") or "").strip()
-    return transcript or None
 
 
 def _telegram_reply_context(message, *, own_bot_id: str = "") -> dict[str, object] | None:
@@ -559,7 +518,6 @@ def _attachments_include_video(attachments: list[dict[str, str]] | None) -> bool
 
 def _split_telegram_message_chunks(text: str, *, limit: int = _TELEGRAM_MESSAGE_CHUNK_SIZE) -> list[str]:
     if "```" in text:
-        from nullion.messaging_adapters import split_reply_for_platform
         return split_reply_for_platform(text, limit=limit)
     if len(text) <= limit:
         return [text]
@@ -1211,6 +1169,8 @@ _CALLBACK_ACTION_CODES = {
     "allow_session": "as",
     "allow_once": "ao",
     "always_allow": "aa",
+    "allow_service": "av",
+    "show_input": "si",
     "extend_limit_1x": "e1",
     "extend_limit_2x": "e2",
     "extend_limit_5x": "e5",
@@ -1554,6 +1514,9 @@ def _build_models_card(runtime: PersistentRuntime) -> DecisionCard | None:
     return DecisionCard(text=_render_models(runtime), reply_markup=InlineKeyboardMarkup(rows))
 
 
+_ACTION_OF_MODE = {"once": "allow_once", "always": "always_allow", "service": "allow_service", "deny": "deny"}
+
+
 def _approval_card_actions(approval, *, display=None) -> tuple[tuple[str, str], ...]:
     from nullion.admin_settings import SETTINGS_REQUEST_KIND
     if getattr(approval, "request_kind", None) == SETTINGS_REQUEST_KIND:
@@ -1574,7 +1537,11 @@ def _approval_card_actions(approval, *, display=None) -> tuple[tuple[str, str], 
             return tuple(zip(choices, ("allow_once", "deny"), strict=True))
         if tool_name == "email_send":
             return (("Send email", "allow_once"), ("Deny", "deny"))
-    from nullion.approval_decisions import is_outbound_boundary_approval
+    from nullion.approval_decisions import card_modes, is_outbound_boundary_approval
+    from nullion.approvals import is_mcp_tool_approval
+    if is_mcp_tool_approval(approval):
+        choices = (display or approval_display_from_request(approval)).choices
+        return tuple(zip(choices, (_ACTION_OF_MODE[mode] for mode in card_modes(approval)), strict=True))
     if is_outbound_boundary_approval(approval):
         return (
             ("Allow all web domains", "allow_session"),
@@ -1586,10 +1553,15 @@ def _approval_card_actions(approval, *, display=None) -> tuple[tuple[str, str], 
 
 
 def _build_approval_markup(*, approval):
+    from nullion.approvals import is_mcp_tool_approval
+
+    one_tool = is_mcp_tool_approval(approval)
     return _build_decision_markup(
         kind="approval",
         record_id=approval.approval_id,
-        actions=_approval_card_actions(approval),
+        # Showing the input decides nothing, so it has no number.
+        actions=((("Show all it sends", "show_input"),) if one_tool else ()) + tuple(_approval_card_actions(approval)),
+        max_buttons_per_row=1 if one_tool else 2,
     )
 
 
@@ -1675,8 +1647,9 @@ def _approval_card_text(approval) -> str:
 def _approval_request_card_text(approval) -> str:
     display = approval_display_from_request(approval)
     if display.choices:
+        from nullion.approval_display import card_detail_for_chat
         from nullion.chat_text import UserMessage, render_user_message
-        return render_user_message(UserMessage(paragraphs=(display.title, display.copy, display.detail,
+        return render_user_message(UserMessage(paragraphs=(display.title, display.copy, card_detail_for_chat(approval, display),
             "Tap a button or reply to this message with a number."), choices=display.choices))
     tool_name, detail = _approval_card_fields(approval)
     lines = [
@@ -3482,6 +3455,14 @@ def _approval_decision_messages(approval, action: str) -> tuple[str, str]:
             "Denied Doctor continuation",
             decided("🚫", "Denied Doctor continuation. I'll stop here."),
         )
+    from nullion.approvals import is_mcp_tool_approval
+    if is_mcp_tool_approval(approval):
+        from nullion.approval_display import mcp_decision_text
+
+        mode = {**{name: mode for mode, name in _ACTION_OF_MODE.items()}, "reject": "deny"}.get(action, "once")
+        said = mcp_decision_text(approval, mode)
+        end = "I'll stop here." if mode == "deny" else "Continuing..."
+        return said.split(".")[0], finish_chat_reply(f"{'🚫' if mode == 'deny' else '✅'} {emoji} {said} {end}")
     subject = _approval_decision_subject(approval)
     target = _approval_decision_target(approval)
     target_suffix = f" for {approval_inline_code(target)}" if target else ""
@@ -3651,14 +3632,16 @@ def _execute_decision_action(
                 source="Telegram",
             )
             return _approval_decision_messages(decision.approval, action)
-        if approval.request_kind == "boundary_policy" and action not in {"allow_session", "allow_once", "always_allow", "deny"}:
+        if approval.request_kind == "boundary_policy" and action not in {"allow_session", *_ACTION_OF_MODE.values()}:
             raise ValueError(f"Unsupported approval action: {action}")
-        if action in {"allow_session", "allow_once", "always_allow", "approve"}:
+        if action in {"allow_session", "allow_once", "always_allow", "allow_service", "approve"}:
             mode = (
                 "run"
                 if action == "allow_session"
                 else "always"
                 if action == "always_allow"
+                else "service"
+                if action == "allow_service"
                 else "once"
             )
             decision = approve_request_with_mode(
@@ -3894,6 +3877,7 @@ class ChatOperatorService:
     _turn_dispatch_tracker: AsyncTurnDispatchTracker = field(default_factory=AsyncTurnDispatchTracker)
     _activity_streams: _TelegramActivityRegistry = field(default_factory=_TelegramActivityRegistry)
     _seen_ingress_ids: set[str] = field(default_factory=set)
+    _shown_voice_ids: set[str] = field(default_factory=set)
     _access_lists: dict[tuple[object, ...], tuple[OperatorAccessList, str]] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -4008,7 +3992,9 @@ class ChatOperatorService:
         if env_path:
             paths.append(Path(env_path).expanduser())
 
-        signature: list[object] = []
+        from nullion.connections import connections_file_stamp
+
+        signature: list[object] = [connections_file_stamp()]
         for path in paths:
             try:
                 stat = path.stat()
@@ -4386,7 +4372,7 @@ class ChatOperatorService:
             logger.info("Ignored Telegram update without text (chat_id=%s)", chat_id)
             return None
         if text is None:
-            text = "Please analyze the attached file(s)."
+            text = FILES_WITHOUT_WORDS
         _mark_timing("message_text")
 
         chat = getattr(message, "chat", None)
@@ -4960,21 +4946,24 @@ class ChatOperatorService:
             message, context, runtime=self.runtime, settings=self.settings,
         )
         own_paths = {item.get("path") for item in telegram_attachments if item.get("path")}
-        telegram_attachments.extend(item for item in quoted_attachments if not item.get("path") or item["path"] not in own_paths)
+        quoted_attachments = [item for item in quoted_attachments if not item.get("path") or item["path"] not in own_paths]
+        own_attachments = telegram_attachments
+        telegram_attachments = [*own_attachments, *quoted_attachments]
         text_override_for_handler = access_text_override
         sent_without_words = False
+        voice_transcript = None
         if text_for_ack is None and telegram_attachments:
-            voice_transcript = _voice_instruction_transcript(
-                telegram_attachments,
+            voice_transcript = await asyncio.to_thread(
+                voice_message_text, own_attachments,
                 registry=getattr(self.runtime, "active_tool_registry", None),
                 principal_id=f"telegram:{chat_id_text}" if chat_id_text else "telegram_chat",
             )
             if voice_transcript:
                 text_for_ack = voice_transcript
                 text_override_for_handler = voice_transcript
-                telegram_attachments = []
+                telegram_attachments = quoted_attachments
             else:
-                text_for_ack = "Please analyze the attached file(s)."
+                text_for_ack = FILES_WITHOUT_WORDS
                 sent_without_words = True
         _mark_timing("attachments_downloaded")
 
@@ -5032,6 +5021,18 @@ class ChatOperatorService:
                 turn_outcome = "edited_message_unchanged"
                 _log_turn_timing(turn_outcome)
                 return
+
+        # Two copies of one update can both get here before either is marked as seen.
+        if voice_transcript and message is not None and dedupe_key not in self._shown_voice_ids:
+            if dedupe_key is not None:
+                self._shown_voice_ids.add(dedupe_key)
+
+            async def send_voice_text(text):
+                for part in split_reply_for_platform(text, limit=_TELEGRAM_MESSAGE_CHUNK_SIZE):
+                    await retry_messaging_delivery_operation(
+                        lambda part=part: message.reply_text(part, do_quote=True, disable_web_page_preview=True),
+                        replay_safe=False)
+            show_voice_message_text(voice_transcript, send_voice_text)
 
         busy_ack = None
         busy_ack_sent = False
@@ -5800,6 +5801,25 @@ class ChatOperatorService:
             if history_save_task is not None:
                 await history_save_task
 
+    async def _show_approval_input(self, callback_query, message, approval_id: str) -> None:
+        """Answer with the whole input of a card. The card stays open, because nothing was decided."""
+        from nullion.approvals import is_mcp_tool_approval
+        from nullion.mcp_input import full_input_text
+
+        approval = self.runtime.store.get_approval_request(approval_id)
+        if message is None or not is_mcp_tool_approval(approval):
+            await _answer_callback_query_safely(callback_query, "This request no longer exists.", show_alert=True)
+            return
+        presser = getattr(getattr(callback_query, "from_user", None), "id", None)
+        if presser is None or getattr(getattr(message, "chat", None), "id", None) != presser:
+            # Only a private chat has the ID of its person. Others in a group would read the input too.
+            await _answer_callback_query_safely(
+                callback_query, "Nullion shows this only in your private chat with it.", show_alert=True)
+            return
+        await _answer_callback_query_safely(callback_query, "Here is everything it sends", show_alert=False)
+        await _deliver_reply(message, full_input_text(self.runtime.store, approval), quote_reply=False,
+                             allow_attachments=False)
+
     async def on_callback_query(self, update, context) -> None:
         del context
         callback_query = getattr(update, "callback_query", None)
@@ -5827,10 +5847,18 @@ class ChatOperatorService:
             await _answer_callback_query_safely(callback_query, "Unknown action", show_alert=False)
             return
         kind, action, record_id = parsed
-        if kind in {"approval", "proposal", "doctor", "model"} and not _is_admin_telegram_identity(from_user_id_text, self.settings):
+        from nullion.member_approvals import answering_as, decided_by_member, is_the_member
+
+        presser = _principal_id_for_chat(from_user_id_text, self.settings)
+        asked = self.runtime.store.get_approval_request(record_id) if kind == "approval" else None
+        own_card = decided_by_member(asked) and is_the_member(asked, presser)
+        if kind in {"approval", "proposal", "doctor", "model"} and not own_card and not _is_admin_telegram_identity(
+                from_user_id_text, self.settings):
             await _answer_callback_query_safely(callback_query, "Admin approval required", show_alert=True)
             return
-
+        if kind == "approval" and action == "show_input":
+            await self._show_approval_input(callback_query, message, record_id)
+            return
 
         typing_keepalive_task = (
             asyncio.create_task(
@@ -5842,11 +5870,19 @@ class ChatOperatorService:
         approval_progress = None
         scheduled_reports = ScheduledReportPublication("telegram", chat_id_text)
         report_receipt = None
+        from nullion.app_deliveries import app_deliveries_for
+
+        cards = app_deliveries_for(self.runtime)
+        shown_card = ((kind, record_id, f"telegram:{chat_id_text}", getattr(message, "message_id", None))
+                      if kind in {"approval", "doctor"} and message is not None else None)
         try:
             decision_started = time.perf_counter()
+            if shown_card is not None:
+                await asyncio.to_thread(cards.card_tapped, *shown_card)
             try:
                 from nullion.admin_settings import settings_actor_scope, telegram_settings_actor
-                with settings_actor_scope(telegram_settings_actor(message, self.settings, sender=from_user)):
+                with (settings_actor_scope(telegram_settings_actor(message, self.settings, sender=from_user)),
+                      answering_as(presser)):
                     acknowledgement, reply = await asyncio.to_thread(
                         _execute_decision_action,
                         self,
@@ -5888,6 +5924,7 @@ class ChatOperatorService:
                 "allow_session",
                 "allow_once",
                 "always_allow",
+                "allow_service",
                 "extend_limit_1x",
                 "extend_limit_2x",
                 "extend_limit_5x",
@@ -5903,6 +5940,9 @@ class ChatOperatorService:
                     await _deliver_reminder_action_result(message, action, callback_reply)
                 else:
                     await _deliver_callback_action_result(message, acknowledgement, callback_reply)
+                if shown_card is not None:
+                    changed_card, shown_card = shown_card, None
+                    await asyncio.to_thread(cards.forget_card, *changed_card)
             except Exception:
                 if not should_resume_approval:
                     raise
@@ -6079,6 +6119,9 @@ class ChatOperatorService:
                             quote_reply=False,
                         )
         finally:
+            if shown_card is not None:
+                # It still shows its buttons. If it was answered elsewhere, it is closed from there.
+                await asyncio.to_thread(cards.card_not_changed, *shown_card)
             await scheduled_reports.finish(report_receipt)
             if approval_progress is not None:
                 await approval_progress.finish()
@@ -6126,9 +6169,17 @@ class ChatOperatorService:
         from nullion.workspace_notifications import _run_delivery
 
         card = _doctor_notice_card(action, notice)
+        receipts = []
         try:
-            return _run_delivery(_send_operator_telegram_delivery(
-                self.bot_token, chat_id, card.text, reply_markup=card.reply_markup, suppress_link_preview=True))
+            sent = _run_delivery(_send_operator_telegram_delivery(
+                self.bot_token, chat_id, card.text, reply_markup=card.reply_markup, suppress_link_preview=True,
+                receipt_callback=receipts.append))
+            if sent and receipts:
+                from nullion.app_deliveries import app_deliveries_for
+
+                app_deliveries_for(self.runtime).remember_card("doctor", str(action["action_id"]), f"telegram:{chat_id}",
+                                                               receipts[-1].message_id)
+            return sent
         except UnconfirmedDelivery:
             # It probably arrived. Sending it again would repeat it.
             return True
@@ -6406,7 +6457,7 @@ def build_messaging_operator_service(
     settings: NullionSettings,
 ) -> ChatOperatorService:
     """Build the shared operator service for non-Telegram messaging adapters."""
-    chat_channels = ("slack", "discord")
+    chat_channels = ("slack", "discord", "phone")
     model_client = None
     if any(messaging_chat_enabled(channel, settings) for channel in chat_channels):
         model_client = _build_chat_model_client(settings, surface="messaging")

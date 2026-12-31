@@ -35,8 +35,8 @@ _DESCRIPTION = (
 )
 GUIDANCE = (
     " When the opened pages show nothing new for a goal, close it with status verified, nothing_new true and the "
-    "passages that list the current items. Leave such a goal out of an answer that reports news. Once every goal is closed, answer with one short sentence and stop. "
-    "The scheduler does not send that sentence." + not_there.GUIDANCE + " When a needed page still fails after a second try, close the goals that "
+    "passages that list the current items. Leave such a goal out of an answer that reports news. If every goal is closed this way, answer with one short sentence and stop. "
+    "The scheduler does not send that sentence. If any goal has news, the answer you hand in is the complete message." + not_there.GUIDANCE + " When a needed page still fails after a second try, close the goals that "
     "depend on it with status blocked and cite /pages/<index>/requested_url of its failed read, with that address as "
     "value. Don't open it again."
 )

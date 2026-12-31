@@ -663,7 +663,7 @@ def test_telegram_chat_turn_uploads_named_workspace_artifact_instead_of_filename
 
     assert isinstance(reply, str) and reply.strip()
     assert (
-        reply == f"Done — attached the requested spreadsheet.\n\nMEDIA:{artifact}"
+        reply == f"nullion_bug_tracker_2026-05-08.xlsx\n\nMEDIA:{artifact}"
         or reply == "nullion_bug_tracker_2026-05-08.xlsx"
     )
     assert message.replies == []

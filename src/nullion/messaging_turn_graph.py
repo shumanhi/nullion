@@ -698,8 +698,6 @@ def _filter_local_discovery_artifact_paths(
 ) -> list[str]:
     if not artifact_paths or not tool_results:
         return artifact_paths
-    if _tool_results_include_direct_existing_artifact_delivery(tool_results):
-        return artifact_paths
     if _tool_results_are_unrequested_local_discovery_cleanup(
         tool_results,
         request_text=request_text,
@@ -745,8 +743,6 @@ def _tool_results_are_local_discovery_or_sidecar(
     delivery_text: str | None = None,
 ) -> bool:
     if not tool_results:
-        return False
-    if _tool_results_include_direct_existing_artifact_delivery(tool_results):
         return False
     from nullion.artifact_lifecycle import delivery_manifest
 
@@ -1019,68 +1015,12 @@ def _tool_results_have_typed_deliverable_contract(tool_results: list[object]) ->
     return False
 
 
-def _tool_results_include_direct_existing_artifact_delivery(tool_results: list[object]) -> bool:
-    for result in tool_results:
-        if str(getattr(result, "status", "") or "").strip().lower() != "completed":
-            continue
-        output = getattr(result, "output", None)
-        if not isinstance(output, dict):
-            continue
-        if output.get("direct_existing_artifact") is not True:
-            continue
-        if str(output.get("action") or "").strip().lower() != "deliver":
-            continue
-        for key in ("path", "artifact_path", "output_path"):
-            value = output.get(key)
-            if isinstance(value, str) and value.strip():
-                return True
-        for key in ("matches", "paths", "artifact_paths", "artifacts"):
-            values = output.get(key)
-            if isinstance(values, str) and values.strip():
-                return True
-            if isinstance(values, (list, tuple)) and any(
-                isinstance(item, str) and item.strip()
-                or isinstance(item, dict)
-                and str(item.get("path") or item.get("artifact_path") or item.get("output_path") or "").strip()
-                for item in values
-            ):
-                return True
-    return False
+def _local_discovery_reply_from_tool_results(tool_results: list[object], reply: str | None = "") -> str | None:
+    """The answer, or the names of the files that were found if there is none."""
+    from nullion.chat_operator import _local_discovery_paths_from_tool_results, _local_discovery_results_reply
 
-
-def _local_discovery_reply_from_tool_results(tool_results: list[object]) -> str | None:
-    try:
-        from nullion.chat_operator import _local_discovery_paths_from_tool_results
-
-        paths = tuple(_local_discovery_paths_from_tool_results(tool_results))  # type: ignore[arg-type]
-    except Exception:
-        paths = ()
-    if not paths:
-        return None
-    lines = [f"I found {len(paths)} file{'s' if len(paths) != 1 else ''}:"]
-    for path in paths:
-        name = Path(str(path or "")).name or str(path or "").strip()
-        if name:
-            lines.append(f"- {name}")
-    return "\n".join(lines).strip() or None
-
-
-def _completed_run_cron_receipt_reply(tool_results: list[object]) -> str | None:
-    from nullion.tools import normalize_tool_status
-
-    for result in reversed(tuple(tool_results or ())):
-        if str(getattr(result, "tool_name", "") or "") != "run_cron":
-            continue
-        if normalize_tool_status(getattr(result, "status", None)) != "completed":
-            continue
-        output = getattr(result, "output", None)
-        payload = output if isinstance(output, dict) else {}
-        for key in ("message", "result_text", "text", "final_text", "summary", "result"):
-            value = payload.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-        return "Manual scheduled task run started."
-    return None
+    paths = tuple(_local_discovery_paths_from_tool_results(tool_results))  # type: ignore[arg-type]
+    return _local_discovery_results_reply(reply, paths, tool_results) if paths else None
 
 
 def _delivery_metadata_from_tool_results(tool_results: list[object]) -> dict[str, object]:
@@ -1377,27 +1317,6 @@ def _attachment_summary_for_paths(paths: list[str]) -> str:
     return f"Done - attached the requested artifacts: {', '.join(labels)}.\nFiles: {preview_names}{more}."
 
 
-def _attachment_summary_text_mismatches_paths(text: str | None, paths: list[str]) -> bool:
-    normalized = str(text or "").strip().lower()
-    if "attached the requested" not in normalized or not paths:
-        return False
-    if len(paths) != 1:
-        return "files" not in normalized
-    suffix = Path(paths[0]).suffix.lower()
-    labels = {
-        ".csv": ("csv",),
-        ".docx": ("document", "docx"),
-        ".html": ("html",),
-        ".htm": ("html",),
-        ".pdf": ("pdf",),
-        ".pptx": ("presentation", "pptx"),
-        ".svg": ("svg",),
-        ".txt": ("text", "txt"),
-        ".xlsx": ("workbook", "xlsx"),
-    }.get(suffix, ("file",))
-    return not any(label in normalized for label in labels)
-
-
 def _reply_references_selected_artifact_paths(text: str | None, paths: list[str]) -> bool:
     reply = str(text or "")
     if not reply or not paths:
@@ -1496,20 +1415,9 @@ def _browser_extract_text_fallback_for_unrequested_screenshot(
         for path in reply_media
     ):
         return text
-    stripped = _strip_media_lines_for_paths(text, screenshot_paths)
-    normalized = " ".join(str(stripped or "").casefold().split())
-    screenshot_only = not normalized or ("screenshot" in normalized and "attach" in normalized)
-    if not screenshot_only:
-        return text
-    try:
-        from nullion.response_sanitizer import _latest_completed_browser_extract_text
+    from nullion.chat_operator import _page_text_without_an_answer
 
-        extracted = _latest_completed_browser_extract_text(tool_results)  # type: ignore[arg-type]
-    except Exception:
-        extracted = None
-    if isinstance(extracted, str) and extracted.strip() and len(extracted.strip()) <= 1200:
-        return extracted.strip()
-    return text
+    return _page_text_without_an_answer(text, tool_results) or text
 
 
 def _required_attachment_extensions_for_platform_delivery(
@@ -1701,6 +1609,16 @@ _RECEIPT_KINDS = {"cron": "scheduled", "reminder": "scheduled", "live_tracker": 
                   "email": "email", "calendar": "calendar"}
 
 
+def _look_that_never_ran(result) -> bool:
+    """A look at one more source that Nullion refused before it ran. The answer doesn't lack anything because of it."""
+    from nullion.search_coverage import PUBLIC_RESEARCH_TOOLS
+    from nullion.signed_in_pages import OWN_PAGE_TOOL
+    from nullion.tools import normalize_tool_status
+
+    return (result.tool_name in {OWN_PAGE_TOOL, *PUBLIC_RESEARCH_TOOLS} and normalize_tool_status(result.status) == "failed"
+            and isinstance(result.output, dict) and result.output.get("executed") is False)
+
+
 def reply_kind(tool_results, *, needs_input: bool = False, fulfilled: bool | None = None) -> str:
     """What kind of message this reply is, from the turn's own facts and never from its words."""
     from nullion.chat_text import tool_user_choice
@@ -1709,7 +1627,7 @@ def reply_kind(tool_results, *, needs_input: bool = False, fulfilled: bool | Non
     from nullion.tools import normalize_tool_status
     from nullion.turn_context_policy import _LIVE_TRACKING_TOOLS, _SCHEDULER_TOOLS
 
-    results = tuple(tool_results or ())
+    results = tuple(row for row in tool_results or () if not _look_that_never_ran(row))
     last = results[-1] if results else None
     if needs_input or tool_user_choice(getattr(last, "output", None)):
         return "question"
@@ -1724,6 +1642,8 @@ def reply_kind(tool_results, *, needs_input: bool = False, fulfilled: bool | Non
             continue
         output = result.output if isinstance(result.output, dict) else {}
         receipt = output.get("action_receipt")
+        if isinstance(receipt, dict) and receipt.get("effect") == "unknown":
+            continue  # The service answered. Whether it only read or also changed something, nobody can tell from here.
         if isinstance(receipt, dict) and receipt.get("object_type"):
             kind = "warning" if fulfilled is False else _RECEIPT_KINDS.get(receipt["object_type"], "success")
         elif result.tool_name in _SCHEDULER_TOOLS:
@@ -1899,18 +1819,25 @@ def _run_platform_chat_request(runtime: object, request: PlatformChatRequest) ->
         if isinstance(stored_reply, str) and stored_reply.strip()
         else text
     )
-    if (not mixed_manual_cron and delivery_metadata.get("mini_agent_dispatch")
+    from nullion.chat_operator import _completed_run_cron_receipt_reply, _own_words
+    from nullion.response_fulfillment_contract import tried_to_make_a_file
+    from nullion.tools import normalize_tool_status
+
+    completed_run_cron_reply = None if mixed_manual_cron else _completed_run_cron_receipt_reply(stored_tool_results)
+    # A started job delivers its own files, also if a page was read after the start. A file that this message
+    # tried to make itself is still owed.
+    job_started = not mixed_manual_cron and not tried_to_make_a_file(stored_tool_results) and any(
+        row.tool_name == "run_cron" and normalize_tool_status(row.status) == "completed" for row in stored_tool_results)
+    if completed_run_cron_reply:
+        delivery_text = _own_words(delivery_text, stored_tool_results) or completed_run_cron_reply
+        stored_artifact_paths = []
+        raw_stored_artifact_paths = []
+    elif (not mixed_manual_cron and delivery_metadata.get("mini_agent_dispatch")
             and not delivery_metadata.get("mini_agent_dispatch_terminal")):
         from nullion.run_activity import task_planner_feed_enabled
         if not task_planner_feed_enabled():
             from nullion.chat_text import WORKING_ACK_TEXT
             delivery_text = WORKING_ACK_TEXT
-    completed_run_cron_reply = (None if mixed_manual_cron
-        else _completed_run_cron_receipt_reply(stored_tool_results))
-    if completed_run_cron_reply:
-        delivery_text = completed_run_cron_reply
-        stored_artifact_paths = []
-        raw_stored_artifact_paths = []
     current_reply_raw_artifact_paths = _reply_media_delivery_paths(
         text,
         request_text=request.text,
@@ -1972,17 +1899,7 @@ def _run_platform_chat_request(runtime: object, request: PlatformChatRequest) ->
         # A source read can support an answer without delivering its input.
         # Attachment suppression must not replace a composed answer with an
         # inventory of the files used to obtain it.
-        from nullion.response_sanitizer import is_raw_tool_payload_reply
-        from nullion.chat_operator import (_local_discovery_only_has_file_identities,
-            _local_discovery_paths_from_tool_results, _composed_local_discovery_reply_paths)
-        identity_only = _local_discovery_only_has_file_identities([
-            item for item in stored_tool_results
-            if str(getattr(item, "tool_name", "")) not in _LOCAL_DISCOVERY_CLEANUP_TOOL_NAMES])
-        selected_identity = _composed_local_discovery_reply_paths(str(delivery_text or ""),
-            _local_discovery_paths_from_tool_results(stored_tool_results), stored_tool_results)
-        if (identity_only and not selected_identity) or not str(delivery_text or "").strip() or is_raw_tool_payload_reply(
-                reply=delivery_text, tool_results=stored_tool_results):
-            delivery_text = _local_discovery_reply_from_tool_results(stored_tool_results) or delivery_text
+        delivery_text = _local_discovery_reply_from_tool_results(stored_tool_results, delivery_text) or delivery_text
         if isinstance(delivery_text, str):
             source_media = tuple(str(path) for path in _media_paths_from_reply_text(delivery_text))
             if source_media:
@@ -2093,7 +2010,7 @@ def _run_platform_chat_request(runtime: object, request: PlatformChatRequest) ->
                     )
                     or delivery_text
                 )
-    if (request.platform in {"slack", "telegram", "discord"} and isinstance(delivery_text, str)
+    if (request.platform in {"slack", "telegram", "discord", "phone"} and isinstance(delivery_text, str)
             and "|" in delivery_text and not marker and not completed_run_cron_reply
             and not local_discovery_or_sidecar and not required_attachment_extensions
             and not raw_stored_artifact_paths and not stored_artifact_paths
@@ -2127,13 +2044,16 @@ def _run_platform_chat_request(runtime: object, request: PlatformChatRequest) ->
                 requires_attachment_delivery=bool(
                     not completed_run_cron_reply
                     and not local_discovery_or_sidecar
-                    and (stored_artifact_paths or required_attachment_extensions)
+                    and (stored_artifact_paths or required_attachment_extensions and not job_started)
                 ),
                 required_attachment_extensions=(
-                    () if completed_run_cron_reply or local_discovery_or_sidecar else required_attachment_extensions
+                    () if completed_run_cron_reply or job_started or local_discovery_or_sidecar else required_attachment_extensions
                 ),
             ),
         )
+    from nullion.chat_operator import (
+        _is_internal_artifact_delivery_receipt, _local_discovery_paths_from_tool_results, _own_words,
+    )
     response_text = delivery.text
     attachment_paths = [str(path) for path in delivery.attachments]
     if local_discovery_or_sidecar:
@@ -2148,7 +2068,7 @@ def _run_platform_chat_request(runtime: object, request: PlatformChatRequest) ->
             and not _reply_references_selected_artifact_paths(response_text, stored_artifact_paths)
         )
         or (
-            _attachment_summary_text_mismatches_paths(response_text, stored_artifact_paths)
+            _is_internal_artifact_delivery_receipt(response_text)
             and not _reply_references_selected_artifact_paths(response_text, stored_artifact_paths)
         )
         or (
@@ -2158,7 +2078,12 @@ def _run_platform_chat_request(runtime: object, request: PlatformChatRequest) ->
     ):
         attachment_paths = list(stored_artifact_paths)
         if not _tool_results_include_pending_approval(stored_tool_results):
-            response_text = _attachment_summary_for_paths(attachment_paths)
+            # Another choice of files is no reason to take the answer away.
+            # A line about the files that the delivery put below Nullion's own caption is no answer either.
+            found = _local_discovery_paths_from_tool_results(stored_tool_results)
+            response_text = (_own_words(delivery_text, stored_tool_results, found=found)
+                             and _own_words(response_text, stored_tool_results, found=found)
+                             ) or _attachment_summary_for_paths(attachment_paths)
     if response_text is None and delivery.attachments:
         response_text = (
             "Attached the requested files."
@@ -2396,13 +2321,15 @@ def _run_service_node(state: MessagingTurnState) -> dict[str, object]:
         kwargs["conversation_ingress_id"] = ingress.request_id or ingress.message_id
     if ingress.reply_context is not None and _handle_text_message_accepts_kw(handler, "reply_context"):
         kwargs["reply_context"] = ingress.reply_context
-    if (ingress.delivery_target_id and ingress.channel in {"slack", "discord"}
+    if ingress.shared_location is not None and _handle_text_message_accepts_kw(handler, "shared_location"):
+        kwargs["shared_location"] = ingress.shared_location
+    if (ingress.delivery_target_id and ingress.channel in {"slack", "discord", "phone"}
             and _handle_text_message_accepts_kw(handler, "table_delivery_scope")):
         kwargs["table_delivery_scope"] = TableDeliveryScope(
             ingress.channel, ingress.delivery_target_id, ingress.user_id, ingress.delivery_topic_id)
     from nullion.admin_settings import messaging_settings_actor, settings_actor_scope
     actor = (messaging_settings_actor(ingress.channel, ingress.user_id, getattr(service, "settings", None))
-             if ingress.channel in {"slack", "discord"} and ingress.is_private is True else None)
+             if ingress.channel in {"slack", "discord", "phone"} and ingress.is_private is True else None)
     from nullion.approval_decisions import reviewed_approval_scope
     from nullion.operator_commands import operator_access_choice
 
@@ -2464,7 +2391,7 @@ def _finalize_reply_node(state: MessagingTurnState) -> dict[str, object]:
     ):
         hard_limit_control = adapters.owned_hard_limit_control(runtime, marker.approval_id, ingress)
         if hard_limit_control is None:
-            fallbacks = (*adapters.without_calendar_card(runtime, marker.approval_id, fallbacks),
+            fallbacks = (*adapters.without_own_card(runtime, marker.approval_id, fallbacks),
                          *adapters._approval_text_fallback_for_marker(
                 runtime, marker.approval_id, conversation_id=ingress.operator_chat_id))
         elif hard_limit_control.progress:

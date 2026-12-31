@@ -38,6 +38,48 @@ def test_text_only_browser_capture_keeps_title_and_scoped_heading_coverage():
     assert 'links' not in capture
 
 
+STORIES = "".join(f"<article><h2><a href='/news/{n}'>第{n}報 港の再開</a></h2></article>" for n in range(1, 4))
+WINDOW = "<div class='notice' role='{role}'><h2>規約</h2><a href='/terms'>規約を読む</a><button>同意する</button></div>"
+
+
+@pytest.mark.parametrize("body,links", [
+    # The page behind the window keeps its links, however the site makes it unusable and whatever it calls the window.
+    (WINDOW.format(role="dialog") + f"<div inert><main>{STORIES}</main></div>", ["/terms", "/news/1", "/news/2", "/news/3"]),
+    (WINDOW.format(role="none") + f"<div aria-hidden='true'><main>{STORIES}</main></div>", ["/terms", "/news/1", "/news/2", "/news/3"]),
+    # A window can set aside each of its neighbours, so the main content itself has the mark.
+    (WINDOW.format(role="dialog") + f"<header aria-hidden='true'>港</header><main aria-hidden='true'>{STORIES}</main>",
+     ["/terms", "/news/1", "/news/2", "/news/3"]),
+    # A closed menu comes last. What is only decoration or not shown stays out.
+    (f"<nav inert><a href='/menu'>目次</a></nav><main>{STORIES}</main>", ["/news/1", "/news/2", "/news/3", "/menu"]),
+    (f"<main>{STORIES}<span aria-hidden='true'><a href='/copy'>複製</a></span><div hidden inert><a href='/no'>無</a></div>"
+     "<div inert style='display:none'><a href='/no'>無</a></div></main>", ["/news/1", "/news/2", "/news/3"]),
+])
+def test_links_behind_a_window_are_read_like_the_text_there_and_nothing_is_pressed(body, links):
+    from playwright.sync_api import sync_playwright
+    from nullion.plugins.browser_plugin.browser_reads import listing_snapshot_script, observed_link_script, text_links_script
+    from nullion.plugins.browser_plugin.crawl4ai_records import parse_linked_listing, parse_page_references
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.route("**/*", lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=(
+            "<title>港の新聞</title><style>.notice{position:fixed;inset:0;background:white}</style>" + body
+            + "<script>onclick = () => { document.title = 'pressed'; }</script>")))
+        page.goto("https://paper.example/")
+        capture = page.evaluate(text_links_script(capture_text=True, capture_sections=True))
+        listing = page.evaluate(listing_snapshot_script(None))
+        followed = page.evaluate(observed_link_script("第2報 港の再開"))
+        assert page.title() == "港の新聞" and page.url == "https://paper.example/"
+        browser.close()
+    parse_page_references(capture)
+    assert [link["url"].removeprefix("https://paper.example") for link in capture["links"]] == links
+    assert "第3報" in capture["text"] and {"第1報 港の再開", "第2報 港の再開", "第3報 港の再開"} <= {
+        row["text"] for row in capture["headings"]}
+    assert parse_linked_listing(listing, 5)["observed_count"] == 3
+    # Following a link by its label is a press, so it stays as it was.
+    assert bool(followed["links"]) == ("inert><main>" not in body), followed
+
+
 
 
 

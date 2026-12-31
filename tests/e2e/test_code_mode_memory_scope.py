@@ -117,3 +117,79 @@ def test_a_request_to_remember_can_save_directly(tmp_path, monkeypatch, prompt):
     assert {'memory_save', 'memory_search', 'code_mode'} <= model.offered[1]
     assert model.phase == 3
     assert {row.key for row in read_persisted_memory_entries(runtime.checkpoint_path)} >= {'charger', 'filter'}
+
+
+class ForgetModel:
+    """Choose the tools, search, delete the given memories, answer."""
+
+    def __init__(self, prompt, chosen):
+        self.prompt, self.chosen, self.phase, self.offered, self.results = prompt, chosen, 0, [], ''
+
+    def create(self, **kwargs):
+        from tests.e2e.test_quoted_reply_review_and_cleanup import call, text
+        from tests.workflow_provider_protocol import workflow_provider_reply
+
+        protocol = workflow_provider_reply(kwargs, completion=True)
+        if protocol is not None:
+            return protocol
+        names = {row['name'] for row in kwargs.get('tools', [])}
+        if 'select_attachment_format' in names:
+            return call('select_attachment_format', {'extension': None, 'confidence': 1})
+        if not names:
+            return text('{}')
+        self.phase += 1
+        self.offered.append(names)
+        self.results = str(kwargs['messages'])
+        if self.phase == 1:
+            return call('request_tool_scope', {'capabilities': ['conversation_history'],
+                'tool_names': ['memory_search', 'memory_forget'], 'required_tool_names': ['memory_forget']})
+        if self.phase == 2:
+            return call('memory_search', {'query': 'locker'})
+        if self.phase == 3:
+            return call('memory_forget', {'memory_ids': self.chosen, 'source_quote': self.prompt})
+        return text('The locker number is gone from memory.')
+
+
+@pytest.mark.parametrize('several', [None, 'approve', 'reject'])
+@pytest.mark.parametrize('prompt', ['Forget the locker number, please.', 'ロッカーの番号は忘れてください。'])
+def test_a_request_to_forget_deletes_the_memory_in_a_chat(tmp_path, monkeypatch, prompt, several):
+    """Choose the tools, find the memory, delete it, answer."""
+    from fastapi.testclient import TestClient
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.memory import UserMemoryKind, memory_owner_for_web_admin, remember_text_fact
+    from nullion.runtime_persistence import read_persisted_memory_entries
+    from nullion.tools import ToolRegistry
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import isolate
+
+    runtime = isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_MEMORY_ENABLED', '1'); monkeypatch.setenv('NULLION_CODE_MODE', 'on')
+    for key, value in (('locker', 'The locker is 4182'), ('lock_code', 'The spare lock is blue'),
+                       ('charger', 'The charger is in the hall')):
+        remember_text_fact(runtime.store, owner=memory_owner_for_web_admin(), key=key, value=value,
+                           source='explicit_memory_tool', kind=UserMemoryKind.FACT)
+    runtime.checkpoint(force=True)
+    known = {row.key: row.entry_id for row in read_persisted_memory_entries(runtime.checkpoint_path)}
+    locker = known['locker']
+    chosen = [locker, known['lock_code']] if several else [locker]
+
+    model = ForgetModel(prompt, chosen)
+    with TestClient(create_app(runtime, AgentOrchestrator(model_client=model), ToolRegistry())) as client:
+        response = client.post('/api/chat', json={'text': prompt, 'conversation_id': 'web:forget'})
+        assert response.status_code == 200, response.text
+        if several:
+            card = response.json()
+            assert card['type'] == 'approval_required' and card['display_choices'] == ['Delete', 'Cancel'], card
+            assert 'locker' in card['tool_detail'] and 'lock code' in card['tool_detail']
+            assert len(read_persisted_memory_entries(runtime.checkpoint_path)) == 3
+            for mode in ('always', 'run'):
+                assert client.post(f"/api/approve/{card['approval_id']}", json={'mode': mode}).status_code >= 400
+            response = client.post(f"/api/{several}/{card['approval_id']}", json={'mode': 'once'})
+            assert response.status_code == 200 and response.json()['ok'], response.text
+        if several != 'reject':
+            assert 'gone from memory' in response.text or 'Deleted from memory' in response.text
+    # Nothing can be deleted before the model has asked for it.
+    assert 'memory_forget' not in model.offered[0] and 'memory_forget' in model.offered[1]
+    assert locker in model.results
+    assert {row.key for row in read_persisted_memory_entries(runtime.checkpoint_path)} == (
+        {'charger', 'locker', 'lock_code'} if several == 'reject' else {'charger'} if several else {'charger', 'lock_code'})

@@ -1,0 +1,22 @@
+{
+  // The meeting server of the phone app, as `wrangler deploy` sets it up for many people.
+  // For one person's own account Nullion uploads it itself, see phone_own_server.py.
+  // Optional variables and secrets:
+  //   ALLOWED_ROOMS   only these room ids may be used, separated by commas
+  //   NO_NEW_ROOMS    "1" turns away computers that were never here before
+  //   DAILY_TOTAL     what everybody together may use in a day, in requests as Cloudflare counts them, 40000 without it.
+  //                   The free plan has 100000. "0" closes the server for new connections. Attempts that are turned away
+  //                   and the app page are requests too, and this limit doesn't cover them. So for a paid plan also set
+  //                   a spending limit in the Cloudflare account.
+  //   STRANGERS       connections per room and day that the computer didn't accept, 3000 without it
+  //   DAILY_MB        sealed messages per room and day for phones without a direct way, 50 without it
+  "name": "nullion-phone",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/meet/*"] },
+  "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "Room" }, { "name": "TOTAL", "class_name": "Total" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }, { "tag": "v2", "new_sqlite_classes": ["Total"] }],
+  "ratelimits": [{ "name": "KNOCKS", "namespace_id": "8761", "simple": { "limit": 60, "period": 60 } }],
+  // Nothing is logged: a log would hold addresses and room ids.
+  "observability": { "enabled": false }
+}

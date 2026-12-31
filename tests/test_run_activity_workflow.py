@@ -1009,7 +1009,8 @@ def test_skill_auth_policy_documentation_and_website_content_are_current() -> No
     normalized = " ".join(docs.split())
     assert "auth-required skills" in normalized
     assert "instruction-only" in normalized
-    assert "Settings -> Users -> Connections" in normalized
+    assert "Settings -> Connections -> Accounts and APIs" in normalized
+    assert "Users -> Connections" not in normalized and "Users → Connections" not in normalized
     assert "admin-shared" in normalized
     assert "explicit confirmation" in normalized
     assert "MATON_API_KEY" not in normalized

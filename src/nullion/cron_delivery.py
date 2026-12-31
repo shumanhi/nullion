@@ -56,8 +56,8 @@ from nullion.execution_outcome import (
 logger = logging.getLogger(__name__)
 _scheduled_check_id = ContextVar("scheduled_check_id", default=None)
 
-SUPPORTED_CRON_DELIVERY_CHANNELS = frozenset({"web", "telegram", "slack", "discord"})
-MESSAGING_CRON_DELIVERY_CHANNELS = frozenset({"telegram", "slack", "discord"})
+SUPPORTED_CRON_DELIVERY_CHANNELS = frozenset({"web", "telegram", "slack", "discord", "phone"})
+MESSAGING_CRON_DELIVERY_CHANNELS = frozenset({"telegram", "slack", "discord", "phone"})
 MAX_CRON_ATTACHMENT_FALLBACK_CHARS = 420
 MAX_CRON_SILENT_STATE_JSON_BYTES = 64_000
 MAX_CRON_FINAL_REPAIR_EVIDENCE_CHARS = 9000
@@ -2692,7 +2692,7 @@ class _ScheduledCompletionPreparer:
                       if stalled_scope and not missing_files and all(r.status == "completed" and not r.error
                                                                    for r in reads) else None)
         can_finish = open_facts is not None
-        layout = {}
+        layout, written = {}, False
         if not projection_only and reads and (can_finish or not findings):
             repair = {**self.payload, 'cron_presentation_assistance_pending': True,
                       'cron_private_research_recovery': private_report}
@@ -2704,7 +2704,7 @@ class _ScheduledCompletionPreparer:
                 read_tool_names=read_names, interrupted_reads=reads,
                 recoverable_facts=open_facts if can_finish else None)
             if repair.get('cron_agent_final_repaired') and not repair.get('cron_agent_final_repair_failed'):
-                findings = repair['text']
+                findings, written = repair['text'], True
                 layout = repair.get('cron_report_presentation') or {}
                 if layout:
                     self.payload['cron_report_presentation'] = layout
@@ -2730,6 +2730,9 @@ class _ScheduledCompletionPreparer:
         reply = render_user_message(UserMessage(paragraphs=paragraphs, footer=notice, kind='scheduled'))
         presentation = {**layout, 'kind': 'scheduled_report', 'fulfillment_satisfied': False, 'report_recovered_source_findings': True}
         terminal_presentation = state.get('response_presentation') or {}
+        if not written:
+            # No model wrote this text. An answer that the run handed in is worth more, and only the finished actions are added to it.
+            presentation['report_actions_beside_findings'] = tuple(completed_actions)
         if terminal := terminal_presentation.get('code_mode_terminal_failure'):
             presentation['code_mode_terminal_failure'] = terminal
         code_writer_failed = terminal in {'code_mode_python_recovery_exhausted', 'code_mode_import_recovery_exhausted'}
@@ -4235,7 +4238,7 @@ def _opened_page_texts(job, tool_results):
 
 
 def _proven_findings_text(selected, outcomes, results):
-    """What this run proved, without the run's own draft: each goal beside the pages that prove it, or the words of its mail.
+    """What this run proved, without the run's own draft: each goal, or its checked sentence, beside the pages that prove it, or the words of its mail.
 
     The text of a page is never the message. It can begin or end anywhere and carries whatever else stands there.
     Without the goals, only the pages and mails are listed. No proven goal is left out silently.
@@ -4243,6 +4246,7 @@ def _proven_findings_text(selected, outcomes, results):
     from nullion.chat_text import ReplySection, UserMessage, render_user_message
     from nullion import not_there
     from nullion.redaction import redact_text
+    from nullion.notebook import confirmed_finding
     from nullion.nothing_new import marked
     from nullion.request_outcomes import _read_page_titles, literal_research_excerpt
     from nullion.research_presentation import render_research_source_link
@@ -4282,7 +4286,8 @@ def _proven_findings_text(selected, outcomes, results):
     for key, row in (outcomes or {}).items():
         if key in closed or not row["required"] or (row["kind"], row["status"]) != ("fact", "verified"):
             continue
-        label = " ".join(redact_text(str(row["description"])).split())[:240]
+        # The run's own sentence about the goal says what the news is, if its numbers stand in the proof.
+        label = " ".join(redact_text(confirmed_finding(row) or str(row["description"])).split())[:240]
         if key in links:
             items.append(f"{label}: {', '.join(_first_five(links[key]))}")
         elif key in values:
@@ -4484,6 +4489,8 @@ def _apply_cron_alert_delivery_policy(
     from nullion.tools import ToolResult
     from nullion import not_there
     from nullion.nothing_new import UNCHECKED, marked, only_nothing_new, unread_sites
+    from nullion.request_outcomes import _answer_research_urls
+    from nullion.research_presentation import render_research_source_link
 
     mode = _cron_alert_delivery_mode(job)
     if mode != CRON_ALERT_DELIVERY_MODE_VERIFIED_MATCHES_ONLY:
@@ -4772,6 +4779,14 @@ def _apply_cron_alert_delivery_policy(
             and all(row["source"].get("search_results_page") for row in shown)):
         # The page behind the search result was never read, so this check has no answer yet.
         decision = _CronAlertDecision(decision="silent", reason="insufficient_evidence")
+    text = str(result.get("text") or result.get("final_text") or "").strip()
+    if decision.reason == "verified_match" and text and not fixed_message and any(row["source"].get("page_url") for row in shown) and (
+            not _answer_research_urls(text)):
+        # News from a page always has its link. A text without one can be a mere closing sentence, so what was proven stands below it.
+        found = _proven_findings_text(selected, outcomes, tools) or "\n".join(_first_five([
+            render_research_source_link(page) for page in dict.fromkeys(row["source"].get("page_url") for row in shown
+                                                                       if not row["source"].get("search_results_page")) if page]))
+        result["text"] = result["final_text"] = f"{text}\n\n{found}".rstrip()
     if decision.reason == "no_verified_match":
         selected_rows = [row for row in json.loads(selected)
                          if row["json_pointer"].split("/")[1] == "rows"]
@@ -6537,6 +6552,10 @@ def configured_delivery_target(channel: str, settings: object | None = None, env
         return str(env_map.get("NULLION_SLACK_OPERATOR_USER_ID", "") or "").strip()
     if channel == "discord":
         return str(env_map.get("NULLION_DISCORD_OPERATOR_CHANNEL_ID", "") or "").strip()
+    if channel == "phone":
+        from nullion.phone_store import users_with_phones
+
+        return "admin" if "admin" in users_with_phones(settings) else ""
     return ""
 
 
@@ -8886,6 +8905,16 @@ class CronRunDeliveryCallbacks:
     publish_web_delivery: Callable[..., str] | None = None
     load_current_job: Callable[[str], object | None] | None = None
     performance_enabled: Callable[[str], bool] | None = None
+    # Brings what this run sent, or could not send, to the person's other apps. Returns whether one of them gets it.
+    share_result: Callable[..., bool] | None = None
+
+
+def _share_with_other_apps(state, text, *, outcome, files=None, digests=None) -> bool:
+    share = state["callbacks"].share_result
+    if share is None or not text or _cron_delivery_boundary_reason(state):
+        return False
+    return share(state["job"], state["run_id"], text, conversation_id=state["conversation_id"],
+                 outcome=outcome, files=files, digests=digests, result=state.get("result") or {})
 
 
 def _record_cron_chat_context(state, delivered_text):
@@ -9487,11 +9516,17 @@ def _with_unchecked_parts(state, text):
     the report's own text says the rest. An alert already names its open parts.
     """
     from nullion.artifacts import media_candidate_paths_from_text
+    from nullion.redaction import redact_text
     from nullion.turn_performance import with_performance
 
     result, card, notice = state.get("result") or {}, state.get("offer_continuation"), "Some checks remain incomplete."
     general = "checks remain incomplete." in text
-    parts = [part for part in (getattr(card, "open_parts", ()) or _cron_open_goals(result)) if part.strip()]
+    named = " ".join(text.split())
+    every = [part for part in (getattr(card, "open_parts", ()) or _cron_open_goals(result)) if part.strip()]
+    # The text can already name them, if the run ended with the answer that it had handed in.
+    parts = [part for part in every if " ".join(redact_text(part).split())[:240] not in named]
+    if every and not parts and not general:
+        return text
     if (card is None and not (parts and general) or not text.strip() or result.get("cron_failure_notice")
             or _cron_alert_delivery_mode(state["job"]) == CRON_ALERT_DELIVERY_MODE_VERIFIED_MATCHES_ONLY
             or not parts and general):
@@ -9806,6 +9841,11 @@ def _notify_cron_terminal_failure(job, channel, target, conversation_id, label, 
     error = str(result.get("error") or "") if reason in _CRON_REASONS_WITH_A_SENTENCE else ""
     notice = scheduled_task_delivery_text(job, _manual_cron_failure_detail(reason, error).strip(), run_label=label)
     notice = _cron_text_with_performance(notice, result)
+
+    def share(outcome) -> bool:
+        return bool(run_id and callbacks.share_result is not None and callbacks.share_result(
+            job, f"{run_id}-notice", notice, conversation_id=conversation_id, outcome=outcome, files=(), result=result))
+
     try:
         if channel == "web":
             notice_result = {**result, "cron_delivery_message_only": True}
@@ -9822,9 +9862,11 @@ def _notify_cron_terminal_failure(job, channel, target, conversation_id, label, 
         else:
             notified = _send_platform_delivery(callbacks.send_platform_delivery, job, channel,
                                                target, notice, exact_artifact_paths=())
+        shared = share("delivered" if notified else "deferred" if result.get("cron_web_publication_pending") else "open")
+        notified = notified or shared
         result["cron_failure_notice_sent"] = bool(notified)
     except UnconfirmedDelivery as exc:
-        result["cron_failure_notice_sent"] = exc.notice_sent is True
+        result["cron_failure_notice_sent"] = share("unknown") or exc.notice_sent is True
         result["cron_delivery_progress"] = exc.progress()
     except Exception:
         logger.warning("Cron failure notice could not be confirmed [reason=%s]", reason, exc_info=True)
@@ -9923,6 +9965,22 @@ def _withhold_changed_cron_report(state: _CronRunDeliveryState, result: dict[str
     return {**state, 'result': result, 'text': notice, 'artifacts': []}
 
 
+def _exact_cron_attachments(state, result, text) -> tuple[str, ...] | None:
+    """The files that belong to this result, or None when only its text names them."""
+    from nullion.artifact_lifecycle import delivery_manifest
+    from nullion.artifacts import media_candidate_paths_from_text
+
+    if result.get("cron_delivery_message_only") is True:
+        return ()
+    if result.get("cron_finalized_attachment_paths") is not None:
+        return tuple(result["cron_finalized_attachment_paths"])
+    if delivery_manifest(result.get("tool_results")) is not None:
+        return tuple(str(path) for path in state.get("artifacts") or ())
+    if isinstance(receipt := result.get("cron_report_content_receipt"), dict) and receipt.get("status") == "complete":
+        return tuple(str(path) for path in state.get("artifacts") or media_candidate_paths_from_text(text))
+    return None
+
+
 def _cron_run_web_delivery_node(state: _CronRunDeliveryState) -> dict[str, object]:
     from nullion.artifacts import media_candidate_paths_from_text
 
@@ -9954,6 +10012,11 @@ def _cron_run_web_delivery_node(state: _CronRunDeliveryState) -> dict[str, objec
         except Exception:
             logger.warning("Could not prepare scheduled Web publication", exc_info=True)
             publication = "failed"
+        if publication in {"saved", "deferred"}:
+            receipt = result.get("cron_report_content_receipt")
+            _share_with_other_apps(state, delivered_text, outcome="deferred" if publication == "deferred" else "delivered",
+                                   files=_exact_cron_attachments(state, result, delivered_text),
+                                   digests=receipt.get("files") if isinstance(receipt, dict) else None)
         if publication == "saved":
             return {"result": result}
         if publication == "failed_published":
@@ -10028,11 +10091,18 @@ def _cron_run_messaging_delivery_node(state: _CronRunDeliveryState) -> dict[str,
                 exc.notice_sent = _send_cron_workflow_platform_delivery(state, notice, exact_artifact_paths=())
             except (UnconfirmedDelivery, _CronDeliveryBoundaryClosed):
                 pass
-        if exc.status == "failed":
-            result["cron_delivery_failed"] = True
-        result.update(cron_delivery_status=exc.status, cron_delivery_unconfirmed=exc.status != "failed",
-            cron_delivery_progress=exc.progress(), cron_user_output_delivered=exc.notice_sent is True or (revoked and acknowledged),
-            response_fulfilled=False, reason=str(exc))
+        if getattr(exc, "shared", False):
+            # The person has the whole result in another app, so the job did its work.
+            from nullion.cron_checkpoint_journal import commit_delivered_checkpoints
+            commit_delivered_checkpoints(result)
+            result.update(cron_delivery_status="partial_success", cron_delivery_partial_success=True,
+                cron_delivery_progress=exc.progress(), cron_user_output_delivered=True, reason=str(exc))
+        else:
+            if exc.status == "failed":
+                result["cron_delivery_failed"] = True
+            result.update(cron_delivery_status=exc.status, cron_delivery_unconfirmed=exc.status != "failed",
+                cron_delivery_progress=exc.progress(), cron_user_output_delivered=exc.notice_sent is True or (revoked and acknowledged),
+                response_fulfilled=False, reason=str(exc))
         callbacks.record_event('cron.delivery.' + exc.status, state['job'], state['delivery_channel'],
             state['delivery_target'], state['conversation_id'], reason=str(exc),
             confirmed_attachment_count=len(exc.confirmed), uncertain_attachment_count=len(exc.uncertain),
@@ -10048,7 +10118,7 @@ def _cron_run_messaging_delivery_node(state: _CronRunDeliveryState) -> dict[str,
 
 def _cron_run_confirmed_messaging_delivery_node(state: _CronRunDeliveryState) -> dict[str, object]:
     from nullion.artifacts import media_candidate_paths_from_text
-    from nullion.artifact_lifecycle import delivery_manifest
+    from nullion.delivery_acknowledgement import DeliveryRevoked, UnconfirmedDelivery
     from nullion.messaging_adapters import VerifiedUploadChanged
 
     callbacks = state["callbacks"]
@@ -10059,15 +10129,7 @@ def _cron_run_confirmed_messaging_delivery_node(state: _CronRunDeliveryState) ->
         cron_delivery_text(str(state.get("text") or ""), state.get("artifacts")),
         run_label=state.get("label"),
     )
-    exact = None
-    if result.get("cron_delivery_message_only") is True:
-        exact = ()
-    elif result.get("cron_finalized_attachment_paths") is not None:
-        exact = tuple(result["cron_finalized_attachment_paths"])
-    elif delivery_manifest(result.get("tool_results")) is not None:
-        exact = tuple(str(path) for path in state.get("artifacts") or ())
-    elif isinstance(receipt := result.get("cron_report_content_receipt"), dict) and receipt.get("status") == "complete":
-        exact = tuple(str(path) for path in state.get("artifacts") or media_candidate_paths_from_text(text))
+    exact = _exact_cron_attachments(state, result, text)
     requested_paths = exact if exact is not None else tuple(str(path) for path in media_candidate_paths_from_text(text))
     verified_state = _verified_cron_delivery_state(state, result, requested_paths)
     if verified_state is not state:
@@ -10081,20 +10143,31 @@ def _cron_run_confirmed_messaging_delivery_node(state: _CronRunDeliveryState) ->
     verified_digests = dict(receipt_digests) if isinstance(receipt_digests, dict) else None
     if verified_digests is not None:
         exact = requested_paths
+
+    def send(**options):
+        try:
+            return _send_cron_workflow_platform_delivery(state, text, exact_artifact_paths=exact, **options)
+        except UnconfirmedDelivery as exc:
+            if not isinstance(exc, DeliveryRevoked):
+                exc.shared = _share_with_other_apps(state, text, files=exact, digests=options.get("verified_artifact_digests"),
+                    outcome="refused_files" if exc.status == "failed" else "unknown")
+            raise
+
     try:
-        sent = _send_cron_workflow_platform_delivery(
-            state,
-            text,
-            exact_artifact_paths=exact,
-            verified_artifact_digests=verified_digests,
-        )
+        sent = send(verified_artifact_digests=verified_digests)
     except VerifiedUploadChanged:
         state = _withhold_changed_cron_report(state, result)
         if not state.get("text"):
             return _cron_run_silent_node(state)
         text = scheduled_task_delivery_text(state["job"], str(state["text"]), run_label=state.get("label"))
         exact = requested_paths = ()
-        sent = _send_cron_workflow_platform_delivery(state, text, exact_artifact_paths=exact)
+        verified_digests = None
+        sent = send()
+    shared = _share_with_other_apps(state, text, files=exact, digests=verified_digests,
+                                    outcome="delivered" if sent else "open")
+    if shared and not sent:
+        return _cron_run_reached_other_apps(state, result, requested_paths, attempts,
+                                            verified=verified_digests is not None and bool(requested_paths))
     if sent:
         if callbacks.clear_background_delivery is not None:
             callbacks.clear_background_delivery(state["conversation_id"])
@@ -10210,6 +10283,22 @@ def _cron_run_confirmed_messaging_delivery_node(state: _CronRunDeliveryState) ->
     result["cron_delivery_failed"] = True
     result["reason"] = "platform delivery failed"
     _attach_cron_execution_outcome(state, result, text=str(state.get("text") or ""))
+    return {"result": result, "send_attempts": attempts}
+
+
+def _cron_run_reached_other_apps(state, result, paths, attempts, *, verified) -> dict[str, object]:
+    """The job's own app can't be reached now. It catches up later, and the person already has the result elsewhere."""
+    from nullion.cron_checkpoint_journal import commit_delivered_checkpoints
+
+    callbacks = state["callbacks"]
+    if callbacks.clear_background_delivery is not None:
+        callbacks.clear_background_delivery(state["conversation_id"])
+    callbacks.record_event("cron.delivery.waiting", state["job"], state["delivery_channel"], state["delivery_target"],
+                           state["conversation_id"], reason="delivered in another app, this one catches up")
+    result["cron_delivery_status"] = "sent"
+    commit_delivered_checkpoints(result)
+    _attach_cron_execution_outcome(state, result, text=str(state.get("text") or ""), delivered_artifacts=paths,
+                                   exact_attachments_acknowledged=True, verified_upload_acknowledged=verified)
     return {"result": result, "send_attempts": attempts}
 
 

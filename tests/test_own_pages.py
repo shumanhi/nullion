@@ -182,3 +182,14 @@ def test_the_recovery_server_names_itself():
     from nullion.recovery import create_recovery_app
 
     assert TestClient(create_recovery_app()).get("/health").headers[own_pages.OWN_PAGE_HEADER] == "1"
+
+
+@pytest.mark.parametrize("address,closed", [
+    ("https://phone.nullion.ai/", True), ("https://PHONE.nullion.ai:443/x?y=1", True), ("http://phone.nullion.ai./", True),
+    ("https://mine.example.workers.dev/", True), ("https://nullion.ai/", False), ("https://phone.nullion.ai.example.com/", False)])
+def test_the_page_of_the_phone_app_stays_closed(monkeypatch, address, closed):
+    from nullion import phone_store
+
+    monkeypatch.setattr(own_pages, "_phone_hosts", (float("-inf"), frozenset()))
+    monkeypatch.setattr(phone_store, "own_server_address", lambda: "https://mine.example.workers.dev")
+    assert bool(own_pages.own_page_refusal(address)) is closed

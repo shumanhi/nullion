@@ -3,12 +3,57 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 import logging
 import threading
 
 from nullion.approval_display import approval_display_from_request
 
 log = logging.getLogger(__name__)
+_ANSWERING: ContextVar[str | None] = ContextVar("answering_principal", default=None)
+
+
+def is_memory_card(approval) -> bool:
+    """A question before memories are deleted. It grants no access: the person decides about their own data."""
+    return approval is not None and approval.action == "use_tool" and approval.resource == "memory_forget"
+
+
+def own_memory_member(approval) -> str | None:
+    """The member whose memories this card is about. Only they see it and answer it."""
+    from nullion.users import member_principal
+
+    return member_principal(approval.requested_by) if is_memory_card(approval) else None
+
+
+def decided_by_member(approval) -> bool:
+    """Whether a member decides this themselves: a paused request, or their own memories."""
+    return approval is not None and (is_member_limit_card(approval) or own_memory_member(approval) is not None)
+
+
+def is_the_member(approval, principal: str | None) -> bool:
+    """Whether this person made a member's request. Two unknown people are never the same."""
+    from nullion.users import UNKNOWN_MEMBER_PRINCIPAL, member_principal
+
+    asking = member_principal(approval.requested_by)
+    return asking not in {None, UNKNOWN_MEMBER_PRINCIPAL} and asking == member_principal(principal)
+
+
+@contextmanager
+def answering_as(principal: str | None):
+    """Name who presses or types the answer. Without it, a member's memory card takes no answer."""
+    token = _ANSWERING.set(principal)
+    try:
+        yield
+    finally:
+        _ANSWERING.reset(token)
+
+
+def require_own_answer(approval) -> None:
+    from nullion.approvals import ApprovalDecisionConflict
+
+    if own_memory_member(approval) is not None and not is_the_member(approval, _ANSWERING.get()):
+        raise ApprovalDecisionConflict("Only the person who asked can answer this, in their own chat.")
 
 
 def approval_member(approval) -> str | None:
@@ -19,7 +64,8 @@ def approval_member(approval) -> str | None:
 
     # A tool budget continues the person's own request; it grants no access.
     if (approval is None or approval.action not in {"use_tool", "allow_boundary"}
-            or approval.request_kind == SETTINGS_REQUEST_KIND or is_bound_hard_limit(approval, None)):
+            or approval.request_kind == SETTINGS_REQUEST_KIND or is_bound_hard_limit(approval, None)
+            or is_memory_card(approval)):
         return None
     return member_principal(approval.requested_by)
 
@@ -176,9 +222,12 @@ def ask_admin(runtime, approval_id: str, *, settings=None) -> None:
 
 
 __all__ = [
+    "answering_as",
     "approval_member",
     "ask_admin",
     "continue_other_members",
+    "decided_by_member",
+    "is_memory_card",
     "member_display_name",
     "requester_line",
     "resume_member_request",

@@ -131,9 +131,14 @@ def test_a_calendar_question_leaves_nothing_in_memory(tmp_path, monkeypatch, rel
         "timezone": "UTC", "time_format": "24h", "date_format": "YYYY-MM-DD"})
     original = "Lies bitte meinen Kalender für morgen."
     followup = "Wann ist die Projektbesprechung Lumen?"
+    followups = []
+    friday, source_checks = "Und am Freitag?", []
 
     class Provider(ScriptedProvider):
         def create(self, **kwargs):
+            if {item["name"] for item in kwargs.get("tools", [])} == {"resolve_account_source_choice"}:
+                source_checks.append(json.loads(kwargs["messages"][0]["content"][0]["text"]))
+                return tool("resolve_account_source_choice", {"selected_read_tools": ["calendar_list"]})
             protocol = workflow_provider_reply(kwargs, completion=True)
             if protocol:
                 return protocol
@@ -142,7 +147,23 @@ def test_a_calendar_question_leaves_nothing_in_memory(tmp_path, monkeypatch, rel
                 return auxiliary
             names = {item["name"] for item in kwargs.get("tools", [])}
             messages = str(kwargs["messages"])
-            if original in messages:
+            # A follow-up in another chat may show the first request as an earlier message. It is not asked again.
+            if friday in messages:
+                # A weaker model quotes the request of the other chat instead of the current message.
+                if "calendar_list" not in names:
+                    return tool("request_tool_scope", {
+                        "capabilities": ["connector"], "source_user_requested": True, "source_evidence": original,
+                        "tool_names": ["calendar_list"], "required_tool_names": ["calendar_list"],
+                    })
+                if len(reads) == 1:
+                    return tool("calendar_list", {
+                        "provider_id": "example", "start": (starts + timedelta(days=2)).isoformat(),
+                        "end": (ends + timedelta(days=2)).isoformat(),
+                    })
+                return response(f"{title} in Raum Blau.")
+            if followup in messages:
+                followups.append(messages)
+            elif original in messages:
                 if "calendar_list" not in names:
                     return tool("request_tool_scope", {
                         "capabilities": ["connector"], "source_user_requested": True, "source_evidence": original,
@@ -159,7 +180,7 @@ def test_a_calendar_question_leaves_nothing_in_memory(tmp_path, monkeypatch, rel
                     assert starts.strftime("%A, %B %d, %Y (%Y-%m-%d)") in messages
                     assert "results[0]:" in messages
                 return response(f"{title} in Raum Blau.")
-            assert "Raum Blau" not in messages and secret not in messages
+            assert secret not in messages
             return response("Welche Besprechung meinst du?")
 
     model = Provider()
@@ -174,9 +195,21 @@ def test_a_calendar_question_leaves_nothing_in_memory(tmp_path, monkeypatch, rel
     restarted = bootstrap_persistent_runtime(runtime.checkpoint_path)
     assert restarted.store.list_user_memory_entries() == []
     with TestClient(web_app.create_app(restarted, AgentOrchestrator(model_client=model), registry)) as client:
-        later = client.post("/api/chat", json={"text": followup, "conversation_id": "web:calendar-followup"})
+        later = client.post("/api/chat", json={
+            "text": followup, "conversation_id": "web:calendar-followup", "started_anew": True})
         assert later.status_code == 200 and "Welche Besprechung" in later.json()["text"], later.text
+        # A chat opened with New chat starts empty, so anything known here would come from memory.
+        assert followups and not any("Raum Blau" in seen or original in seen for seen in followups)
+        followups.clear()
+        beside = client.post("/api/chat", json={"text": followup, "conversation_id": "web:calendar-beside"})
+        assert beside.status_code == 200 and "Welche Besprechung" in beside.json()["text"], beside.text
+        # Any other chat of the same person gets the last exchange as said there, not the private body of the entry.
+        assert any("Raum Blau" in seen for seen in followups) and not any(secret in seen for seen in followups)
+        assert len(reads) == 1 and not source_checks
+        again = client.post("/api/chat", json={"text": friday, "conversation_id": "web:calendar-friday"})
+        assert again.status_code == 200 and title in again.json()["text"], again.text
         assert client.get("/api/status").json()["memory"] == []
         listed = client.post("/api/chat", json={"text": "/memory all", "conversation_id": "web:memory-list"})
         assert title not in listed.json()["text"]
-    assert len(reads) == 1
+    assert len(reads) == 2
+    assert [(row["current_request"], row["earlier_request_in_another_chat"]) for row in source_checks] == [(friday, original)]

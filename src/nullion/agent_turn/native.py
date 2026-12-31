@@ -20,6 +20,33 @@ from nullion.agent_turn.state import _agent_turn_was_cancelled
 from nullion.source_selection import pending_source_resolution, pending_source_selection
 
 
+def _open_for_confirmation(state) -> bool:
+    """Whether a finished step may answer the request in place of the model. The one check for all of them."""
+    results = state.get("tool_results") or ()
+    return not (
+        _state_is_scheduled_task_run(state)
+        or _agent_turn_was_cancelled(state)
+        or (state.get("response_presentation") or {}).get("needs_input")
+        or pending_source_selection(results)
+        or pending_source_resolution(results)
+    )
+
+
+def _confirm(state, text, *, complete=True, presentation=None, listing=False, timed_out=False):
+    """End a request with what its receipt shows. The one way out for a step that needs no model for its answer."""
+    if presentation:
+        state = {**state, "response_presentation": {
+            **(state.get("response_presentation") or {}), **presentation, "fulfillment_satisfied": complete}}
+    return _complete_agent_turn(
+        state,
+        final_text=text,
+        response_fulfilled=complete,
+        preparation_applied=True,
+        **({} if listing else {"native_confirmation_only": True}),
+        **({"model_timed_out": True} if timed_out else {}),
+    )
+
+
 def _complete_verified_manual_cron_handoff(state, checkpoint, new_results):
     """Close the foreground request after all its required work has proof."""
     from nullion.request_outcomes import accepted_manual_cron_handoff, satisfied
@@ -28,9 +55,7 @@ def _complete_verified_manual_cron_handoff(state, checkpoint, new_results):
         checkpoint is None
         or not checkpoint.outcomes
         or not satisfied(checkpoint.outcomes)
-        or _agent_turn_was_cancelled(state)
-        or (state.get("response_presentation") or {}).get("needs_input")
-        or _state_is_scheduled_task_run(state)
+        or not _open_for_confirmation(state)
     ):
         return None
     required = [row for row in checkpoint.outcomes.values() if row["required"]]
@@ -49,17 +74,9 @@ def _complete_verified_manual_cron_handoff(state, checkpoint, new_results):
         or _manual_cron_has_foreground_work(receipt, results, state.get("invocation_metadata") or {})
         or _manual_cron_has_foreground_scope(results)
         or _scope_required_tool_names(state["tool_registry"], results) - _completed_tool_names(results)
-        or pending_source_selection(results)
-        or pending_source_resolution(results)
     ):
         return None
-    return _complete_agent_turn(
-        {**state, "workflow_checkpoint": checkpoint},
-        final_text=_deferred_background_tool_completion_text(receipt),
-        response_fulfilled=True,
-        preparation_applied=True,
-        native_confirmation_only=True,
-    )
+    return _confirm({**state, "workflow_checkpoint": checkpoint}, _deferred_background_tool_completion_text(receipt))
 
 
 def _complete_verified_cron_edit(state, checkpoint, new_results):
@@ -70,9 +87,7 @@ def _complete_verified_cron_edit(state, checkpoint, new_results):
     if (
         checkpoint is None
         or state.get("artifacts")
-        or _state_is_scheduled_task_run(state)
-        or _agent_turn_was_cancelled(state)
-        or (state.get("response_presentation") or {}).get("needs_input")
+        or not _open_for_confirmation(state)
         or _turn_has_artifact_delivery_contract(state)
     ):
         return None
@@ -94,8 +109,6 @@ def _complete_verified_cron_edit(state, checkpoint, new_results):
     if (
         scope.get("scheduler_action") != "mutate"
         or _manual_cron_has_foreground_scope(results)
-        or pending_source_selection(results)
-        or pending_source_resolution(results)
     ):
         return None
     edits = [row for row in results if row.tool_name not in {"request_tool_scope", "list_crons"}]
@@ -144,13 +157,7 @@ def _complete_verified_cron_edit(state, checkpoint, new_results):
         )
     except (ValueError, TypeError, KeyError, IndexError):
         return None
-    return _complete_agent_turn(
-        {**state, "workflow_checkpoint": checkpoint},
-        final_text=confirmation,
-        response_fulfilled=True,
-        preparation_applied=True,
-        native_confirmation_only=True,
-    )
+    return _confirm({**state, "workflow_checkpoint": checkpoint}, confirmation)
 
 
 def _tracker_confirmation_results(results, missing, required):
@@ -186,11 +193,9 @@ def _complete_verified_tracker_setup(state, checkpoint):
     if (
         checkpoint is None
         or not satisfied(checkpoint.outcomes)
-        or _agent_turn_was_cancelled(state)
-        or (state.get("response_presentation") or {}).get("needs_input")
+        or not _open_for_confirmation(state)
         or state.get("artifacts")
         or _turn_has_artifact_delivery_contract(state)
-        or _state_is_scheduled_task_run(state)
     ):
         return None
     required = [row for row in checkpoint.outcomes.values() if row["required"]]
@@ -206,8 +211,6 @@ def _complete_verified_tracker_setup(state, checkpoint):
     invocation_id = preparation[0]["invocation_id"]
     if not actions[0]["evidence"] or any(ref["invocation_id"] != invocation_id for ref in actions[0]["evidence"]):
         return None
-    if pending_source_selection(results) or pending_source_resolution(results):
-        return None
     output = next(result.output for result in results if result.invocation_id == invocation_id)
     missing = _scope_required_tool_names(state["tool_registry"], results) - _completed_tool_names(results)
     results = _tracker_confirmation_results(results, missing, required)
@@ -220,24 +223,16 @@ def _complete_verified_tracker_setup(state, checkpoint):
         if not output.get("current_result"):
             return None
         confirmation = f"{output['current_result']}\n\n{confirmation}"
-    return _complete_agent_turn(
-        {**state, "workflow_checkpoint": checkpoint, "tool_results": results},
-        final_text=confirmation,
-        response_fulfilled=True,
-        preparation_applied=True,
-        native_confirmation_only=True,
-    )
+    return _confirm({**state, "workflow_checkpoint": checkpoint, "tool_results": results}, confirmation)
 
 
 def _complete_native_read_presentation(state, checkpoint, *, recovery_reason=None, verified_findings=()):
     """Publish supported projections without reopening a completed read."""
     results = state.get("tool_results") or ()
     if (
-        _state_is_scheduled_task_run(state)
-        or not results
+        not results
+        or not _open_for_confirmation(state)
         or state.get("artifacts")
-        or _agent_turn_was_cancelled(state)
-        or (state.get("response_presentation") or {}).get("needs_input")
         or _turn_has_artifact_delivery_contract(state)
     ):
         return None
@@ -341,8 +336,6 @@ def _complete_native_read_presentation(state, checkpoint, *, recovery_reason=Non
             (result.response_requirements or {}).get(key)
             for key in ("_retained_observation", "_native_reused_observation")
         )
-        or pending_source_selection(results)
-        or pending_source_resolution(results)
     ):
         return None
     try:
@@ -396,22 +389,9 @@ def _complete_native_read_presentation(state, checkpoint, *, recovery_reason=Non
             text = f"{text}\n\n{notes}"
     if not complete and recovery_reason == "timeout":
         text += "\n\nThe follow-up timed out. These are the results retrieved so far."
-    return _complete_agent_turn(
-        {
-            **state,
-            "workflow_checkpoint": checkpoint,
-            "response_presentation": {
-                **(state.get("response_presentation") or {}),
-                "kind": "native_read_result",
-                "fulfillment_satisfied": complete,
-            },
-        },
-        final_text=text,
-        response_fulfilled=complete,
-        model_timed_out=not complete and recovery_reason == "timeout",
-        preparation_applied=True,
-        native_confirmation_only=True,
-    )
+    return _confirm(
+        {**state, "workflow_checkpoint": checkpoint}, text, complete=complete,
+        presentation={"kind": "native_read_result"}, timed_out=not complete and recovery_reason == "timeout")
 
 
 def _complete_listing_selection(state, listing, selected=None):
@@ -436,17 +416,5 @@ def _complete_listing_selection(state, listing, selected=None):
     if rows and updated is None:
         total = f" of {requested_count}" if requested_count else ""
         final_text += f"\n\nI could verify {len(rows)}{total} linked titles from this capture."
-    return _complete_agent_turn(
-        {
-            **state,
-            "response_presentation": {
-                **(state.get("response_presentation") or {}),
-                "kind": "source_listing",
-                "fulfillment_satisfied": updated is not None,
-                "native_source_listing": True,
-            },
-        },
-        final_text=final_text,
-        response_fulfilled=updated is not None,
-        preparation_applied=True,
-    )
+    return _confirm(state, final_text, complete=updated is not None, listing=True,
+                    presentation={"kind": "source_listing", "native_source_listing": True})

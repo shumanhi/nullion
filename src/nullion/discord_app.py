@@ -14,7 +14,7 @@ import time
 
 from nullion.approval_resume import ScheduledReportPublication
 from nullion.messaging_turn_graph import publish_approval_review
-from nullion.chat_attachments import is_supported_chat_file
+from nullion.chat_attachments import FILES_WITHOUT_WORDS, is_supported_chat_file
 from nullion.run_activity import task_planner_feed_enabled
 from nullion.config import NullionSettings, load_settings
 from nullion.entrypoint_guard import run_single_instance_entrypoint, run_user_facing_entrypoint, start_when_keys_open
@@ -51,6 +51,7 @@ from nullion.turn_dispatch_graph import GLOBAL_TURN_DISPATCH_TRACKER
 from nullion.turn_relationship_evidence import has_structured_turn_relationship_evidence
 from nullion.users import load_user_registry, messaging_target, resolve_messaging_user
 from nullion.version import __version__
+from nullion.voice_messages import show_voice_message_text, voice_message_text
 
 
 from nullion.delivery_acknowledgement import UnconfirmedDelivery, deliver_attachment_batch, deliver_text_parts
@@ -435,6 +436,9 @@ async def _download_discord_attachments(
                 principal_id=principal_id,
             )
             if saved is not None:
+                is_voice = getattr(attachment, "is_voice_message", None)
+                if callable(is_voice) and is_voice() is True:
+                    saved["source_kind"] = "voice"
                 attachments.append(saved)
     return tuple(attachments)
 
@@ -512,12 +516,23 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
         _log_turn_timing(turn_outcome)
         return
 
+    voice_words = None if text else await asyncio.to_thread(
+        voice_message_text, attachments,
+        registry=getattr(getattr(service, "runtime", None), "active_tool_registry", None),
+        principal_id=principal_id_for_messaging_identity("discord", user_id, settings),
+    )
+    if voice_words:
+        text, attachments = voice_words, ()
+        _mark_timing("voice_transcribed")
+        show_voice_message_text(
+            voice_words, lambda words: _send_discord_chunks_with_plain_fallback(message.channel, words))
+
     channel_id = _optional_message_text(getattr(getattr(message, "channel", None), "id", None))
     reply_context = _discord_reply_context(message, channel_id=channel_id, bot_user_id=bot_user_id)
     ingress = MessagingIngress(
         channel="discord",
         user_id=user_id,
-        text=text or "Please analyze the attached file(s).",
+        text=text or FILES_WITHOUT_WORDS,
         attachments=attachments,
         request_id=_optional_message_text(getattr(message, "id", None)),
         message_id=_optional_message_text(getattr(message, "id", None)),

@@ -72,6 +72,15 @@ def isolate_test_preferences(tmp_path, monkeypatch, _isolate_nullion_data_dir):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_saved_connections(tmp_path, monkeypatch, _isolate_nullion_data_dir):
+    from nullion import connections
+    # The path is chosen when the module loads, so another home does not move it. A connection that one test
+    # saved would otherwise give every later test connector tools.
+    monkeypatch.setattr(connections, "_CONNECTIONS_PATH", tmp_path / "saved-connections" / "connections.json")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _reset_browser_policy(monkeypatch, _isolate_nullion_data_dir):
     # The app reads its browser safety settings once per process. Without this,
     # the first browser test decides which sites every later test can open.

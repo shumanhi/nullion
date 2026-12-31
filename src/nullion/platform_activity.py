@@ -336,6 +336,8 @@ def platform_activity_capabilities(platform: str) -> PlatformActivityCapabilitie
     normalized = str(platform or "").strip().lower()
     if normalized == "web":
         return PlatformActivityCapabilities(platform="web", supports_live_stream=True, supports_message_edit=True, min_update_interval_seconds=0.0)
+    if normalized == "phone":
+        return PlatformActivityCapabilities(platform="phone", supports_message_edit=True, min_update_interval_seconds=0.5)
     if normalized in {"telegram", "slack", "discord"}:
         return PlatformActivityCapabilities(platform=normalized, supports_message_edit=True)
     return PlatformActivityCapabilities(platform=normalized or "unknown", supports_message_edit=False, min_update_interval_seconds=8.0, max_activity_items=3)

@@ -734,6 +734,11 @@ def _build_runtime_service_from_settings(
                 principal_id=cron_principal_id(job, f"discord:{target}"),
                 **delivery_options,
             ))
+        if channel == "phone":
+            from nullion.phone_chat import send_phone_platform_delivery
+
+            return run_platform_delivery(lambda: send_phone_platform_delivery(
+                user_id=target, text=message, principal_id=cron_principal_id(job, f"phone:{target}"), **delivery_options))
         return False
 
     def _send_manual_cron_status_update(
@@ -851,6 +856,7 @@ def _build_runtime_service_from_settings(
 
     def _cron_callbacks_for_run(*, label, effective_channel, delivery_target, budget_resume=None):
         from functools import partial
+        from nullion.app_deliveries import app_deliveries_for, share_cron_result
         from nullion.cron_delivery import CronRunDeliveryCallbacks, cron_delivery_block_reason, manual_cron_silent_delivery_text
         from nullion.cron_scheduler_state import load_job
         from nullion.tracker_status import health_store_path
@@ -887,6 +893,8 @@ def _build_runtime_service_from_settings(
                 record_chat_turn=_record_cron_delivery_chat_turn,
                 performance_enabled=lambda conversation_id: performance_display_enabled_for_chat(
                     runtime, chat_id=conversation_id),
+                share_result=(None if budget_resume is None
+                              else partial(share_cron_result, app_deliveries_for(runtime))),
                 health_store_path=stored_jobs,
                 load_current_job=partial(load_job, stored_jobs) if stored_jobs is not None else None,
             )

@@ -1,0 +1,9 @@
+{
+  "name": "Nullion",
+  "short_name": "Nullion",
+  "display": "standalone",
+  "scope": "/",
+  "background_color": "#0f1218",
+  "theme_color": "#0f1218",
+  "icons": [{ "src": "/icon.png", "sizes": "512x512", "type": "image/png" }]
+}

@@ -10,11 +10,12 @@ from typing import Annotated, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
+from .browser_observation import SET_ASIDE
 
 Selector = Annotated[str, StringConstraints(min_length=1, max_length=500)]
 # Every DOM reader runs this in the same snapshot as the visible record.
 # Never derive a date from the displayed wording or the current clock.
-CAPTURE_TIMES = r"""
+CAPTURE_TIMES = SET_ASIDE + r"""
 const capturedTimes = (root, visible, {owners, anchor, page} = {}) => {
     const props = ['startDate','endDate','datePublished','dateCreated','dateModified','datePosted'];
     const selector = ['time[datetime]', ...props.map(key => '[itemprop~="'+key+'"][content]')].join(',');
@@ -31,7 +32,7 @@ const capturedTimes = (root, visible, {owners, anchor, page} = {}) => {
     const times = [];
     const input = document.createElement('input');
     for (const node of [root, ...root.querySelectorAll(selector)]) {
-        if (!node.matches(selector) || !visible(node) || node.closest('[hidden],[inert],[aria-hidden="true" i]')) continue;
+        if (!node.matches(selector) || !visible(node) || setAside(node)) continue;
         const owner = node.closest(boundary);
         if (owner && owner !== root && root.contains(owner)) continue;
         if (page && !owner && node !== root) {

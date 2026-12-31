@@ -671,6 +671,7 @@ def _chat_store_history_turns(
                             "event_type": "conversation.chat_turn",
                             "created_at": str(pending_user.get("created_at") or created_at),
                             "turn_id": pending_user.get("runtime_turn_id") or f"chat-store:{pending_user.get('id') or len(turns)}",
+                            "message_id": int(pending_user.get("id") or 0),
                             "user_message": str(pending_user.get("text") or ""),
                             "assistant_reply": "",
                             "workspace_id": workspace_id,
@@ -688,6 +689,7 @@ def _chat_store_history_turns(
                         "event_type": "conversation.chat_turn",
                         "created_at": created_at or str(pending_user.get("created_at") or ""),
                         "turn_id": runtime_turn_id or pending_user.get("runtime_turn_id") or f"chat-store:{pending_user.get('id') or len(turns)}:{message_id or len(turns)}",
+                        "message_id": int(pending_user.get("id") or 0),
                         "user_message": str(pending_user.get("text") or ""),
                         "assistant_reply": text,
                         "workspace_id": workspace_id,
@@ -702,6 +704,7 @@ def _chat_store_history_turns(
                         "event_type": "conversation.chat_turn",
                         "created_at": created_at,
                         "turn_id": runtime_turn_id or f"chat-store:{message_id or len(turns)}",
+                        "message_id": int(message_id or 0),
                         "user_message": "",
                         "assistant_reply": text,
                         "workspace_id": workspace_id,
@@ -715,6 +718,7 @@ def _chat_store_history_turns(
                     "event_type": "conversation.chat_turn",
                     "created_at": str(pending_user.get("created_at") or ""),
                     "turn_id": pending_user.get("runtime_turn_id") or f"chat-store:{pending_user.get('id') or len(turns)}",
+                    "message_id": int(pending_user.get("id") or 0),
                     "user_message": str(pending_user.get("text") or ""),
                     "assistant_reply": "",
                     "workspace_id": workspace_id,
@@ -919,6 +923,16 @@ def _history_fts_matches(ordered, query, *, structured_limit, index_key=None):
     with history_index(index_key) as index:
         index.update(_history_search_rows(ordered, include_structured=bool(structured_limit)))
         return index.search(query, structured_limit=structured_limit)
+
+
+def search_saved_chats(runtime, conversation_id: str, query: str, *, may_read, limit: int,
+                       index_key=None) -> list[tuple[dict[str, object], str]]:
+    """Exchanges in the saved chats that ``may_read`` allows, best first, each with the part of the answer that fits."""
+    turns = [turn for turn in _chat_store_history_turns(
+        runtime, conversation_id, scan_limit=None, workspace_id=_workspace_id_for_conversation(conversation_id))
+        if may_read(str(turn["conversation_id"]))]
+    ranked, _ = _history_fts_matches(turns, query, structured_limit=0, index_key=index_key)
+    return [(turns[index], str(excerpt or "")) for _, index, excerpt in ranked[:limit]]
 
 
 def _ranked_history_events(
@@ -1303,7 +1317,9 @@ class ConversationHistoryToolRegistry(ToolRegistryOverlay):
         from nullion.signed_in_pages import OwnPageToolRegistry
 
         memory = MemoryToolRegistry(delegate, runtime=runtime, workspace_id=self._workspace_id,
-                                    conversation_id=conversation_id, user_message=user_message)
+                                    conversation_id=conversation_id, user_message=user_message,
+                                    resumed=resumed_turn is not None)
+        self._memory = memory
         if personal_data_allowed and self._workspace_id == "workspace_admin" and OwnPageToolRegistry.available(delegate):
             memory._delegate = OwnPageToolRegistry(delegate, runtime=runtime, conversation_id=conversation_id,
                                                    question=memory._source_user_message, resumed_turn=resumed_turn)
@@ -1320,6 +1336,7 @@ class ConversationHistoryToolRegistry(ToolRegistryOverlay):
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
                               {"reason": "personal_data_not_available_in_this_chat", "executed": False},
                               error="Saved chats, facts and tasks are available only in the owner's private chat.")
+        self._memory.note_other_tool(invocation.tool_name)
         if invocation.tool_name == CHAT_HISTORY_SEARCH_TOOL_NAME:
             return _chat_history_search_result(
                 runtime=self._runtime,

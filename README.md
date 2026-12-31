@@ -3,6 +3,7 @@
   <h1>Nulliøn</h1>
   <p><strong>The AI assistant that does your online errands, from your own computer.</strong></p>
   <p>Ask in a chat. Nullion opens the websites, compares the options, fills in the form,<br>and comes back with an answer you can use. Meanwhile, ask it the next thing.</p>
+  <p>📱 <strong>New: Nullion has an app for your phone.</strong> Free and secure. <a href="#nullion-in-your-pocket-beta">See the phone app</a> (Beta)</p>
   <p>
     <a href="#install-it-with-one-command"><strong>Install it</strong></a> ·
     <a href="#what-would-you-hand-off">See examples</a> ·
@@ -31,6 +32,46 @@ None of it is hard. It just takes your time. Hand it to Nullion.
 | Losing track of a date | “Remind me on Friday at 9 to call the plumber.” | A reminder in the chat you use |
 | Starting Monday in your inbox | “Every weekday at 8, tell me which emails need an answer today.” | A morning briefing, once you've connected your email (preview) |
 
+## Nullion in your pocket (Beta)
+
+Nullion now has an app for your phone. Nullion keeps working on your computer at home,
+and you can be anywhere.
+
+- **Chat from wherever you are.** Hand off the next errand from the train, and answer
+  when Nullion needs a yes.
+- **Show it what you see.** Send a photo, a file or your location with your question.
+- **Get a tap on the shoulder.** An alert tells you when Nullion has found something or
+  has a question, even when the app is closed.
+- **Open what it made.** Finished reports and files open right on your phone.
+- **It's free.** The app costs nothing, and there's no paid version. It runs with your own
+  free Cloudflare account.
+- **It's secure.** Your chats are encrypted between your phone and your computer.
+  Cloudflare's service connects the two and can't read them. Lost your phone? Just remove
+  it on your computer. [More about security](SECURITY.md)
+
+<p align="center">
+  <img src="docs/assets/readme-phone-light.png" width="560" alt="The Nullion phone app: a chat with ideas for Saturday, and the finished plan opened on the phone">
+</p>
+
+### Scan a code, and you're connected
+
+There's nothing to install from a store.
+
+1. **Show the code** on your computer, under **Settings → Connections → Phone**.
+2. **Scan it** with your phone's camera.
+3. **Add Nullion to your home screen** and open it. It connects by itself.
+
+<p align="center">
+  <img src="docs/assets/readme-phone-connect-light.png" width="100%" alt="The Phone page in Nullion's settings with a code to scan, and the steps on an iPhone after scanning it">
+</p>
+
+Before the first phone, you connect your free Cloudflare account on the same page. You do
+that once: Nullion links to the right pages, and you paste one key. The service provided by
+Cloudflare also delivers the app page. Your computer has to be on, and alerts on an iPhone
+need iOS 16.4 or newer.
+
+**[Set it up on your phone](https://www.nullion.ai/how-to/#phone-app)**
+
 ## New in v0.14
 
 - **A new look.** The web app is blue, in light and dark, and fits a phone.
@@ -51,8 +92,11 @@ None of it is hard. It just takes your time. Hand it to Nullion.
 With v0.14.1, a live tracker can also buy for you within limits you set, and answers about
 events, emails and files are more reliable. Buying is new, so start with something small.
 
-Everything else is in the release notes for [v0.14.0](docs/releases/v0.14.0.md) and
-[v0.14.1](docs/releases/v0.14.1.md).
+With v0.14.2, Nullion has its own [phone app](#nullion-in-your-pocket-beta), and reports and alerts
+reach every app you use.
+
+Everything else is in the release notes for [v0.14.0](docs/releases/v0.14.0.md),
+[v0.14.1](docs/releases/v0.14.1.md) and [v0.14.2](docs/releases/v0.14.2.md).
 
 ## Watch it work, in a browser you share
 
@@ -139,8 +183,8 @@ many websites takes longer.</sub>
 
 ## Why people keep it around
 
-- **It's where you already chat.** Use the app in your browser, or connect
-  Telegram, Slack or Discord and send a task from your phone.
+- **It's where you already chat.** Use the app in your browser or on your phone, or
+  connect Telegram, Slack or Discord.
 - **Your passwords stay out of the chat.** You sign in on the website yourself, in
   the window you share.
 - **It remembers what you tell it.** Say once that you don't eat meat or prefer
@@ -255,7 +299,7 @@ that's private. Found a security problem? Please don't post it there. The
 
 ## Updates and help
 
-See the [release notes](docs/releases/v0.14.1.md) for what's new and what to
+See the [release notes](docs/releases/v0.14.2.md) for what's new and what to
 check after an update.
 
 Update an installed copy to the latest release:

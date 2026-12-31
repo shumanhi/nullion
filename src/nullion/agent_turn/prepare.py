@@ -1624,7 +1624,7 @@ def _account_scope_receipt(messages, scope):
         return messages
     selected = {key: scope[key] for key in (
         "selected_tool_names", "required_tool_names", "connector_app_ids", "connector_source_evidence",
-        "source_evidence_verified", "evidence_policy", "unavailable_required_tool_names",
+        "source_evidence_verified", "evidence_policy", "unavailable_required_tool_names", "connected_services",
     ) if key in scope}
     selected["available_sources"] = [
         {key: row[key] for key in ("display_name", "provider_id", "read_tools", "permission_mode", "app_inventory_kind") if key in row}

@@ -510,7 +510,7 @@ def test_chat_artifact_appender_attaches_named_workspace_artifact_without_englis
         tool_results=[],
     )
 
-    assert rendered == f"Done — attached the requested spreadsheet.\n\nMEDIA:{artifact}"
+    assert rendered == f"{reply}\n\nMEDIA:{artifact}"
 
 
 def test_delivery_contract_ignores_text_only_file_delivery_heuristics() -> None:

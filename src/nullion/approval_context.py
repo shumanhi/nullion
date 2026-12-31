@@ -17,6 +17,7 @@ _KNOWN_CHANNEL_LABELS = {
     "telegram": "Telegram chat",
     "slack": "Slack chat",
     "discord": "Discord chat",
+    "phone": "Phone chat",
     "cron": "Scheduled task",
 }
 

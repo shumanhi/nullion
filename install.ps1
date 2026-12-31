@@ -711,7 +711,7 @@ function Save-PluginCheckpoint {
 }
 
 function Save-MessagingCheckpoint {
-    if (-not ($TELEGRAM_ENABLED -or $SLACK_ENABLED -or $DISCORD_ENABLED -or $SKIP_MESSAGING_SETUP)) {
+    if (-not ($TELEGRAM_ENABLED -or $SLACK_ENABLED -or $DISCORD_ENABLED -or ($PHONE_ENABLED -eq "true") -or $SKIP_MESSAGING_SETUP)) {
         return
     }
     Set-EnvValue "NULLION_SETUP_MESSAGING_DONE" "true" -Raw
@@ -733,6 +733,7 @@ function Save-MessagingCheckpoint {
         Set-EnvValue "NULLION_DISCORD_BOT_TOKEN" $DISCORD_BOT_TOKEN
         Set-EnvValue "NULLION_DISCORD_OPERATOR_USER_ID" $DISCORD_OPERATOR_USER_ID
     }
+    if ($PHONE_ENABLED) { Set-EnvValue "NULLION_PHONE_ENABLED" $PHONE_ENABLED -Raw }
     Write-Ok "Messaging setup checkpoint saved to $NULLION_ENV_FILE"
 }
 
@@ -866,6 +867,7 @@ function Get-ExistingMessagingSummary {
         if ($ExistingDiscordBotToken) { $discord += " token $(Format-MaskedSecret $ExistingDiscordBotToken 10)" }
         $parts += $discord
     }
+    if ($PHONE_ENABLED -eq "true") { $parts += "Phone app" }
     return Join-SummaryParts $parts
 }
 
@@ -1929,8 +1931,11 @@ $ExistingSlackOperatorUserId = Get-EnvValue "NULLION_SLACK_OPERATOR_USER_ID"
 $ExistingDiscordEnabled = Get-EnvValue "NULLION_DISCORD_ENABLED"
 $ExistingDiscordBotToken = Get-EnvValue "NULLION_DISCORD_BOT_TOKEN"
 $ExistingDiscordOperatorUserId = Get-EnvValue "NULLION_DISCORD_OPERATOR_USER_ID"
+# The phone app is set up and turned off in Settings, so another install keeps what is there.
+$PHONE_ENABLED = Get-EnvValue "NULLION_PHONE_ENABLED"
+$PHONE_SERVER = Get-EnvValue "NULLION_PHONE_SERVER"
 
-if ("$ExistingTelegramToken$ExistingSlackBotToken$ExistingDiscordBotToken") {
+if ("$ExistingTelegramToken$ExistingSlackBotToken$ExistingDiscordBotToken" -or ($PHONE_ENABLED -eq "true")) {
     $ExistingMessagingSummary = Get-ExistingMessagingSummary
     if (-not $ExistingMessagingSummary) { $ExistingMessagingSummary = "configured" }
     Write-Info "Found existing messaging settings in ${NULLION_ENV_FILE}: $ExistingMessagingSummary."
@@ -1962,12 +1967,13 @@ Write-Host "  Choose messaging apps to configure:" -ForegroundColor White
 Write-MenuItem "1" "Telegram" "Best mobile setup, voice notes, and direct chats" "[recommended]"
 Write-MenuItem "2" "Slack" "Team workspace messaging through Slack Socket Mode"
 Write-MenuItem "3" "Discord" "Server/community bot with Message Content intent"
-Write-MenuItem "4" "Skip" "Set up messaging later from the web dashboard"
+Write-MenuItem "4" "Phone app (Beta)" "Nullion on your phone, without another chat app. Needs a free Cloudflare account"
+Write-MenuItem "5" "Skip" "Set up messaging later from the web dashboard"
 Write-Host ""
 $MESSAGING_CHOICES = (Read-Host "  Select one or more [1]").Trim().ToLower() -replace '\s',''
 if (-not $MESSAGING_CHOICES) { $MESSAGING_CHOICES = "1" }
 
-if ($MESSAGING_CHOICES -match '4|skip|none') {
+if ($MESSAGING_CHOICES -match '5|skip|none') {
     $MESSAGING_CHOICES = ""
     Write-Ok "Skipped messaging apps. You can set them up later from the web dashboard at http://localhost:$NULLION_WEB_PORT"
 }
@@ -2093,6 +2099,10 @@ if (($MESSAGING_CHOICES -match '3') -or ($MESSAGING_CHOICES -match 'discord')) {
     } else {
         Write-Info "Before starting Discord, add an authorized Discord user in Settings > Users and enable multi-user mode."
     }
+}
+if (($MESSAGING_CHOICES -match '4') -or ($MESSAGING_CHOICES -match 'phone')) {
+    $PHONE_ENABLED = "true"
+    Write-Ok "Phone app turned on. You connect your phone in Nullion, once it is installed."
 }
 }
 
@@ -2984,6 +2994,8 @@ if ($DISCORD_ENABLED) {
 } else {
     $envLines += "NULLION_DISCORD_ENABLED=false"
 }
+if ($PHONE_ENABLED)    { $envLines += "NULLION_PHONE_ENABLED=$PHONE_ENABLED" }
+if ($PHONE_SERVER)     { $envLines += "NULLION_PHONE_SERVER=`"$PHONE_SERVER`"" }
 if ($ANTHROPIC_KEY)    { $envLines += "ANTHROPIC_API_KEY=`"$ANTHROPIC_KEY`"" }
 if (Test-ModelKeyBelongsInEnv) { $envLines += "OPENAI_API_KEY=`"$OPENAI_KEY`"" }
 if ($MODEL_PROVIDER)   { $envLines += "NULLION_MODEL_PROVIDER=`"$MODEL_PROVIDER`"" }
@@ -3279,6 +3291,9 @@ Write-Host ""
 Write-Ok "Nullion v$NULLION_VERSION is installed."
 if (Test-Path -LiteralPath (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Nullion.lnk")) {
     Write-Info "Open it any time with Nullion in your Start menu."
+}
+if ($PHONE_ENABLED -eq "true") {
+    Write-Info "To connect your phone, open Nullion and go to Settings > Connections > Phone. You set it up once."
 }
 Write-Host ""
 

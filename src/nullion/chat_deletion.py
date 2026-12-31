@@ -10,12 +10,15 @@ from collections.abc import Callable, Collection
 from dataclasses import replace
 from datetime import UTC, datetime
 import json
+import logging
 from pathlib import Path
 import sqlite3
 from typing import NamedTuple
 
 from nullion.chat_row_encryption import readable_or_stored
 from nullion.sqlite_connections import sqlite_connection, table_exists
+
+logger = logging.getLogger(__name__)
 
 # Rows that exist only for the words of a message. What Nullion did for it is recorded elsewhere and stays.
 _MESSAGE_EVENTS = ("conversation.chat_turn", "conversation.message_received", "conversation.turn_recorded",
@@ -163,3 +166,81 @@ def forget_deleted_messages(store, path: str | Path) -> None:
         if turn.user_message and (turn.conversation_id, turn_id) in deleted:
             store.conversation_turns[turn_id] = replace(turn, user_message="")
     store._deleted_messages = count
+
+
+def has_runtime_database(runtime) -> bool:
+    path = getattr(runtime, "checkpoint_path", None)
+    return path is not None and Path(path).suffix.lower() in {".db", ".sqlite", ".sqlite3"} and Path(path).exists()
+
+
+def delete_runtime_messages(runtime, belongs=None, *, conversation_ids=None):
+    """Remove messages where they are saved, and from the memory of this process."""
+    from nullion.history_index import forget_history_indexes
+
+    if not has_runtime_database(runtime):
+        return DeletedMessages()
+    runtime.checkpoint()  # What only this process knows so far goes with the rest.
+    deleted = delete_messages(runtime.checkpoint_path, belongs, conversation_ids=conversation_ids)
+    forget_deleted_messages(runtime.store, runtime.checkpoint_path)
+    forget_history_indexes()
+    return deleted
+
+
+def delete_chat(runtime, delete_from_list, conversation_id: str) -> None:
+    from nullion.app_deliveries import app_deliveries_for
+    from nullion.phone_store import forget_files_of_chats
+
+    # The list goes last: if the database is busy, the chat stays visible and can be deleted again.
+    delete_runtime_messages(runtime, conversation_ids=[conversation_id])
+    end_waiting_requests(runtime, [conversation_id])
+    app_deliveries_for(runtime).forget_chats(lambda _moment: True, conversation_ids=[conversation_id])
+    forget_files_of_chats(lambda _moment: True, [conversation_id])
+    delete_from_list(conversation_id)
+    record_conversation_reset(runtime, conversation_id)
+
+
+def end_waiting_requests(runtime, conversation_ids, belongs=lambda _moment: True, *, turns=None) -> None:
+    """End what waits for a yes in deleted chats. It holds their words, and an answer would bring them back.
+
+    Not every request knows its question. Then the time of the request decides.
+    """
+    from nullion.approval_resume import end_request
+    from nullion.approvals import ApprovalStatus
+
+    for held in runtime.store.list_suspended_turns():
+        asked = held.created_at if held.created_at.tzinfo else held.created_at.replace(tzinfo=UTC)
+        question = held.conversation_id, (held.resume_token or {}).get("conversation_turn_id")
+        known = turns is not None and question[1]
+        if held.conversation_id not in conversation_ids or not (question in turns if known else belongs(asked)):
+            continue
+        approval = runtime.store.get_approval_request(held.approval_id)
+        try:
+            if approval is not None and approval.status is ApprovalStatus.PENDING:
+                runtime.deny_approval_request(held.approval_id, actor="runtime", reason="Its chat was deleted.")
+            elif approval is None or approval.status is ApprovalStatus.DENIED:
+                end_request(runtime, held.approval_id)
+        except (KeyError, ValueError):  # Somebody answered it at the same moment. What was allowed goes on.
+            logger.info("A request of a deleted chat was answered already", exc_info=True)
+
+
+def record_conversation_reset(runtime, conversation_id: str, *, history_retained: bool = False) -> None:
+    from nullion.session_stop import reset_conversation_session
+
+    reset_conversation_session(runtime, conversation_id, history_retained=history_retained, checkpoint=False)
+    if not history_retained:
+        from nullion.history_index import forget_history_indexes
+
+        forget_history_indexes()  # Its rows come from the store that just let go of this chat.
+    checkpoint_events = getattr(runtime, "checkpoint_conversation_events", None)
+    if callable(checkpoint_events):
+        try:
+            checkpoint_events(conversation_id=conversation_id, timeout_seconds=0.1)
+        except Exception:
+            logger.debug("Conversation reset checkpoint deferred", exc_info=True)
+            from nullion.runtime_checkpoints import schedule_runtime_checkpoint
+
+            schedule_runtime_checkpoint(runtime)
+    else:
+        checkpoint = getattr(runtime, "checkpoint", None)
+        if callable(checkpoint):
+            checkpoint()

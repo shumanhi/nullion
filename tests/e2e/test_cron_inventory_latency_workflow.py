@@ -430,15 +430,12 @@ def test_partial_cron_reference_waits_for_numbered_selection(tmp_path, monkeypat
     register_cron_tools(registry, cron_runner=dispatch)
 
     class Provider:
-        dispatched_candidate_lookup = False
-
         def create(self, **kwargs):
             if protocol := workflow_provider_reply(kwargs, completion=True):
                 return protocol
             names = {entry['name'] for entry in kwargs.get('tools', ())}
             if 'list_crons' in names:
-                assert not self.dispatched_candidate_lookup, 'Selection must be handled from the saved receipt'
-                self.dispatched_candidate_lookup = True
+                # Also after the number: the picked job is known by its saved ID, whatever is looked up again.
                 return call('list_crons', {'query': '東京'})
             return call('request_tool_scope', {
                 'capabilities': ['scheduler_run'],

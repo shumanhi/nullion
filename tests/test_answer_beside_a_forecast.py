@@ -1,7 +1,7 @@
 """Pages and the weather in one plan: the writer gets whole pages and the forecast, and a written answer is kept."""
 from types import SimpleNamespace
 
-from nullion.agent_turn import discovery, model_step
+from nullion.agent_turn import discovery, held_answer
 from nullion.agent_turn.writer import _pages_beside_a_forecast
 from nullion.page_answer import PageEvidence, _bound_update
 from nullion.tools import ToolResult
@@ -64,12 +64,12 @@ NUDGE = {"role": "user", "content": [{"type": "text", "text": "Request completio
 
 
 def test_an_answer_that_a_check_sent_back_is_kept():
-    assert model_step._answer_sent_back(_state(WRITTEN, NUDGE, CALL)) == "Der Zug fährt um 9:35."
+    assert held_answer.sent_back(_state(WRITTEN, NUDGE, CALL)) == "Der Zug fährt um 9:35."
     # Never an answer of an earlier turn, and never text beside a call.
-    assert model_step._answer_sent_back(_state(CALL, NUDGE)) is None
+    assert held_answer.sent_back(_state(CALL, NUDGE)) is None
 
 
 def test_an_open_change_is_named_below_the_kept_answer():
-    reply = model_step._answer_sent_back(_state(WRITTEN, NUDGE, outcomes={
+    reply = held_answer.sent_back(_state(WRITTEN, NUDGE, outcomes={
         "a": _row(), "b": _row("action", description="Wetter täglich melden")}))
     assert reply.endswith("**Not done yet**\n- Wetter täglich melden") and "Ein Teil" not in reply

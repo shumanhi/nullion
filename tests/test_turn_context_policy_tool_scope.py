@@ -4966,7 +4966,6 @@ def test_existing_named_artifact_regeneration_keeps_dedicated_creator_visible() 
         evidence=TurnToolEvidence(
             requested_extensions=(".xlsx", ".pdf"),
             existing_named_artifact_extensions=(".xlsx", ".pdf"),
-            existing_named_artifact_requires_new_content=True,
         ),
         tool_scope_decision=TurnToolScopeDecision(
             requested_tool_names=("file_search", "file_read", "spreadsheet_create", "pdf_create"),
@@ -5110,7 +5109,9 @@ def test_connector_provider_context_stays_vendor_neutral(monkeypatch) -> None:
 
     assert providers[0]["provider_id"] == "skill_pack_connector_example_gateway_skill"
     assert providers[0]["structured_tools"] == ["connector_request"]
-    assert "active_app_ids" not in providers[0]
+    # Only the name the user gave it, never a guessed list of apps.
+    assert providers[0]["active_app_ids"] == ["example-connector"]
+    assert providers[0]["app_inventory_kind"] == "connected_service"
     assert "app_statuses" not in providers[0]
 
 

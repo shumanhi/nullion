@@ -60,7 +60,7 @@ def approval_status_value(approval: ApprovalRequest) -> str:
     return str(getattr(status, "value", status)).lower()
 
 
-def normalize_approval_mode(mode: object, *, allowed: Iterable[str] = ("once", "always", "run")) -> str:
+def normalize_approval_mode(mode: object, *, allowed: Iterable[str] = ("once", "always", "run", "service")) -> str:
     normalized = str(mode or "once").strip().lower()
     allowed_set = set(allowed)
     if normalized not in allowed_set:
@@ -120,6 +120,20 @@ def approval_selector(approval: ApprovalRequest, name: str) -> str | None:
     return None
 
 
+def standing_selector(approval: ApprovalRequest) -> str | None:
+    """What a lasting answer on this card covers: the choice that was made, otherwise what "Always allow" would cover."""
+    chosen = "service" if approval_context(approval).get("decision_mode") == "service" else "always_allow"
+    ctx = approval_context(approval)
+    selectors = ctx.get("selector_candidates") if isinstance(ctx.get("selector_candidates"), dict) else {}
+    value = selectors.get(chosen)
+    return value if isinstance(value, str) and value else None
+
+
+def card_modes(approval: ApprovalRequest) -> tuple[str, ...]:
+    """The decision behind each number on a card with named choices. The last one is always no."""
+    return ("once", "always", *(("service",) if approval_selector(approval, "service") else ()), "deny")
+
+
 def is_outbound_boundary_approval(approval: ApprovalRequest) -> bool:
     return (
         (approval.request_kind == "boundary_policy" or approval.action == "allow_boundary")
@@ -138,6 +152,8 @@ def approval_decision_reason(*, mode: str, source: str) -> str:
         return f"Allowed all web domains from {source_label}"
     if mode == "always":
         return f"Always allowed from {source_label}"
+    if mode == "service":
+        return f"Every tool of the connection always allowed from {source_label}"
     return f"Allowed once from {source_label}"
 
 
@@ -212,7 +228,9 @@ def approve_request_with_mode(
     if approval_status_value(approval) != ApprovalStatus.APPROVED.value and approval_is_being_changed(store, approval_id):
         raise ApprovalBeingChanged(CHANGING_REASON)
     from nullion.approval_resume import active_report_destination_matches
+    from nullion.member_approvals import require_own_answer
 
+    require_own_answer(approval)
     if not active_report_destination_matches(approval):
         raise ApprovalDecisionConflict("Open this approval in the original scheduled chat.")
     approval = require_matching_approval_review(approval)
@@ -221,16 +239,23 @@ def approve_request_with_mode(
         mode = normalize_approval_mode(mode, allowed=("once",))
         validate_settings_decision(approval, mode=mode)
         allow_redecide_denied = False
-    if approval.action == "use_tool" and approval.resource == "delete_live_tracker":
+    if approval.action == "use_tool" and approval.resource in {"delete_live_tracker", "memory_forget"}:
         mode = normalize_approval_mode(mode, allowed=("once",))
         allow_redecide_denied = False
     if approval_context(approval).get("asks_each_time") is True:
         mode = normalize_approval_mode(mode, allowed=("once",))
-    from nullion.approvals import is_calendar_change_approval
+    from nullion.approvals import is_calendar_change_approval, is_mcp_tool_approval
     if is_calendar_change_approval(approval):
         mode = normalize_approval_mode(mode, allowed=("once", "always"))
         # A standing calendar permission lasts until revoked. An expiry
         # would silently pause the scheduled jobs that depend on it.
+        expires_at = None
+    if is_mcp_tool_approval(approval):
+        if "@" not in str(approval_context(approval).get("target") or ""):
+            # Its permission would name no saved connection, so it could never count.
+            raise ApprovalDecisionConflict("This card is from before an update. Please ask again.")
+        # Only what the card offers. A lasting yes holds until it is taken back or the connection changes.
+        mode = normalize_approval_mode(mode, allowed=card_modes(approval)[:-1])
         expires_at = None
     research_budget = (approval.request_kind == AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
                        and isinstance(approval_context(approval).get("research_budget"), dict))
@@ -245,7 +270,7 @@ def approve_request_with_mode(
     normalized_mode = normalize_approval_mode(
         mode,
         allowed=(
-            ("once", "always", "run")
+            ("once", "always", "run", *(("service",) if approval_selector(approval, "service") else ()))
             if approval.request_kind != AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND
             else ("limit_1x", "limit_2x", "limit_5x", "limit_10x")
         ),
@@ -282,6 +307,8 @@ def approve_request_with_mode(
             if is_run_wide_web
             else approval_selector(approval, "always_allow")
             if normalized_mode == "always"
+            else approval_selector(approval, "service")
+            if normalized_mode == "service"
             else None
         ),
         boundary_kind=boundary_kind,

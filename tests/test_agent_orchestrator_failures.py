@@ -290,7 +290,7 @@ def test_scheduler_inspect_list_reclassifies_to_delegate_run(monkeypatch) -> Non
             valid=True,
         )
 
-    monkeypatch.setattr("nullion.chat_operator.build_turn_tool_scope_decision", fake_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_decision)
 
     def forbidden_retry_model(_history, _registry):  # noqa: ANN001
         raise AssertionError("structured delegate target should run directly")
@@ -374,7 +374,7 @@ def test_scheduler_inspect_list_single_candidate_direct_runs_when_classifier_sel
     )
 
     monkeypatch.setattr(
-        "nullion.chat_operator.build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: TurnToolScopeDecision(
             scheduler_action="run",
             scheduler_selection_policy="user_selected",
@@ -472,7 +472,7 @@ def test_scheduler_run_recovery_unwraps_read_only_scope_without_base_registry(mo
     )
 
     monkeypatch.setattr(
-        "nullion.chat_operator.build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: TurnToolScopeDecision(
             scheduler_action="run",
             scheduler_selection_policy="user_selected",
@@ -587,7 +587,7 @@ def test_common_retries_run_scheduler_action_before_generic_retries(monkeypatch)
             valid=True,
         )
 
-    monkeypatch.setattr("nullion.chat_operator.build_turn_tool_scope_decision", classify_scheduler_action)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", classify_scheduler_action)
 
     retry_result = _run_chat_turn_common_retries(
         initial_result=initial_result,
@@ -786,7 +786,7 @@ def test_scheduler_mutation_recovery_unwraps_read_only_scope_without_base_regist
     )
 
     monkeypatch.setattr(
-        "nullion.chat_operator.build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: TurnToolScopeDecision(
             scheduler_action="mutate",
             scheduler_selection_policy="none",
@@ -3515,7 +3515,7 @@ def test_scheduler_run_scope_retry_promotes_unique_target_after_structured_run_d
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", classify_scheduler_action)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", classify_scheduler_action)
 
     retry_result, retry_registry, retried = _run_chat_turn_scheduler_run_scope_retry(
         initial_result=initial,
@@ -3626,7 +3626,7 @@ def test_scheduler_run_scope_retry_promotes_exact_listed_target_after_structured
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", classify_scheduler_action)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", classify_scheduler_action)
     def run_turn(history, retry_registry):  # noqa: ANN001
         raise AssertionError("exact structured target should be run directly, not rediscovered by the model")
 
@@ -3717,8 +3717,7 @@ def test_scheduler_run_scope_retry_runs_delegated_enabled_cron_without_listing_l
         ),
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **kwargs: (_ for _ in ()).throw(AssertionError("delegate-one run should not need reclassification")),
     )
 
@@ -3803,7 +3802,7 @@ def test_scheduler_run_scope_retry_uses_structured_recovery_after_read_only_list
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     visible_tool_calls: list[set[str]] = []
 
     def run_turn(_history, retry_registry):  # noqa: ANN001
@@ -3934,8 +3933,7 @@ def test_scheduler_mutation_retry_directly_toggles_exact_listed_cron(monkeypatch
         ),
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **kwargs: (_ for _ in ()).throw(AssertionError("structured mutation target must not need model reclassification")),
     )
 
@@ -4044,7 +4042,7 @@ def test_scheduler_mutation_retry_scopes_after_read_only_list_then_toggles(monke
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", build_decision)
 
     def run_turn(_history, _retry_registry):  # noqa: ANN001
         raise AssertionError("structured scheduler mutation should complete directly after read-only listing")
@@ -4129,8 +4127,7 @@ def test_missing_tool_scope_one_shot_scheduler_mutation_scope_directly_toggles(m
         suspended_for_approval=False,
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: TurnToolScopeDecision(confidence=0.0, valid=False),
     )
 
@@ -4237,7 +4234,7 @@ def test_common_retries_scheduler_unfulfilled_mutation_runs_before_missing_scope
 
     registry.turn_tool_scope_decision = classify_scheduler_mutation(user_message="typed scheduler request")
     classifier_prompts.clear()
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", classify_scheduler_mutation)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", classify_scheduler_mutation)
 
     result = chat_operator._run_chat_turn_common_retries(
         initial_result=initial,
@@ -4340,8 +4337,7 @@ def test_common_retries_bypass_completed_request_scope_scheduler_inspect(monkeyp
         suspended_for_approval=False,
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: (_ for _ in ()).throw(
             AssertionError("completed structured scheduler inspection must not reclassify")
         ),
@@ -4456,7 +4452,7 @@ def test_completed_inspect_scope_with_resolved_target_cannot_gain_run_authority(
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_decision)
     active_registry = ScopedTurnToolRegistry(
         registry,
         evidence=TurnToolEvidence(),
@@ -4542,8 +4538,7 @@ def test_completed_inspect_scope_with_resolved_target_preserves_read_only_when_c
     )
 
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: TurnToolScopeDecision(
             scheduler_action="inspect",
             requested_tool_names=("list_crons",),
@@ -4609,8 +4604,7 @@ def test_common_retries_recover_scheduler_inventory_failure_draft(monkeypatch) -
         suspended_for_approval=False,
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: TurnToolScopeDecision(
             scheduler_action="inspect",
             requested_tool_names=("list_crons",),
@@ -4671,8 +4665,7 @@ def test_common_retries_recover_unverified_empty_scheduler_inventory(monkeypatch
         suspended_for_approval=False,
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: TurnToolScopeDecision(
             scheduler_action="inspect",
             requested_tool_names=("list_crons",),
@@ -4859,8 +4852,7 @@ def test_common_retries_execute_scheduler_all_workspace_after_scope_only_result(
         suspended_for_approval=False,
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: TurnToolScopeDecision(valid=False),
     )
 
@@ -4943,8 +4935,7 @@ def test_common_retries_execute_scheduler_read_after_scope_only_result(monkeypat
         suspended_for_approval=False,
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: TurnToolScopeDecision(valid=False),
     )
 
@@ -5046,8 +5037,7 @@ def test_common_retries_keep_model_scheduler_read_within_declared_effects(monkey
         suspended_for_approval=False,
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: TurnToolScopeDecision(
             scheduler_action="mutate",
             scheduler_toggle_enabled=True,
@@ -5187,7 +5177,7 @@ def test_common_retries_never_promote_unplanned_read_only_to_mutation(monkeypatc
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", classify_recovery)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", classify_recovery)
 
     result = chat_operator._run_chat_turn_common_retries(
         initial_result=initial,
@@ -5283,7 +5273,7 @@ def test_common_retries_recover_scheduler_setup_clarification_to_mutation(monkey
             )
         return TurnToolScopeDecision(valid=False)
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", build_decision)
 
     result = chat_operator._run_chat_turn_common_retries(
         initial_result=initial,
@@ -5407,8 +5397,7 @@ def test_scheduler_run_retry_respects_active_read_only_scope(monkeypatch) -> Non
         suspended_for_approval=False,
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: TurnToolScopeDecision(
             scheduler_action="run",
             requested_tool_names=("list_crons", "run_cron"),

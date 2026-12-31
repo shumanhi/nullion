@@ -179,11 +179,12 @@ def operator_command_catalog() -> tuple[OperatorCommandSpec, ...]:
     return _OPERATOR_COMMAND_SPECS
 
 
-def operator_command_suggestions() -> tuple[tuple[str, str], ...]:
+def operator_command_suggestions(*, member: bool = False) -> tuple[tuple[str, str], ...]:
+    """What a chat offers while somebody types a command. A member sees only the ones that work for them."""
     return tuple(
         (spec.command, spec.description)
         for spec in _OPERATOR_COMMAND_SPECS
-        if not spec.hidden_from_suggestions
+        if not spec.hidden_from_suggestions and (not member or spec.head in MEMBER_COMMANDS)
     )
 
 
@@ -1171,15 +1172,15 @@ def _render_restore(runtime: PersistentRuntime, token: str | None) -> str:
 
 def _waiting_member_name(approval: ApprovalRequest) -> str | None:
     """A member's paused request holds what Nullion found for them. Only they decide on it."""
-    from nullion.member_approvals import is_member_limit_card, member_display_name
+    from nullion.member_approvals import decided_by_member, member_display_name
     from nullion.users import member_principal
 
-    return member_display_name(member_principal(approval.requested_by)) if is_member_limit_card(approval) else None
+    return member_display_name(member_principal(approval.requested_by)) if decided_by_member(approval) else None
 
 
 def _approval_list_line(approval: ApprovalRequest) -> str:
     if name := _waiting_member_name(approval):
-        return f"{approval.approval_id} — {name} has a paused request [{approval.status.value}]"
+        return f"{approval.approval_id} — {name} has a request that waits for them [{approval.status.value}]"
     context = approval.context if isinstance(approval.context, dict) else {}
     is_structured_tool_request = bool(context) or approval.action in {"use_tool", "allow_boundary"} or approval.request_kind == "boundary_policy"
     if not is_structured_tool_request:
@@ -1376,7 +1377,15 @@ def _render_approval(runtime: PersistentRuntime, token: str | None, *, access_st
         return f"Approval request not found: {normalized_token}"
     if name := _waiting_member_name(approval):
         return "\n".join(("✅ Approval request", f"ID: {approval.approval_id}", f"Requested by: {name}",
-                          "This request is paused. Only they can continue or stop it.",
+                          "This request waits for them. Only they can answer it.",
+                          f"Status: {approval.status.value}"))
+    from nullion.approvals import is_mcp_tool_approval
+
+    if is_mcp_tool_approval(approval):
+        from nullion.mcp_input import full_input_text
+        from nullion.member_approvals import requester_line
+
+        return "\n".join((*filter(None, (requester_line(approval),)), full_input_text(runtime.store, approval), "",
                           f"Status: {approval.status.value}"))
     lines = [
         "✅ Approval request",
@@ -1426,18 +1435,21 @@ def _approve_request(runtime: PersistentRuntime, token: str | None, choice: str 
     approval = _resolve_approval_token(runtime, token)
     if approval is None:
         return f"Approval request not found: {normalized_token}"
-    from nullion.approvals import is_calendar_change_approval
+    from nullion.approval_decisions import (
+        approve_request_with_mode, approval_tool_permissions, card_modes, is_outbound_boundary_approval)
+    from nullion.approvals import has_numbered_choices, is_mcp_tool_approval
 
-    calendar = is_calendar_change_approval(approval)
+    numbered, mode = has_numbered_choices(approval), "once"
     if choice is not None:
-        if not calendar:
+        if not numbered:
             return "Usage: /approve <n|approval_id>"
-        if choice not in {"1", "2", "3"}:
+        modes = dict(zip(map(str, range(1, 10)), card_modes(approval)))
+        if choice not in modes:
+            choices = approval_display_from_request(approval).choices
             return (f"Use /approve {approval.approval_id} followed by a number. "
-                    "1. Allow once · 2. Always allow · 3. Deny")
-        if choice == "3":
+                    + " · ".join(f"{number}. {label}" for number, label in enumerate(choices, 1)))
+        if (mode := modes[choice]) == "deny":
             return _deny_request(runtime, approval.approval_id)
-    from nullion.approval_decisions import approve_request_with_mode, approval_tool_permissions, is_outbound_boundary_approval
 
     if is_outbound_boundary_approval(approval):
         duration = load_settings().web_session_allow_duration
@@ -1465,20 +1477,23 @@ def _approve_request(runtime: PersistentRuntime, token: str | None, choice: str 
         decision = approve_request_with_mode(
             runtime,
             approval.approval_id,
-            mode="always" if calendar and choice == "2" else "once",
+            mode=mode,
             source="operator command",
         )
     except ValueError as exc:
         return ApprovalCommandFailure(str(exc))
     updated = decision.approval
-    if calendar:
-        if decision.mode != ("always" if choice == "2" else "once"):
+    if numbered:
+        if decision.mode != mode:
             return ApprovalCommandFailure("This request already has an approval with a different scope.")
-        from nullion.approval_display import approval_label_for_tool
+        from nullion.approval_display import approval_label_for_tool, mcp_decision_text
+
+        if is_mcp_tool_approval(updated):
+            return ApprovalCommandSuccess(mcp_decision_text(updated, mode), updated.approval_id)
 
         label = approval_label_for_tool(updated.resource)
         return ApprovalCommandSuccess(
-            f"Always allowed: {label}. This lasts until you revoke it." if choice == "2" else f"Allowed once: {label}.",
+            f"Always allowed: {label}. This lasts until you revoke it." if mode == "always" else f"Allowed once: {label}.",
             updated.approval_id,
         )
     granted = approval_tool_permissions(updated)

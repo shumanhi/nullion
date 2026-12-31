@@ -71,7 +71,7 @@ def _places(home: Path, settings: str) -> tuple[Path, Path]:
 
 def own_file(path: Path) -> bool:
     """Whether a resolved path is Nullion's own file, which no file tool opens: everything directly in its folder,
-    its settings and their copies. Its subfolders, such as the workspaces, are for the work it does.
+    its settings and their copies, and the packages of the phone app. Its other subfolders, such as the workspaces, are for the work it does.
     """
     home, settings = _places(nullion_runtime_home(), os.environ.get("NULLION_ENV_FILE", ""))
     if path.parent == settings.parent and path.name.lower().startswith(settings.name.lower()):
@@ -79,7 +79,7 @@ def own_file(path: Path) -> bool:
     if path == home or not path.is_relative_to(home):
         return False
     first = path.relative_to(home).parts[0].lower()  # A Mac opens it in any spelling.
-    return first == "config-backups" or path.parent == home and not path.is_dir()
+    return first in ("config-backups", "phone-libraries") or path.parent == home and not path.is_dir()
 
 
 def _pattern(path: Path) -> str:
@@ -92,7 +92,7 @@ def _own_patterns(home: Path) -> tuple[list[str], str]:
     home, settings = _places(home, os.environ.get("NULLION_ENV_FILE", ""))
     return [f"^{pattern}$" for pattern in (
         rf"{_pattern(home)}/[.]env[^/]*", rf"{_pattern(home)}/[^/]*[.]key",
-        rf"{_pattern(home)}/config-backups(/.*)?", rf"{_pattern(settings)}[^/]*")], rf"^{_pattern(home)}(/[^/]*)?$"
+        rf"{_pattern(home)}/config-backups(/.*)?", rf"{_pattern(settings)}[^/]*")], rf"^{_pattern(home)}(/[^/]*|/phone-libraries/.*)?$"
 
 
 def _limits(home: Path) -> str:
@@ -166,7 +166,7 @@ def refusal(command: str, output: str, *, cwd: Path | None = None, own_limits: b
 
 _OWN_LIMIT = (
     "This is one of Nullion's own limits. Commands can't reach Nullion's pages or the connection of its browser, "
-    "read its keys and settings, change files directly in its folder, or start a program with a sandbox of its own, "
+    "read its keys and settings, change files directly in its folder or the packages of its phone app, or start a program with a sandbox of its own, "
     "such as another browser. Trying another way won't help. If the request needs it, set without_limits. "
     "The person is then asked about this one command. Otherwise tell them what could not be done.")
 

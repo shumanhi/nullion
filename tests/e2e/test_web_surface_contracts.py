@@ -4025,7 +4025,7 @@ def test_browser_ui_settings_setup_tab_persistence(tmp_path: Path, monkeypatch) 
             playwright.stop()
 
 
-def test_browser_ui_settings_users_tab_can_test_and_edit_imap_connection(tmp_path: Path, monkeypatch) -> None:
+def test_browser_ui_accounts_page_connects_and_edits_a_mailbox(tmp_path: Path, monkeypatch) -> None:
     import imaplib
 
     from nullion import connections, web_app
@@ -4065,40 +4065,32 @@ def test_browser_ui_settings_users_tab_can_test_and_edit_imap_connection(tmp_pat
     with _UvicornThread(app, _free_port()) as server:
         playwright, browser, page, errors = _open_page(server.base_url)
         try:
-            _open_settings_tab(page, "Users")
-            page.locator("#new-connection-provider option[value='imap_smtp_provider']").wait_for(
-                state="attached",
-                timeout=5000,
-            )
-            page.locator("#new-connection-provider").select_option("imap_smtp_provider")
-            expect(page.locator("#connection-test-btn")).to_be_visible()
-            page.locator("#new-connection-profile").fill("FIXTURE_ACCOUNT")
-            page.locator("#new-connection-imap-host").fill("imap.gmail.com")
-            page.locator("#new-connection-imap-port").fill("993")
-            page.locator("#new-connection-smtp-host").fill("smtp.gmail.com")
-            page.locator("#new-connection-smtp-port").fill("587")
-            page.locator("#new-connection-username").fill("profile@example.com")
-            page.locator("#new-connection-password").fill("app-password")
-            page.locator("#new-connection-label").fill("Example Gmail")
+            _open_settings_tab(page, "Accounts and APIs")
+            page.locator("#accounts-add-btn").click()
+            form = page.locator("#accounts-form")
+            form.locator("[name=username]").fill("profile@example.com")
+            form.locator("[name=password]").fill("app-password")
+            form.locator("[name=imap_host]").fill("imap.gmail.com")
+            form.locator("[name=smtp_host]").fill("smtp.gmail.com")
+            form.locator("summary").click()
+            form.locator("[name=display_name]").fill("Example Gmail")
+            form.get_by_role("button", name="Connect", exact=True).click()
 
-            page.locator("#connection-test-btn").click()
-            expect(page.locator("#connection-test-feedback")).to_contain_text("IMAP and SMTP connected", timeout=5000)
+            row = page.locator("#accounts-list .row").filter(has_text="Example Gmail")
+            expect(row).to_contain_text("IMAP and SMTP connected", timeout=5000)
             assert sent_logins == ["profile@example.com"]
-            page.locator("#connection-submit-btn").click()
-            expect(page.locator(".connection-card").filter(has_text="Example Gmail")).to_be_visible(timeout=5000)
+            assert "NULLION_IMAP_PROFILE_EXAMPLE_COM_PASSWORD" in env_path.read_text()
+            assert "app-password" not in connections._CONNECTIONS_PATH.read_text()
 
-            _close_settings_tab_after_save(page, "Users")
-            card = page.locator(".connection-card").filter(has_text="Example Gmail")
-            card.locator("button", has_text="Edit").click()
-            expect(page.locator("#connection-submit-btn")).to_have_text("Update connection")
-            expect(page.locator("#new-connection-imap-host")).to_have_value("imap.gmail.com")
-            expect(page.locator("#new-connection-username")).to_have_value("profile@example.com")
-            expect(page.locator("#new-connection-password")).to_have_value("")
-            expect(page.locator("#connection-test-feedback")).to_contain_text("Password is stored", timeout=5000)
-
-            page.locator("#new-connection-label").fill("Example Gmail IMAP")
-            page.locator("#connection-submit-btn").click()
-            expect(page.locator(".connection-card").filter(has_text="Example Gmail IMAP")).to_be_visible(timeout=5000)
+            row.get_by_role("button", name="Edit").click()
+            expect(form.locator("[name=imap_host]")).to_have_value("imap.gmail.com")
+            expect(form.locator("[name=username]")).to_have_value("profile@example.com")
+            expect(form.locator("[name=password]")).to_have_value("")
+            form.locator("summary").click()
+            form.locator("[name=display_name]").fill("Example Gmail IMAP")
+            form.get_by_role("button", name="Save", exact=True).click()
+            expect(page.locator("#accounts-list .row").filter(has_text="Example Gmail IMAP")).to_be_visible(timeout=5000)
+            assert sent_logins == ["profile@example.com"] * 2
             assert not errors
         finally:
             browser.close()
@@ -4343,7 +4335,7 @@ def test_browser_ui_settings_users_tab_member_crud_and_toggle(tmp_path: Path, mo
             _close_settings_tab_after_save(page, "Users")
             expect(page.locator("#users-list")).to_contain_text("Ada L", timeout=5000)
 
-            page.wait_for_function("() => usersTabLoaded && connectionsTabLoaded")
+            page.wait_for_function("() => usersTabLoaded")
             reloaded_card = page.locator(".user-card").filter(has_text="Ada L")
             expect(reloaded_card.locator("input[id^='user-name-']")).to_have_value("Ada L")
             expect(reloaded_card.locator("input[id^='user-identity-']")).to_have_value("987654321")

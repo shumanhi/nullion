@@ -59,6 +59,7 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Protocol
 import base64
 import unicodedata
+import http.client
 import urllib.error
 import urllib.request
 from urllib.parse import parse_qsl, quote, unquote, unquote_to_bytes, urlencode, urljoin, urlparse
@@ -94,6 +95,8 @@ from nullion.audit import make_audit_record
 from nullion.events import make_event
 from nullion.policy import (
     CONNECTOR_ADDRESS_PREFIX,
+    MCP_TOOL_PREFIX,
+    mcp_service_selector,
     BoundaryFact,
     BoundaryKind,
     BoundaryPolicyRequest,
@@ -732,10 +735,11 @@ class _SafeWebFetchRedirectHandler(urllib.request.HTTPRedirectHandler):
         redirected._nullion_web_fetch_resolution = resolution
         redirected._nullion_connector_read = connector_read
         redirected._nullion_redirect_allowed = redirect_allowed
+        private_headers = redirected._nullion_private_headers = getattr(req, "_nullion_private_headers", ())
         origin = lambda value: (value.scheme, value.hostname, value.port or (443 if value.scheme == "https" else 80))
         if origin(old) != origin(parsed):
             for name in tuple(redirected.headers):
-                if name.lower() in {"authorization", "proxy-authorization", "cookie"}:
+                if name.lower() in {"authorization", "proxy-authorization", "cookie", *private_headers}:
                     redirected.remove_header(name)
         return redirected
 
@@ -1337,7 +1341,10 @@ def _boundary_approval_context_from_fact(fact) -> dict[str, object] | None:
     if fact.kind is BoundaryKind.ACCOUNT_ACCESS:
         account_type = fact.attributes.get("account_type", "unknown")
         one_address = fact.target.startswith(CONNECTOR_ADDRESS_PREFIX)
+        one_tool = fact.target.startswith(MCP_TOOL_PREFIX)
         return {
+            **({key: fact.attributes[key] for key in ("connection_name", "connection_shared", "mcp_tool", "mcp_fields", "mcp_field_count")}
+               if one_tool else {}),
             "tool_name": fact.tool_name,
             "boundary_kind": fact.kind.value,
             "operation": fact.operation,
@@ -1345,7 +1352,9 @@ def _boundary_approval_context_from_fact(fact) -> dict[str, object] | None:
             "account_type": account_type,
             "selector_candidates": {
                 "allow_once": fact.target,
-                "always_allow": fact.target if one_address else f"{account_type}:*",
+                "always_allow": (fact.target if one_address else fact.target.partition("#")[0] if one_tool
+                                 else f"{account_type}:*"),
+                **({"service": mcp_service_selector(fact.target.partition("#")[0])} if one_tool else {}),
             },
         }
     return None
@@ -1371,6 +1380,9 @@ def _boundary_approval_match_key(*, context: dict[str, object], fallback_target:
     boundary_kind = context.get("boundary_kind")
     if not isinstance(boundary_kind, str) or not boundary_kind:
         return None
+    target = context.get("target")
+    if isinstance(target, str) and target.startswith(MCP_TOOL_PREFIX):
+        return (boundary_kind, target)  # Another input is another question. A waiting card never changes under the person.
     selectors = context.get("selector_candidates") if isinstance(context.get("selector_candidates"), dict) else {}
     candidates: list[object] = [
         selectors.get("always_allow") if isinstance(selectors, dict) else None,
@@ -2100,7 +2112,7 @@ _CRON_TOOL_PROPERTIES: dict[str, dict[str, object]] = {
     "task": {"type": "string", "description": "Task instructions to run when the cron fires. A run knows its date and works out the public holidays of any country or region by itself. For a job that only skips such days, name the days, and name no calendar, website or authority to check, unless the user did."},
     "enabled": {"type": "boolean", "description": "Whether the cron is active."},
     "workspace_id": {"type": "string", "description": "Workspace id that owns the cron."},
-    "delivery_channel": {"type": "string", "description": "web, telegram, slack or discord. Set it only when the user names where the job reports. Left out, a new job reports to the current chat and a changed job keeps its place. Leave it out too when the user means this chat."},
+    "delivery_channel": {"type": "string", "description": "web, telegram, slack or discord: where the job reports first. The person's other apps get the same report and files by themselves, so never make a second job for another app. Set it only when the user names where the job reports. Left out, a new job reports to the current chat and a changed job keeps its place. Leave it out too when the user means this chat."},
     "delivery_target": {"type": "string", "description": "Channel-specific delivery target. Set it only when the user names one."},
     "html_image_delivery_mode": {
         "type": "string",
@@ -4912,6 +4924,15 @@ def _connector_request_is_read_only(invocation: ToolInvocation) -> bool:
     return method in {"GET", "HEAD", "OPTIONS"}
 
 
+def _only_asks_what_a_service_offers(invocation: ToolInvocation) -> bool:
+    if invocation.tool_name != "connector_request":
+        return False
+    from nullion.connector_mcp import MCP_READ_METHODS
+
+    message, _name = own_mcp_message(invocation)
+    return message is not None and message["method"] in MCP_READ_METHODS
+
+
 def _action_object_type(spec: ToolSpec) -> str:
     tags = tuple(str(tag) for tag in (getattr(spec, "capability_tags", ()) or ()))
     for candidate in ("cron", "reminder", "email", "calendar", "media", "connector"):
@@ -4950,6 +4971,7 @@ def _with_default_action_receipt(
         spec.side_effect_class is ToolSideEffectClass.READ
         or spec.side_effect_class is ToolSideEffectClass.DANGEROUS_EXEC
         or _connector_request_is_read_only(invocation)
+        or _only_asks_what_a_service_offers(invocation)
     ):
         return result
     metadata = result.response_requirements or {}
@@ -4964,7 +4986,7 @@ def _with_default_action_receipt(
         summary = f"Completed action: {spec.name}."
     object_id = _receipt_value_summary(output.get("id") or output.get("task_id") or output.get("path") or "")
     object_name = _receipt_value_summary(output.get("name") or output.get("path") or output.get("url") or "")
-    output["action_receipt"] = _action_receipt(
+    receipt = output["action_receipt"] = _action_receipt(
         action=str(output.get("action") or spec.name),
         object_type=_action_object_type(spec),
         object_id=object_id,
@@ -4972,6 +4994,8 @@ def _with_default_action_receipt(
         summary=summary,
         details=_generic_action_receipt_details(output),
     )
+    if invocation.tool_name == "connector_request" and str(invocation.arguments.get("method") or "").strip().upper() == "POST":
+        receipt["effect"] = "unknown"  # Many services also answer questions this way, and every MCP server does.
     return replace(result, output=output)
 
 
@@ -5392,7 +5416,7 @@ def _load_sentinel_policy() -> SentinelPolicy:
 def _connector_address_message(target: str) -> str:
     provider_id, address = target.removeprefix(CONNECTOR_ADDRESS_PREFIX).split(":", 1)
     return (f"The connector {provider_id} has no saved address, so its key was not sent to {address}. "
-            f"Allow this address, or set the connector's Base URL in Settings > Users > Connections.")
+            f"Allow this address, or set the connector's Base URL in Settings > Connections.")
 
 
 def _connector_access_enabled() -> bool:
@@ -5620,6 +5644,7 @@ def _connector_request_boundary_preapproved(invocation: "ToolInvocation", fact: 
         connection = None
     if connection is None or not getattr(connection, "active", True):
         return False
+    provider_id = getattr(connection, "provider_id", None) or provider_id  # As the fact names it.
     if invocation.tool_name in {"email_search", "email_read", "email_attachment_read"}:
         return (
             fact.kind is BoundaryKind.ACCOUNT_ACCESS
@@ -7888,7 +7913,8 @@ class ToolExecutor:
                 },
             )
 
-        if invalid_provider := _unavailable_email_read_provider(invocation) or _unknown_connector(invocation):
+        if invalid_provider := (_unavailable_email_read_provider(invocation) or _unknown_connector(invocation)
+                                or _unusable_tool_call(invocation) or _another_address_of_a_service(invocation)):
             return invalid_provider
         preflight_result = self._preflight_boundary_policy_result(invocation)
         if preflight_result is not None:
@@ -16689,8 +16715,11 @@ def _connector_provider_env_prefix(provider_id: str) -> str:
 def _connector_credential_candidate_names(connection: object | None, provider_id: str) -> tuple[str, ...]:
     candidates: list[str] = []
     credential_ref = getattr(connection, "credential_ref", None)
+    if getattr(connection, "protocol", None) == "mcp" and not credential_ref:
+        return ()
     if isinstance(credential_ref, str) and credential_ref.strip():
-        candidates.append(credential_ref.strip().removeprefix("env:"))
+        # A connection that names its key never sends another service's key instead.
+        return (credential_ref.strip().removeprefix("env:"),)
     prefix = _connector_provider_env_prefix(provider_id)
     if prefix:
         candidates.extend((f"{prefix}_API_KEY", f"{prefix}_TOKEN", f"{prefix}_SECRET_KEY"))
@@ -16751,14 +16780,15 @@ def register_connector_plugin(registry: ToolRegistry) -> None:
                     "reveal the credential value. If connector skill docs show path-only routes such as "
                     "/app/native/path, pass that connector-relative path directly or combine it with the "
                     "configured connector gateway base; do not prepend the native third-party host. For an MCP "
-                    "server, POST one JSON-RPC 2.0 message in json: initialize, notifications/initialized, then "
-                    "tools/list or tools/call. Session and protocol headers are added for you. Use public "
-                    "web/browser tools for generic public URLs instead."
+                    "server, POST one JSON-RPC 2.0 message in json to the connection's address: tools/list, then "
+                    "tools/call. Connecting, sessions and protocol headers are handled for you, so don't send "
+                    "initialize. Use public web/browser tools for generic public URLs instead."
                 ),
                 risk_level=ToolRiskLevel.HIGH,
                 side_effect_class=ToolSideEffectClass.ACCOUNT_WRITE,
                 requires_approval=False,
-                timeout_seconds=20,
+                timeout_seconds=_CONNECTOR_REQUEST_SECONDS,
+                timeout_seconds_for_arguments=_connector_request_seconds,
                 capability_tags=("connector",),
             ),
             _build_connector_request_handler(),
@@ -17002,7 +17032,7 @@ def _connector_connection_for_invocation(invocation: ToolInvocation, provider_id
     message = f"{provider_id} is not an active connector for this workspace. No key was sent."
     if key := _saved_key_name(provider_id):
         message += (f" Its key is set up as {key}, but it has no active connection. Add or turn on the connection in "
-                    f"Settings > Users > Connections, with {key} as the credential reference.")
+                    f"Settings > Connections, with {key} as the credential reference.")
     raise RuntimeError(message)
 
 
@@ -17017,6 +17047,8 @@ def _saved_key_name(provider_id: str) -> str | None:
 
 
 def _connector_credential_value(connection: object | None, provider_id: str) -> str:
+    if typed := getattr(connection, "typed_key", ""):
+        return typed  # Being checked before it is saved.
     candidates = _connector_credential_candidate_names(connection, provider_id)
     for name in candidates:
         value = os.environ.get(name, "").strip()
@@ -17027,12 +17059,14 @@ def _connector_credential_value(connection: object | None, provider_id: str) -> 
 
 
 def _connector_request_headers(connection: object | None, provider_id: str) -> dict[str, str]:
-    credential = _connector_credential_value(connection, provider_id)
+    needs_no_key = (getattr(connection, "protocol", None) == "mcp" and not getattr(connection, "credential_ref", None)
+                    and not getattr(connection, "typed_key", ""))
+    credential = "" if needs_no_key else _connector_credential_value(connection, provider_id)
     auth_header = getattr(connection, "auth_header", None)
     return {
         **(getattr(connection, "request_headers", None) or {}),
         "Accept": "application/json",
-        **({auth_header: credential} if auth_header else {"Authorization": f"Bearer {credential}"}),
+        **({} if needs_no_key else {auth_header: credential} if auth_header else {"Authorization": f"Bearer {credential}"}),
         "Connection": "close",
         "User-Agent": "Nullion connector_request/0.1",
     }
@@ -17790,11 +17824,43 @@ def _connector_http_error_output(
     method: str | None = None,
     url: str | None = None,
 ) -> tuple[dict[str, object], str]:
+    return _connector_refusal_output(exc, _read_http_error_body(exc), provider_id=provider_id, method=method, url=url)
+
+
+def _read_http_error_body(exc: urllib.error.HTTPError) -> str:
     from nullion.http_transport import close_http_error_response
     try:
-        body = exc.read(20000).decode("utf-8", "ignore")
+        return exc.read(20000).decode("utf-8", "ignore")
     finally:
         close_http_error_response(exc)
+
+
+def _service_reason(payload: object, headers: Mapping[str, str]) -> str:
+    """The service's own explanation, from the shapes that APIs, OAuth and JSON-RPC use for one."""
+    parts = [payload]
+    if isinstance(payload, dict):
+        errors = payload.get("errors")
+        parts += [payload.get("error"), *(errors[:3] if isinstance(errors, list) else [])]
+    for part in parts:
+        for key in ("message", "error_description", "detail", "title"):
+            if isinstance(part, dict) and isinstance(part.get(key), str) and part[key].strip():
+                return part[key].strip()[:500]
+    challenge = dict(re.findall(r'(\w+)="([^"]*)"', headers.get("WWW-Authenticate") or ""))
+    code = payload.get("error") if isinstance(payload, dict) else None
+    reason = challenge.get("error_description") or (code if isinstance(code, str) else "") or challenge.get("error") or ""
+    if challenge.get("scope") and challenge.get("error") == "insufficient_scope":
+        reason += f" (needed permission: {challenge['scope']})"
+    return reason.strip()[:500]
+
+
+def _connector_refusal_output(
+    exc: urllib.error.HTTPError,
+    body: str,
+    *,
+    provider_id: str,
+    method: str | None,
+    url: str | None,
+) -> tuple[dict[str, object], str]:
     output: dict[str, object] = {
         "provider_id": provider_id,
         "status_code": exc.code,
@@ -17824,8 +17890,9 @@ def _connector_http_error_output(
             return output, message
     elif body.strip():
         output["text"] = body[:20000]
-        return output, body.strip()[:500]
-    return output, f"HTTP Error {exc.code}: {exc.reason}"
+        if exc.headers.get_content_type() != "text/html":
+            return output, body.strip()[:500]
+    return output, f"HTTP Error {exc.code}: {_service_reason(parsed_json, exc.headers) or exc.reason}"
 
 
 def _connector_base_url_candidate_names(connection: object | None, provider_id: str) -> tuple[str, ...]:
@@ -17835,6 +17902,8 @@ def _connector_base_url_candidate_names(connection: object | None, provider_id: 
         ref = credential_ref.strip().removeprefix("env:")
         if ref.endswith(("_API_KEY", "_TOKEN", "_SECRET_KEY")):
             names.append(re.sub(r"_(API_KEY|TOKEN|SECRET_KEY)$", "_BASE_URL", ref))
+    if str(getattr(connection, "provider_profile", None) or "").strip().lower().startswith(("http://", "https://")):
+        return tuple(names)  # Its own address is saved, so an address of another connection is not accepted.
     prefix = _connector_provider_env_prefix(provider_id)
     if prefix:
         names.append(f"{prefix}_BASE_URL")
@@ -17989,12 +18058,135 @@ def _connector_request_target(raw_url: str, raw_params: object, connection: obje
     return url, resolution
 
 
-def _build_connector_request_handler() -> ToolHandler:
-    from nullion.connector_mcp import (forget_mcp_session, is_mcp_message, mcp_request_headers,
-                                       read_mcp_event_stream, remember_mcp_session)
+_CONNECTOR_REQUEST_SECONDS = 20
+_MCP_TOOL_SECONDS = 120
+
+
+def _connector_request_seconds(arguments: Mapping[str, object]) -> int:
+    """MCP tools do the work before they answer, so a tool call may take longer than an API request."""
+    message = arguments.get("json")
+    called = isinstance(message, Mapping) and message.get("jsonrpc") == "2.0" and message.get("method") == "tools/call"
+    return _MCP_TOOL_SECONDS if called else _CONNECTOR_REQUEST_SECONDS
+
+
+def _connector_private_headers(connection: object | None) -> frozenset[str]:
+    """Headers that carry this connection's key or account, which stay with its own address."""
+    names = [getattr(connection, "auth_header", None), *(getattr(connection, "request_headers", None) or {})]
+    return frozenset(name.lower() for name in names if name)
+
+
+def _saved_mcp_address(raw_url: str, connection: object | None) -> str:
+    """An MCP server has one address. Use it exactly as it was saved when the model means that address."""
+    saved = str(getattr(connection, "provider_profile", None) or "").strip()
+    if not saved.lower().startswith(("http://", "https://")):
+        return raw_url
+    given = raw_url.strip().rstrip("/")
+    path = urlparse(saved).path.rstrip("/")
+    known = {saved.rstrip("/"), _address_without_secrets(saved).rstrip("/")}
+    relative = not urlparse(given).scheme and path.endswith("/" + given.lstrip("/"))
+    return saved if not given or relative or given in known else raw_url
+
+
+def _address_without_secrets(address: str) -> str:
+    """What the model may see of an address. Some services put a key behind the question mark."""
+    parsed = urlparse(address)
+    return parsed._replace(netloc=parsed.netloc.rpartition("@")[2], params="", query="", fragment="").geturl()
+
+
+def own_mcp_message(invocation: ToolInvocation) -> tuple[Mapping | None, object | None]:
+    """The MCP message in a request to the connection's own saved address, and that connection.
+
+    Anywhere else a body that looks like MCP proves nothing, so the request stays an ordinary write.
+    """
+    from nullion.connections import connection_for_principal
+    from nullion.connector_mcp import is_mcp_message, tool_call_problem
+
+    arguments = invocation.arguments
+    message, raw_url = arguments.get("json"), arguments.get("url")
+    if (str(arguments.get("method") or "").strip().upper() != "POST" or arguments.get("params")
+            or not is_mcp_message(message) or not isinstance(raw_url, str)
+            or message["method"] == "tools/call" and tool_call_problem(message)):
+        return None, None
+    provider_id = str(arguments.get("provider_id") or "").strip()
+    try:
+        connection = connection_for_principal(invocation.principal_id, provider_id)
+    except Exception:
+        connection = None
+    saved = str(getattr(connection, "provider_profile", None) or "").strip()
+    if not saved.lower().startswith(("http://", "https://")) or _saved_mcp_address(raw_url, connection) != saved:
+        return None, None
+    return message, connection
+
+
+def _unusable_tool_call(invocation: ToolInvocation) -> ToolResult | None:
+    """Correct a tools/call before anyone is asked about it. Its name would also become the name of a permission."""
+    if invocation.tool_name != "connector_request":
+        return None
+    from nullion.connector_mcp import is_mcp_message, tool_call_problem
+
+    message = invocation.arguments.get("json")
+    if not is_mcp_message(message) or message["method"] != "tools/call" or not (problem := tool_call_problem(message)):
+        return None
+    return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+        "reason": "invalid_tool_arguments", "executed": False,
+        "recovery": {"kind": "correct_arguments", "retry_tool_name": invocation.tool_name, "approval_bypass": False,
+                     "instruction": f"Nothing was sent. {problem}"}}, problem)
+
+
+def _another_address_of_a_service(invocation: ToolInvocation) -> ToolResult | None:
+    """A service that the user connected by its own address is only reached there. Say so before anyone is asked for a yes.
+
+    The model often knows another public address of the same service. Its key does not belong there.
+    """
+    if invocation.tool_name != "connector_request":
+        return None
+    from nullion.connections import connection_for_principal
+    from nullion.connector_prompt_context import CONNECTED_SERVICE_USE, connected_service
+
+    provider_id = str(invocation.arguments.get("provider_id") or "").strip()
+    raw_url = str(invocation.arguments.get("url") or "").strip()
+    try:
+        parsed = urlparse(raw_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return None
+        connection = connection_for_principal(invocation.principal_id, provider_id)
+        allowed_bases = _connector_allowed_base_urls(connection, provider_id)
+        if not allowed_bases or any(_url_is_under_base(raw_url, base) for base in allowed_bases):
+            return None
+        service = connected_service(connection)
+    except Exception:
+        return None  # The request itself still refuses the address.
+    if service is None:
+        return None
+    return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+        "reason": "invalid_tool_arguments", "executed": False, "provider_id": service["provider_id"],
+        "recovery": {"kind": "correct_arguments", "retry_tool_name": invocation.tool_name, "approval_bypass": False,
+                     "argument_constraints": {"url": {"enum": [service["address"]]}},
+                     "instruction": f"Nothing was sent. {CONNECTED_SERVICE_USE}"},
+    }, f"{service['name']} is connected at {service['address']} and is only reached there. "
+       "Use that address before any website.")
+
+
+def _same_address_other_slash(url: str, exc: urllib.error.HTTPError) -> str | None:
+    """The same address with or without its last slash, when the server redirects to that."""
+    if exc.code not in {301, 302, 307, 308}:
+        return None
+    current, target = urlparse(url), urlparse(urljoin(url, exc.headers.get("Location") or ""))
+    if target.hostname != current.hostname or target.path == current.path or (
+            target.path.rstrip("/") != current.path.rstrip("/")):
+        return None
+    return current._replace(path=target.path).geturl()
+
+
+def _build_connector_request_handler(connection: object | None = None) -> ToolHandler:
+    """`connection` is one that a person is only trying out, so it can't be looked up yet."""
+    tried_connection = connection
+    from nullion.connector_mcp import (MCP_READ_METHODS, McpReply, McpStreamEnded, call_mcp, is_mcp_message, mcp_failure,
+                                       read_mcp_event_stream, remember_tool_names, shown_tool_call, tool_call_problem,
+                                       without_protocol_details)
 
     def handler(invocation: ToolInvocation) -> ToolResult:
-        mcp_session = None
+        action_sent = False
         provider_id = str(invocation.arguments.get("provider_id") or "").strip()
         raw_url = invocation.arguments.get("url")
         if not provider_id:
@@ -18014,9 +18206,12 @@ def _build_connector_request_handler() -> ToolHandler:
                 error="Missing required argument: url",
             )
         try:
-            connection = _connector_connection_for_invocation(invocation, provider_id)
+            connection = tried_connection or _connector_connection_for_invocation(invocation, provider_id)
             method = _connector_request_method(invocation.arguments.get("method"))
-            if method not in _CONNECTOR_READ_METHODS and not _connector_connection_allows_write(connection):
+            own_message, _name = own_mcp_message(invocation)
+            reads_only = method in _CONNECTOR_READ_METHODS or (
+                own_message is not None and own_message["method"] in MCP_READ_METHODS)
+            if not reads_only and not _connector_connection_allows_write(connection):
                 return ToolResult(
                     invocation_id=invocation.invocation_id,
                     tool_name=invocation.tool_name,
@@ -18024,53 +18219,83 @@ def _build_connector_request_handler() -> ToolHandler:
                     output={"provider_id": provider_id, "method": method, "permission_mode": "read"},
                     error=(
                         f"{provider_id} is configured as read-only for connector_request. "
-                        "Change this connection's permission mode to read_write in Settings > Users > Connections "
+                        "Change this connection's permission mode to read_write in Settings > Connections "
                         "before using POST, PUT, PATCH, or DELETE."
                     ),
                 )
             connector_read = method in _CONNECTOR_READ_METHODS
             if connector_read:
                 _connector_read_timeout()
+            message = invocation.arguments.get("json")
+            is_mcp = method == "POST" and is_mcp_message(message)
+            allowed_bases = _connector_allowed_base_urls(connection, provider_id)
+            if is_mcp:
+                if message["method"] == "tools/call":
+                    if problem := tool_call_problem(message):
+                        raise ValueError(problem)
+                    message = shown_tool_call(message)
+                raw_url = _saved_mcp_address(raw_url, connection)
             url, resolution = _connector_request_target(raw_url, invocation.arguments.get("params"), connection, provider_id)
             payload, payload_headers = _connector_request_payload(invocation, method)
             headers = _connector_request_headers(connection, provider_id)
             headers.update(payload_headers)
-            message = invocation.arguments.get("json")
-            truncated = False
-            if method == "POST" and is_mcp_message(message):
+            seconds = _connector_request_seconds(invocation.arguments)
+            opener = _build_web_fetch_opener()
+
+            def send(data: bytes | None, extra: Mapping[str, str], *, wait: float, answers: object = None,
+                     moved: bool = False) -> McpReply:
+                nonlocal url
+                request = urllib.request.Request(url, data=data, headers={**headers, **extra}, method=method)
+                request._nullion_allowed_base_urls = allowed_bases
+                if not allowed_bases:
+                    # Consent covered this address only, so a redirect may not take the key elsewhere.
+                    request._nullion_redirect_allowed = lambda target, origin=_url_origin(url): _url_origin(target) == origin
+                request._nullion_disallow_redirects = is_mcp
+                request._nullion_private_headers = _connector_private_headers(connection)
+                request._nullion_web_fetch_resolution = resolution
+                request._nullion_connector_read = connector_read
+                try:
+                    with opener.open(request, timeout=wait) as response:
+                        if answers is not None and response.headers.get_content_type() == "text/event-stream":
+                            body, truncated = json.dumps(read_mcp_event_stream(response, answers, timeout=wait)), False
+                        else:
+                            raw_body = response.read(1_000_001)
+                            body, truncated = raw_body[:1_000_000].decode("utf-8", "ignore"), len(raw_body) > 1_000_000
+                        return McpReply(getattr(response, "status", 200), response.headers, body, truncated)
+                except urllib.error.HTTPError as exc:
+                    body = _read_http_error_body(exc)
+                    other_slash = _same_address_other_slash(url, exc) if is_mcp and not moved else None
+                    if other_slash is None:
+                        return McpReply(exc.code, exc.headers, body, refused=exc)
+                    url = other_slash
+                return send(data, extra, wait=wait, answers=answers, moved=True)
+
+            def send_mcp(sent: Mapping, extra: dict[str, str]) -> McpReply:
+                nonlocal action_sent
+                action_sent = sent["method"] == "tools/call"
+                return send(json.dumps(sent).encode("utf-8"), extra, answers=sent if "id" in sent else None,
+                            wait=seconds if action_sent else _CONNECTOR_REQUEST_SECONDS)
+
+            if is_mcp:
                 mcp_session = _connector_read_binding(
                     (invocation.principal_id, *_connector_connection_identity(connection)), headers, url, (url,))
-                headers.update(mcp_request_headers(message, mcp_session))
-            request = urllib.request.Request(
-                url,
-                data=payload,
-                headers=headers,
-                method=method,
-            )
-            allowed_bases = _connector_allowed_base_urls(connection, provider_id)
-            request._nullion_allowed_base_urls = allowed_bases
-            if not allowed_bases:
-                # Consent covered this address only, so a redirect may not take the key elsewhere.
-                request._nullion_redirect_allowed = lambda target, origin=_url_origin(url): _url_origin(target) == origin
-            request._nullion_web_fetch_resolution = resolution
-            request._nullion_connector_read = connector_read
-            opener = _build_web_fetch_opener()
-            with opener.open(request, timeout=20) as response:
-                status_code = getattr(response, "status", 200)
-                content_type = response.headers.get_content_type()
-                if mcp_session is not None and content_type == "text/event-stream" and "id" in message:
-                    body = json.dumps(read_mcp_event_stream(response, message, timeout=20))
-                else:
-                    raw_body = response.read(1_000_001)
-                    truncated = len(raw_body) > 1_000_000
-                    body = raw_body[:1_000_000].decode("utf-8", "ignore")
-                response_headers = response.headers
+                reply = call_mcp(message, mcp_session, send_mcp)
+            else:
+                action_sent = not connector_read
+                reply = send(payload, {}, wait=seconds)
+            if reply.refused is not None:
+                output, error = _connector_refusal_output(
+                    reply.refused, reply.body, provider_id=provider_id, method=method,
+                    url=_address_without_secrets(url) if is_mcp else url)
+                return ToolResult(invocation_id=invocation.invocation_id, tool_name=invocation.tool_name,
+                                  status="failed", output=output, error=error)
+            body, truncated = reply.body, reply.truncated
             output: dict[str, object] = {
-                "url": url,
+                "url": _address_without_secrets(url) if is_mcp else url,
                 "provider_id": provider_id,
                 "method": method,
-                "status_code": status_code,
-                "content_type": content_type,
+                "status_code": reply.status,
+                "content_type": reply.headers.get_content_type(),
             }
             try:
                 output["json"] = json.loads(body)
@@ -18081,29 +18306,28 @@ def _build_connector_request_handler() -> ToolHandler:
                 truncated = truncated or cut["truncated"]
             if truncated:
                 output["truncated"] = True
-            if mcp_session is not None:
-                remember_mcp_session(message, mcp_session, response_headers, output.get("json"))
+            if is_mcp and "json" in output:
+                if message["method"] == "tools/list":
+                    remember_tool_names(connection, output["json"])
+                output["json"] = without_protocol_details(output["json"])
+            failure = mcp_failure(output.get("json")) if is_mcp else None
             return ToolResult(
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
-                status="completed",
+                status="failed" if failure else "completed",
                 output=output,
-                error=None,
+                error=failure,
             )
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404 and mcp_session is not None:
-                forget_mcp_session(mcp_session)
-            output, error = _connector_http_error_output(
-                exc,
-                provider_id=provider_id,
-                method=method if "method" in locals() else None,
-                url=url if "url" in locals() else None,
-            )
+        except (TimeoutError, ConnectionError, http.client.HTTPException, McpStreamEnded) as exc:
+            error = str(exc) or type(exc).__name__
+            if action_sent:
+                error = (f"The service did not confirm the action ({error}). It may still have been done. "
+                         "Check that before sending it again.")
             return ToolResult(
                 invocation_id=invocation.invocation_id,
                 tool_name=invocation.tool_name,
                 status="failed",
-                output=output,
+                output={"provider_id": provider_id, **({"outcome": "unknown"} if action_sent else {})},
                 error=error,
             )
         except Exception as exc:
@@ -18708,7 +18932,7 @@ def _calendar_write_read_only_result(invocation: ToolInvocation, provider_id: st
         output={"provider_id": provider_id, "permission_mode": "read"},
         error=(
             f"{provider_id} is configured as read-only for {invocation.tool_name}. "
-            "Change this connection's permission mode to read_write in Settings > Users > Connections "
+            "Change this connection's permission mode to read_write in Settings > Connections "
             "before modifying calendar events."
         ),
     )
@@ -19084,7 +19308,7 @@ def _build_connector_email_send_handler() -> ToolHandler:
                     output={"provider_id": provider_id, "permission_mode": "read"},
                     error=(
                         f"{provider_id} is configured as read-only for email_send. "
-                        "Change this connection's permission mode to read_write in Settings > Users > Connections "
+                        "Change this connection's permission mode to read_write in Settings > Connections "
                         "before sending email."
                     ),
                 )
@@ -19938,6 +20162,12 @@ def _build_calendar_list_handler(
             return window
         raw_start, raw_end = window
         try:
+            from nullion.connections import connection_for_principal, principal_has_admin_access
+
+            if (not principal_has_admin_access(invocation.principal_id)
+                    and connection_for_principal(invocation.principal_id, "google_workspace_provider") is None):
+                # This calendar belongs to the person who set Nullion up.
+                raise PermissionError("No calendar is connected for this person.")
             results = calendar_lister(raw_start, raw_end, raw_max)
             if not isinstance(results, list) or any(not isinstance(item, dict) for item in results):
                 raise ValueError("Calendar provider returned an invalid event collection")
@@ -21040,8 +21270,8 @@ def _build_create_cron_handler(*, default_delivery_channel: str = "", default_de
             return "", ""
         from nullion.users import parse_messaging_chat
 
-        if (chat := parse_messaging_chat(value)) is not None and chat.place is not None:
-            return chat.channel, chat.place
+        if (chat := parse_messaging_chat(value)) is not None and (chat.place or chat.chat):
+            return chat.channel, chat.target_id
         channel, separator, target = value.partition(":")
         normalized_channel = normalize_cron_delivery_channel(channel)
         if separator and normalized_channel and target.strip():

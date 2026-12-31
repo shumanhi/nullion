@@ -330,14 +330,20 @@ def _channel_label_for_conversation(conversation_id: str) -> str:
         return f"Slack · {conversation_id.removeprefix('slack:')}"
     if conversation_id.startswith("discord:"):
         return f"Discord · {conversation_id.removeprefix('discord:')}"
+    if conversation_id.startswith("phone:"):
+        from nullion.users import display_name_for_user_id
+
+        return f"Phone · {display_name_for_user_id(chat.person if chat else conversation_id)}"
     return conversation_id
 
 
 def _channel_for_conversation(conversation_id: str) -> str:
     if conversation_id == "web" or conversation_id.startswith("web:"):
         return "web"
-    if conversation_id.startswith(("telegram:", "slack:", "discord:")):
-        return conversation_id
+    from nullion.users import parse_messaging_chat, phone_chat_id
+
+    if (chat := parse_messaging_chat(conversation_id)) is not None and chat.chat is not None:
+        return phone_chat_id(chat.person)        # All chats of one person in the phone app are one channel.
     return conversation_id
 
 
@@ -485,6 +491,18 @@ class ChatStore:
                 continue
         log.error("Could not decrypt chat history field; key may not match the database.")
         return "[encrypted: unreadable]"
+
+    def encrypt(self, text: str) -> str:
+        """Protect a secret of another small store with the key of the chat history."""
+        return self._encrypt_text(text)
+
+    def decrypt(self, text: str) -> str:
+        for cipher in self._decrypt_ciphers:
+            try:
+                return cipher.decrypt(text.removeprefix(_ENCRYPTED_PREFIX).encode("ascii")).decode("utf-8")
+            except InvalidToken:
+                continue
+        raise ValueError("The key of the chat history does not open this.")
 
     def _decrypt_row(self, row: sqlite3.Row | dict) -> dict:
         data = dict(row)
@@ -1263,6 +1281,22 @@ class ChatStore:
                ORDER BY id ASC""",
             (conv_id, limit),
         ).fetchall()
+
+    def message_page(self, conv_id: str, limit: int, *, before: int | None = None,
+                     after: int | None = None) -> tuple[list[dict], int | None]:
+        """Up to ``limit`` messages next to one message, oldest first. The newest ones without ``before`` and ``after``.
+
+        Also the message to go on from in the same direction, or None at the end of the chat.
+        """
+        newer = after is not None
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT id, role, text, metadata, is_error, created_at, runtime_turn_id FROM messages
+                    WHERE conversation_id = ? AND id {'>' if newer else '<'} ? ORDER BY id {'ASC' if newer else 'DESC'} LIMIT ?""",
+                (conv_id, after if newer else 2**63 - 1 if before is None else before, limit + 1)).fetchall()
+        more = rows[limit - 1]["id"] if len(rows) > limit else None
+        rows = rows[:limit] if newer else rows[:limit][::-1]
+        return _collapse_adjacent_duplicate_bot_messages(self._readable_messages(rows)), more
 
     def _readable_messages(self, rows: Iterable[sqlite3.Row]) -> list[dict]:
         return [

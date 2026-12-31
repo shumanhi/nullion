@@ -107,7 +107,7 @@ function Invoke-InstallerSmokeAnswers {
 $answers = @(
   "y",
   $KeyStorageAnswer,
-  "4",
+  "5",
   "5",
   "",
   "4",

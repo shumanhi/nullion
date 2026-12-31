@@ -266,7 +266,7 @@ def test_reminder_delivery_fans_out_to_connected_workspace_apps(monkeypatch) -> 
         lambda workspace_id, *, settings: targets,
     )
 
-    async def fake_workspace_send(target, text, *, settings):  # noqa: ANN001
+    async def fake_workspace_send(target, text, *, settings, metadata=None):  # noqa: ANN001
         sent.append((target.channel, target.target_id))
         return True
 

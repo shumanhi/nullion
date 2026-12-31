@@ -606,6 +606,36 @@ def test_existing_delivery_drops_hidden_creator_requirement_before_repair(tmp_pa
     assert set(result.output['required_tool_names']).issubset(result.output['available_tools'])
 
 
+def test_the_saved_file_and_a_new_version_can_both_be_asked_for(tmp_path):
+    from nullion.tools import create_plugin_tool_registry
+    base=register_workspace_plugin(create_plugin_tool_registry(workspace_root=tmp_path),workspace_root=tmp_path)
+    prompt='保存したcedar.pdfと新しい版を送ってください。'
+    ask={'capabilities':['conversation_history'],'tool_names':['file_read','pdf_create'],'required_tool_names':['file_read','pdf_create'],
+        'artifact_extensions':['.pdf'],'source_artifact_delivery_requested':True,'source_artifact_request_evidence':prompt}
+    goals=[{'id':name,'description':name,'kind':'artifact'} for name in ('保存版','新版')]
+    evidence=TurnToolEvidence(current_user_message=prompt,existing_named_artifact_extensions=('.pdf',))
+    def request(registry,**more):
+        return registry.apply_scope_request(ToolInvocation('scope','request_tool_scope','web:existing',{**ask,**more}))
+    first,registry=request(ScopedTurnToolRegistry(base,evidence=evidence),required_outcomes=goals[:1])
+    assert 'pdf_create' not in first.output['required_tool_names'] and 'pdf_create: closed' in first.output['message']
+    # Both files as goals open the creator, also after it was closed, and a later update without goals keeps it.
+    for start in (registry,ScopedTurnToolRegistry(base,evidence=evidence)):
+        both,opened=request(start,required_outcomes=goals)
+        assert 'pdf_create' in both.output['required_tool_names'] and opened.can_invoke_tool('pdf_create')
+        later,opened=request(opened)
+        assert 'pdf_create' in later.output['required_tool_names'] and opened.can_invoke_tool('pdf_create')
+    # A tool that changes a file that exists doesn't make it again.
+    edit,opened=request(ScopedTurnToolRegistry(base,evidence=evidence),required_outcomes=goals[:1],
+        tool_names=['file_read','pdf_edit'],required_tool_names=['file_read','pdf_edit'])
+    assert 'pdf_edit' in edit.output['required_tool_names'] and opened.can_invoke_tool('pdf_edit')
+    # The new file alone as a goal is still no reason to make the saved one again.
+    alone,_=request(registry,required_outcomes=goals[1:])
+    assert alone.output['reason'] == 'source_artifact_generation_conflict'
+    # Without a file of that name, nothing is taken away.
+    fresh,_=request(ScopedTurnToolRegistry(base,evidence=TurnToolEvidence(current_user_message=prompt)))
+    assert 'pdf_create' in fresh.output['required_tool_names']
+
+
 def test_temporary_memory_requires_user_evidence_and_never_promotes(tmp_path):
     import json
     from datetime import UTC, datetime, timedelta
