@@ -355,19 +355,32 @@ def text_links_script(selector=None, *, capture_text=False, include_links=True, 
         if (!includeLinks) return {...captured, reference_markup:references.innerHTML};
         const anchors = usableFirst([...(root.matches('a[href]') ? [root] : []), ...root.querySelectorAll('a[href]')]
             .filter(node => !shell && visible(node) && ['http:', 'https:'].includes(node.protocol)));
+        // Menus and adverts come first on a page. If not all links fit, those that head an entry stay, then those of the
+        // main part. The kept ones keep their order.
+        let entriesTruncated = false;
+        const mostTelling = (nodes, limit) => {
+            if (nodes.length <= limit) return nodes;
+            const rank = node => node.closest('nav,aside,footer,[role="navigation"],[role="dialog"]') ? 2
+                : node.closest(headingSelector) || node.querySelector(headingSelector) ? 0
+                : node.closest('main,[role="main"],article,[role="article"]') ? 1 : 2;
+            const ranks = new Map(nodes.map(node => [node, rank(node)]));
+            const kept = new Set([...nodes].sort((one, two) => ranks.get(one) - ranks.get(two)).slice(0, limit));
+            entriesTruncated = nodes.some(node => !kept.has(node) && ranks.get(node) === 0);
+            return nodes.filter(node => kept.has(node));
+        };
         const eligible = new Set(listingCandidates ? anchors.filter(node =>
             (selector || node.closest('main,[role="main"],article,[role="article"]'))
             && !node.hasAttribute('download')
             && !node.closest('nav,aside,footer,[role="navigation"],[role="dialog"]')
             && (!node.checkVisibility || node.checkVisibility({opacityProperty:true,visibilityProperty:true})))
             : []);
-        const orderedAnchors = listingCandidates
+        const orderedAnchors = mostTelling(listingCandidates
             ? [...eligible, ...anchors.filter(node => !eligible.has(node))]
-            : anchors;
+            : anchors, 200);
         if (captureSections) {
             let chars = 0;
             const scopes = new Set();
-            const linkIndices = new Map(orderedAnchors.slice(0, 200).map((node, index) => [node, index]));
+            const linkIndices = new Map(orderedAnchors.map((node, index) => [node, index]));
             // Give Crawl4AI the individual linked rows instead of one
             // concatenated list. Plain lists remain part of the section.
             // A row of sibling links can be the entire schedule. Keep its
@@ -498,7 +511,7 @@ def text_links_script(selector=None, *, capture_text=False, include_links=True, 
             }
         }
         const rowIds = new Map(), cardIds = new Map();
-        for (const node of orderedAnchors.slice(0,200)) {
+        for (const node of orderedAnchors) {
             const link = references.appendChild(document.createElement('a'));
             link.setAttribute('href', node.href);
             link.setAttribute('data-rendered', (node.innerText || node.getAttribute('aria-label') || '').trim().slice(0,500));
@@ -531,7 +544,7 @@ def text_links_script(selector=None, *, capture_text=False, include_links=True, 
         }
         return {...captured, reference_markup:references.innerHTML,
             primary_heading:primary, auto_detail:autoDetail,
-            link_coverage:{scope_found:true, observed_count:anchors.length, returned_count:Math.min(200,anchors.length), truncated:anchors.length>200}};
+            link_coverage:{scope_found:true, observed_count:anchors.length, returned_count:orderedAnchors.length, truncated:anchors.length>orderedAnchors.length, entries_truncated:entriesTruncated}};
     }""".replace('CAPTURE_TIMES', CAPTURE_TIMES).replace('MATCH_RENDERED_TEXT', text_check).replace('SHELL_CHARS', str(SHELL_CHARS)).replace('OPTIONS', json.dumps(dict(selector=selector, captureText=capture_text, includeLinks=include_links, captureSections=capture_sections,
                                            readySelector=ready_selector, readyText=ready_text, listingCandidates=listing_candidates,
                                            captureMetadata=capture_metadata, captureListingDetails=capture_listing_details,

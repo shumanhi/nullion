@@ -2243,6 +2243,31 @@ def test_only_a_link_the_request_asks_for_goes_before_the_next_result(topic, ask
     assert [row["url"] for row in read["input"]["pages"]] == ([first, sale] if asked else [first, second])
 
 
+@pytest.mark.parametrize("subject, unrelated, named", [
+    ("Riverside Tower Hotel", ("https://riverside.example/", "Riverside: Video Software"), ("https://stay.example/riverside-tower-hotel", "Rates")),
+    ("銀座 タワー ホテル", ("https://film.example/", "銀座の映画"), ("https://stay.example/1", "銀座 タワー ホテル 料金")),
+])
+@pytest.mark.parametrize("first", [True, False])
+def test_after_the_first_result_only_those_that_name_the_item_are_opened_for_it(subject, unrelated, named, first):
+    from types import SimpleNamespace
+    from nullion.agent_turn.destinations import _itemized_search_result_read
+    from nullion.research_budget import research_context
+    from nullion.tools import ToolRegistry, ToolSpec, ToolRiskLevel, ToolSideEffectClass
+
+    tools = ToolRegistry()
+    tools.register(ToolSpec("browser_read_pages", subject, ToolRiskLevel.LOW, ToolSideEffectClass.READ,
+        False, 3, capability_tags=("web",), independent_batch=("pages", "independent_pages")), lambda _: None)
+    hits = [{"url": url, "title": title} for url, title in ([named, unrelated] if first else [unrelated, ("https://film.example/2", "Video"), named])]
+    result = ToolResult("s", "web_search", "completed", {"result_kind": "public_search_results", "query": subject, "results": hits})
+    state = {"tool_registry": tools, "tool_results": [result],
+             "itemized_dispatched_gaps": [{"kind": "fact", "evidence_needed": "€", "subject": subject, "gap_id": "g"}]}
+    with research_context() as budget:
+        budget.activate()
+        read = _itemized_search_result_read(state, result, {subject: "g"}, SimpleNamespace(outcomes={}))
+    # The first one stays, because a page can name the item in another way.
+    assert [page["url"] for page in read["input"]["pages"]] == ([named[0]] if first else [unrelated[0], named[0]])
+
+
 def test_a_link_below_one_result_can_be_a_result_of_another_search():
     from nullion.agent_turn.destinations import _links_below_results
 

@@ -72,9 +72,9 @@ def alert_text(text: str) -> str:
     return line if len(line) <= _MAX_TEXT else line[:_MAX_TEXT - 1].rstrip() + "…"
 
 
-async def send_alert(subscription: dict, key: ec.EllipticCurvePrivateKey, text: str) -> bool:
-    """Send one alert. False means that this phone no longer wants any."""
-    body = encrypt(json.dumps({"text": alert_text(text)}).encode(), subscription["keys"])
+async def send_alert(subscription: dict, key: ec.EllipticCurvePrivateKey, text: str, request: str | None = None) -> bool:
+    """Send one alert, with ``request`` about a request for an OK. False means that this phone no longer wants any."""
+    body = encrypt(json.dumps({"text": alert_text(text), **({"request": request} if request else {})}).encode(), subscription["keys"])
     try:
         async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
             reply = await client.post(subscription["endpoint"], content=body, headers={

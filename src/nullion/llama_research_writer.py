@@ -180,12 +180,12 @@ class _PublicationSubmission(TypedDict):
     search_queries: NotRequired[_SearchBatch[_ReceivedSearch]]
 
 
-def publication_submission_schema(outcomes, *, captions, destination_checks, outcome_updates, headline):
+def publication_submission_schema(outcomes, *, captions, destination_checks, outcome_updates, headline, earlier=()):
     from nullion.page_answer import items_schema
 
     schema = deepcopy(_publication_schema(_PublicationSubmission))
     properties = schema['properties']
-    properties['items']['items'] = items_schema(outcomes)
+    properties['items']['items'] = items_schema(outcomes, earlier=earlier)
     properties['search_queries']['items']['properties']['outcome'] = {'enum': list(outcomes)}
     properties.update(captions=captions, destination_checks=destination_checks,
                       outcome_updates=outcome_updates, headline=headline)
@@ -252,7 +252,7 @@ def lookup_instruction(browser, *, only, review):
         )
     if review:
         instruction += (
-            '\nFor each named gap, first check the captured pages. If one answers the missing field, submit it using retained_item. '
+            '\nFor each named gap, first check the captured pages. If one answers the missing field, submit it for that item. '
             'Request further lookups only for fields that no captured page answers.'
         )
     return instruction

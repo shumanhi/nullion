@@ -1614,11 +1614,15 @@ class _TurnCompletion:
 
     def _name_unopened_pages(self):
         from nullion.request_outcomes import name_unopened_pages_once
+        from nullion.search_coverage import page_of_last_visit
 
         if not self.final_text or self.suspended_for_approval or _state_is_scheduled_task_run(self.state):
             return
         shown = name_unopened_pages_once(
-            self.final_text, (self.state.get("response_presentation") or {}).get("numbered_choices") or ())
+            self.final_text, (self.state.get("response_presentation") or {}).get("numbered_choices") or (),
+            # The facts of a list have their own proof. In a written answer the status warns of a page that proves nothing.
+            visited=page_of_last_visit(self.state.get("tool_results")) if self.workflow is not None and any(
+                row.get("itemized") for row in self.workflow.outcomes.values()) else "")
         if self.completion_failure_reply == self.final_text:
             self.completion_failure_reply = shown
         self.final_text = shown

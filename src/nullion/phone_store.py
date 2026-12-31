@@ -56,6 +56,7 @@ _ADDED = (("phones", "announced", "INTEGER NOT NULL", "1"), ("files", "chat", "T
 
 _UPLOAD_ID = re.compile(r"[0-9a-f-]{36}")
 _PHONE = "phone, user_id, name, paired_at, seen_at"
+_DEVICES = frozenset({"iPhone", "iPad", "Android phone", "Browser"})  # What the page calls the device it runs on.
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +66,10 @@ class Phone:
     name: str
     paired_at: float
     seen_at: float | None
+
+    def __post_init__(self):
+        if self.name not in _DEVICES:
+            object.__setattr__(self, "name", "Phone")
 
 
 class PhoneStore:
@@ -173,8 +178,10 @@ class PhoneStore:
             row = db.execute("DELETE FROM codes WHERE id = ? AND expires_at > ? RETURNING user_id", (_code_id(secret), now)).fetchone()
             if row is None:
                 return None
-            db.execute("INSERT OR REPLACE INTO phones (phone, user_id, name, paired_at, announced) VALUES (?, ?, ?, ?, 0)", (phone, row["user_id"], name[:40] or "Phone", now))
-        return Phone(phone, row["user_id"], name[:40] or "Phone", now, None)
+            paired = Phone(phone, row["user_id"], name, now, None)
+            db.execute("INSERT OR REPLACE INTO phones (phone, user_id, name, paired_at, announced) VALUES (?, ?, ?, ?, 0)",
+                       (phone, paired.user_id, paired.name, now))
+        return paired
 
     # ── Phones ─────────────────────────────────────────────────────────────
     def phones(self, user_id: str | None = None) -> list[Phone]:

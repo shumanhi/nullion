@@ -284,7 +284,7 @@ class AppDeliveries:
     def _brief(payload: dict) -> dict:
         if "text" not in payload:
             return payload
-        line = next((part.strip(" *#") for part in payload["text"].splitlines() if part.strip(" *#")), "")
+        line = next((part for row in payload["text"].splitlines() if (part := row.replace("**", "").strip(" *#"))), "")
         return {"title": line[:160], "kind": payload["kind"], "file_names": [entry["name"] for entry in payload["files"]]}
 
     def _seal(self, payload: dict) -> str:

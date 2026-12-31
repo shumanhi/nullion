@@ -598,13 +598,14 @@ LINKED_ROUNDS = 3
 # The calls that let the worker use the one website, and the actions it may take there.
 SITE_WORKER = "operate-site-"
 SITE_WORKER_STEPS = 20
+SITE_WORKER_SECONDS = 240  # The person waits for the answer. Whatever the visit has found by then goes to the writer.
 
 
 def may_ask_first(turn, scope, *, itemized=False):
     """What the writer can still ask for before it writes: linked pages, a few times, one round of searches, and its one website.
 
     This is the only place where a gap brings more reading for a written answer, so it is written once. A list asks for
-    linked pages once, before its second round has begun. The rest of that round is `_one_more_look`.
+    linked pages once, before its second round has begun, and for one website at any time. The rest of that round is `_one_more_look`.
     """
     from nullion.completion_pipeline import remaining_execution_calls
 
@@ -615,12 +616,10 @@ def may_ask_first(turn, scope, *, itemized=False):
             or turn.max_iterations is not None and turn.iterations + 1 >= turn.max_iterations
             or remaining is not None and remaining <= 1):
         return ()
-    if itemized:
-        return () if looks or budget.second_round_step else ("link",)
     # The number of linked pages is limited, not their time: a writer that knows where the answer stands is not finished.
-    asks = {"link": looks.count("link") < LINKED_ROUNDS,
+    asks = {"link": looks.count("link") < LINKED_ROUNDS and not (itemized and (looks or budget.second_round_step)),
             # The words of a search can be private, and a search engine would see them.
-            "search": "search" not in looks and not budget.second_round_over() and _only_public_results(turn.results),
+            "search": not itemized and "search" not in looks and not budget.second_round_over() and _only_public_results(turn.results),
             "site": "site" not in looks and any(_operate_named_site(
                 {**turn.state, "tool_results": turn.results, "tool_registry": turn.registry}, turn.checkpoint.outcomes, wanted=True, page=page)
                 for page in ("", *_opened_sites(turn.results)))}
@@ -802,6 +801,12 @@ def _second_look(turn, items, outcomes, unopened, budget):
     return {**updates, "pending_tool_batch": [read]}
 
 
+# A visit that ends at one stuck control brings nothing, although the page shows results.
+_SETTING_LEFT = ("If one setting of a search can't be changed, such as the number of people, read the results it shows anyway "
+                 "and say exactly which setting differs from what is asked. "
+                 "Dates are not such a setting: if they can't be set, report no price or availability.\n\n")
+
+
 def _operate_named_site(turn, outcomes, *, wanted=False, part="", page="", unmet=()):
     """Let the browser worker use the one website, once, when reading its pages left the request open.
 
@@ -861,7 +866,7 @@ def _operate_named_site(turn, outcomes, *, wanted=False, part="", page="", unmet
     calls = [("request_tool_scope", {**plan, "site_values": values})]
     if start := site and _worker_start(turn, site):  # Otherwise the model chooses where the worker starts.
         calls.append(("browser_run_task", {
-            "task": "Find on this website:\n- " + "\n- ".join(values), "url": start,
+            "task": _SETTING_LEFT + "Find on this website:\n- " + "\n- ".join(values), "url": start,
             "execution_kind": "adaptive_interaction", "max_steps": SITE_WORKER_STEPS,
             "interaction_reason": "The pages that were read on this website leave this open."}))
     batch = [{"type": "tool_use", "id": f"{SITE_WORKER}{why}-{uuid4().hex}", "name": name, "input": given} for name, given in calls]
@@ -1807,7 +1812,8 @@ def _refused_search_read(turn, receipts):
     from urllib.parse import urlsplit
 
     from nullion.agent_turn.destinations import _requested_pages, _supplied_pages
-    from nullion.plugins.browser_plugin.browser_config import untried_search_page, web_search_term
+    from nullion.plugins.browser_plugin.browser_config import untried_search_page
+    from nullion.search_coverage import web_search_term
     from nullion.request_outcomes import _reused_observation
     from nullion.research_budget import current_budget
 
@@ -2281,7 +2287,7 @@ def _items_of_other_lists(turn, receipts, workflow, scope, selected):
     An item page is one that a list read before linked to, never a page of the plan or of a search engine. An engine
     that refused on the same host says nothing about the pages of its lists.
     """
-    from nullion.plugins.browser_plugin.browser_config import configured_search_term
+    from nullion.search_coverage import is_results_page
 
     results = [row for row in turn.get("tool_results", ()) if browser_page_collection(row)]
     current = {row.invocation_id for row in receipts}
@@ -2290,13 +2296,13 @@ def _items_of_other_lists(turn, receipts, workflow, scope, selected):
               for link in doc.get("links") or () if isinstance(link, dict)}
     items = [(row.invocation_id in current, page.get("status") == "completed", urlparse(url).netloc)
              for row in results for page in row.output.get("pages") or ()
-             if (url := page.get("requested_url")) in linked and url not in planned and not configured_search_term(url)]
+             if (url := page.get("requested_url")) in linked and url not in planned and not is_results_page(url)]
     latest = [opened for now, opened, _ in items if now]
     if not latest or any(latest):
         return []
     closed = frozenset(host for _, _, host in items) - {host for _, opened, host in items if opened}
     earlier = [row for row in results if row.invocation_id not in current]
-    lists = {url for url in _read_addresses_of(earlier) if url and not configured_search_term(url)}
+    lists = {url for url in _read_addresses_of(earlier) if url and not is_results_page(url)}
     rows = _listed_rows(lists.difference(turn.get("public_item_pages") or ()), earlier)
     return _planned_details(turn, rows, workflow, scope, selected=selected, closed=closed) or [] if rows else []
 
@@ -2306,14 +2312,13 @@ def _menu_links_of_items(results, receipts, rows):
 
     An item's page, or a narrower list, was linked by a heading of an earlier list of the same site.
     Its headings, the pages below its own address and its links to other sites still count."""
-    from nullion.plugins.browser_plugin.browser_config import configured_search_term
-    from nullion.search_coverage import page_address
+    from nullion.search_coverage import is_results_page, page_address
 
     current = {row.invocation_id for row in receipts}
     # An engine links its results through its own address. They belong to other sites.
     listed = {page_address(link["url"]) for row in results if browser_page_collection(row) and row.invocation_id not in current
               for doc in row.output.get("documents") or () if isinstance(doc, Mapping) and doc.get("url")
-              and not configured_search_term(doc["url"])
+              and not is_results_page(doc["url"])
               for link in doc.get("links") or () if isinstance(link, Mapping) and isinstance(link.get("url"), str)
               and link.get("listing_heading_link") and urlparse(link["url"]).netloc == urlparse(doc["url"]).netloc}
     items = {address for row in receipts for page in row.output.get("pages") or () if isinstance(page, Mapping)
@@ -2352,9 +2357,9 @@ def _planned_details(turn, receipts, workflow, scope, *, listing_only=False, sel
     elif not fields:
         return None
     # Search navigation and suggested questions are not publisher leads.
-    from nullion.search_coverage import public_search_term
+    from nullion.search_coverage import is_results_page
 
-    if not slots or any(public_search_term(page.get("requested_url"))
+    if not slots or any(is_results_page(page.get("requested_url"))
                         for receipt in receipts for page in receipt.output.get("pages", ())):
         return None
     candidates = []
@@ -2453,7 +2458,7 @@ def _name_lists(receipts, plans=()):
 
     from nullion.research_evidence_nodes import dated_name_records, listed_name_records
     from nullion.research_ranking import in_date_order, rank_list_records
-    from nullion.search_coverage import public_search_term
+    from nullion.search_coverage import is_results_page
 
     order = next((field["order_by_date"] for plan in plans for field in plan["itemized"]["fields"]
                   if field.get("order_by_date") and not field.get("date_window")), None)
@@ -2461,7 +2466,7 @@ def _name_lists(receipts, plans=()):
     today = date.today()
     for row in receipts:
         for number, document in enumerate(row.output.get("documents") or ()) if browser_page_collection(row) else ():
-            if not isinstance(document, dict) or public_search_term(document.get("url") or ""):
+            if not isinstance(document, dict) or is_results_page(document.get("url") or ""):
                 continue
             if order and (dated := dated_name_records(document, today=today)):
                 records = in_date_order(dated, order, today=today, when=lambda record: record[3])
@@ -2499,12 +2504,12 @@ def _names_of_other_sites_first(links, candidates, results):
     This only orders the next pages. Without such an item, every link keeps its place.
     """
     from nullion.evidence_alignment import title_key
-    from nullion.search_coverage import public_search_term
+    from nullion.search_coverage import is_results_page
 
     texts = {}
     for row in _current_completed_receipts(results):
         for document in (row.output.get("documents") or ()) if browser_page_collection(row) else ():
-            if isinstance(document, dict) and not public_search_term(url := document.get("url") or ""):
+            if isinstance(document, dict) and not is_results_page(url := document.get("url") or ""):
                 texts.setdefault(urlparse(url).netloc, []).append(" ".join(title_key(str(document.get("text") or "")).split()))
     known = set()
     for row in candidates:
@@ -2523,7 +2528,7 @@ def _named_sources_in_turn(links, plans, results):
     and links of no named source come last.
     """
     from nullion.evidence_alignment import named_sources_of
-    from nullion.search_coverage import public_search_term
+    from nullion.search_coverage import is_results_page
 
     sources = [source for plan in plans for source in plan["itemized"].get("named_sources") or ()]
     if not links or not sources:
@@ -2535,7 +2540,7 @@ def _named_sources_in_turn(links, plans, results):
             queue[url] = title
     for row in _current_completed_receipts(results):
         for document in (row.output.get("documents") or ()) if browser_page_collection(row) else ():
-            if isinstance(document, dict) and not public_search_term(url := document.get("url") or ""):
+            if isinstance(document, dict) and not is_results_page(url := document.get("url") or ""):
                 read.update(named_sources_of(sources, url, document.get("document_title") or ""))
     order = sorted(queues, key=lambda name: read[name])
     return {url: links[url] for url in (*roundrobin(*(queues[name] for name in order)), *others)}
@@ -2569,7 +2574,7 @@ def _search_batch_coverage_need(state, results, call_id, pages):
     A page opened for one record's missing fact is always waited for.
     """
     from nullion.agent_turn.destinations import _completed_web_search_records
-    from nullion.search_coverage import browser_page_collection, public_search_term
+    from nullion.search_coverage import browser_page_collection, is_results_page
 
     phase, ids = state.get("public_read_batch") or (None, ())
     outcomes = getattr(state.get("workflow_checkpoint"), "outcomes", None)
@@ -2585,7 +2590,7 @@ def _search_batch_coverage_need(state, results, call_id, pages):
     found = {row.get(key) for row in _completed_web_search_records(results) for key in ("url", "canonical_url")}
     for result in results:
         for document in (result.output.get("documents") or ()) if browser_page_collection(result) else ():
-            if isinstance(document, dict) and public_search_term(document.get("url")):
+            if isinstance(document, dict) and is_results_page(document.get("url")):
                 found.update(link.get("url") for link in document.get("links") or () if isinstance(link, dict))
     return need if all(isinstance(page, dict) and page.get("url") in found for page in pages) else None
 

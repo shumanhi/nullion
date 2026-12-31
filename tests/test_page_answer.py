@@ -456,6 +456,28 @@ def test_the_form_offers_only_planned_details():
     assert not valid({'facts': [fact], 'links': []})
 
 
+@pytest.mark.parametrize('names', [('Haus Nord', 'Haus Süd'), ('北の宿', '南の宿')])
+def test_the_form_offers_a_number_only_for_an_earlier_item(names):
+    # Without earlier items, a writer gave eight planned names as numbers, and nothing was left of its answer.
+    listed = {'list': {**plan(NOTE)['list']['itemized'], 'requested_subjects': [{'name': name} for name in names]}}
+    first, later = (Draft202012Validator(items_schema(listed, earlier=earlier)).is_valid for earlier in ((), (1, 3)))
+    assert first({'name': names[0], 'facts': [], 'links': []}) and later({'name': names[0], 'facts': [], 'links': []})
+    assert not first({'retained_item': 1, 'facts': [], 'links': []}) and not first({'facts': [], 'links': []})
+    assert [number for number in range(5) if later({'retained_item': number, 'facts': [], 'links': []})] == [1, 2, 3]
+    # The plan of the second one has changed. Not every provider takes a choice of numbers, so the description names them.
+    assert '1, 3' in items_schema(listed, earlier=(1, 3))['properties']['retained_item']['description']
+
+
+def test_the_writer_sees_only_the_earlier_items_whose_plan_is_the_same():
+    from types import SimpleNamespace as Row
+    from nullion.agent_turn.writer import _earlier_items
+
+    same, changed = (Row(outcome_id='list', review=Row(same_targets=lambda plan, fits=fits: fits)) for fits in (True, False))
+    gone = Row(outcome_id='andere', review=same.review)
+    turn = Row(checkpoint=Row(outcomes=plan(NOTE)), state={'retained_itemized_results': (same, changed, gone, same)})
+    assert _earlier_items(turn) == [(1, same), (4, same)]
+
+
 def test_an_item_names_its_list_only_if_there_are_several():
     one, two = (items_schema({key: plan(NOTE)['list']['itemized'] for key in keys}) for keys in (('list',), ('list', '別のリスト')))
     assert 'outcome' not in one['properties'] and two['properties']['outcome']['enum'] == ['list', '別のリスト'] and 'outcome' in two['required']
@@ -1247,7 +1269,7 @@ def test_no_list_ever_shows_the_price_of_another_submitted_item_as_its_own(price
     rows = read(programme(*((name, f'€{price}') for name, price in zip(names, prices))))
     found = answer(plan(NOTE, PRICE), [item(name, ('price', f'€{prices[other if at == mine else at]}', 'P1', f'20:00 €{prices[other if at == mine else at]}'),
                                             ('note', 'Live', 'P1', name)) for at, name in enumerate(names)], rows)
-    assert doubted(found[mine], f'20:00 €{prices[other]}')
+    assert doubted(found[mine], f'€{prices[other]}')
 
 
 @pytest.mark.parametrize('text,quote,claim', [
@@ -1265,7 +1287,7 @@ def test_a_show_without_a_price_never_gets_the_one_of_the_next_show_as_its_own()
     one, two = 'Nachtmusik mit Lena Sommer', 'Tanzabend der Roten Schuhe'
     rows = read(programme((one, 'EINTRITT FREI'), (two, '€34')))
     found, = answer(plan(NOTE, PRICE), [item(one, ('price', '€34', 'P1', 'GROSSER SAAL 20:00 €34'), ('note', 'Live', 'P1', one))], rows)
-    assert doubted(found, 'GROSSER SAAL 20:00 €34')
+    assert doubted(found, '€34')
 
 
 @pytest.mark.parametrize('quote,other', [
@@ -1306,15 +1328,15 @@ def test_an_unclear_price_takes_no_rating_of_another_item_along(rating, kept):
 def test_a_number_without_a_currency_that_stands_with_another_link_gets_a_mark():
     rows = read(page(f'{RED}\nGamma Lampe Gelb 90', url=SITE + 'liste', links=((SITE + '1', RED), (SITE + '3', 'Gamma Lampe Gelb'))))
     found, = answer(plan(NOTE, PRICE), [item(RED, ('price', '€90', 'P1', 'Gamma Lampe Gelb 90'), ('note', 'Rot', 'P1', RED))], rows)
-    assert doubted(found, 'Gamma Lampe Gelb 90')
+    assert doubted(found, '€90')
 
 
 @pytest.mark.parametrize('text, whole', [
     ('$90, seats 400 people', False), ('$90, open until 11 PM', False), ('$90 for two', True), ('$90.00', True)])
 def test_a_doubted_fact_repeats_no_number_that_the_shown_words_lack(text, whole):
-    found, = answer(plan(NOTE, PRICE), [item(RED, ('price', text, 'P1', 'Gamma\n$90'), ('note', 'Rot', 'P1', RED))],
-                    read(page(f'{RED}\n$70\nGamma\n$90')))
-    assert doubted(found, 'Gamma $90')
+    found, _ = answer(plan(NOTE, PRICE), [item(RED, ('price', text, 'P1', 'Gamma Lampe\n$90'), ('note', 'Rot', 'P1', RED)), item('Gamma Lampe', ('note', 'Neu', 'P1', 'Gamma Lampe'))],
+                      read(page(f'{RED}\n$70\nGamma Lampe\n$90')))
+    assert doubted(found, 'Gamma Lampe $90')
     field, = [field for field in found.presentation.fields if field.label == 'Preis']
     assert field.statement.startswith(text) is whole
 
@@ -2411,32 +2433,42 @@ def test_a_shown_page_is_not_also_named_as_unreadable(monkeypatch):
 # --- Doubted facts ---
 
 @pytest.mark.parametrize(('text', 'quote', 'said'), [
-    # The page's own words stand beside the claim, unless the claim holds them already.
-    ('$90 im Angebot', 'Gamma\n$90', '$90 im Angebot – “Gamma $90”'), ('$90', '$90', '$90'),
+    # The page's own words stand beside the claim if they name another submitted item.
+    ('$90 im Angebot', 'Gamma Lampe\n$90', '$90 im Angebot – “Gamma Lampe $90”'), ('$90', '$90', '$90'),
+    ('$90 im Angebot', '$90\nZum Shop', '$90 im Angebot'),
     # A number that the page doesn't give is never repeated, only what the page says.
-    ('$95 mit Versand', 'Gamma\n$90', '“Gamma $90”'), ('4.8 von 5', '4.1 stars', '“4.1 stars”'),
+    ('$95 mit Versand', 'Gamma Lampe\n$90', '“Gamma Lampe $90”'), ('4.8 von 5', '4.1 stars', '“4.1 stars”'),
     # A quote joined from two places shows both.
-    ('$90 im Angebot', 'Gamma ... $90', '$90 im Angebot – “Gamma ... $90”')])
-def test_a_doubted_fact_stands_beside_the_words_of_the_page(text, quote, said):
-    found, = answer(plan(NOTE, PRICE), [item(RED, ('price', text, 'P1', quote), ('note', 'Rot', 'P1', RED))],
-                    read(page(f'{RED}\n$70\n3.2 stars\nGamma\n$90\n4.1 stars')))
+    ('$90 im Angebot', 'Gamma Lampe ... $90', '$90 im Angebot – “Gamma Lampe ... $90”')])
+def test_a_doubted_fact_stands_beside_the_words_that_name_another_item(text, quote, said):
+    found, _ = answer(plan(NOTE, PRICE), [item(RED, ('price', text, 'P1', quote), ('note', 'Rot', 'P1', RED)), item('Gamma Lampe', ('note', 'Neu', 'P1', 'Gamma Lampe'))],
+                      read(page(f'{RED}\n$70\n3.2 stars\nGamma Lampe\n$90\nZum Shop\n4.1 stars', links=((SITE + 'shop', 'Zum Shop'),))))
     field, = [field for field in found.presentation.fields if field.label == 'Preis']
     assert (field.value, field.confirmed, field.refused, field.statement) == (None, False, False, said)
+
+
+@pytest.mark.parametrize('first, second', [
+    (RED, BLUE), ('赤いランプ 一号', '青いランプ 二号'), ('Hilton Boston', 'Hilton Boston Downtown'), ('Hilton Boston Downtown', 'Hilton Boston')])
+def test_a_doubted_fact_shows_whose_value_it_can_be(first, second):
+    row = [item(first, ('price', '$90 heute', 'P1', f'{second}\n$90'), ('note', 'Neu', 'P1', first)), item(second, ('price', '$90', 'P1', '$90'))]
+    found = answer(plan(NOTE, PRICE), row, read(page(f'{first}\n$70\n{second}\n$90')))
+    assert shown(found[0], 'Preis') is None
+    assert [field.statement for field in found[0].presentation.fields if field.label == 'Preis'] == [f'$90 heute – “{second} $90”']
 
 
 def test_long_words_of_a_page_are_cut():
     from nullion.page_answer import MOST_WORDS
 
-    quote = 'Gamma ' + 'Wort ' * 100 + '$90'
-    found, = answer(plan(NOTE, PRICE), [item(RED, ('price', '$90', 'P1', quote), ('note', 'Rot', 'P1', RED))], read(page(f'{RED}\n$70\n{quote}')))
+    quote = 'Gamma Lampe ' + 'Wort ' * 100 + '$90'
+    found, _ = answer(plan(NOTE, PRICE), [item(RED, ('price', '$90', 'P1', quote), ('note', 'Rot', 'P1', RED)), item('Gamma Lampe', ('note', 'Neu', 'P1', 'Gamma Lampe'))], read(page(f'{RED}\n$70\n{quote}')))
     said = next(field.statement for field in found.presentation.fields if field.label == 'Preis')
-    assert '$90 – “Gamma Wort' in said and said.endswith(' …”') and len(said) < MOST_WORDS + 20
+    assert '$90 – “Gamma Lampe Wort' in said and said.endswith(' …”') and len(said) < MOST_WORDS + 20
 
 
 def test_a_doubted_fact_never_makes_an_item_fit():
     budget = {**PRICE, 'required': True, 'qualifies_item': True}
     found, = answer(plan(NOTE, budget), [item(RED, ('price', '$90', 'P1', 'Gamma\n$90'), ('note', 'Rot', 'P1', RED))], read(page(f'{RED}\n$70\nGamma\n$90')))
-    assert doubted(found, 'Gamma $90') and not found.eligible
+    assert doubted(found, '$90') and not found.eligible
 
 
 def test_a_fact_without_a_place_on_its_page_is_still_refused():
@@ -2482,3 +2514,227 @@ def test_a_time_written_after_its_day_is_shown_once_and_without_a_mark(said):
              links=[{'link': 'P1'}])], read(page('Ice Skating\nJanuary 2, 2027, 8:00am–11:59pm\nJoin us.', title='Ice Skating')))
     field, = found.presentation.fields
     assert (field.value, field.schedule_note, field.note_has_time, field.note_unsure) == ('2027-01-02 08:00', said, True, False)
+
+
+# --- The link of an item on a list ---
+
+HOP = 'https://werbung.test/klick?id=7&ziel='
+
+
+def product(number):
+    # The address repeats the words of the search that found it, in a form that a referrer library knows as a search.
+    return f'https://www.amazon.com/lampe-{number}/dp/B00{number}/ref=sr_1_{number}?keywords=lampe&qid=17&sr=8-{number}'
+
+
+def entry(url, text):
+    return {'url': url, 'text': text, 'heading_link': True}
+
+
+def listing(text, links, **coverage):
+    return read({**page(text, url='https://www.amazon.com/s?k=lampe', title='Shop: lampe'), 'links': links,
+                 'link_coverage': {'scope_found': True, 'truncated': bool(coverage), **coverage}})
+
+
+NAMES = [('Lampe Aurora mit Holzfuß', 'Lampe Borealis aus Glas'), ('青い 星 ランプ 木製', '赤い 月 ランプ 硝子')]
+
+
+@pytest.mark.parametrize('names', NAMES)
+@pytest.mark.parametrize('menu', [0, 200])
+def test_entries_of_a_list_go_to_the_writer_before_its_menu(names, menu):
+    menus = [{'url': f'https://www.amazon.com/abteilung/{at}', 'text': f'Abteilung {at}'} for at in range(menu)]
+    pages = listing('\n'.join(names), [*menus, *(entry(product(at), name) for at, name in enumerate(names, 1))])
+    links = PageEvidence([pages]).pages[0].links
+    assert [link.url for link in links][-2:] == [product(1), product(2)] and len(links) == min(80, menu + 2)
+    assert len({link.evidence_ref for link in links}) == len(links)
+
+
+@pytest.mark.parametrize('names', NAMES)
+@pytest.mark.parametrize('advert', [
+    HOP + 'https%3A%2F%2Fwww.amazon.com%2Fkurz%2FB001', 'https://werbung.test/k/7/https://www.amazon.com/kurz/B001',
+    'https://www.amazon.com/klick?ziel=%2Fkurz%2FB001'])
+def test_an_advert_never_stands_for_an_item_that_the_page_links_itself(names, advert):
+    first, second = names
+    pages = listing(f'{first}\n12 €\n{first}\n12 €\n{second}\n9 €', [
+        {'url': advert, 'text': f'{first}\n{first}'}, entry(product(1), first), {'url': HOP + 'https%3A%2F%2Fwww.amazon.com%2F2', 'text': second}])
+    # Without another link of the page the advert stays, because nothing else leads to the item.
+    assert [link.url for link in PageEvidence([pages]).pages[0].links] == [product(1), HOP + 'https%3A%2F%2Fwww.amazon.com%2F2']
+    assert answer(plan(PRICE, LINK), [item(first, ('price', '12 €', 'P1', '12 €'))], pages)[0].presentation.listed_url == product(1)
+
+
+@pytest.mark.parametrize('ticket', [
+    'https://karten.test/e/1?zurueck=https%3A%2F%2Fwww.amazon.com%2Fkalender', 'https://partner.test/c/9?u=https%3A%2F%2Fkarten.test%2Fe%2F1'])
+def test_a_ticket_link_of_another_site_is_no_advert(ticket):
+    links = [{'url': 'https://www.amazon.com/karten', 'text': 'Karten kaufen'}, {'url': ticket, 'text': 'Karten kaufen'}]
+    assert [link.url for link in PageEvidence([listing('Karten kaufen', links)]).pages[0].links] == [link['url'] for link in links]
+
+
+@pytest.mark.parametrize('url', ['https://www.google.com/maps?q=lampe', 'https://www.google.com/maps/place/lampe', 'https://www.google.com/url?q=https://lampe.test/'])
+def test_a_map_or_redirect_of_a_configured_engine_is_not_picked_for_an_item(url):
+    name = NAMES[0][0]
+    found, = answer(plan(PRICE, LINK), [item(name, ('price', '12 €', 'P1', '12 €'))], listing(f'{name}\n12 €', [entry(url, name)]))
+    assert found.presentation.listed_url is None
+
+
+@pytest.mark.parametrize('name', [names[0] for names in NAMES])
+def test_a_list_on_the_host_of_an_engine_keeps_the_links_of_its_items(name):
+    home = 'https://www.google.com/about/angebote/'
+    pages = read({**page(f'{name}\n12 €', url=home, title='Angebote'), 'links': [entry(home + '1', name)],
+                  'link_coverage': {'scope_found': True, 'truncated': False}})
+    found, = answer(plan(PRICE, LINK), [item(name, ('price', '12 €', 'P1', '12 €'))], pages)
+    assert found.presentation.listed_url == home + '1'
+
+
+@pytest.mark.parametrize('names', NAMES)
+@pytest.mark.parametrize('links', [[], [{'link': 'P1'}]])
+def test_a_list_named_like_the_item_is_not_its_own_page(names, links):
+    first, second = names
+    pages = listing(f'{first}\n12 €\n{second}\n9 €', [entry(product(1), first), entry(product(2), second)])
+    pages.output['documents'][0]['document_title'] = first
+    found, = answer(plan(PRICE, LINK), [item(first, ('price', '12 €', 'P1', '12 €'), links=links)], pages)
+    assert shown(found, 'Seite') == found.presentation.listed_url == product(1)
+
+
+@pytest.mark.parametrize('part', ['/bewertungen', '#bewertungen', '?farbe=rot'])
+def test_the_page_of_an_item_stays_its_link_beside_links_to_parts_of_it(part):
+    name = NAMES[0][0]
+    pages = read({**page(f'{name}\n12 €', url=SITE + 'w/1', title=name), 'links': [entry(SITE + 'w/1' + part, name)]})
+    found, = answer(plan(PRICE, LINK), [item(name, ('price', '12 €', 'P1', '12 €'), links=[{'link': 'P1'}])], pages)
+    assert shown(found, 'Seite') == SITE + 'w/1'
+
+
+@pytest.mark.parametrize('names', NAMES)
+@pytest.mark.parametrize(('path', 'other'), [('dp/B001', 'dp/B002'), ('ware/aurora', 'sammlung/holz/aurora'), ('karten', '')])
+@pytest.mark.parametrize('links', [[], [{'link': 'P1'}]])
+def test_the_page_of_an_item_does_not_lose_to_another_page_with_its_name(names, path, other, links):
+    name = names[0]
+    pages = read({**page(f'{name}\n12 €\n{names[1]}\n{name}', url=SITE + path, title=name), 'links': [entry(SITE + other, name)]})
+    found, = answer(plan(PRICE, LINK), [item(name, ('price', '12 €', 'P1', '12 €'), links=links)], pages)
+    assert found.presentation.listed_url is None and shown(found, 'Seite') == (SITE + path if links else None)
+
+
+@pytest.mark.parametrize('given', ['P1-1', 'P1-3'])
+def test_two_links_of_an_item_keep_their_own_fields(given):
+    name, maker = NAMES[0][0], 'https://aurora.test/'
+    pages = listing(f'{name}\n12 €\n{name}\n21 €', [entry(product(1), name), {'url': maker, 'text': name + ' Hersteller'}, entry(product(3), name)])
+    site = {**LINK, 'id': 'site', 'label': 'Hersteller', 'link_authority': 'publisher'}
+    found, = answer(plan(PRICE, LINK, site), [item(name, ('price', '12 €', 'P1', '12 €'), links=[
+        {'link': given, 'field': 'link'}, {'link': 'P1-2', 'field': 'site'}])], pages)
+    assert found.presentation.listed_url == shown(found, 'Seite') == product(1) and shown(found, 'Hersteller') == maker
+
+
+def test_a_wish_for_the_own_website_is_not_met_by_the_page_of_a_guide():
+    name = NAMES[0][0]
+    pages = listing(f'{name}\n12 €', [entry(product(1), name)])
+    found, = answer(plan(PRICE, {**LINK, 'link_authority': 'publisher'}), [item(name, ('price', '12 €', 'P1', '12 €'))], pages)
+    assert not shown(found, 'Seite') and found.presentation.listed_url == product(1)
+
+
+@pytest.mark.parametrize('names', NAMES)
+@pytest.mark.parametrize('given', [False, True])
+def test_an_item_gets_its_own_link_from_the_place_of_its_price(names, given):
+    first, second = names
+    pages = listing(f'{first}\n12 €\n{second}\n9 €\n{first}\n21 €',
+                    [entry(product(1), first), entry(product(2), second), entry(product(3), first)])
+    # The writer leaves the link out, or takes that of the other item with the very same name.
+    for price, own, wrong in (('12 €', 1, 'P1-3'), ('21 €', 3, 'P1-1')):
+        found, = answer(plan(PRICE, LINK), [item(first, ('price', price, 'P1', price), links=[{'link': wrong}] if given else [])], pages)
+        assert found.presentation.listed_url == shown(found, 'Seite') == product(own)
+
+
+def test_one_link_stands_for_several_places_only_if_no_other_link_can_be_missing():
+    name, text = NAMES[0][0], f'{NAMES[0][0]}\n12 €\n{NAMES[0][0]}\n21 €'
+    advert = {**entry(HOP + 'https%3A%2F%2Fwww.amazon.com%2F1', name)}
+    # The browser counts only links that head an entry, so it says nothing about others.
+    for link, kept in ((entry(product(1), name), True), ({'url': product(1), 'text': name}, False), (advert, False)):
+        found, = answer(plan(PRICE, LINK), [item(name, ('price', '21 €', 'P1', '21 €'))], listing(text, [link], entries_truncated=False))
+        assert (found.presentation.listed_url == link['url']) is kept
+
+
+@pytest.mark.parametrize(('links', 'coverage'), [((1,), {'entries_truncated': True}), ((1, 2, 3), {})])
+def test_a_link_stays_open_if_the_page_does_not_tell_items_of_one_name_apart(links, coverage):
+    name = NAMES[0][0]
+    pages = listing(f'{name}\n12 €\n{name}\n21 €', [entry(product(at), name) for at in links], **coverage)
+    found, = answer(plan(PRICE, LINK), [item(name, ('price', '21 €', 'P1', '21 €'))], pages)
+    assert found.presentation.listed_url is None and shown(found, 'Preis') == '21 €'
+
+
+def test_a_link_that_the_writer_chose_for_a_different_page_stays():
+    name, venue = NAMES[0][0], 'https://aurora.test/'
+    pages = listing(f'{name}\n12 €', [entry(product(1), name), {'url': venue, 'text': name + ' Hersteller'}])
+    found, = answer(plan(PRICE, LINK), [item(name, ('price', '12 €', 'P1', '12 €'), links=[{'link': 'P1-2'}])], pages)
+    assert found.presentation.listed_url == venue
+
+
+def with_item_links(answer, items, *others, growing=False):
+    """A written answer after a visit that gave each item's own address, as the person sees it."""
+    from nullion.page_answer import _with_sources
+    from nullion.request_outcomes import ground_research_links, show_page_links
+
+    work = worker_rows(*((number, name, None) for number, (name, _) in enumerate(items)))
+    for row, (_, address) in zip(work.output['observations'], items):
+        row.update({'own_url': SITE + address} if address else {})
+    results = [work, *others]
+    evidence = PageEvidence(results)
+    linked = _with_sources(answer, evidence, {row.invocation_id: row for row in results}, growing=growing)
+    shown = show_page_links(linked, evidence.addresses, growing=growing)
+    # Also the check of an answer that comes without the form keeps these links.
+    assert growing or others or ground_research_links(shown, results, lambda result: True) == shown
+    return shown
+
+
+@pytest.mark.parametrize('growing', [False, True])
+@pytest.mark.parametrize('first, second', [('Aurora', 'Zur Alten Birke'), ('青空', '北の宿')])
+def test_a_name_in_a_written_table_or_list_links_the_page_that_a_visit_tied_to_it(first, second, growing):
+    items, note = ((first + '軒', 'a'), (second, 'b')), '' if growing else ' (not opened)'
+    first += '軒'
+    a, b = f'[{first}]({SITE}a){note}', f'[{second}]({SITE}b){note}'
+    for text, wanted in (
+            (f'| Name | Zeit |\n|---|---|\n| {first} | 19:00 |\n| **{second}** | 20:00 |', (f'| {a} | 19:00 |', f'| **{b}** | 20:00 |')),
+            (f'- **{first}** – 19:00\n- {second}: 20:00', (f'- **{a}** – 19:00', f'- {b}: 20:00')),
+            # A longer name is another item, a second place needs no second link, and running text stays as it is.
+            (f'{first} ist offen.\n\n1. {first} Süd: 18:00\n2. {first}\n3. {first}', (f'{first} ist offen.', f'1. {first} Süd: 18:00', f'2. {a}', f'3. {first}')),
+            # The writer's own link counts.
+            (f'- {first}: 19:00\n- [{second}](P1-2): 20:00', (f'- {a}: 19:00', f'- {b}: 20:00'))):
+        shown = with_item_links(text, items, growing=growing)
+        assert all(line in shown.split('\n') for line in wanted) and shown.count(f'({SITE}a)') == 1, shown
+
+
+@pytest.mark.parametrize('items', [
+    (('Nordstraße', ''), ('Südstraße', '')),  # The visit tied no address to them.
+    (('Nordstraße', 'katalog'), ('Südstraße', 'katalog')),  # All branches lead to the start page of the catalog.
+    (('Nordstraße', 'a'), ('Nordstraße', 'b'))])
+def test_a_name_without_an_address_of_its_own_stays_a_word(items):
+    table = '| Filiale | Bestand |\n|---|---|\n| Nordstraße | 2 |\n| Südstraße | 1 |'
+    assert with_item_links(table, items) == table
+
+
+def test_an_item_whose_page_was_opened_is_not_called_unopened():
+    shown = with_item_links('- Aurora: 19:00', (('Aurora', 'a'),), read(page('Aurora 19:00', url=SITE + 'a')))
+    assert shown == f'- [Aurora]({SITE}a): 19:00', shown
+
+
+@pytest.mark.parametrize('north, south', [('Aurora', 'Aurora – Süd'), ('青空軒', '青空軒 (南)')])
+def test_a_longer_name_of_another_item_never_gets_the_shorter_ones_page(north, south):
+    a, b = f'[{north}]({SITE}a) (not opened)', f'[{south}]({SITE}b) (not opened)'
+    assert with_item_links(f'- {south}: 18:00\n- {north}: 19:00', ((north, 'a'), (south, ''))) == f'- {south}: 18:00\n- {a}: 19:00'
+    # Its second row does not fall back to the shorter name either.
+    assert with_item_links(f'- {south}: 18:00\n- {south}: 20:00\n- {north}: 19:00', ((north, 'a'), (south, 'b'))) == (
+        f'- {b}: 18:00\n- {south}: 20:00\n- {a}: 19:00')
+
+
+def test_a_place_behind_the_hash_is_not_its_start_page():
+    shown = with_item_links('- Aurora: 19:00', (('Aurora', '#/a'),), read(page('Start', url=SITE)))
+    assert shown == '- Aurora: 19:00', shown
+
+
+def test_a_page_that_the_writer_cites_under_another_mark_links_once():
+    opened = read(page('Aurora 19:00', url=SITE + 'a'))
+    marks = [mark.id for mark in PageEvidence([worker_rows((0, 'Aurora', None)), opened]).pages if mark.url == SITE + 'a']
+    for mark in ('P1-1', *marks):
+        shown = with_item_links(f'- Aurora: 19:00\n\nMehr steht [dort]({mark}).', (('Aurora', 'a'),), opened)
+        assert shown.startswith('- Aurora: 19:00\n') and shown.count(SITE + 'a') == 1, shown
+
+
+def test_a_table_shown_as_code_stays_as_written():
+    text = '```\n| Aurora | 19:00 |\n```'
+    assert with_item_links(text, (('Aurora', 'a'),)) == text

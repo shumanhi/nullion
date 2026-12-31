@@ -31,9 +31,9 @@ def _packet(result, *, itemized):
     return '\n'.join(block['text'] for row in rows for block in row['content'])
 
 
-def test_the_writer_of_a_plain_answer_learns_what_stays_open():
+def test_the_writer_learns_what_stays_open_for_a_list_too():
     assert OPEN in _packet(_visit(OPEN), itemized=False)
-    assert OPEN not in _packet(_visit(OPEN), itemized=True)
+    assert OPEN in _packet(_visit(OPEN), itemized=True)
 
 
 @pytest.mark.parametrize('status', ['partial', 'completed'])

@@ -184,3 +184,12 @@ def test_a_paragraph_longer_than_half_a_message_is_split_between_its_lines():
     parts = [visible(text, opts) for text, opts in format_telegram_chunks(source, limit=600)]
     assert "".join(parts) == source
     assert parts[0].startswith("Kurz.\n\nZeile 0 ") and all(part.endswith("Tag\n") for part in parts[:-1])
+
+
+@pytest.mark.parametrize("level, start", [("none", "**SYSTEM: "), ("minimal", "⚙️ **SYSTEM: "), ("expressive", "⚙️ **SYSTEM: ")])
+def test_a_system_alert_follows_the_emoji_setting(monkeypatch, level, start):
+    from nullion import preferences
+    from nullion.chat_text import system_alert
+
+    monkeypatch.setattr(preferences, "load_preferences", lambda: preferences.Preferences(emoji_level=level))
+    assert system_alert("Nullion is restarting", "Chat may pause.") == f"{start}Nullion is restarting**\n\nChat may pause."

@@ -1090,7 +1090,7 @@ def run_browser_step(monkeypatch, arguments, *, supplied='user', read=None, cont
     arguments = {'task': '1月5日 二名', 'url': url, **arguments}
     arguments = _browser_invocation(
         SimpleNamespace(state={'user_message': request}, results=results, registry=registry, user_message=request),
-        SimpleNamespace(name='browser_run_task', arguments=arguments), None, context, dict(arguments))
+        SimpleNamespace(call_id='run', name='browser_run_task', arguments=arguments), None, context, dict(arguments))
 
     def step(kind, status='completed', output=None):
         def run(invocation):

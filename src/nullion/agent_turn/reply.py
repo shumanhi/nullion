@@ -877,7 +877,7 @@ class _ResearchReply:
 
     def _ask_first(self, pages):
         """The writer named what it still needs, so nothing is written yet."""
-        from nullion.agent_turn.discovery import ask_first
+        from nullion.agent_turn.discovery import SITE_WORKER, ask_first
 
         turn = self.prepared.turn
         reads = ask_first({**turn.state, "tool_results": turn.results, "tool_registry": turn.registry},
@@ -890,7 +890,7 @@ class _ResearchReply:
         if not batch:
             # Only the writer goes on. Without this, the calls of the step before would run once more.
             return {**self._progress(), **reads, "completion_recovery_pending": True}
-        turn.budget.read_again()
+        turn.budget.read_again(visit=batch[0]["id"].startswith(SITE_WORKER))
         return {**self._read_step(*batch), **reads}
 
     def _look_again(self):

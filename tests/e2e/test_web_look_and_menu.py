@@ -402,3 +402,156 @@ def test_a_live_answer_brings_its_own_options_and_ends_the_old_ones(chat) -> Non
         finally:
             browser.close()
             playwright.stop()
+
+
+def test_the_time_stands_beside_short_words_and_short_options_share_a_row(tmp_path) -> None:
+    app, _runtime, _registry = _web_app(tmp_path)
+    with _UvicornThread(app, _free_port()) as server:
+        playwright, browser, page, errors = _open_page(server.base_url)
+        try:
+            page.locator("#messages > .msg").wait_for()
+            page.set_viewport_size({"width": 1100, "height": 800})
+            page.evaluate("""() => {
+                document.getElementById('messages').innerHTML = '';
+                const show = (role, text) => { const bubble = _origAddMessage(role, text); ensureBubbleTimestamp(bubble); return bubble; };
+                show('user', 'شكرا');
+                offerChoices(show('bot', 'الأول\\n\\nالثاني\\n\\n1. نعم\\n2. لا\\n3. ' + 'ربما '.repeat(60)), ['a', 'b', 'c']);
+            }""")
+            box = lambda selector, at=0: page.locator("#messages " + selector).nth(at).bounding_box()
+            short, time = box(".msg.user .bubble"), box(".msg.user .message-time")
+            assert short["height"] < 40 and short["y"] < time["y"] < short["y"] + short["height"] - 10
+            assert box(".message-gap")["height"] == 6
+            rows = [box(".choice-list > li", at) for at in range(3)]
+            # The edge of an option can be seen on the answer, light and dark.
+            for theme in ("light", "dark"):
+                page.evaluate("theme => setTheme(theme)", theme)
+                page.wait_for_timeout(300)
+                colors = page.locator(".choice-list > li").first.evaluate(
+                    "row => [getComputedStyle(row).borderTopColor, getComputedStyle(row.closest('.bubble')).backgroundColor]")
+                assert _contrast(*colors) >= 3, (theme, colors)
+            assert rows[0]["y"] == rows[1]["y"] < rows[2]["y"] and rows[0]["height"] < 40
+            answer, time = box(".msg.bot .bubble"), box(".msg.bot .message-time")
+            for part in (*rows, time):  # Nothing sticks out, and the time is below the options.
+                assert part["x"] >= answer["x"] and part["x"] + part["width"] <= answer["x"] + answer["width"]
+            assert rows[2]["y"] + rows[2]["height"] <= time["y"]
+            page.locator(".msg.bot .bubble").hover()
+            reply = box(".msg.bot .reply-btn")
+            assert reply["x"] + reply["width"] <= time["x"] + time["width"]
+            # The title of a notice has a line of its own.
+            title, text = page.evaluate("""() => {
+                const notice = updateBubbleWithNotice(_origAddMessage('bot', ''), 'عنوان', 'نص');
+                const body = document.createRange();
+                body.selectNodeContents(notice.querySelector('.notice-title').nextSibling);
+                return [notice.querySelector('.notice-title').getBoundingClientRect().bottom, body.getBoundingClientRect().top];
+            }""")
+            assert text >= title - 2
+            assert errors == []
+        finally:
+            browser.close()
+            playwright.stop()
+
+
+def test_an_old_chat_keeps_the_space_between_its_paragraphs(tmp_path) -> None:
+    from playwright.sync_api import expect
+
+    from nullion.chat_store import get_chat_store
+
+    app, _runtime, _registry = _web_app(tmp_path)
+    chat = f"web:{uuid4().hex}"
+    get_chat_store().save_message(chat, "bot", "الأول\n\nالثاني")
+    with _UvicornThread(app, _free_port()) as server:
+        playwright, browser, page, errors = _open_page(server.base_url)
+        try:
+            page.evaluate("openAllHistory()")
+            page.evaluate("chat => _loadAhMessages(chat, null)", chat)
+            gap = page.locator("#allhist-messages .message-gap")
+            expect(gap).to_have_count(1)
+            assert gap.evaluate("gap => gap.offsetHeight") == 6
+            assert errors == []
+        finally:
+            browser.close()
+            playwright.stop()
+
+
+def _contrast(*colors: str) -> float:
+    def light(color):
+        parts = [int(part) / 255 for part in re.findall(r"\d+", color)[:3]]
+        return sum(share * (part / 12.92 if part <= .04 else ((part + .055) / 1.055) ** 2.4)
+                   for share, part in zip((.2126, .7152, .0722), parts))
+    low, high = sorted(map(light, colors))
+    return (high + .05) / (low + .05)
+
+
+# The same forms as for the phone app: what is written, and the names that begin a further entry.
+ENTRIES = {
+    "Zwei Hotels:\n\n**Haus Eins**\nAb 119 $.\n\n- **Lage:** Mitte\n- **Preis:** 119 $\n\n[a.example](https://a.example/)\n\n**Haus Zwei**\n\n- **Lage:** Nord\n\n[b.example](https://b.example/)": ["Haus Eins", "Haus Zwei"],
+    "### Eins\nText\n\n### Zwei\nText": ["Zwei"],
+    "1. **Eins**\n   Text\n2. **Zwei**\n   Text": ["Zwei"],
+    "1. **Eins** (nah)\n   - Lage\n2. **Zwei** (fern)\n   - Lage": ["Zwei"],
+    "- **Eins**\n  Text\n- **Zwei**\n  Text": ["Zwei"],
+    "[**Eins**](https://a.example/)\nText\n\n🏨 [**Zwei**](https://b.example/)\nText": ["Zwei"],
+    "- **Lage:** Mitte\n- **Preis:** 119 $": [],
+    "**Hinweis:** ein Satz.\n\n**Tipp:** noch ein Satz.": [],
+    "1. Eins\n2. Zwei": [],
+    "1. **Eins**\n2. **Zwei**": [],
+}
+
+
+def test_each_entry_of_a_list_stands_apart(tmp_path) -> None:
+    app, _runtime, _registry = _web_app(tmp_path)
+    with _UvicornThread(app, _free_port()) as server:
+        playwright, browser, page, errors = _open_page(server.base_url)
+        try:
+            for words, names in ENTRIES.items():
+                # Every line of words with the free space above it. The usual space between lines is part of both.
+                found = page.evaluate("""words => {
+                    const bubble = _origAddMessage('bot', words), rows = [];
+                    const walk = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
+                    while (walk.nextNode()) {
+                        if (!walk.currentNode.data.trim()) continue;
+                        const range = document.createRange();
+                        range.selectNodeContents(walk.currentNode);
+                        const { top, bottom } = range.getBoundingClientRect();
+                        if (!rows.length || top > rows.at(-1).top + 5) rows.push({ text: '', top, bottom });
+                        rows.at(-1).text += walk.currentNode.data;
+                    }
+                    bubble.closest('.msg').remove();
+                    return rows.map((row, at) => [row.text, at ? row.top - rows[at - 1].bottom : 0]);
+                }""", words)
+                apart = [text for text, space in found if space >= 14]
+                assert len(apart) == len(names) and all(name in text for name, text in zip(names, apart)), (words, found)
+                assert all(space <= 19 for _, space in found), (words, found)
+            assert errors == []
+        finally:
+            browser.close()
+            playwright.stop()
+
+
+def test_the_last_words_keep_their_space_above_the_message_box(tmp_path) -> None:
+    app, _runtime, _registry = _web_app(tmp_path)
+    with _UvicornThread(app, _free_port()) as server:
+        playwright, browser, page, errors = _open_page(server.base_url)
+        try:
+            page.locator("#messages > .msg").wait_for()  # The greeting: loading the saved chat replaces what is there before.
+            page.evaluate("() => { for (let n = 0; n < 40; n++) _origAddMessage('bot', 'نص ' + n); scrollMessagesToBottom({ force: true }); }")
+            space = """() => Math.round(document.getElementById('input-wrap').getBoundingClientRect().top
+                - document.querySelector('#messages > .msg:last-child').getBoundingClientRect().bottom)"""
+            field = page.locator("#user-input")
+            usual, low = page.evaluate(space), field.bounding_box()["height"]
+            assert usual > 0         # Afterwards it can differ by a pixel, because the box has a height like 40.4.
+            field.fill("نص\nنص\nنص\nنص")
+            page.wait_for_timeout(300)
+            assert field.bounding_box()["height"] > low and abs(page.evaluate(space) - usual) <= 1
+            field.fill("")
+            page.wait_for_timeout(300)
+            assert abs(page.evaluate(space) - usual) <= 1
+            # Someone who reads further up stays there.
+            page.evaluate("document.getElementById('messages').scrollTop = 100")
+            page.wait_for_timeout(300)
+            field.fill("نص\nنص\nنص\nنص")
+            page.wait_for_timeout(300)
+            assert page.evaluate("document.getElementById('messages').scrollTop") == 100
+            assert errors == []
+        finally:
+            browser.close()
+            playwright.stop()

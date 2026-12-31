@@ -217,13 +217,20 @@ def needs_you(action: dict[str, Any]) -> bool:
     return str(action.get("status") or "").lower() not in CLOSED_STATUSES and doctor_notice(action).needs_you
 
 
+def notice_message(notice: DoctorNotice, *choices: str) -> str:
+    """The words of a notice in the shape that jobs and system alerts have too. An app adds how it takes the choices."""
+    from nullion.chat_text import UserMessage, render_user_message
+
+    return render_user_message(UserMessage(
+        title=f"DOCTOR: {notice.title}", kind="doctor",
+        paragraphs=tuple(part for part in (notice.happened, notice.done, *choices) if part)))
+
+
 def notice_text(notice: DoctorNotice) -> str:
-    parts = [f"Doctor: {notice.title}", notice.happened, notice.done]
-    if notice.choices:
-        parts.append("Tap a button or reply to this message with a number.")
-        parts.append("\n".join(
-            f"{index}. {label}: {effect}" for index, (label, _command, effect) in enumerate(notice.choices, 1)))
-    return "\n\n".join(part for part in parts if part)
+    if not notice.choices:
+        return notice_message(notice)
+    return notice_message(notice, "Tap a button or reply to this message with a number.", "\n".join(
+        f"{index}. {label}: {effect}" for index, (label, _command, effect) in enumerate(notice.choices, 1)))
 
 
 def _created_at(action: dict[str, Any]) -> datetime | None:
@@ -304,4 +311,4 @@ class DoctorAnnouncer:
 
 
 __all__ = ["CLOSE_COMMAND", "CLOSED_STATUSES", "PRIVATE_DETAILS", "DoctorAnnouncer", "DoctorNotice", "doctor_notice",
-           "finding_facts", "needs_you", "notice_text"]
+           "finding_facts", "needs_you", "notice_message", "notice_text"]

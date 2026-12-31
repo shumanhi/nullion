@@ -182,7 +182,7 @@ class _BoundedDate(_EventDate):
 
 
 _Timing = Annotated[list[Annotated[_RankDate | _BoundedDate, Field(discriminator='mode')]], Field(max_length=PLAN_FIELDS_PER_GROUP, description=(
-    'One date fact per requested event in priority order. Use [] only for no timing constraint or preference. '
+    'One date fact per requested event in priority order. Use [] only for no timing constraint or preference, or for dates that are only entered into a search, such as those of a hotel stay. '
     'For new or recent choices use order_by_date=newest_first, for soonest use earliest_first, without a cutoff. '
     'For a specified period use date_window, with order_by_date on the same entry to sort it. '
     'This date is shown to the user, so never repeat it in fields. Resolve relative dates from the current request clock, even when a previous turn used the same wording. '
@@ -206,7 +206,8 @@ class _PlannedField(_FieldAttributes):
         'then': {'required': ['kind', 'request_excerpt'], 'properties': {'kind': {'const': 'source_link'}}},
     })
     role: Annotated[_PlannedRole, Field(description=(
-        'required_for_inclusion only for mandatory filters. The kind of item alone belongs in requested_kind. '
+        'required_for_inclusion only for mandatory filters. What is only entered into a search, such as the dates of a stay or the number of guests, '
+        'is no detail of its own: name it in the label of the price or availability it applies to. The kind of item alone belongs in requested_kind. '
         'requested_fact for requested details. For unconditional links use explicitly_requested_link, '
         'kind=source_link and the exact request_excerpt. Use optional_if_available for preferences or '
         'conditional details and quote the full condition. Omit excerpts for inferred extras.'))]
@@ -3040,7 +3041,7 @@ def research_update_schema():
     return updates
 
 
-def research_answer_definition(checkpoint, *, account_reads=False, max_findings=None, job_report=None, nothing_new=False):
+def research_answer_definition(checkpoint, *, account_reads=False, max_findings=None, job_report=None, nothing_new=False, earlier_items=()):
     """A local final reply and outcome update in the same provider response.
 
     A job's report says each result once: `findings` for a report over mail, whose message lists every finding below the
@@ -3067,7 +3068,7 @@ def research_answer_definition(checkpoint, *, account_reads=False, max_findings=
         return {'name': RESEARCH_ANSWER_TOOL,
             'description': 'Submit the finished answer: the items that fit the request, their links, and facts with proof.',
             'input_schema': publication_submission_schema(
-                itemized, destination_checks=destination_checks, outcome_updates=updates, headline=HEADLINE_FIELD,
+                itemized, earlier=earlier_items, destination_checks=destination_checks, outcome_updates=updates, headline=HEADLINE_FIELD,
                 captions={'type': 'object', 'additionalProperties': False,
                     'description': 'For replies in another language, translate all interface labels. No facts or links.',
                     'properties': {key: {'type': 'string', 'minLength': 1, 'maxLength': 72, 'description': text}
@@ -3716,6 +3717,24 @@ def _record_itemized_outcomes(checkpoint, outcomes, items, *, diagnostics=None, 
     return visible
 
 
+def details_a_visit_did_not_show(details, items, results):
+    """The details that no item has although a website was visited for them, and the page where that visit ended.
+
+    A visit counts for a detail if it says itself that it left it open, or if one of the items stands on that website.
+    """
+    from nullion.evidence_alignment import same_publisher
+    from nullion.page_answer import holds_words
+    from nullion.search_coverage import page_of_last_visit
+    from nullion.source_observation_contract import partial_source_report_disclosures, source_report_blockers
+
+    if not details or not (page := page_of_last_visit(results)):
+        return (), ''
+    if any(url and same_publisher(url, page) for item in items for url in (item.source_url, item.listed_url)):
+        return tuple(details), page
+    left_open = ' '.join((*partial_source_report_disclosures(results), *(row['text'] for row in source_report_blockers(results))))
+    return tuple(label for label in details if holds_words(left_open, label)), page
+
+
 def apply_research_answer(arguments, checkpoint, results, registry, source_completed, *, findings=None,
                           citation_errors=None, citation_diagnostics=None,
                           citation_catalog=None, sourced_report=False,
@@ -3986,6 +4005,7 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
                            for key, row in checkpoint.outcomes.items()
                            if presentations and key not in shown_outcomes
                            and row['required'] and row['status'] != 'verified')
+        unread, visited = details_a_visit_did_not_show(details, presentations, read_attempts if read_attempts is not None else results)
         answer = render_research_items(presentations, listing=listing,
             unavailable_links=tuple(dict.fromkeys((*requested_links, *links))), unavailable_details=details,
             partial_gaps=partial_gaps,
@@ -3993,7 +4013,8 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
             empty_sources=sources_without_items(itemized, visible_items),
             missing_subjects=subjects_without_items(itemized, visible_items, arguments.get('items', ())),
             unanswered=unanswered, captions=arguments.get("captions"), headline=headline,
-            page_titles=_read_page_titles({item.source_url for item in presentations}, native))
+            page_titles=_read_page_titles({item.source_url for item in presentations}, native),
+            unread_details=unread, visited_page=visited)
         if any(row['kind'] == 'fact' and not row.get('itemized') and row.get('evidence')
                for row in checkpoint.outcomes.values()):
             details = research_findings(checkpoint, native, source_completed, registry=registry, companion_only=True)
@@ -5334,6 +5355,13 @@ def _listing_url_fields(result):
     return ((pointer, row['url']) for pointer, row in _listing_link_records(result))
 
 
+def visit_item_addresses(result):
+    """The address that a visit to a website found for an item, with its place in the result."""
+    rows = result.output.get('observations') if isinstance(result.output, Mapping) else None
+    return ((f'/observations/{index}/own_url', row['own_url']) for index, row in enumerate(rows if isinstance(rows, (list, tuple)) else ())
+            if isinstance(row, Mapping) and isinstance(row.get('own_url'), str))
+
+
 def _listing_pointers_for_url(result, url):
     """Expose at most one matching locator per containing page in a receipt."""
     seen = set()
@@ -5347,10 +5375,11 @@ _LISTED_LINK_STATUS = ' (not opened)'
 _LISTED_ROWS_STATUS = 'Linked pages unchecked.'
 
 
-def name_unopened_pages_once(answer, menu=()):
+def name_unopened_pages_once(answer, menu=(), *, visited=''):
     """Say below the finished answer which linked pages nobody opened, instead of behind every link.
 
     Until here the status stays beside its link, because later steps check links again. An optional menu stays last.
+    The page where a visit for a list ended (``visited``) was open in the browser, so it isn't named.
     """
     from nullion.research_presentation import _site_name
 
@@ -5366,7 +5395,7 @@ def name_unopened_pages_once(answer, menu=()):
         # Apps turn a bare site name into a link of its own, so the note goes without it.
         label = written[1].removesuffix(f' · {_site_name(url)}') if written else None
         if body.startswith(_LISTED_LINK_STATUS, end):
-            unopened.setdefault(url, label)
+            (others if url == visited else unopened).setdefault(url, label)
             parts.append(body[offset:end])
             offset = end + len(_LISTED_LINK_STATUS)
         else:
@@ -5376,7 +5405,7 @@ def name_unopened_pages_once(answer, menu=()):
     kept = [row for row in paragraphs if row.strip() != _LISTED_ROWS_STATUS]
     rows = len(kept) < len(paragraphs)
     if not (rows or unopened):
-        return answer
+        return body + rest
     opened_names = {label for url, label in others.items() if url not in unopened}
     names = list(dict.fromkeys(unopened.values()))
     if not others.keys() - unopened.keys():
@@ -6522,12 +6551,13 @@ def retained_research_source_links(checkpoint, results, source_completed, *, inc
 
 def _publication_source_urls(results, source_completed, ledger, referenced):
     """Collect exact opened and discoverable URLs from native fields."""
-    from nullion.search_coverage import discovered_source_rows, observed_source_urls, public_source_url
+    from nullion.search_coverage import discovered_source_rows, observed_source_urls, page_of_last_visit, public_source_url
 
     opened = {url for row in (ledger or {}).get('observed_sources', ())
               if isinstance(row, Mapping) and public_source_url(url := row.get('url'))}
     opened.update(url for url in (ledger or {}).get('preferred_links', ()) if public_source_url(url))
-    linked = set()
+    # A blocked visit proves nothing, but the person can look at its page.
+    linked = {visited} if (visited := page_of_last_visit(results)) else set()
     html_captures = []
     for result in results:
         if (result.tool_name == 'chat_history_search' and result.status == 'completed'
@@ -6552,6 +6582,7 @@ def _publication_source_urls(results, source_completed, ledger, referenced):
         if result.tool_name in _BROWSER_LISTING_TOOLS:
             linked.update(url for pointer, url in _listing_url_fields(result)
                           if _captured_browser_listing_source(result, pointer, url, observed=observed))
+            linked.update(url for _, url in visit_item_addresses(result) if public_source_url(url))
         if result.tool_name not in _BROWSER_LISTING_TOOLS and isinstance(rows := discovered_source_rows(output), list):
             linked.update(url for row in rows if isinstance(row, Mapping)
                           and public_source_url(url := row.get('canonical_url') or row.get('url')))

@@ -285,12 +285,10 @@ def untried_search_page(query: str, tried):
     return min((page for page in pages if urlsplit(page)[:3] not in asked and not _rest(page)[0]), key=_rest, default=None)
 
 
-def web_search_term(url: str):
-    """The query of a web search page, also of an engine that is not configured. Never of another service."""
-    from nullion.search_coverage import search_term
-
-    paths = {"", *(urlsplit(template).path.rstrip("/") for template, _ in _search_engines())}
-    return configured_search_term(url) or (search_term(url) if urlsplit(url).path.rstrip("/") in paths else None)
+def search_engine_paths():
+    """The paths of results pages, also of the usual engines when the settings name others."""
+    return {"", *(urlsplit(template).path.rstrip("/") for template in (
+        *DEFAULT_SEARCH_ENGINES.split()[1:], *(template for template, _ in _search_engines())))}
 
 
 def configured_search_term(url: str):

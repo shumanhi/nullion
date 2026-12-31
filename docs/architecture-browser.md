@@ -523,6 +523,18 @@ Several steps on a live page belong to code, so they work the same with any conf
   still changes, or if it is the list from before and the site has not answered. Two limits:
   a request that starts later than 0.6 seconds, or goes to another site, is not waited for.
   Near the 9 second limit a later text can have too little time, and goes back to the model.
+  A field can be read-only and only open what sets it, as many narrow layouts do (`read_only` in the list of actions).
+  `field_to_type_in` presses it, compared with the list and judged like a click the model chose, and types into the
+  field that the page then puts the cursor in. Without a cursor it takes a new field that stayed the only one for
+  0.6 seconds. If nothing to type in opens within 3 seconds, such as for a calendar, nothing is typed and the model sets
+  the value in what opened. The cursor can stand in the wrong field, so the receipt and the trail name the field that
+  got the text (`typed_into`), and planned steps stop there until the model has looked. They go on only
+  after a pick that the field the model chose then shows.
+  Other fields show suggestions as plain buttons and do not say that they have a list. Code cannot tell those from
+  the page's other buttons, so it picks none. `suggestions_in_view` waits until the controls have stopped changing, at most 3
+  seconds and 0.7 when nothing happens, so that the model sees the suggestions for this text and not the ones before.
+  A request to another host counts too. While such suggestions show, the field is not left with Tab, which could close them.
+  One limit: a plan that goes on after an ordinary field, such as with Enter, does not wait for suggestions.
 - **Lists** (`browser_listing.py`). Each decision sees one view, so a row counts as checked
   only when it was in view while the model wrote a report. The first view of a page has about
   4,800 characters. When rows of one list stand on both sides of that cut, it has up to 14,000,
@@ -693,6 +705,9 @@ Several steps on a live page belong to code, so they work the same with any conf
 - **A card with something over it** (`_open_spot`). The link of a card often lies below the card's own picture. The click
   then goes to the part that is free, as a person would do it. What an open panel covers stays covered, and so does a card
   whose only free part is another button. `press_guard.py` still judges the press.
+- **A box that has no size** (`_LABEL_THAT_SHOWS_IT`). Many sites draw a checkbox or radio button themselves and give the real
+  one no size. The click then goes to its label, unless the label holds any other control. It is compared with the list and
+  judged like a click on the box. One limit: a plain part of the label with a click handler that only a script added cannot be seen.
 - **An address that leads to another site** (`_other_site_opened`). No worker opens there on its own. The result names
   the address that opened, and the main model may call `browser_run_task` again with it.
 - **Links that run a script.** Older sites write a button as a link with a `javascript:` address. The worker presses it

@@ -66,7 +66,7 @@ class Model:
     def __init__(self):
         import threading
 
-        self.release, self.asked = threading.Event(), []
+        self.release, self.asked, self.got = threading.Event(), [], []
         self.release.set()
 
     def create(self, **kwargs):
@@ -80,6 +80,7 @@ class Model:
         questions = re.findall(r"(long|tricky|(?:slow|plain) [a-z ]+)\s*$", words, re.MULTILINE)      # A place comes after it.
         asked = questions[-1] if questions else words[-60:]
         self.asked.append(asked)
+        self.got.append(json.dumps([kwargs.get("system"), kwargs["messages"]], ensure_ascii=False))
         if asked.startswith("slow"):
             self.release.wait(30)
         return text(ANSWERS.get(asked, f"**{asked}**"))
@@ -195,6 +196,9 @@ async def world(_world):
     _world.model.release.set()                   # So that a failed test doesn't hold back an answer until the next one.
     for context in _world.browser.contexts:      # A phone that a failed test left open would go on knocking.
         await context.close()
+    for approval in _world.runtime.store.list_approval_requests():
+        if approval.status.value == "pending":
+            _world.runtime.deny_approval_request(approval.approval_id, actor="operator")
 
 
 async def say(page, words):
@@ -206,6 +210,200 @@ async def new_chat(page):
     """So that no earlier messages load while the test scrolls."""
     await page.get_by_role("button", name="New chat").click()
     await expect(page.locator(".empty")).to_be_visible(timeout=20000)
+
+
+async def test_formatting_is_shown_and_names_keep_their_signs(world):
+    page = await world.phone()
+    ANSWERS["plain formats"] = (r"_whole words_ and *these* and **bold** and ***both*** and ~~gone~~ and \_as written\_" "\n\n"
+                          r"my_file_name.txt, __init__.py, `_code_`, _see https://example.com/a_b_c_ and [the _late_ show](https://example.com/_x_)" "\n\n"
+             "https://example.com/invite/_q_")
+    await say(page, "plain formats")
+    answer = page.locator(".msg.bot[data-id]").last
+    await expect(answer.locator("del")).to_have_text("gone", timeout=20000)
+    assert await answer.locator("em").all_text_contents() == ["whole words", "these", "both", "see https://example.com/a_b_c", "late"]
+    assert await answer.locator("strong").all_text_contents() == ["bold", "both"]
+    assert await answer.locator("code").all_text_contents() == ["_code_"]
+    assert await answer.locator("a").evaluate_all("links => links.map(a => a.href)") == [
+        "https://example.com/a_b_c", "https://example.com/_x_", "https://example.com/invite/_q_"]
+    words = await answer.inner_text()
+    assert "_as written_" in words and "my_file_name.txt, __init__.py" in words
+
+
+CONTACTS = ("Call [(212) 665-0009](tel:+12126650009) or [_write_ us](mailto:front_desk@example.com). "
+            "[a](javascript:alert(1)) [b](data:text/html,x) [c](mailto:x@example.com?bcc=y@example.com) [d](sms:+12126650009) "
+            "[e](tel:*21*5551234#) [f](mailto:x\"onclick=alert`1`@example.com)")
+
+
+async def test_a_phone_number_and_a_mail_address_open_their_app_and_nothing_else_does(world):
+    page = await world.phone()
+    ANSWERS["plain contacts"] = CONTACTS
+    await say(page, "plain contacts")
+    links = page.locator(".msg.bot[data-id]").last.locator("a")
+    await expect(links).to_have_text(["(212) 665-0009", "write us"], timeout=20000)
+    assert await links.evaluate_all("links => links.map(a => [a.getAttribute('href'), a.target])") == [
+        ["tel:+12126650009", ""], ["mailto:front_desk@example.com", ""]]
+    await page.context.close()
+
+
+async def test_each_entry_of_a_list_stands_apart(world):
+    """However the entries are written, and in any language. What belongs to one entry stays together."""
+    page = await world.phone()
+    forms = {
+        "Zwei Hotels:\n\n**Haus Eins**\nAb 119 $.\n\n- **Lage:** Mitte\n- **Preis:** 119 $\n\n[a.example](https://a.example/)\n\n**Haus Zwei**\n\n- **Lage:** Nord\n\n[b.example](https://b.example/)": ["Haus Eins", "Haus Zwei"],
+        "### Eins\nText\n\n### Zwei\nText": ["Zwei"],
+        "1. **Eins**\n   Text\n2. **Zwei**\n   Text": ["Zwei"],
+        "1. **Eins** (nah)\n   - Lage\n2. **Zwei** (fern)\n   - Lage": ["Zwei"],
+        "[**Eins**](https://a.example/)\nText\n\n🏨 [**Zwei**](https://b.example/)\nText": ["🏨 Zwei"],
+        "- **Lage:** Mitte\n- **Preis:** 119 $": [],
+        "**Hinweis:** ein Satz.\n\n**Tipp:** noch ein Satz.": [],
+        "1. Eins\n2. Zwei": [],
+        "1. **Eins**\n2. **Zwei**": [],
+    }
+    from nullion.phone_chat import save_phone_message
+    for words, names in forms.items():
+        message = save_phone_message(world.store, "admin", "bot", words)
+        bubble = page.locator(f'.msg.bot[data-id="{message}"]')
+        await expect(bubble).to_be_visible(timeout=20000)
+        found = await bubble.evaluate("""node => [...node.querySelectorAll('.entry')].map(e => [e.innerText.split('\\n')[0].trim(), e.getBoundingClientRect().top - Math.max(...[...node.querySelectorAll('p, li, h3')]
+            .filter(o => o.compareDocumentPosition(e) & 4 && !o.contains(e)).map(o => o.getBoundingClientRect().bottom))])""")
+        assert [name for name, _ in found] and len(found) == len(names) if names else not found, (words, found)
+        assert all(name in shown and 14 <= gap <= 16 for name, (shown, gap) in zip(names, found)), (words, found)
+    await page.context.close()
+
+
+async def test_follow_up_options_are_small_and_easy_to_tap(world):
+    from nullion.phone_chat import save_phone_message
+    page = await world.phone()
+    words = ["Book it", "Show the menu", "Compare it with the three other places nearby that are open late", "plain [Open](https://example.com/)"]
+    save_phone_message(world.store, "admin", "bot", "It is open.\n\n" + "\n".join(f"{i}. {w}" for i, w in enumerate(words, 1)), choices=words)
+    rows = page.locator(".choices > li")
+    await expect(rows).to_have_count(4, timeout=20000)
+    await page.wait_for_function("() => !document.getAnimations().some(a => a.playState === 'running')")       # The answer has arrived in its place.
+    boxes = [await rows.nth(i).bounding_box() for i in range(4)]
+    await expect(page.locator(".choices")).to_have_attribute("data-time", re.compile(r"\d"))
+    assert boxes[0]["y"] == boxes[1]["y"] and boxes[0]["height"] <= 36          # Short ones side by side.
+    assert all(box["x"] + box["width"] <= 390 for box in boxes)
+    assert boxes[3]["y"] + boxes[3]["height"] - boxes[0]["y"] <= 140
+    # They stand below the words above them, on the same line at the left, and their edge can be seen.
+    look = await page.evaluate("""() => { const list = document.querySelector('.choices'), row = list.firstElementChild, above = list.previousElementSibling.getBoundingClientRect();
+        return [list.getBoundingClientRect().top - above.bottom, row.getBoundingClientRect().left - above.left, getComputedStyle(row).borderTopColor, getComputedStyle(row.closest('.msg')).backgroundColor]; }""")
+    assert 10 <= look[0] <= 12 and abs(look[1]) < 1
+
+    def light(color):
+        parts = [int(part) / 255 for part in re.findall(r"\d+", color)[:3]]
+        return sum(share * (part / 12.92 if part <= .04 else ((part + .055) / 1.055) ** 2.4) for share, part in zip((.2126, .7152, .0722), parts))
+    low, high = sorted(map(light, look[2:]))
+    assert (high + .05) / (low + .05) >= 3
+    # A tap beside the number, even just outside, still counts. A link in an option stays a link.
+    hit = "([x, y]) => { const n = document.elementFromPoint(x, y); return n.closest('a') ? 'link' : n.textContent; }"
+    for i, box in enumerate(boxes[:3]):
+        assert await page.evaluate(hit, [box["x"] + box["width"] - 6, box["y"] + box["height"] + 2]) == str(i + 1)
+    link = await rows.nth(3).locator("a").bounding_box()
+    assert await page.evaluate(hit, [link["x"] + 5, link["y"] + 5]) == "link"
+    await page.mouse.click(boxes[1]["x"] + boxes[1]["width"] - 8, boxes[1]["y"] + 17)
+    await expect(page.locator(".msg.user").last).to_contain_text("2", timeout=20000)
+    await expect(page.locator(".choices")).to_have_count(0)
+    await expect(page.locator(".msg.bot", has_text="It is open.").locator("li[data-time]")).to_have_count(1)         # An ordinary list again.
+    await page.context.close()
+
+
+async def test_what_nullion_is_doing_looks_smaller_than_an_answer(world):
+    page = await world.phone()
+    await new_chat(page)
+    await say(page, "plain hello")
+    await expect(page.locator(".msg.bot[data-id] strong")).to_have_text("plain hello", timeout=20000)
+    world.model.release.clear()
+    await say(page, "slow swan")
+    await expect(page.locator(".msg.working .now")).to_be_visible(timeout=20000)
+    look = "node => { const s = getComputedStyle(node); return [parseFloat(s.fontSize), s.backgroundColor]; }"
+    size, _ = await page.locator(".msg.working .now").evaluate(look)
+    _, behind = await page.locator(".msg.working").evaluate(look)
+    answer, _ = await page.locator(".msg.bot[data-id] strong").evaluate(look)
+    assert 12 <= size < .9 * answer and behind == "rgba(0, 0, 0, 0)"
+    world.model.release.set()
+    await expect(page.locator(".msg.bot[data-id] strong", has_text="slow swan")).to_have_count(1, timeout=20000)
+
+
+MOVES = "() => [...document.querySelectorAll('#messages .msg')].flatMap(node => node.getAnimations()).length"
+
+
+async def test_messages_come_in_softly_and_stand_still_afterwards(world):
+    page = await world.phone()
+    await new_chat(page)
+    await page.evaluate("""() => { window.moved = new Set(); const real = Element.prototype.animate;
+        Element.prototype.animate = function (...how) { window.moved.add(this.className.includes('user') ? 'user' : 'answer'); return real.apply(this, how); }; }""")
+    await say(page, "plain hello")
+    await expect(page.locator(".msg.bot[data-id] strong")).to_have_text("plain hello", timeout=20000)
+    assert set(await page.evaluate("[...moved]")) == {"user", "answer"}
+    await asyncio.sleep(0.5)
+    assert await page.evaluate(MOVES) == 0
+    assert await page.evaluate("(() => { const m = document.querySelector('#messages'); return m.scrollHeight - m.scrollTop - m.clientHeight < 2; })()")
+
+
+async def test_the_end_of_the_chat_stays_the_end_after_long_answers(world):
+    """While a long answer glided up, its place counted as length of the chat, and the button to the newest message stayed."""
+    page = await world.phone()
+    await new_chat(page)
+    where = "(() => { const m = document.querySelector('#messages'); return m.scrollHeight - m.scrollTop - m.clientHeight; })()"
+    for number, lines in enumerate((14, 20, 9, 14)):
+        ANSWERS[f"plain long {number}"] = "\n\n".join(f"Line {line} of answer {number}" for line in range(lines))
+        await say(page, f"plain long {number}")
+        await expect(page.get_by_text(f"Line {lines - 1} of answer {number}", exact=True)).to_have_count(1, timeout=20000)
+        for _ in range(6):
+            await expect(page.locator("#jump")).to_be_hidden(timeout=1)
+            await asyncio.sleep(0.1)
+        assert await page.evaluate(where) < 2
+    # A picture that loads later still keeps the end in view.
+    await page.evaluate("document.querySelector('#messages').lastElementChild.style.paddingBottom = '300px'")
+    await page.set_viewport_size({"width": 390, "height": 700})
+    await asyncio.sleep(0.3)
+    assert await page.evaluate(where) < 2
+    await expect(page.locator("#jump")).to_be_hidden()
+
+
+async def test_nothing_moves_for_who_asked_for_less_motion(world):
+    page = await world.phone(reduced_motion="reduce")
+    await new_chat(page)
+    await page.evaluate("""() => { window.moved = 0; const real = Element.prototype.animate;
+        Element.prototype.animate = function (...how) { window.moved++; return real.apply(this, how); }; }""")
+    await say(page, "plain hello")
+    await expect(page.locator(".msg.bot[data-id] strong")).to_have_text("plain hello", timeout=20000)
+    assert await page.evaluate("moved") == 0
+
+
+async def test_pages_and_sheets_follow_the_finger_and_leave(world):
+    page = await world.phone(has_touch=True)
+    fingers = Fingers(page, await page.context.new_cdp_session(page))
+    settings = page.locator("#settings")
+    await page.click("#open-settings")
+    await expect(settings).to_be_visible()
+    await asyncio.sleep(0.4)
+    await fingers.send("touchStart", (60, 400))                      # Not far enough, and it rests before it lets go.
+    for x in range(65, 115, 5):
+        await fingers.send("touchMove", (x, 402))
+    await asyncio.sleep(0.3)
+    assert (await settings.bounding_box())["x"] > 30
+    await fingers.send("touchEnd")
+    await asyncio.sleep(0.5)
+    await expect(settings).to_be_visible()
+    assert (await settings.bounding_box())["x"] == 0
+    await fingers.go([(100, 600)], [(115, 300)])                   # That is scrolling.
+    await asyncio.sleep(0.5)
+    assert (await settings.bounding_box())["x"] == 0
+    await fingers.go([(40, 400)], [(330, 410)])
+    await expect(settings).to_be_hidden()
+    await page.click("#open-settings")                               # It opens again where it belongs.
+    await asyncio.sleep(0.5)
+    assert (await settings.bounding_box())["x"] == 0
+    await page.locator("#settings [data-close]").click()
+    await expect(settings).to_be_hidden()
+    await page.click("#attach")
+    sheet = page.locator("#sheet .sheet")
+    await expect(sheet).to_be_visible()
+    await asyncio.sleep(0.4)
+    box = await sheet.bounding_box()
+    await fingers.go([(195, box["y"] + 12)], [(195, box["y"] + box["height"] - 10)])
+    await expect(sheet).to_be_hidden()
 
 
 async def test_chat_goes_only_through_the_direct_connection(world):
@@ -657,7 +855,10 @@ async def test_a_card_is_answered_once(world):
     world.runtime.store.add_approval_request(approval)
     world.runtime.checkpoint()
     page = await world.phone()
+    await page.get_by_role("button", name="1 older request is waiting. Show it").click(timeout=20000)
+    await expect(page.get_by_role("button", name="2. Deny")).to_be_visible()
     await page.reload()                  # The open question is still there.
+    await page.get_by_role("button", name="1 older request is waiting. Show it").click(timeout=20000)
     await page.get_by_role("button", name="2. Deny").click(timeout=20000)
     await expect(page.locator("[data-approval]")).to_have_count(0, timeout=20000)
     assert world.runtime.store.get_approval_request(approval.approval_id).status.value == "denied"
@@ -674,16 +875,103 @@ async def test_many_old_cards_do_not_push_the_chat_away(world):
     world.runtime.checkpoint()
     page = await world.phone()
     cards = page.locator("[data-approval]")
-    await expect(cards).to_have_count(2, timeout=20000)
+    older = page.get_by_role("button", name="5 older requests are waiting. Show them")
+    await expect(older).to_be_visible(timeout=20000)
     await say(page, "plain with many cards")
     await expect(page.locator(".msg.bot strong", has_text="with many cards")).to_have_count(1, timeout=20000)
-    await expect(cards).to_have_count(2)                           # News do not open more of them.
-    await page.get_by_role("button", name="3 older requests are waiting. Show them").click()
+    await expect(cards).to_have_count(0)                           # News do not open them.
+    assert await older.evaluate("node => node === node.parentElement.lastElementChild")
+    await older.click()
     await expect(cards).to_have_count(5)
     assert await cards.evaluate_all("nodes => nodes.map(node => node.dataset.approval)") == [approval.approval_id for approval in asked]
     for approval in asked:
         world.runtime.store.add_approval_request(replace(approval, status=type(approval.status).DENIED))
     world.runtime.checkpoint()
+    await page.context.close()
+
+
+async def test_connecting_does_not_change_the_picture(world):
+    """The saved chat was shown first. Then old requests came below it, and the chat jumped to them."""
+    from nullion.approvals import create_approval_request
+
+    def ask():
+        approval = create_approval_request(requested_by="telegram_chat", action="use_tool", resource="terminal_exec", request_kind="tool")
+        world.runtime.store.add_approval_request(approval)
+        world.runtime.checkpoint()
+        return approval
+    asked = [ask() for _ in range(3)]
+    page = await world.phone(reduced_motion="reduce")
+    for number in range(8):
+        await say(page, f"plain picture {number}")
+        await expect(page.locator(".msg.bot[data-id] strong", has_text=f"picture {number}")).to_have_count(1, timeout=20000)
+    picture = """() => { const m = document.querySelector('#messages'), top = m.getBoundingClientRect().top;
+        return [...m.children].filter(n => n.getBoundingClientRect().bottom > top).map(n => [n.innerText, Math.round(n.getBoundingClientRect().top)]); }"""
+    await expect(page.locator(".older-cards")).to_have_text("3 older requests are waiting. Show them")
+    await asyncio.sleep(1)
+    await world.stop_app()
+    await page.reload()
+    await expect(page.locator(".msg.bot strong", has_text="picture 7")).to_be_visible(timeout=5000)
+    await asyncio.sleep(0.5)
+    before = await page.evaluate(picture)
+    assert any("3 older requests" in words for words, _ in before)
+    await world.start_app()
+    await expect(page.locator("#state")).to_have_text("Connected", timeout=60000)
+    await asyncio.sleep(1)
+    assert await page.evaluate(picture) == before
+
+    # Something new since then opens, and comes in from its beginning.
+    await world.stop_app()
+    await page.reload()
+    await expect(page.locator(".msg.bot strong", has_text="picture 7")).to_be_visible(timeout=5000)
+    asked.append(ask())
+    await world.start_app()
+    card = page.locator(f'[data-approval="{asked[-1].approval_id}"]')
+    await expect(card).to_be_in_viewport(timeout=60000)
+    await expect(page.locator("[data-approval]")).to_have_count(1)
+    await expect(page.locator(".older-cards")).to_have_text("3 older requests are waiting. Show them")
+
+    # Said something after it and opened again: it is an old one too. Its alert still leads to it.
+    await say(page, "plain picture 8")
+    await expect(page.locator(".msg.bot[data-id] strong", has_text="picture 8")).to_have_count(1, timeout=20000)
+    await asyncio.sleep(0.5)
+    await page.reload()
+    await expect(page.locator(".older-cards")).to_have_text("4 older requests are waiting. Show them", timeout=20000)
+    await page.goto("about:blank")
+    await page.goto(f"{SERVER}/#request={asked[0].approval_id}")
+    await expect(page.locator(f'[data-approval="{asked[0].approval_id}"]')).to_be_in_viewport(timeout=60000)
+    assert "request=" not in page.url
+
+    # The alert was tapped while the page was still open, before it was connected again.
+    await world.stop_app()
+    asked += [ask() for _ in range(3)]
+    await page.evaluate("request => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { request } }))", asked[-3].approval_id)
+    await world.start_app()
+    await expect(page.locator(f'[data-approval="{asked[-3].approval_id}"]')).to_be_in_viewport(timeout=60000)
+    await page.context.close()
+
+
+async def test_news_in_a_short_chat_stays_above_the_keyboard(world):
+    """Nothing had to scroll, so the page forgot that the person is at the end."""
+    from nullion.approvals import create_approval_request
+
+    page = await world.phone()
+    await new_chat(page)
+    await say(page, "plain short")
+    await expect(page.locator(".msg.bot[data-id] strong", has_text="plain short")).to_have_count(1, timeout=20000)
+    await asyncio.sleep(1)
+    await world.stop_app()
+    world.runtime.store.add_approval_request(create_approval_request(
+        requested_by="telegram_chat", action="use_tool", resource="terminal_exec", request_kind="tool"))
+    world.runtime.checkpoint()
+    await world.start_app()
+    await expect(page.locator("[data-approval]")).to_have_count(1, timeout=60000)
+    await asyncio.sleep(1.5)
+    where = "(() => { const m = document.querySelector('#messages'); return [m.scrollHeight - m.clientHeight, m.scrollHeight - m.scrollTop - m.clientHeight]; })()"
+    assert (await page.evaluate(where))[0] < 2                     # It all fits.
+    await page.set_viewport_size({"width": 390, "height": 420})
+    await asyncio.sleep(0.5)
+    longer, below = await page.evaluate(where)
+    assert longer > 50 and below < 2
     await page.context.close()
 
 
@@ -757,6 +1045,38 @@ async def test_commands_are_offered_and_only_sent_by_a_second_tap(world):
     await page.locator("#attach").tap()
     await page.get_by_role("button", name="Commands", exact=True).tap()
     await expect(field).to_have_value("either/or")
+    await page.context.close()
+
+
+async def test_the_room_above_the_field_is_the_same_with_and_without_the_keyboard(world):
+    """Without the keyboard the row for writing also has the room for the line at the bottom of an iPhone."""
+    page = await world.phone(has_touch=True, is_mobile=True)
+    await page.evaluate("""() => { window.keyboard = {height: 844}; Object.defineProperty(visualViewport, 'height', {get: () => keyboard.height});
+        window.slide = height => { keyboard.height = height; visualViewport.dispatchEvent(new Event('resize')); };
+        const sheet = new CSSStyleSheet(); sheet.replaceSync(':root:not(.typing) { --inset-bottom: 34px !important; }'); document.adoptedStyleSheets = [sheet]; }""")
+    await new_chat(page)
+    for number in range(8):
+        await say(page, f"plain number {number}\n\nmore\n\nmore")
+        await expect(page.locator(".msg.bot[data-id]").last).to_contain_text(f"number {number}", timeout=20000)
+    room = """() => { const list = document.querySelector('#messages'); return [Math.round(document.querySelector('.field').getBoundingClientRect().top
+        - [...list.children].at(-1).getBoundingClientRect().bottom), document.documentElement.classList.contains('typing')]; }"""
+
+    async def both():
+        for _ in range(2):
+            await page.locator("#input").focus()
+            await page.evaluate("slide(508)")
+            await page.wait_for_timeout(1500)
+            assert await page.evaluate(room) == [20, True]
+            await page.evaluate("slide(844); document.querySelector('#input').blur()")
+            await page.wait_for_timeout(1500)                       # It glides down.
+            assert await page.evaluate(room) == [20, False]
+    await both()
+    world.model.release.clear()
+    await say(page, "slow swan")
+    await expect(page.locator(".msg.working .now")).to_be_visible(timeout=20000)
+    await both()
+    world.model.release.set()
+    await expect(page.locator(".msg.bot[data-id]").last).to_contain_text("slow swan", timeout=20000)
     await page.context.close()
 
 
@@ -947,7 +1267,7 @@ async def test_nothing_moves_while_somebody_reads(world):
     from nullion.approvals import create_approval_request
 
     page = await world.phone(reduced_motion="reduce")
-    for number in range(8):
+    for number in range(16):
         await say(page, f"plain reading {number}")
         await expect(page.locator(".msg.bot[data-id] strong", has_text=f"reading {number}")).to_have_count(1, timeout=20000)
     middle = await page.evaluate("""() => { const list = document.querySelector('#messages'); list.scrollTop = Math.round(list.scrollHeight / 3);
@@ -1161,6 +1481,120 @@ async def test_a_code_works_once(world):
     await expect(pages[1].locator("#pair-status")).to_contain_text("already used", timeout=20000)
     for page in pages:
         await page.context.close()
+
+
+async def test_an_icon_added_again_says_what_to_do_and_a_new_link_works(world):
+    """A new icon has no data of its own, only the link it was made from."""
+    async def icon(link):
+        context = await world.browser.new_context()
+        await context.add_init_script("Object.defineProperty(navigator, 'standalone', {value: true});")
+        page = await context.new_page()
+        await page.goto(link)
+        return page
+    link = world.store.pairing_address(SERVER, "admin")
+    first = await icon(link)
+    await expect(first.locator("#state")).to_have_text("Connected", timeout=20000)
+    again = await icon(link)
+    status = again.locator("#pair-status")
+    await expect(status).to_contain_text("another Nullion icon", timeout=20000)
+    await expect(again.locator("#code")).to_have_value(link.split("#")[1])
+    await again.get_by_role("button", name="Connect").click()       # It tries the same code once more.
+    await expect(status).to_have_text("Pairing…")
+    await expect(status).to_contain_text("another Nullion icon", timeout=20000)
+    await first.reload()
+    await expect(first.locator("#state")).to_have_text("Connected", timeout=20000)
+    fresh = await icon(world.store.pairing_address(SERVER, "admin"))
+    await expect(fresh.locator("#state")).to_have_text("Connected", timeout=20000)
+    picture = await fresh.evaluate("""async () => {
+        const link = document.querySelector('link[rel=apple-touch-icon]'), image = new Image();
+        image.src = link.href;
+        await image.decode();
+        return [new URL(link.href).pathname, image.naturalWidth];
+    }""")
+    assert picture == ["/apple-touch-icon.png", 180]
+    for page in (first, again, fresh):
+        await page.context.close()
+
+
+HOME_SCREEN = "Object.defineProperty(navigator, 'standalone', {value: true});"
+
+
+async def opened(world, link, script=HOME_SCREEN, server=None, **options):
+    context = await world.browser.new_context(**options)
+    await context.add_init_script(script)
+    page = await context.new_page()
+    page.lines = []
+    page.on("websocket", lambda socket: page.lines.append(socket.url))
+    if server:
+        await page.route_web_socket(re.compile("/meet/"), server)
+    await page.goto(link)
+    return page
+
+
+IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1"
+MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Safari/605.1.15"
+
+
+async def test_only_the_home_screen_app_uses_a_link_by_itself(world):
+    """A preview or a browser runs the whole page too, and the link must still work afterwards."""
+    link = world.store.pairing_address(SERVER, "admin")
+    for agent, touch, steps in ((IPHONE, True, True), (MAC, True, True), (MAC, False, False), ("WhatsApp/2.23", False, False)):
+        page = await opened(world, link, script=f"Object.defineProperty(navigator, 'maxTouchPoints', {{value: {5 if touch else 0}}});", user_agent=agent)
+        await expect(page.locator("#pair")).to_be_visible()
+        await asyncio.sleep(1)
+        assert page.lines == [] and await page.locator("#pair-status").inner_text() == ""
+        assert await page.locator("#install-steps").is_visible() is steps       # An iPad says that it is a Mac.
+        assert await page.locator("#use-code").is_visible() is not steps
+        await page.context.close()
+    page = await opened(world, link)
+    await expect(page.locator("#state")).to_have_text("Connected", timeout=20000)
+    await page.context.close()
+
+
+@pytest.mark.parametrize("comes_back", ["button", "reload"])
+async def test_a_lost_answer_does_not_use_up_the_link(world, comes_back):
+    lost = []
+
+    def server(socket):
+        there = socket.connect_to_server()
+
+        async def back(message):
+            if '"envelope"' in message and not lost:
+                lost.append(message)
+                await socket.close()
+            else:
+                socket.send(message)
+        there.on_message(back)
+
+    before = {phone.phone for phone in world.store.phones()}
+    link = world.store.pairing_address(SERVER, "admin")
+    page = await opened(world, link, server=server)
+    await expect(page.locator("#pair-status")).to_contain_text("Check your internet connection", timeout=20000)
+    [mine] = {phone.phone for phone in world.store.phones()} - before
+    assert lost and not world.store.waiting_codes()             # The computer has used it up.
+    if comes_back == "button":
+        await page.get_by_role("button", name="Connect").click()
+    else:
+        await page.goto("about:blank")
+        await page.goto(link)
+    await expect(page.locator("#state")).to_have_text("Connected", timeout=30000)
+    assert {phone.phone for phone in world.store.phones()} - before == {mine}
+    # For everybody else it stays used up.
+    other = await opened(world, link)
+    await expect(other.locator("#pair-status")).to_contain_text("already used", timeout=20000)
+    assert {phone.phone for phone in world.store.phones()} - before == {mine}
+    await other.context.close()
+    await page.context.close()
+
+
+async def test_a_new_link_works_on_a_phone_with_an_old_connection(world):
+    page = await opened(world, world.store.pairing_address(SERVER, "admin"))
+    await expect(page.locator("#state")).to_have_text("Connected", timeout=20000)
+    await page.goto("about:blank")
+    world.store.remove(world.store.phones()[-1].phone)           # The phone doesn't hear about it.
+    await page.goto(world.store.pairing_address(SERVER, "admin"))
+    await expect(page.locator("#state")).to_have_text("Connected", timeout=30000)
+    await page.context.close()
 
 
 async def refused(world, url, **headers):
@@ -1477,3 +1911,154 @@ async def test_the_settings_page_starts_the_app_and_pairs_a_phone(world, tmp_pat
             await page.context.close()
     finally:
         chat_store._store = kept
+
+
+# ── A reply to one message ───────────────────────────────────────────────────
+PULL = """(node, by) => {
+    const box = node.getBoundingClientRect(), at = by => [new Touch({identifier: 1, target: node, clientX: box.right - 30 + by, clientY: box.top + 12})];
+    const send = (kind, touches) => node.dispatchEvent(new TouchEvent(kind, {bubbles: true, cancelable: true, touches}));
+    send('touchstart', at(0));
+    for (let i = 1; i <= 8; i++) send('touchmove', at(by * i / 8));
+    send('touchend', []);
+}"""
+HOLD = PULL.replace("for (let i = 1; i <= 8; i++) send('touchmove', at(by * i / 8));", "await new Promise(done => setTimeout(done, 600));").replace("(node, by)", "async (node, by)")
+
+
+async def test_a_swiped_message_is_quoted_and_nullion_knows_which_one(world):
+    page = await world.phone(has_touch=True)
+    await new_chat(page)
+    for words in ("plain red apples", "plain blue plums", "plain green pears"):
+        await say(page, words)
+        await expect(page.locator(".msg.bot[data-id]").last).to_contain_text(words, timeout=20000)
+    first = page.locator(".msg.bot[data-id]", has_text="red apples")
+    await first.evaluate(PULL, -20)                     # Not far enough.
+    await expect(page.locator("#reply")).to_be_hidden()
+    await first.evaluate(PULL, 90)                      # The other way.
+    await expect(page.locator("#reply")).to_be_hidden()
+    await first.evaluate(PULL, -90)
+    await expect(page.locator("#reply-to")).to_have_text("plain red apples")      # Without the question above the answer.
+    await expect(page.locator("#input")).to_be_focused()
+    before = len(world.model.got)
+    await say(page, "plain why that")
+    await expect(page.locator("#reply")).to_be_hidden()
+    sent = page.locator(".msg.user", has_text="plain why that")
+    await expect(sent.locator(".question")).to_have_text("plain red apples")
+    await expect(page.locator(".msg.bot[data-id]").last).to_contain_text("plain why that", timeout=20000)
+    # The question above that answer is what was asked, not what was quoted.
+    await expect(page.locator(".msg.bot[data-id]").last.locator(".question")).to_have_count(0)
+    got = world.model.got[before]
+    assert "red apples" in got and "blue plums" not in got and "green pears" not in got
+    [row] = world.saved("plain why that", role="user")
+    assert row["text"] == "plain why that" and row["metadata"]["reply_to"]["role"] == "bot"
+    await page.reload()
+    await expect(sent.locator(".question")).to_have_text("plain red apples", timeout=40000)
+    await sent.locator(".question").click()
+    await expect(first).to_have_class(re.compile("found"))
+    await page.context.close()
+
+
+async def test_a_message_that_is_held_can_be_replied_to_or_copied(world):
+    page = await world.phone(has_touch=True)
+    await page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=SERVER)
+    await new_chat(page)
+    await say(page, "plain warm bread")
+    answer = page.locator(".msg.bot[data-id]").last
+    await expect(answer).to_contain_text("warm bread", timeout=20000)
+    await answer.evaluate(HOLD, 0)
+    await page.get_by_role("button", name="Copy", exact=True).click()
+    await expect(page.locator("#note")).to_have_text("Copied.")
+    assert await page.evaluate("navigator.clipboard.readText()") == "plain warm bread"
+    await page.locator(".msg.user").evaluate(HOLD, 0)
+    await page.locator("#sheet").get_by_role("button", name="Reply", exact=True).click()
+    await expect(page.locator("#reply-to")).to_have_text("plain warm bread")
+    # Selecting ends with a touch somewhere else, also after touches inside the message.
+    await answer.evaluate(HOLD, 0)
+    await page.get_by_role("button", name="Select text").click()
+    assert "plain warm bread" in await page.evaluate("getSelection().toString()")
+    touch = "node => node.dispatchEvent(new TouchEvent('touchstart', {bubbles: true, touches: [new Touch({identifier: 1, target: node, clientX: 9, clientY: 9})]}))"
+    await answer.evaluate(touch)
+    await expect(answer).to_have_class(re.compile("selectable"))
+    await page.locator("header.bar").first.evaluate(touch)
+    await expect(answer).not_to_have_class(re.compile("selectable"))
+    await page.click("#no-reply")
+    await expect(page.locator("#reply")).to_be_hidden()
+    await say(page, "plain cold milk")
+    await expect(page.locator(".msg.user", has_text="cold milk").locator(".question")).to_have_count(0)
+    await page.context.close()
+
+
+TIMES = "() => [...document.querySelectorAll('#messages .msg')].map(m => { const t = m.querySelector('[data-time]'); return t && t.dataset.time; })"
+
+
+async def test_every_message_shows_when_it_came(world):
+    """In the phone's own time zone and way of writing it, also for a report that came long before the page opened."""
+    from nullion.chat_store import get_chat_store
+
+    page = await world.phone(locale="en-US", timezone_id="America/New_York")
+    await new_chat(page)
+    chat, saved = world.store.current_chat("admin"), get_chat_store()
+    texts = ("Your report is ready.", "Two jobs ran:\n\n- Mail\n- Calendar", "| Job | State |\n|---|---|\n| Mail | done |", "```\ncode\n```")
+    ids = [saved.save_message(chat, "bot", words, is_error=False) for words in texts]
+    with saved._connect() as db:
+        for number, row in enumerate(ids):
+            db.execute("UPDATE messages SET created_at = ? WHERE id = ?", (f"2026-12-30T{12 + number}:05:00+00:00", row))
+    await page.reload()
+    await until(lambda: _equals(page, TIMES, ["7:05 AM", "8:05 AM", "9:05 AM", "10:05 AM"]), 30)
+    corner = """() => [...document.querySelectorAll('#messages .msg')].every(m => { const t = m.querySelector('[data-time]').getBoundingClientRect(), b = m.getBoundingClientRect();
+        return t.right <= b.right && t.bottom <= b.bottom && m.scrollWidth <= m.clientWidth + 60; })"""
+    assert await page.evaluate(corner)
+    assert "7:05" not in await page.locator(".msg.bot").first.inner_text()
+    await say(page, "plain what time")
+    # The person's own message has its time at once, also before the computer has it.
+    await expect(page.locator(".msg.user [data-time]")).to_have_attribute("data-time", re.compile(r"^\d+:\d\d [AP]M$"))
+    await page.context.close()
+    other = await world.phone(locale="de-DE", timezone_id="Europe/Berlin")
+    await until(lambda: _equals(other, "() => (" + TIMES + ")().slice(0, 2)", ["13:05", "14:05"]), 30)
+    await other.context.close()
+
+
+async def test_a_reply_to_a_very_old_message_opens_it(world):
+    from nullion.chat_store import get_chat_store
+
+    page = await world.phone(has_touch=True)
+    await new_chat(page)
+    chat, saved = world.store.current_chat("admin"), get_chat_store()
+    old = saved.save_message(chat, "bot", "The boat leaves from pier 7.", is_error=False)
+    for i in range(150):
+        saved.save_message(chat, "bot", f"Notice {i}", is_error=False)
+    request = "phone:very-old"
+    before = len(world.model.got)
+    await world.app._say("", "admin",
+                         {"id": request, "text": "plain from where", "reply": old})
+    assert "pier 7" in world.model.got[before] and "Notice 149" not in world.model.got[before]
+    sent = page.locator(".msg.user", has_text="plain from where")
+    await expect(sent.locator(".question")).to_have_text("The boat leaves from pier 7.", timeout=20000)
+    await sent.locator(".question").click()
+    await expect(page.locator("#reader .msg").first).to_contain_text("pier 7", timeout=20000)
+    await page.locator("[data-close=reader]").click()
+    # Read later from another chat, the quote still leads to the message of its own chat.
+    await new_chat(page)
+    await page.click("#open-history")
+    await page.locator("#chats .row").first.click()
+    await page.locator("#reader .question", has_text="pier 7").click(timeout=20000)
+    await expect(page.locator("#reader .msg").first).to_contain_text("pier 7", timeout=20000)
+    await page.context.close()
+
+
+async def test_a_reply_to_a_photo_has_the_photo_and_other_chats_stay_closed(world, tmp_path):
+    from nullion.chat_store import get_chat_store
+
+    source = tmp_path / "cat.png"
+    source.write_bytes((SOURCES / "public" / "icon.png").read_bytes())
+    chat, saved = world.store.current_chat("admin"), get_chat_store()
+    kept = world.store.keep_file("admin", source, chat)
+    photo = saved.save_message(chat, "user", "A photo.", is_error=False, metadata={"phone_files": [kept]})
+    elsewhere = saved.save_message("web:private", "bot", "The code is 4711.", is_error=False)
+    before = len(world.model.got)
+    await world.app._say("", "admin", {"id": "phone:about-photo", "text": "plain which animal", "reply": photo})
+    assert "cat.png" in world.model.got[before]
+    before = len(world.model.got)
+    await world.app._say("", "admin", {"id": "phone:foreign", "text": "plain which code", "reply": elsewhere})
+    assert "4711" not in world.model.got[before]
+    [row] = world.saved("plain which code", role="user")
+    assert "reply_to" not in row["metadata"]

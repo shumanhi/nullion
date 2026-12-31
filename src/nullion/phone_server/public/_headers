@@ -6,6 +6,13 @@
   X-Robots-Tag: noindex
   Cache-Control: no-cache
 
+# Nothing between the server and the phone may add to the pages.
+/
+  ! Cache-Control
+  Cache-Control: no-cache, no-transform
+
 /frame
+  ! Cache-Control
+  Cache-Control: no-cache, no-transform
   ! Content-Security-Policy
   Content-Security-Policy: sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox; default-src 'none'; script-src 'sha256-5tVtYa9XgPVM4TMJHMQKmJvhVfl4qtC8IBF6VsIdtGU='; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'

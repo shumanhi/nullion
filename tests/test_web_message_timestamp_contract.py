@@ -19,3 +19,15 @@ def test_web_chat_messages_render_lightweight_timestamps() -> None:
     assert "messageTimestampFromMetadata" in source
     assert "created_at: m.created_at || ''" in source
     assert "ensureBubbleTimestamp(bubble);" in source
+
+
+def test_the_web_chat_and_the_phone_app_have_the_same_spacing() -> None:
+    phone = (APP_ROOT / "src/nullion/phone_server/public/app.css").read_text(encoding="utf-8")
+    for web_rule, phone_rule in (
+        ("--message-line: 1.3;", ".msg { line-height: 1.3; }"),
+        ("--message-gap: 6px;", ".msg > * + * { margin-top: 6px; }"),
+        ("--message-pad: 8px 14px;", "padding: 8px 14px;"),
+        ("--answer-pad: 10px 14px;", "min-width: 0; padding: 10px 14px;"),
+        ("flex-direction: column; gap: 11px;", "flex-direction: column; gap: 11px;"),
+    ):
+        assert web_rule in _web_source() and phone_rule in phone, web_rule

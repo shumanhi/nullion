@@ -28,9 +28,11 @@ class Trail:
             row["kind"] = kind
         if step.arguments:
             row["with"] = str(step.arguments[0])[:80]
+        if choice and "field" in choice:
+            row["typed_into"] = str(choice["field"])[:NAME_SHOWN]
         if choice and choice.get("picked"):
             row["picked"] = str(choice["picked"])[:120]
-        elif choice and choice.get("tried"):
+        elif choice and choice["status"] not in {"accepted_typed_text", "typed_in_opened_field"}:
             row["picked"] = None
         if read_on and changed and not failed and len(str(name)) > NAME_SHOWN:
             row["read_on"] = read_on

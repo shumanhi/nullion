@@ -433,6 +433,16 @@ def test_clean_up_ends_a_send_that_broke_off_and_removes_its_copies(world):
     assert not sealed_files(world) and states(world)[SLACK] == "unconfirmed"
 
 
+def test_the_note_on_an_open_page_names_a_message_without_its_signs(world):
+    from nullion.chat_text import system_alert
+
+    text = system_alert("New phone connected for Ana", "Device: iPhone.")
+    world.deliveries.share(result(world, text=text), came_from=TELEGRAM, state="delivered")
+    world.deliveries.deliver_due()
+    assert world.deliveries.arrived(0)["arrived"][0]["title"].endswith("SYSTEM: New phone connected for Ana")
+    assert "*" not in world.deliveries.arrived(0)["arrived"][0]["title"]
+
+
 def test_the_text_goes_once_every_app_has_it(world):
     text = "Prices\n\nThe secret number is 7."
     world.apps.answers[SLACK] = False

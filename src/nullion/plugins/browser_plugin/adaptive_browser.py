@@ -26,7 +26,7 @@ from nullion.search_coverage import is_results_page
 from .browser_observation import CHOICE_ROLES, CONTROL_DOM, CONTROL_VALUE, DOCUMENT_READY_SECONDS, RENDERED_TEXT, observed_control, wait_for_document
 from .browser_policy import BrowserPolicyViolation
 from .browser_checked_steps import GUIDANCE, CheckCount, CheckedControls, checked_steps_enabled, expected_change, next_step, settled, step_receipt
-from .browser_choice import settle_choice
+from .browser_choice import NOT_TYPED, field_to_type_in, in_opened_field, settle_choice, suggestions_in_view
 from .browser_tabs import TaskTabs
 from .embedded_pages import embedded_text
 from .browser_trail import Trail
@@ -878,6 +878,11 @@ _FIELD_FORMATS = {"date": "YYYY-MM-DD", "time": "HH:MM", "month": "YYYY-MM", "we
                   "datetime-local": "YYYY-MM-DDTHH:MM"}
 
 
+# What inside a control takes a click for itself.
+_CONTROLS_INSIDE = json.dumps('a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],'
+                              '[role="switch"],[role^="menuitem"],[tabindex],[onclick]')
+
+
 async def _open_spot(node):
     """Where a control can still be clicked although something lies over its middle, or None.
 
@@ -891,8 +896,7 @@ async def _open_spot(node):
             """ + CONTROL_DOM + """
             const box = el.getBoundingClientRect(), steps = 12;
             const hand = getComputedStyle(el).cursor === 'pointer';
-            const controls = 'a[href],button,input,select,textarea,summary,label,[role="button"],[role="link"],[role="checkbox"],'
-                + '[role="switch"],[role^="menuitem"],[tabindex],[onclick]';
+            const controls = 'label,' + """ + _CONTROLS_INSIDE + """;
             const at = (x, y) => {
                 let hit = document.elementFromPoint(x, y);
                 while (hit?.shadowRoot) {
@@ -1035,6 +1039,10 @@ def _field(row):
     return row["kind"], row["name"], row.get("under"), (row.get("record") or (None, None))[1]
 
 
+def _takes_a_value(row):
+    return row.get("editable") or row.get("read_only")
+
+
 async def _same_field(page, action, current, capture):
     """The text field the model chose, also when the page has rebuilt itself since. Nothing is typed here.
 
@@ -1044,7 +1052,7 @@ async def _same_field(page, action, current, capture):
     from playwright.async_api import Error as PlaywrightError
 
     chosen = next((row for row in current["actions"] if row["target"] == action.target), None)
-    if action.method != "fill" or chosen is None or not chosen.get("editable"):
+    if action.method != "fill" or chosen is None or not _takes_a_value(chosen):
         return action, current
     try:
         async with observed_control(page, action.target) as node:
@@ -1053,13 +1061,14 @@ async def _same_field(page, action, current, capture):
         fresh = await capture(current)
     except (PlaywrightError, _PageCaptureError):
         return action, current  # The step itself then fails and goes back to the model.
-    twins = [row["target"] for row in fresh["actions"] if row.get("editable") and _field(row) == _field(chosen)]
+    twins = [row["target"] for row in fresh["actions"] if _takes_a_value(row) and _field(row) == _field(chosen)]
     if len(twins) != 1 or fresh["url"] != current["url"] or [_field(row) for row in current["actions"]].count(_field(chosen)) != 1:
         return action, current
     return action.model_copy(update={"target": twins[0]}), fresh
 
 
-_AS_LISTED = "el => {" + CONTROL_DOM + ACTION_CONTEXT + """
+_AS_LISTED = "at => {" + CONTROL_DOM + ACTION_CONTEXT + """
+    const el = at.tagName === 'LABEL' && at.control || at;
     const now = {name: actionName(el).slice(0, 140), expanded: el.getAttribute('aria-expanded'), active: chosenMark(el) || null};
     // A list of suggestions marks the one under the pointer. Choosing it again changes nothing where only one can be chosen.
     now.moves = now.active !== null && el.matches('[role=option]') && !el.closest('[aria-multiselectable=true]');
@@ -1078,6 +1087,17 @@ async def _look_again(node, seen):
                               f"{json.dumps(now['name'][:80], ensure_ascii=False)}. Choose again from the page as it is now.")
 
 
+# Many sites draw a checkbox or radio button themselves and give the real one no size. Its label is what a person clicks.
+_LABEL_THAT_SHOWS_IT = "target => {" + CONTROL_DOM + """
+    const el = controlById(target), sized = part => { const box = part.getBoundingClientRect(); return box.width > 0 && box.height > 0; };
+    if (!el || !el.matches('input[type=checkbox],input[type=radio]') || sized(el) || !actionControl(el)) return null;
+    // Any other control inside the label would take the click for itself, and the press guard does not judge it there.
+    const others = 'a,[contenteditable],' + """ + _CONTROLS_INSIDE + """;
+    const label = [...el.labels || []].find(part => sized(part) && actionControl(part) && !controlNodes(part, others).some(node => node !== el));
+    return label ? markControl(label).id : null;
+}"""
+
+
 async def _action(page, action, policy, dispatch, seen=None, sent=None):
     """Keep the exact observed node through dispatch, even if its selector is cloned.
 
@@ -1086,6 +1106,8 @@ async def _action(page, action, policy, dispatch, seen=None, sent=None):
     """
     from playwright.async_api import Error as PlaywrightError
 
+    if action.method == "click" and (label := await page.evaluate(_LABEL_THAT_SHOWS_IT, action.target)):
+        action = action.model_copy(update={"target": label})
     async with observed_control(page, action.target) as node:
         if node is None or not await node.is_visible() or not await node.is_enabled():
             raise ValueError("The observed control changed, disappeared or became unavailable.")
@@ -1528,6 +1550,8 @@ class _Step:
     choice: dict | None = None
     presses: list = field(default_factory=list)  # The step's own press, and the one that picks a matching choice.
     sends_form: bool = False
+    suggested: bool = False  # The page shows controls for the typed text. Leaving the field could close them.
+    asks_details: bool = False  # The field that the model chose asks for personal details, whichever field gets the text.
 
     @property
     def not_sent(self):
@@ -2242,7 +2266,7 @@ class _Visit:
         """Why the next step of this plan cannot run on the page as it is now, or None."""
         following, choice = plan.steps[step.position + 1], self.prior.get("choice", {})
         reason = ("action_unverified" if step.failed else "a_new_tab_opened" if step.moved is not None else "choice_not_made" if (
-                      choice.get("tried") and choice["status"] not in {"chosen", "accepted_typed_text"})
+                      choice and choice["status"] not in {"chosen", "accepted_typed_text"})
                   else "page_opened_again" if "failed_page_opened_again" in self.prior
                   else "no_observed_effect" if not step.changed
                   else "step_limit" if self.steps >= self.last_turn
@@ -2307,21 +2331,16 @@ class _Visit:
         async def act(done, seen=None):
             await self._act(step, done, seen)
 
-        async def wait_for_choices(target, text):
-            await _wait_for_combobox(self.tabs.page, target, text, step.before["popupIds"], watch)
-
         try:
             if presses:
                 if step.pressed is not None and step.pressed in self.not_repeated:
                     raise ValueError("This control already ran before the page was opened again. It is not repeated.")
                 self.last_click = step.pressed
-            await act(action, next((row for row in self.current["actions"] if row["target"] == action.target), None)
-                      if presses and action.target not in self.changed_once else None)
             if action.method == "fill":
-                step.choice = await settle_choice(
-                    self.tabs.page, action, self.current["popupIds"], act=act, wait=wait_for_choices,
-                    requesting=lambda: watch.receipt()["status"] in {"request_pending", "response_received"})
-            if presses or step.choice:
+                await self._fill(step, act, watch)
+            else:
+                await act(action, self._as_listed(action.target) if presses else None)
+            if presses or step.presses or step.choice:
                 await watch.wait(6)
                 if await self.tabs.sent.judged():
                     await watch.wait(6)
@@ -2329,7 +2348,7 @@ class _Visit:
                 # A new page often shows an empty frame first and builds the rest later.
                 await _wait_for_quiet_page(self.tabs.page)
             after = await self._capture(self.current)
-            if action.method == "fill" and step.choice is None and step.last and _unavailable_buttons(after):
+            if action.method == "fill" and step.choice is None and not step.suggested and step.last and _unavailable_buttons(after):
                 # Some forms accept a typed value only when the field is left.
                 await act(NavigationStep(target=action.target, method="press", arguments=["Tab"]))
                 await watch.wait(1.8)
@@ -2341,6 +2360,35 @@ class _Visit:
         finally:
             await watch.close()
 
+    async def _fill(self, step, act, watch):
+        """Type into the field that takes the value, and pick the matching choice if it offers any."""
+        async def wait_for_choices(target, text):
+            await _wait_for_combobox(self.tabs.page, target, text, step.before["popupIds"], watch)
+
+        async def press():
+            await act(NavigationStep(target=step.action.target, method="click"), self._as_listed(step.action.target))
+
+        step.asks_details = await self.tabs.page.evaluate(_ASKS_FOR_PERSONAL_DETAILS, step.action.target)
+        action, opened = await field_to_type_in(self.tabs.page, step.action, press=press)
+        if step.presses:
+            await self.tabs.sent.judged()
+            self.tabs.sent.ended()  # What the page asks for while the text is typed was not pressed for.
+        if action is None:
+            step.choice = NOT_TYPED
+            return
+        await act(action)
+        step.choice = await settle_choice(
+            self.tabs.page, action, self.current["popupIds"], named=step.action.target, act=act, wait=wait_for_choices,
+            requesting=lambda: watch.receipt()["status"] in {"request_pending", "response_received"})
+        if step.choice is None and (step.last or opened is not None):
+            step.suggested = await suggestions_in_view(self.tabs.page, action.arguments, requesting=watch.requests_open)
+        if opened is not None:
+            step.choice = in_opened_field(step.choice, opened, action.arguments)
+
+    def _as_listed(self, target):
+        """The control's row in the list that the model chose from. None once it is known to change by itself."""
+        return None if target in self.changed_once else next((row for row in self.current["actions"] if row["target"] == target), None)
+
     async def _act(self, step, action, seen):
         """One action on the page: the step itself, or one that completes it, such as picking the matching choice."""
         self.check_cancelled()
@@ -2348,6 +2396,7 @@ class _Visit:
             step.pressed and action.target == step.action.target and step.pressed[0] in {*CHOICE_ROLES, "input"}))
         sends = await self.tabs.page.evaluate(_ASKS_FOR_PERSONAL_DETAILS if action.method == "fill"
                                               else _SENDS_A_FORM_ELSEWHERE, action.target)
+        sends = sends or action.method == "fill" and step.asks_details
         if sends and action.method == "fill" and self.task.one_cart_press:
             raise ValueError("Not typed: this task fills in no personal details. Report what you found so far.")
         sent = None

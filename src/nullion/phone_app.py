@@ -16,6 +16,7 @@ import threading
 import time
 
 from nullion.app_deliveries import OPEN, SharedResult, app_deliveries_for
+from nullion.chat_text import system_alert
 from nullion.config import NullionSettings, load_settings
 from nullion.entrypoint_guard import run_single_instance_entrypoint, run_user_facing_entrypoint, start_when_keys_open
 from nullion.messaging_adapters import MessagingAdapterConfigurationError, MessagingAdapterDependencyError
@@ -99,12 +100,14 @@ class PhoneApp:
         await self.show(user_id, event)
         texts = [message["text"] for message in event["messages"] if message["role"] != "user"] if ids is not None else []
         cards = {card["approval"]: card["title"] for card in event["approvals"]}
-        texts += [title for approval, title in cards.items() if approval not in self.known_cards]
+        new = [approval for approval in cards if approval not in self.known_cards]
         self.known_cards |= cards.keys()
-        if texts:
+        if new:
+            await self._alert(user_id, cards[new[-1]], new[-1])
+        elif texts:
             await self._alert(user_id, texts[-1])
 
-    async def _alert(self, user_id: str, text: str) -> None:
+    async def _alert(self, user_id: str, text: str, request: str | None = None) -> None:
         """Tell the phones that don't have the app open."""
         if not await asyncio.to_thread(self._may, user_id):
             return
@@ -113,10 +116,10 @@ class PhoneApp:
             if phone.phone in self.link.channels and now - self.looking.get(phone.phone, float("-inf")) < _LOOKING_SECONDS:
                 continue
             if subscription := await asyncio.to_thread(self.store.push, phone.phone):
-                self.link.start(self._send_alert(phone.phone, subscription, text))
+                self.link.start(self._send_alert(phone.phone, subscription, text, request))
 
-    async def _send_alert(self, phone: str, subscription: dict, text: str) -> None:
-        if not await send_alert(subscription, await asyncio.to_thread(self.store.push_key), text):
+    async def _send_alert(self, phone: str, subscription: dict, text: str, request: str | None) -> None:
+        if not await send_alert(subscription, await asyncio.to_thread(self.store.push_key), text, request):
             await asyncio.to_thread(self.store.set_push, phone, None)
 
     async def _refresh_approvals(self, seconds: float = 0.0) -> bool:
@@ -172,8 +175,9 @@ class PhoneApp:
         told = app_deliveries_for(self.service.runtime).share(SharedResult(
             id=f"phone-connected:{hashlib.sha256(f'{phone.phone} {phone.paired_at}'.encode()).hexdigest()[:32]}",
             workspace_id="workspace_admin", kind="notice",
-            text=f"A phone was just connected for {name} ({phone.name}). If that wasn't them, remove it on your computer in "
-                 "Settings > Connections > Phone."), came_from="phone:admin", state=OPEN)
+            text=system_alert(f"New phone connected for {name}", f"Device: {phone.name}.",
+                              "If that wasn't them, remove it on your computer in Settings > Connections > Phone.")),
+            came_from="phone:admin", state=OPEN)
         if told:
             self.store.announced(phone)
         return told
@@ -228,9 +232,10 @@ class PhoneApp:
         if uploads is None and not await asyncio.to_thread(self.store.known, request):
             self.link.send(phone, {"t": "missing", "id": request})      # Then the phone sends them again.
             return
+        reply = message.get("reply") if type(message.get("reply")) is int else None
         picked = (await asyncio.to_thread(paused_choice, self.service.runtime, self.store, user_id, int(text))
-                  if text.isdecimal() and len(text) == 1 and not files and location is None else None)
-        await self._handle(phone, user_id, request, picked or text, shown_text=text, uploads=uploads or (), location=location,
+                  if text.isdecimal() and len(text) == 1 and not files and location is None and reply is None else None)
+        await self._handle(phone, user_id, request, picked or text, shown_text=text, uploads=uploads or (), location=location, reply=reply,
                            sent=[file["file"] for file in files] if uploads else ())
 
     def _uploads(self, phone: str, files: list) -> tuple[Upload, ...] | None:
@@ -290,7 +295,7 @@ class PhoneApp:
             self.link.send(phone, {"t": "chats", "chats": chats})
 
     async def _handle(self, phone: str, user_id: str, request: str, text: str, *, shown_text: str, uploads=(),
-                      location: SharedLocation | None = None, sent=()) -> None:
+                      location: SharedLocation | None = None, reply: int | None = None, sent=()) -> None:
         loop = asyncio.get_running_loop()
 
         def accepted():
@@ -301,7 +306,7 @@ class PhoneApp:
 
         await handle_phone_message(
             self.service, self.settings, self.store, user_id=user_id, request=request, text=text, shown_text=shown_text,
-            uploads=uploads, location=location, accepted=accepted, show=lambda event: asyncio.run_coroutine_threadsafe(self.show(user_id, event), loop))
+            uploads=uploads, location=location, reply=reply, accepted=accepted, show=lambda event: asyncio.run_coroutine_threadsafe(self.show(user_id, event), loop))
         self.answered.set()                  # The answer is saved. watch() shows it now instead of at its next look.
         await self.show_chat(user_id, ())
 

@@ -165,6 +165,7 @@ def _plan_writer(prepared: _PreparedModel):
             account_reads=account_reads,
             job_report=_job_report_form(turn),
             nothing_new=is_offered(turn.registry),
+            earlier_items=tuple(position for position, _ in _earlier_items(turn)),
         )
         if can_compose and (partial_companion or any(turn.budget.source_completed(row) for row in turn.results))
         else None
@@ -337,6 +338,13 @@ def _plan_writer(prepared: _PreparedModel):
         and not _state_is_scheduled_task_run(turn.state)
         and not _turn_has_artifact_delivery_contract(turn.state)
     )
+
+
+def _earlier_items(turn):
+    """The items that the writer sees by number, and can add details to. One whose plan has changed keeps its number and stays out."""
+    outcomes = turn.checkpoint.outcomes if turn.checkpoint is not None else {}
+    return [(position, item) for position, item in enumerate(turn.state.get("retained_itemized_results") or (), 1)
+            if (plan := outcomes.get(item.outcome_id, {}).get("itemized")) and item.review.same_targets(plan)]
 
 
 def answer_stands_alone(turn, writer):
@@ -588,10 +596,8 @@ def _compact_public_research_messages(
     )
     retained_items = []
     pending_subjects = []
-    for position, item in enumerate(retained_results, 1):
-        plan = turn.checkpoint.outcomes.get(item.outcome_id, {}).get("itemized")
-        if not plan or not item.review.same_targets(plan):
-            continue
+    for position, item in _earlier_items(turn):
+        plan = turn.checkpoint.outcomes[item.outcome_id]["itemized"]
         fields = plan["fields"]
         item = item.for_plan(plan)
         missing = item.review.status.missing_fields
@@ -873,8 +879,8 @@ def _page_message(
         *([{"type": "text", "text": _TOOLS_ANSWERED}] if attempt.phase == "research" and _tools_just_answered(turn.results)
           and not tool_request_brought_nothing(turn.results) else ()),
         *([{"type": "text", "text": places}] if (part := turn.state.get("missing_part")) and (places := pages.places_message(part)) else ()),
-        # A list keeps its own account of what each item lacks.
-        *([{"type": "text", "text": left_open}] if not writer.itemized and (left_open := pages.left_open_message()) else ()),
+        # A list needs them too: a visit can have searched with another setting than asked, which limits what its rows are for.
+        *([{"type": "text", "text": left_open}] if (left_open := pages.left_open_message()) else ()),
         *_source_reference_media_blocks(turn.state),
     ]}]
 

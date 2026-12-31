@@ -314,3 +314,30 @@ def test_a_sign_or_note_of_the_page_keeps_its_meaning():
     assert explain_mark_once(own) == own
     holiday = 'Nord: 9 bis 17 (Not confirmed: 元日)\nOst: 9 bis 18 (Not confirmed: 元日)'
     assert explain_mark_once(holiday) == holiday
+
+
+@pytest.mark.parametrize("name", ["Koffer Aurora", "青い スーツケース"])
+@pytest.mark.parametrize("opened, included", [(True, False), (False, False), (False, True)])
+@pytest.mark.parametrize("site", ["shop.test", "other.test"])
+def test_the_own_page_of_an_item_stands_before_the_page_that_gave_its_price(name, opened, included, site):
+    other, own = "https://shop.test/p/2", f"https://{site}/p/1"
+    price = ResearchItemField("Preis", "fact", "90 €", source_url=other)
+    link = ResearchItemField("Seite", "source_link", own, source_url=own if opened else other, link_authority="item_page",
+                             included_in_listing=included)
+    item = ResearchItem(name, other, (price, link), "", source_is_supporting=True, listed_url=None if opened else own)
+    second = ResearchItem("Koffer Borealis", other, (ResearchItemField("Preis", "fact", "80 €", source_url=other), ResearchItemField(
+        "Seite", "source_link", other, source_url=other, link_authority="item_page")), "")
+    for items in ((item, second), (item,)):
+        text = render_research_items(items)
+        assert text.count(f"({own})") == 1 and text.index(f"({own})") < text.index(f"({other})"), text
+
+
+@pytest.mark.parametrize("name", ["Konzert Aurora", "青い コンサート"])
+def test_an_unopened_website_stays_behind_the_page_that_was_read(name):
+    read, website = "https://karten.test/e/1", "https://aurora.test/"
+    fields = (ResearchItemField("Preis", "fact", "30 €", source_url=read),
+              ResearchItemField("Website", "source_link", website, source_url=read, link_authority="publisher", included_in_listing=True))
+    items = tuple(ResearchItem(title, read, fields, "", listed_url=website) for title in (name, "Konzert Borealis"))
+    for shown in (items, items[:1]):
+        text = render_research_items(shown)
+        assert text.index(f"({read})") < text.index(f"({website})") if shown is not items else f"({website})" in text, text

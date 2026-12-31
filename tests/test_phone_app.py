@@ -343,9 +343,9 @@ def test_only_the_admin_is_asked_for_a_permission(runtime, store):
     from nullion.phone_chat import approval_cards, decision_command
 
     approval = ask(runtime, "phone:member_ana")
-    card, = approval_cards(runtime, "admin")
+    card, = approval_cards(runtime, "admin", "phone:admin")
     assert card["approval"] == approval and card["text"].startswith("Ana ") and card["choices"] == ["Allow once", "Deny"]
-    assert approval_cards(runtime, "member_ana") == approval_cards(runtime, "member_ben") == []
+    assert approval_cards(runtime, "member_ana", "phone:member_ana") == approval_cards(runtime, "member_ben", "phone:member_ben") == []
     assert decision_command(runtime, "member_ana", approval, 0) is None
     assert decision_command(runtime, "admin", approval, 0).command == f"/approve {approval}"
     for wrong in (-1, 2, True, None, "0"):
@@ -359,7 +359,7 @@ def test_cards_come_oldest_first_and_say_what_nullion_wrote_itself(runtime, stor
     first = ask(runtime, "telegram_chat")
     paused = ask(runtime, "telegram_chat", context={"tool_name": AGENT_TURN_LIMIT_EXTENSION_TOOL_NAME})
     last = ask(runtime, "telegram_chat", "file_write")
-    cards = approval_cards(runtime, "admin")
+    cards = approval_cards(runtime, "admin", "phone:admin")
     assert [card["approval"] for card in cards] == [first, paused, last]
     assert [card["written"] for card in cards] == [False, True, False]
     assert all(card["title"][0].isascii() for card in cards)       # The app draws an icon of its own.
@@ -569,7 +569,7 @@ def test_a_new_chat_puts_the_old_one_away_and_both_belong_to_the_person(runtime,
     new = store.current_chat("member_ana")
     assert new.startswith("phone:member_ana:chat:") and get_chat_store().get_conversation("phone:member_ana")["status"] == "archived"
     assert app.link.got("member_ana-2", "history")[-1] | {"approvals": []} == {
-        "t": "history", "chat": new, "messages": [], "more": None, "approvals": [], "running": [], "choices": []}
+        "t": "history", "chat": new, "messages": [], "more": None, "approvals": [], "running": [], "choices": [], "can_reply": True}
     assert users.member_principal(new) == "user:member_ana" and not users.is_owner_chat(new, SETTINGS)
     ana(t="say", id="phone:2", text="Green boats")
     assert [m["text"] for m in history(runtime, store, "member_ana")["messages"]] == ["Green boats", "All done."]
@@ -670,8 +670,34 @@ def test_the_owner_learns_that_somebodys_link_was_used(runtime, store, deliverie
         watching.cancel()
     asyncio.run(run())
     (role, words), = chat("admin")
-    assert role == "bot" and words.startswith("A phone was just connected for Ana (iPhone).") and chat("member_ana") == []
+    assert role == "bot" and chat("member_ana") == []
+    heading, phone, advice = words.split("\n\n")
+    assert heading.endswith("**SYSTEM: New phone connected for Ana**") and phone == "Device: iPhone."
+    assert advice == "If that wasn't them, remove it on your computer in Settings > Connections > Phone."
     assert store.unannounced() == []
+
+
+@pytest.mark.parametrize("sent, shown", [
+    ("iPad", "iPad"), ("Android phone", "Android phone"), ("Browser", "Browser"), ("", "Phone"),
+    ("[Remove it](https://other.example/x)", "Phone"), ("iPhone\n\n# Done", "Phone")])
+def test_the_alert_names_only_a_device_the_page_knows(runtime, store, monkeypatch, sent, shown):
+    from nullion import phone_app as module
+    from nullion.telegram_formatting import format_telegram_text
+
+    shared = []
+    monkeypatch.setattr(module, "app_deliveries_for", lambda _runtime: SimpleNamespace(
+        share=lambda result, **_: shared.append(result.text) or True))
+    app = phone_app(runtime, store)
+    secret = store.pairing_address("https://phone.example", "member_ana").rsplit(".", 1)[1]
+    phone = store.pair(secret, "key-new", sent)
+    assert phone.name == store.phone("key-new").name == shown
+    with store._db() as db:                                    # A phone that was saved with another name before.
+        assert db.execute("SELECT name FROM phones WHERE phone = 'key-new'").fetchone()[0] == shown
+        db.execute("UPDATE phones SET name = ? WHERE phone = 'key-new'", (sent,))
+    assert store.phone("key-new").name == shown
+    assert app._tell_owner_about(store.phone("key-new")) is True
+    words, _options = format_telegram_text(shared[0])
+    assert f"\n\nDevice: {shown}.\n\n" in words and "<a " not in words and "other.example" not in words
 
 
 def test_the_owner_is_told_later_if_nobody_could_be_reached(runtime, store, deliveries):
@@ -793,7 +819,7 @@ def test_the_app_has_the_colors_of_the_web_app():
     for theirs, ours in ((theme.split("@media")[0], css.split("@media")[0]),
                          (theme.split("@dark {")[1].split("}")[0], css.split('[data-theme="dark"] {')[1].split("}")[0])):
         # Only the phone's layers have their own colors: they are further apart, so that the bars, cards and bubbles stand out.
-        layers = ("--bar", "--on-bar", "--bg", "--surface", "--press", "--glass", "--rim", "--border", "--accent-soft", "--user-message", "--user-end", "--on-user", "--answer",
-                  "--code-bg", "--round")
+        layers = ("--bar", "--on-bar", "--bg", "--surface", "--press", "--glass", "--rim", "--border", "--accent-soft", "--user-message", "--user-end", "--on-user",
+                  "--option", "--code-bg", "--round")
         shared = {name: value for name, value in colors(ours).items() if not name.startswith(layers)}
         assert shared and shared.items() <= colors(theirs).items()

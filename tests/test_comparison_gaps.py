@@ -6,7 +6,7 @@ import pytest
 from nullion.evidence_alignment import requested_names, title_key, title_span
 from nullion.request_outcomes import _research_presentations_by_subject
 from nullion.research_item_review import subjects_without_items, with_open_details
-from nullion.research_presentation import render_research_items
+from nullion.research_presentation import ResearchItem, render_research_items
 from tests.test_page_answer import answer, item, page, plan, read
 
 SIZE = {'id': 'size', 'kind': 'fact', 'label': 'Größe', 'required': True}
@@ -209,3 +209,12 @@ def test_a_page_with_the_short_name_of_what_the_user_named_is_its_page(title, li
     assert (found.presentation.fields[1].value == 'https://page.example/') is linked
     # The other one was handed in with its short name. It is named once.
     assert subjects_without_items(outcomes, [found], [{'outcome': 'list', **entries[1]}]) == (('the Brimworth', ('Größe', 'Site')),)
+
+
+@pytest.mark.parametrize('name, site, titled', [('Haus Nord', 'https://www.haus-nord.test/', False), ('Haus Süd', 'https://haussüd.test/', False),
+                                                ('Haus Nord', 'https://liste.test/', True), ('Park', 'https://parking.test/', True),
+                                                ('Park', 'https://park.test/', False)])
+def test_a_website_called_like_the_item_needs_no_title_in_its_link(name, site, titled):
+    items = tuple(ResearchItem(title, url, (), '') for title, url in ((name, site), ('Turm', 'https://turm.test/')))
+    shown = render_research_items(items, page_titles={site: 'Zimmer mit Blick'})
+    assert ('Zimmer mit Blick' in shown) is titled

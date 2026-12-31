@@ -20,12 +20,12 @@ def read(url, status="completed"):
         "pages": [{"requested_url": url, "page_url": url, "status": status}]})
 
 
-def route(results=(), **arguments):
+def route(results=(), *, call_id="b", **arguments):
     """The arguments and the typed context that the browser tool receives."""
     batch = SimpleNamespace(results=list(results), state={"user_message": f"席を探して {GIVEN}"}, user_message="", store=None,
         conversation_id="c", registry=SimpleNamespace(turn_tool_scope_decision=SimpleNamespace(required_tool_names=("browser_run_task",))))
     context = {"requested_artifact_extensions": []}
-    call = SimpleNamespace(name="browser_run_task", arguments=arguments, spec=None, call_id="b")
+    call = SimpleNamespace(name="browser_run_task", arguments=arguments, spec=None, call_id=call_id)
     return _browser_invocation(batch, call, None, context, dict(arguments)), context
 
 
@@ -43,6 +43,14 @@ def test_a_plan_with_several_steps_goes_to_the_worker_only_from_a_known_address(
         assert ("ready_text" in arguments) == (mode == "adaptive_interaction")
     else:
         assert arguments["execution_kind"] == mode
+
+
+def test_only_a_visit_that_an_answer_waits_for_has_a_shorter_limit():
+    from nullion.agent_turn.discovery import SITE_WORKER, SITE_WORKER_SECONDS
+
+    limits = [route(call_id=name, url=GIVEN, execution_kind="adaptive_interaction", max_steps=6)[1].get("_browser_task_seconds")
+              for name in (f"{SITE_WORKER}opened-1", "b")]
+    assert limits == [SITE_WORKER_SECONDS, None]
 
 
 @pytest.mark.parametrize("steps", [None, 1, True, "6"])

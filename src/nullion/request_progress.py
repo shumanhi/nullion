@@ -124,8 +124,8 @@ def current_sources(urls=(), searches=()):
 
     A result link of a search engine names no site yet, so it is left out.
     """
-    from nullion.plugins.browser_plugin.browser_config import search_link_engine, web_search_term
-    from nullion.search_coverage import public_source_url
+    from nullion.plugins.browser_plugin.browser_config import search_link_engine
+    from nullion.search_coverage import public_source_url, web_search_term
 
     words, sites = list(searches), []
     for url in urls:

@@ -38,6 +38,7 @@ from nullion.messaging_turn_graph import publish_approval_review
 from nullion.operator_commands import is_stop_command_text
 from nullion.phone_history import page, shown_message
 from nullion.phone_store import PhoneStore, users_with_phones
+from nullion.reply_to import quote_to_show, quoted_files, quoted_message, reply_context
 from nullion.request_progress import RequestProgressDelivery
 from nullion.shared_location import SharedLocation
 from nullion.session_stop import stop_session_async, stop_session_reply
@@ -184,12 +185,14 @@ def _own_approvals(runtime, user_id: str, chat: str) -> set[str]:
             if approval_belongs_to_conversation(runtime.store, approval, chat)}
 
 
-def approval_cards(runtime, user_id: str) -> list[dict]:
+def approval_cards(runtime, user_id: str, chat: str) -> list[dict]:
+    """The open requests, oldest first. ``here`` marks those that this chat asked for."""
     cards = []
     for approval in sorted(_open_approvals(runtime, user_id), key=lambda item: item.created_at):
         display = approval_display_from_request(approval)
         cards.append({      # The app has an icon of its own in front of the title.
             "approval": approval.approval_id, "title": strip_emoji_characters(display.title).strip(), "detail": display.detail,
+            "here": approval_belongs_to_conversation(runtime.store, approval, chat),
             "written": is_agent_turn_limit_extension_request(approval),
             "text": "\n\n".join(filter(None, (requester_line(approval), display.copy))),
             "choices": [decision.label for decision in _decisions(approval)]})
@@ -224,9 +227,9 @@ def history(runtime, store: PhoneStore, user_id: str, ids=None) -> dict:
                               if row["id"] in ids] if ids else []}
     rows = messages.load_messages(chat, limit=1)
     newest = (rows[-1].get("metadata") or {}) if rows else {}
-    return {"t": "history" if ids is None else "news", "chat": chat, **shown, "approvals": approval_cards(runtime, user_id),
+    return {"t": "history" if ids is None else "news", "chat": chat, **shown, "approvals": approval_cards(runtime, user_id, chat),
             "running": [request for request, _ in store.open_requests(user_id)],
-            "choices": newest.get("phone_choices") or []}
+            "choices": newest.get("phone_choices") or [], "can_reply": True}
 
 
 def close_interrupted_requests(store: PhoneStore) -> None:
@@ -258,9 +261,17 @@ def _take_uploads(store: PhoneStore, user_id: str, principal: str, uploads, chat
     return tuple(attachments), files
 
 
+def _files_again(store: PhoneStore, user_id: str, principal: str, quoted: dict) -> tuple[dict, ...]:
+    """The files of the message that somebody replies to, so that a question about a photo has the photo."""
+    found = ((file.get("name"), file.get("media_type"), store.file(user_id, str(file.get("id")))) for file in quoted_files(quoted, "phone_files"))
+    saved = (save_messaging_attachment(filename=name, data=path.read_bytes(), media_type=media_type, principal_id=principal)
+             for name, media_type, path in found if path is not None)
+    return tuple(file for file in saved if file is not None)
+
+
 async def handle_phone_message(service, settings: NullionSettings, store: PhoneStore, *, user_id: str, request: str,
                                text: str, uploads: tuple[Upload, ...] = (), location: SharedLocation | None = None,
-                               shown_text: str | None = None,
+                               shown_text: str | None = None, reply: int | None = None,
                                accepted=lambda: None, show=lambda event: None) -> None:
     """Answer one message. ``accepted`` is called once the message is saved. ``show`` gets what only matters while the phone looks: progress and the growing answer."""
     if not await asyncio.to_thread(store.begin, request, user_id):
@@ -279,10 +290,15 @@ async def handle_phone_message(service, settings: NullionSettings, store: PhoneS
             return
         principal = principal_id_for_messaging_identity("phone", user_id, settings)
         attachments, files = await asyncio.to_thread(_take_uploads, store, user_id, principal, uploads, chat)
-        ingress = replace(ingress, attachments=attachments)
+        context = None
+        if (quoted := await asyncio.to_thread(quoted_message, chat, reply)) is not None:
+            again = await asyncio.to_thread(_files_again, store, user_id, principal, quoted)
+            attachments, context = (*attachments, *again), reply_context(quoted, "phone", has_files=bool(again))
+        ingress = replace(ingress, attachments=attachments, reply_context=context)
         await asyncio.to_thread(
             save, "user", shown_text or text or ", ".join(file["name"] for file in files), files=files,
-            metadata={**({"phone_no_words": True} if not text else {}), **({"phone_location": True} if location else {})})
+            metadata={**({"phone_no_words": True} if not text else {}), **({"phone_location": True} if location else {}),
+                      **({"reply_to": quote_to_show(quoted)} if quoted else {})})
         accepted()
         waiting = await asyncio.to_thread(_own_approvals, service.runtime, user_id, chat)
         if is_stop_command_text(text):
@@ -295,7 +311,7 @@ async def handle_phone_message(service, settings: NullionSettings, store: PhoneS
             chat, ingress.text, turn_id=request, runtime_store=service.runtime.store,
             model_client=service.model_client,
             active_turn_followup_evidence=has_structured_turn_relationship_evidence(ingress.text, attachments=attachments),
-            attachments=attachments, sent_without_words=not text)
+            attachments=attachments, sent_without_words=not text, reply_context=context)
         gate, loop = registration.publication_gate, asyncio.get_running_loop()
 
         async def tell(kind, words):

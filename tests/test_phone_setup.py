@@ -50,9 +50,11 @@ def test_an_alert_is_signed_and_only_the_phone_can_read_it(browser, monkeypatch)
         return httpx.Response(410 if len(sent) == 2 else 201)
     client = httpx.AsyncClient
     monkeypatch.setattr(phone_push.httpx, "AsyncClient", lambda **options: client(transport=httpx.MockTransport(answer), **options))
-    assert asyncio.run(phone_push.send_alert(subscription, signer, "**Rent** is due\n" + "x" * 300))
+    assert asyncio.run(phone_push.send_alert(subscription, signer, "**Rent** is due\n" + "x" * 300, "ask-1"))
     request = sent[0]
-    text = opened(request.content, key, auth)["text"]
+    alert = opened(request.content, key, auth)
+    text = alert["text"]
+    assert alert["request"] == "ask-1"
     assert text.startswith("Rent is due x") and len(text) == 180 and b"Rent" not in request.content
     token, public = request.headers["authorization"].removeprefix("vapid t=").split(", k=")
     head, claims, signature = token.split(".")
@@ -81,7 +83,7 @@ def test_only_phones_that_are_not_looked_at_get_alerts(runtime, store, browser, 
     pair(store, "admin", "key-admin-2")
     app, alerts = phone_app(runtime, store), []
 
-    async def send_alert(subscription, key, text):
+    async def send_alert(subscription, key, text, request=None):
         alerts.append((subscription["endpoint"][-1], text))
         return True
     monkeypatch.setattr(module, "send_alert", send_alert)

@@ -3149,6 +3149,11 @@ def _reply_context_anchor_chat_turns(
             )
             or []
         )
+        # The person can reply to a message that is long ago.
+        find = getattr(store, "conversation_event_of_turn", None)
+        if (reply_turn_ids and callable(find) and not any(
+                isinstance(event, dict) and event.get("turn_id") == reply_turn_ids[0] for event in events)):
+            events += filter(None, [find(conversation_id, "conversation.chat_turn", reply_turn_ids[0])])
     except Exception:
         return []
     from nullion.chat_history_projection import model_history_user_message
@@ -7288,10 +7293,10 @@ def _tool_approval_context_from_result(
         context[FINGERPRINT_KEY] = output[FINGERPRINT_KEY]
     if result.tool_name == "delete_cron" and isinstance(arguments, Mapping):
         from nullion.connections import workspace_id_for_principal
-        from nullion.crons import get_cron
+        from nullion.crons import cron_deletion_target, get_cron
         job = get_cron(str(arguments.get("id") or ""))
         if job is not None and job.workspace_id == workspace_id_for_principal(conversation_id):
-            context["scheduler_target"] = {"id": job.id, "name": job.name}
+            context["scheduler_target"] = cron_deletion_target(job)
     get_spec = getattr(registry, "get", None) or getattr(registry, "get_spec", None)
     spec = None
     if callable(get_spec):

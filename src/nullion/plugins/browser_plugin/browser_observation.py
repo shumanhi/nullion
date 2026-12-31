@@ -608,6 +608,10 @@ class ActionNetworkObservation:
             if not self._pending:
                 self._settled.set()
 
+    def requests_open(self):
+        """Whether the page waits for an answer now, also from another host."""
+        return bool(self._pending or self._external_pending)
+
     async def wait(self, timeout):
         if not self._network_available:
             return

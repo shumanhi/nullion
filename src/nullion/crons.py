@@ -375,6 +375,11 @@ def cron_display_fields(job: CronJob, *, tz: tzinfo | None = None) -> dict[str, 
     }
 
 
+def cron_deletion_target(job: CronJob) -> dict[str, str]:
+    """What a person needs to see before a job is deleted. The schedule tells two jobs of the same name apart."""
+    return {"id": job.id, "name": job.name, "schedule": schedule_for_list(cron_display_fields(job)["schedule_description"])}
+
+
 def cron_schedule_state(job: CronJob) -> str:
     if not job.enabled:
         return "disabled"

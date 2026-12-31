@@ -19,7 +19,7 @@ GO_ON = {'question': 'Continue or stop?', 'options': ['Continue with the same re
 STOP_OPTION = 2
 
 _WHAT = ('one short question and two to four distinct options in the answer language, for what you can do next with this very result, '
-         'such as acting on it, showing other choices or a reminder. State no findings or counts in them. '
+         'such as acting on it, showing other choices or a reminder. If something that was asked for is still missing and can still be got, the first option gets exactly that. State no findings or counts in them. '
          'Give them also for a short or partial answer')
 _FORM_RULE = f'Always fill in {FIELD}: {_WHAT}. The answer itself offers nothing further.'
 _TEXT_RULE = (

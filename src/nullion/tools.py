@@ -7195,11 +7195,11 @@ class ToolExecutor:
         if asks_each_time:
             approval_context.update(asks_each_time=True, tool_permission_scope="exact_invocation")
         if invocation.tool_name == "delete_cron":
-            from nullion.crons import get_cron
+            from nullion.crons import cron_deletion_target, get_cron
 
             job = get_cron(str(invocation.arguments.get("id") or ""))
             if job is not None and job.workspace_id == workspace_id:
-                approval_context["scheduler_target"] = {"id": job.id, "name": job.name}
+                approval_context["scheduler_target"] = cron_deletion_target(job)
         if invocation.tool_name == "email_send":
             approval_context["tool_permission_scope"] = "exact_invocation"
             approval_context["reviewed_email_files"] = reviewed_email_files or {}
@@ -10208,11 +10208,11 @@ def _spreadsheet_canonical_row_hyperlink(value: str) -> str:
 
 
 def _spreadsheet_is_aggregate_row_url(url: str) -> bool:
-    from nullion.search_coverage import search_term
+    from nullion.search_coverage import is_results_page
 
     parsed = urlparse(url)
     # A query key alone can also identify a product or filter within a record.
-    return bool(parsed.query and (parsed.path.rstrip("/").casefold() in {"/search", "/s"} or search_term(url)))
+    return bool(parsed.query and (parsed.path.rstrip("/").casefold() in {"/search", "/s"} or is_results_page(url)))
 
 
 def _spreadsheet_cell_value_and_hyperlink(value: object, *, preserve_url=False) -> tuple[object, str | None]:

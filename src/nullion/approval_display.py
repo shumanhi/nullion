@@ -849,7 +849,8 @@ def approval_display_from_request(approval: Any) -> ApprovalDisplay:
         target = target if isinstance(target, dict) and target.get("id") == tracker_id else {}
         name = _string(target.get("name"))
         deadline = _string(target.get("expires_at"))
-        detail = [f"Live tracker: {name or 'Unknown'}", f"ID: {tracker_id or 'Unknown'}"]
+        # The ID is for Nullion. A person sees it only when there is no name.
+        detail = [f"Live tracker: {name}" if name else f"Live tracker without a name, ID: {tracker_id or 'Unknown'}"]
         if deadline:
             detail.insert(1, f"Scheduled end: {local_time(deadline)}")
         return ApprovalDisplay(
@@ -876,8 +877,9 @@ def approval_display_from_request(approval: Any) -> ApprovalDisplay:
         target_name = _string(target.get("name"))
         return ApprovalDisplay(
             label="delete this scheduled task",
-            detail=f"Scheduled task: {target_name or 'Name unavailable'}\nID: {target_id or 'Unknown'}\n"
-                   "This removes the job and stops all future scheduled runs.",
+            detail=(f"Scheduled task: {target_name}" if target_name else f"Scheduled task without a name, ID: {target_id or 'Unknown'}")
+                   + (f"\nSchedule: {schedule}" if (schedule := _string(target.get("schedule"))) else "")
+                   + "\nThis removes the job and stops all future scheduled runs.",
             title="⚠️ Delete this scheduled task?",
             copy="Review the named task. Approve once to delete it, or deny to keep it.",
             is_web_request=False,
@@ -894,7 +896,7 @@ def approval_display_from_request(approval: Any) -> ApprovalDisplay:
         )
     if request_kind == TERMINAL_DESTRUCTIVE_ACTION_REQUEST_KIND:
         return ApprovalDisplay(
-            label="delete files with terminal_exec",
+            label="delete files with a command",
             detail=_terminal_destructive_review_detail(context),
             title=approval_title_for(
                 tool_name,

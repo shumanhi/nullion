@@ -27,6 +27,19 @@ def test_only_amounts_that_no_page_supports_are_named(answer, unknown):
     assert [text for text, _ in _unproven_amounts(answer, _amounts(plain(FARES)))] == unknown
 
 
+ROOM = "Zimmer $259\nPreis $299\ninkl. $40 Gebühr\nzzgl. $44.10 Steuer, $4 市税\n" + "Nr. 1\n" * 6 + "Frühstück $21.50\nParken $45"
+
+
+@pytest.mark.parametrize("answer, unknown", [
+    # The parts stand together on the page, so the answer need not repeat them.
+    ("Gesamt $347.10, davon $48.10 Steuern.", []), ("合計 $347.10", []),
+    # A wrong total, one from amounts far apart, and a round one that can fit by chance are still named.
+    ("Gesamt $346.10.", ["$346.10"]), ("Gesamt $65.60.", ["$65.60"]), ("合計 $303", ["$303"]), ("€347.10", ["€347.10"]),
+])
+def test_a_total_of_amounts_that_stand_together_on_a_page_is_known(answer, unknown):
+    assert [text for text, _ in _unproven_amounts(answer, _amounts(plain(ROOM)), texts=[ROOM])] == unknown
+
+
 @pytest.mark.parametrize("answer, unknown", [
     ("合計 $31.60 = $20.25 + $11.35\n+3% = $32.55", []), ("$20.25 +3% = $20.86", []),
     # The page has to state the percentage, the line has to give it, and the result has to be right.

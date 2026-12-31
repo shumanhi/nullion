@@ -142,11 +142,11 @@ def _tool_approval_context_from_invocation(
             }
         )
     if invocation.tool_name == "delete_cron":
-        from nullion.crons import get_cron
+        from nullion.crons import cron_deletion_target, get_cron
 
         job = get_cron(str(invocation.arguments.get("id") or ""))
         if job is not None and job.workspace_id == context["workspace_id"]:
-            context["scheduler_target"] = {"id": job.id, "name": job.name}
+            context["scheduler_target"] = cron_deletion_target(job)
     if invocation.tool_name == "email_send":
         try:
             from nullion.tools import _email_html_preview_path_for_invocation

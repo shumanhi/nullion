@@ -40,7 +40,7 @@ from nullion.builder import format_builder_proposal_notification
 from nullion.chat_attachments import guess_media_type, image_media_type_from_bytes
 from nullion.chat_text import UserMessage, render_user_message, WORKING_ACK_TEXT
 from nullion.config import NullionSettings
-from nullion.doctor_notices import CLOSE_COMMAND, doctor_notice
+from nullion.doctor_notices import CLOSE_COMMAND, doctor_notice, notice_message
 from nullion.response_sanitizer import _sanitize_local_paths, sanitize_user_visible_reply
 from nullion.shared_location import SharedLocation
 from nullion.users import shared_chat_id, is_authorized_messaging_identity, resolve_messaging_user
@@ -859,19 +859,19 @@ def _new_doctor_action_text_fallbacks(runtime, before_ids: frozenset[str], *, se
         notice = doctor_notice(action, settings=settings)
         if not notice.push:
             continue
-        fallbacks.append("\n\n".join(part for part in (
-            f"Doctor: {notice.title}", notice.happened, notice.done,
-            "\n".join(f"{index}. {label} ({effect}): "
+        fallbacks.append(notice_message(
+            notice, "\n".join(f"{index}. {label} ({effect}): "
                       + (f"/doctor dismiss {action_id}" if command == CLOSE_COMMAND else f"/doctor run {action_id} {command}")
-                      for index, (label, command, effect) in enumerate(notice.choices, 1)),
-        ) if part))
+                      for index, (label, command, effect) in enumerate(notice.choices, 1))))
     return tuple(fallbacks)
 
 
-def _new_reminder_text_fallbacks(
-    runtime, before_ids: frozenset[str], *, chat_id: str | None = None,
-) -> tuple[str, ...]:
+def _new_reminder_text_fallbacks(runtime, before_ids: frozenset[str], *, chat_id: str) -> tuple[str, ...]:
+    """One sentence for each reminder set in this chat meanwhile. Another chat can set one while an answer here is written."""
     from nullion.reminders import format_reminder_due_at
+
+    def reminder_chat(target):
+        return str(target or "").removeprefix("telegram:")  # Older Telegram chats are saved by their number alone.
 
     store = getattr(runtime, "store", None)
     list_reminders = getattr(store, "list_reminders", None)
@@ -882,41 +882,31 @@ def _new_reminder_text_fallbacks(
             reminder
             for reminder in list_reminders()
             if str(getattr(reminder, "task_id", "") or "") not in before_ids
-            and (chat_id is None or getattr(reminder, "chat_id", None) == chat_id)
+            and reminder_chat(getattr(reminder, "chat_id", None)) == reminder_chat(chat_id)
         ]
     except Exception:
         return ()
     fallbacks: list[str] = []
     for reminder in reminders:
-        task_id = str(getattr(reminder, "task_id", "") or "")
         text = str(getattr(reminder, "text", "") or "Reminder")
-        due_at = getattr(reminder, "due_at", None)
-        due_text = format_reminder_due_at(due_at)
-        fallbacks.append(
-            "\n".join([
-                "Reminder set",
-                f"ID: {task_id}",
-                f"When: {due_text}",
-                f"Text: {text}",
-                "",
-                f"Cancel: /reminder cancel {task_id}",
-                "Edit: send a new reminder request, then cancel this one if needed.",
-            ])
-        )
+        fallbacks.append(f"Reminder set for {format_reminder_due_at(getattr(reminder, 'due_at', None))}: {text}")
     return tuple(fallbacks)
 
 
 def _new_decision_text_fallbacks(
-    service, before: _MessagingDecisionSnapshot, ingress: MessagingIngress,
+    service, before: _MessagingDecisionSnapshot, ingress: MessagingIngress, *, reply: str | None = None,
 ) -> tuple[str, ...]:
+    """What came up during this turn and needs its own words below the reply. A reply confirms its own reminder itself."""
     runtime = getattr(service, "runtime", None)
+    reminders = () if str(reply or "").strip() else _new_reminder_text_fallbacks(
+        runtime, before.reminder_ids, chat_id=ingress.reminder_chat_id)
     if ingress.is_private is not True or _is_member(ingress.operator_chat_id):
         # Other work can create notices while this turn runs. Only the admin's private chat may show those.
         return (
             *_new_approval_text_fallbacks(
                 runtime, before.pending_approval_ids, conversation_id=ingress.operator_chat_id,
                 own_requests_only=True),
-            *_new_reminder_text_fallbacks(runtime, before.reminder_ids, chat_id=ingress.reminder_chat_id),
+            *reminders,
         )
     return (
         *_new_approval_text_fallbacks(runtime, before.pending_approval_ids, conversation_id=ingress.operator_chat_id,
@@ -924,7 +914,7 @@ def _new_decision_text_fallbacks(
         *_new_builder_proposal_text_fallbacks(runtime, before.pending_builder_proposal_ids),
         *_new_doctor_action_text_fallbacks(runtime, before.pending_doctor_action_ids,
                                           settings=getattr(service, "settings", None)),
-        *_new_reminder_text_fallbacks(runtime, before.reminder_ids),
+        *reminders,
     )
 
 

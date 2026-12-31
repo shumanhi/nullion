@@ -14,7 +14,7 @@ from nullion.research_presentation import ResearchItem, ResearchItemField
 
 def contract(name):
     outcomes = {name: {'kind': 'fact', 'itemized': {'fields': [{'id': 'f', 'label': name}]}}}
-    return outcomes, research_answer_definition(SimpleNamespace(outcomes=outcomes))
+    return outcomes, research_answer_definition(SimpleNamespace(outcomes=outcomes), earlier_items=(1,))
 
 
 @settings(deadline=None)

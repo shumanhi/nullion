@@ -1,4 +1,4 @@
-"""Set a field that offers choices: type, wait, pick the one match, and check what the page kept.
+"""Set a field that offers choices: open it, type, wait, pick the one match, and check what the page kept.
 
 The model names a field and a value. This module owns the steps between them, so
 the outcome does not depend on how a model reads a half-open suggestion list.
@@ -18,6 +18,11 @@ CHOICE_SECONDS = 9
 # How long a list without a match can still be the answer to the text before this one.
 OLD_LIST_SECONDS = 2.5
 STEADY_SECONDS = 0.6
+# How long a pressed field can take to open what sets it.
+OPENING_SECONDS = 3
+# How long a page can take to start showing suggestions for a typed text, and to finish.
+SUGGESTIONS_START_SECONDS = 0.7
+SUGGESTIONS_SECONDS = 3
 
 _LIVE_CHOICES = """({target, typed, previous}) => {
 """ + CONTROL_DOM + ACTION_CONTEXT + """
@@ -47,6 +52,103 @@ _FIELD_AFTER = """targets => {
     const field = targets.map(controlById).find(el => el && el.getClientRects().length && el.matches('input,textarea'));
     return field ? (field.value || '').slice(0, 200) : null;
 }"""
+
+# The fields that take typing now, by their names, and whether the pressed one only opens them.
+_TYPING_FIELDS = """target => {
+""" + CONTROL_DOM + ACTION_CONTEXT + """
+    const named = controlById(target), focus = activeControl();
+    const fields = controlNodes(document, 'input,textarea').filter(el => editable(el) && actionControl(el));
+    return {opens: !!named && opensToSet(named), named: !!named && fields.includes(named),
+        focused: focus && fields.includes(focus) ? markControl(focus).id : null,
+        fields: Object.fromEntries(fields.map(el => [markControl(el).id, actionName(el).slice(0, 100)]))};
+}"""
+
+
+async def field_to_type_in(page, action, *, press):
+    """The fill as it can be typed, and the name of the field if it is another one. No fill means that nothing opened.
+
+    Many sites show a place or a date in a field that takes no typing. Pressing it opens a panel with the real
+    field, or a calendar. A page whose scripts still load shows the same field for a moment, and it takes typing later.
+    """
+    from playwright.async_api import Error as PlaywrightError
+
+    before = await page.evaluate(_TYPING_FIELDS, action.target)
+    if not before["opens"]:
+        return action, None
+    await press()
+    only, since, end = None, 0, time.monotonic() + OPENING_SECONDS
+    while time.monotonic() < end:
+        await asyncio.sleep(0.1)
+        try:
+            now = await page.evaluate(_TYPING_FIELDS, action.target)
+        except PlaywrightError:
+            continue  # Some sites open the search on a page of its own, which is still arriving.
+        if now["named"]:
+            return action, None
+        fields, focused = now["fields"], now["focused"]
+        # The page puts the cursor where it wants the text.
+        if focused and focused != before["focused"]:
+            return action.model_copy(update={"target": focused}), fields[focused]
+        # Without a cursor, only a single new field is clear. Others can still follow it.
+        new = [field for field in fields if field not in before["fields"]]
+        if focused or len(new) != 1 or new[0] != only:
+            only, since = new[0] if len(new) == 1 and not focused else None, time.monotonic()
+        elif time.monotonic() - since >= STEADY_SECONDS:
+            return action.model_copy(update={"target": only}), fields[only]
+    return None, None
+
+
+NOT_TYPED = {"status": "nothing_typed", "next": (
+    "This field takes no typing, so it was pressed instead. Nothing is chosen yet. If the page now shows a calendar, "
+    "choices or other fields, set the value there.")}
+
+
+_CONTROLS_BESIDE_TYPING = """() => {
+""" + CONTROL_DOM + ACTION_CONTEXT + """
+    const field = activeControl();
+    if (!field || !editable(field) || !['text', 'search', 'textarea'].includes(field.type)) return null;
+    return controlNodes(document, actionSelector).filter(el => !editable(el)).map(el => actionName(el).slice(0, 80)).filter(Boolean);
+}"""
+
+
+async def suggestions_in_view(page, texts, *, requesting):
+    """Wait until the page shows what it offers for the typed text, when the field does not say that it has a list.
+
+    Many sites show suggestions as plain buttons or links. Read at once, the page shows none, or those for the text before.
+    ``requesting`` tells whether any request is open. Suggestions often come from another host. Returns whether a control
+    now carries one of the texts or a shorter form.
+    """
+    from playwright.async_api import Error as PlaywrightError
+
+    shown, answering = None, False
+    since = start = time.monotonic()
+    while (now := time.monotonic()) - start < SUGGESTIONS_SECONDS:
+        try:
+            latest = await page.evaluate(_CONTROLS_BESIDE_TYPING)
+        except PlaywrightError:
+            return False  # The page moved on.
+        if latest is None:
+            return False
+        if requesting() or shown is not None and latest != shown:
+            answering, since = True, now
+        elif now - since >= (STEADY_SECONDS if answering else SUGGESTIONS_START_SECONDS):
+            break
+        shown = latest
+        await asyncio.sleep(0.1)
+    return any(_offers(name, text) for name in shown or () for text in texts_to_type(texts))
+
+
+_LOOK_THERE = ("The control you chose only opened this other field, and the value went in there. Check that it is the right one "
+               "for this value. If the page offers matches for it, choose the right one, and confirm it there if the page asks for that.")
+
+
+def in_opened_field(choice, name, supplied):
+    """The receipt when the text went into a field that the named one opened. The model has to see which one."""
+    if choice is None or choice["status"] == "accepted_typed_text":
+        choice = {"status": "typed_in_opened_field", "typed": (choice or {}).get("typed", supplied[0]), "next": _LOOK_THERE}
+    elif choice["status"] == "chosen" and not any(_offers(choice["field_shows"] or "", text) for text in [*choice["picked"], *supplied]):
+        choice = {**choice, "status": "chosen_in_opened_field", "next": _LOOK_THERE}
+    return {**choice, "field": name}
 
 
 def _normal(text):
@@ -124,9 +226,10 @@ async def _choices_for(page, target, text, supplied, previous, deadline, request
     return live, time.monotonic() - since >= STEADY_SECONDS and (names(live) != first or not requesting())
 
 
-async def settle_choice(page, action, previous, *, act, wait, requesting=lambda: False):
+async def settle_choice(page, action, previous, *, act, wait, requesting=lambda: False, named=None):
     """Finish a fill whose text is already typed. None means the field offers no list.
 
+    ``named`` is the field the model chose, if that is not the one that got the text. It shows the result.
     ``act`` runs one checked browser action. ``wait`` waits for suggestions.
     ``requesting`` tells whether the page still waits for data.
     A shorter form is typed only while the field offers nothing at all, and only
@@ -149,7 +252,7 @@ async def settle_choice(page, action, previous, *, act, wait, requesting=lambda:
         if live["options"]:
             offered = live["options"]
             if settled and (row := matching_choice(offered, supplied)):
-                return await _pick(page, row, offered, target, action.target, supplied, tried, previous, act=act, wait=wait)
+                return await _pick(page, row, offered, target, named or action.target, supplied, tried, previous, act=act, wait=wait)
         if time.monotonic() >= deadline:
             break
         if live["moved"] and not live["options"] and not repeated:

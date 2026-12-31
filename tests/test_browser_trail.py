@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from nullion.plugins.browser_plugin.browser_trail import STEPS_SHOWN, Trail
+from nullion.plugins.browser_plugin.crawl4ai_navigation import NavigationStep
 
 
 def _page(text, *, url="https://example.org/", expanded=None, value="", target="n1"):
@@ -74,3 +75,12 @@ def test_a_report_stands_between_the_steps_with_what_it_left_open():
     assert steps[1] == {"step": 2, "did": "report", "facts_kept": 19, "source_ids": [6], "still_missing": ["大活字版の所蔵館"]}
     assert steps[2]["step"] == 3 and steps[2]["result"] == "back_to_the_start"
     assert "only adds to it" in trail.shown()["your_steps_so_far"]["note"]
+
+
+def test_the_trail_names_the_field_that_got_the_text_and_a_failed_choice_only_when_it_failed():
+    capture = {"url": "https://example.test/", "text": "", "actions": [], "controls": []}
+    trail = Trail(capture)
+    for choice in ({"status": "accepted_typed_text", "typed": "大阪"}, {"status": "typed_in_opened_field", "field": "出発地"},
+                   {"status": "nothing_typed"}):
+        trail.add(NavigationStep(target="a", method="fill", arguments=["大阪"]), ("input", "場所"), capture, capture, choice=choice)
+    assert [(row.get("typed_into"), "picked" in row) for row in trail.steps] == [(None, False), ("出発地", False), (None, True)]

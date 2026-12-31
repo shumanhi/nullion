@@ -1436,7 +1436,7 @@ def _approve_request(runtime: PersistentRuntime, token: str | None, choice: str 
     if approval is None:
         return f"Approval request not found: {normalized_token}"
     from nullion.approval_decisions import (
-        approve_request_with_mode, approval_tool_permissions, card_modes, is_outbound_boundary_approval)
+        approve_request_with_mode, card_modes, is_outbound_boundary_approval)
     from nullion.approvals import has_numbered_choices, is_mcp_tool_approval
 
     numbered, mode = has_numbered_choices(approval), "once"
@@ -1469,9 +1469,7 @@ def _approve_request(runtime: PersistentRuntime, token: str | None, choice: str 
             return ApprovalCommandFailure("This request already has an approval with a different scope.")
         updated = decision.approval
         return ApprovalCommandSuccess(
-            f"Approved request {approval.approval_id}.\n"
-            f"Allowed all web domains ({label}).\n"
-            f"Principal: {updated.requested_by}", updated.approval_id,
+            f"Allowed all web domains ({label}).", updated.approval_id,
         )
     try:
         decision = approve_request_with_mode(
@@ -1496,12 +1494,17 @@ def _approve_request(runtime: PersistentRuntime, token: str | None, choice: str 
             f"Always allowed: {label}. This lasts until you revoke it." if mode == "always" else f"Allowed once: {label}.",
             updated.approval_id,
         )
-    granted = approval_tool_permissions(updated)
-    return ApprovalCommandSuccess(
-        f"Approved request {approval.approval_id}.\n"
-        f"Granted: {', '.join(granted)}\n"
-        f"Principal: {updated.requested_by}", updated.approval_id,
-    )
+    return ApprovalCommandSuccess(f"Allowed{' once' if decision.mode == 'once' else ''}: {_what_was_asked(updated)}.", updated.approval_id)
+
+
+def _what_was_asked(approval) -> str:
+    """The request in a person's words, without the names of tools, chats or requests."""
+    from nullion.agent_turn_limits import AGENT_TURN_LIMIT_EXTENSION_TOOL_NAME, is_agent_turn_limit_extension_request
+    from nullion.approval_display import approval_label_for_tool
+
+    if is_agent_turn_limit_extension_request(approval):
+        return approval_label_for_tool(AGENT_TURN_LIMIT_EXTENSION_TOOL_NAME)
+    return approval_display_from_request(approval).label
 
 
 def _deny_request(runtime: PersistentRuntime, token: str | None) -> str:
@@ -1518,7 +1521,7 @@ def _deny_request(runtime: PersistentRuntime, token: str | None) -> str:
     from nullion.member_approvals import tell_member_denied
 
     tell_member_denied(approval)
-    return f"Denied request {approval.approval_id}."
+    return f"Denied: {_what_was_asked(approval)}."
 
 
 def _render_grants(

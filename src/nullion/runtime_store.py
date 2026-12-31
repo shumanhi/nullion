@@ -749,6 +749,13 @@ class RuntimeStore:
         """
         return [dict(event) for event in tuple(self.conversation_events) if event.get("event_type") in event_types]
 
+    def conversation_event_of_turn(self, conversation_id: str, event_type: str, turn_id: str) -> dict[str, Any] | None:
+        """The newest event of one request, however long ago it was. Only that one is copied."""
+        for event in reversed(self._conversation_events_by_conversation.get(conversation_id, ())):
+            if event.get("turn_id") == turn_id and event.get("event_type") == event_type:
+                return deepcopy(event)
+        return None
+
     def list_recent_conversation_events(
         self,
         conversation_id: str | None = None,

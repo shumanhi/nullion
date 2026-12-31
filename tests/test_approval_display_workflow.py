@@ -399,7 +399,7 @@ def test_terminal_destructive_approval_display_lists_exact_delete_targets() -> N
     actions = _approval_card_actions(approval)
 
     assert display.title == "⚠️ Confirm delete?"
-    assert display.label == "delete files with terminal_exec"
+    assert display.label == "delete files with a command"
     assert "Review exactly what will be deleted" in display.copy
     assert "Command:\n`rm -f /workspace/runtime.db.corrupt-20260610`" in format_approval_detail_markdown(display.detail)
     assert "About to delete 1 path" in display.detail

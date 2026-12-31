@@ -5543,7 +5543,7 @@ def test_web_attachment_history_saves_structured_text_without_display_summary() 
     assert "history_text: messageText" in source
     assert "historyText = effectiveMetadata.history_text;" in source
     assert "delete historyMetadata.history_text;" in source
-    assert "_chatSaveMsg('user', historyText, false, historyMetadata);" in source
+    assert "_chatSaveMsg('user', historyText, false, historyMetadata)" in source
 
 
 def test_settings_summary_endpoint_returns_compact_counts(tmp_path) -> None:

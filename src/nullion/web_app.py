@@ -969,6 +969,8 @@ _HTML = r"""<!DOCTYPE html>
 {{NULLION_THEME}}
 <style>
   :root {
+    /* The spacing of the chat. The phone app (phone_server/public/app.css) has the same values. */
+    --message-line: 1.3; --message-gap: 6px; --message-entry: 15px; --message-pad: 8px 14px; --answer-pad: 10px 14px;
     --select-chevron: url("data:image/svg+xml,%3Csvg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%237b879d' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
     --accent2: var(--accent-text);
     --inset-highlight: 0 0 transparent;
@@ -1904,7 +1906,7 @@ _HTML = r"""<!DOCTYPE html>
   #attention-chip:not(.yellow) { display: none; }
   #messages {
     flex: 1; overflow-y: auto; padding: 24px 28px;
-    display: flex; flex-direction: column; gap: 18px;
+    display: flex; flex-direction: column; gap: 11px;
   }
   #messages > *, #input-wrap > * { width: 100%; max-width: 760px; margin-left: auto; margin-right: auto; }
   .msg { flex: none; }
@@ -1913,23 +1915,40 @@ _HTML = r"""<!DOCTYPE html>
   /* The robot sits on the corner of an answer, clear of its text, once per run of answers. Only a screen reader hears the name. */
   .msg.bot { display: grid; grid-template-columns: minmax(0, 1fr); position: relative; }
   .msg.bot::before { content: 'Nullion'; position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  .msg.bot .avatar { position: absolute; z-index: 1; top: -11px; left: -9px; width: 24px; height: 24px; box-shadow: 0 0 0 2px var(--chat-bg); }
+  .msg.bot .avatar { position: absolute; z-index: 1; top: -11px; left: -9px; width: 20px; height: 20px; box-shadow: 0 0 0 2px var(--chat-bg); }
   .msg.bot + .msg.bot .avatar { display: none; }
-  .bubble { line-height: 1.5; max-width: 100%; white-space: pre-wrap; word-break: break-word; }
-  .message-time { display: block; margin-top: 8px; color: var(--muted); font-size: var(--text-xs); line-height: 1; user-select: none; }
-  .msg.user .message-time { text-align: right; }
+  .bubble { display: flow-root; line-height: var(--message-line); max-width: 100%; white-space: pre-wrap; word-break: break-word; }
+  /* The time stands in the lower right corner, beside the last words if there is room. */
+  .message-time { display: flex; flex-direction: row-reverse; align-items: center; float: right; margin: 5px -2px -3px 12px; color: var(--muted); font-size: 11.5px; font-style: normal; line-height: 16px; user-select: none; }
+  .bubble br:has(+ .message-time) { display: none; }
+  .bubble :is(ul, ol, pre, blockquote, .message-table-wrap) + .message-time { margin-top: 0; }
   .msg.user .bubble {
-    max-width: 82%; padding: 10px 15px; background: linear-gradient(150deg, var(--user-message), var(--user-message-end));
+    max-width: 82%; padding: var(--message-pad); background: linear-gradient(150deg, var(--user-message), var(--user-message-end));
     border-radius: var(--radius-bubble); border-bottom-right-radius: 5px;
   }
   .msg.bot .bubble {
-    justify-self: start; padding: 12px 15px; background: linear-gradient(150deg, var(--answer), var(--answer-end));
+    justify-self: start; padding: var(--answer-pad); background: var(--surface); border: 1px solid var(--border);
     border-radius: var(--radius-bubble);
   }
   .msg .bubble > .message-time { color: var(--chat-muted); }
+  .reply-btn { display: inline-grid; place-items: center; width: 24px; height: 24px; margin: -8px 6px -8px 0; padding: 0; border: 0; border-radius: 6px; background: none; color: inherit; cursor: pointer; opacity: 0; transition: opacity .12s; }
+  .reply-btn .ni { width: 15px; height: 15px; }
+  .msg:hover .reply-btn, .reply-btn:focus-visible { opacity: 1; }
+  .reply-btn:hover { background: var(--accent-soft); color: var(--accent-text); }
+  @media (hover: none) { .reply-btn { opacity: 1; } }
+  .bubble:is(.typing-bubble, .status-bubble, .approval-bubble, .task-status-bubble, .thinking) .reply-btn { display: none; }
+  .reply-quote { display: block; width: 100%; margin: 0 0 6px; padding: 6px 10px; border: 0; border-left: 3px solid var(--accent-text); border-radius: 6px; background: rgb(var(--accent-rgb) / 0.12); color: inherit; font: inherit; font-size: var(--text-sm); line-height: 1.4; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+  #reply-bar { display: flex; align-items: center; gap: 4px; margin-bottom: 8px; }
+  #reply-bar[hidden] { display: none; }
+  #reply-bar .reply-quote { flex: 1; min-width: 0; margin: 0; }
+  .reply-close { flex: none; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px; background: none; color: var(--muted); cursor: pointer; }
+  .reply-close:hover { background: var(--accent-soft); color: var(--text); }
+  .reply-close .ni { width: 16px; height: 16px; }
+  .bubble.found { animation: message-found 1.8s ease-out; }
+  @keyframes message-found { 0%, 60% { box-shadow: 0 0 0 4px rgb(var(--accent-rgb) / 0.45); } }
   /* What runs, waits or asks sits in a card. */
   .msg.bot .bubble:is(.task-status-bubble, .approval-bubble, .has-run-activity, .thinking) {
-    padding: 12px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
+    padding: 12px 14px; border-radius: var(--radius-lg);
   }
   .msg.bot .bubble.task-status-bubble {
     justify-self: start; min-width: min(360px, 100%); max-width: min(560px, 100%);
@@ -2014,6 +2033,7 @@ _HTML = r"""<!DOCTYPE html>
     color: var(--muted);
   }
   .bubble strong { color: var(--text); font-weight: 600; }
+  .bubble .notice-title { display: block; }
   .bubble em { color: var(--text); font-style: italic; }
   .bubble a:not(.artifact-link), .ahm-text a {
     color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px;
@@ -2022,31 +2042,36 @@ _HTML = r"""<!DOCTYPE html>
   .bubble a:not(.artifact-link):visited, .ahm-text a:visited { color: var(--accent-visited); }
   .msg.bot .bubble { white-space: normal; }
   .bubble ul, .bubble ol {
-    margin: 6px 0 12px 20px; padding: 0;
-    display: grid; gap: 6px;
+    margin: var(--message-gap) 0 var(--message-gap) 20px; padding: 0;
+    display: grid; gap: 3px;
   }
-  .bubble br:has(+ :is(ul, ol, .message-heading, .message-table-wrap, .message-quote)) { display: none; }
+  .message-gap { display: block; height: var(--message-gap); }
+  .bubble :is(br, .message-gap):has(+ :is(ul, ol, .message-heading, .message-table-wrap, .message-quote)) { display: none; }
   .bubble li { padding-left: 2px; }
+  /* The next entry of a list, each with a name of its own, stands clearly apart from the one above it. */
+  .bubble .message-entry, .message-gap.message-entry { height: auto; margin-top: var(--message-entry); }
+  .bubble li.message-entry { margin-top: calc(var(--message-entry) - 3px); }  /* The list adds its own 3 px. */
   /* The numbered options below an answer, while they can be picked */
-  .bubble .choice-list { margin: 10px 0 4px; list-style: none; max-width: 560px; }
+  .bubble .choice-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 11px 0 var(--message-gap); list-style: none; }
   .bubble .choice-list > li {
-    position: relative; min-height: 44px; margin: 0; padding: 10px 14px 10px 46px;
-    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
+    position: relative; max-width: 100%; min-height: 32px; margin: 0; padding: 6px 12px 6px 32px;
+    background: var(--option); border: 1px solid var(--option-line); border-radius: 16px; font-size: var(--text-sm); line-height: 18px;
   }
+  .bubble .choice-list > li:has(br) { flex-basis: 100%; }  /* An option with several lines has a row of its own. */
   .choice-number {
-    float: left; min-width: 22px; height: 22px; margin-left: -34px; padding: 0 4px; border: 0; border-radius: var(--radius-sm);
-    background: var(--accent-soft); color: var(--accent-text); font: 600 var(--text-sm)/22px var(--font); text-align: center; cursor: pointer;
+    float: left; min-width: 20px; height: 20px; margin: -1px 0 0 -26px; padding: 0 3px; border: 0; border-radius: 10px;
+    background: var(--option-number); color: var(--accent-text); font: 600 var(--text-xs)/20px var(--font); text-align: center; cursor: pointer;
   }
   /* The button reaches over its whole row, and a link in the row stays above it. */
   .choice-number::after { content: ''; position: absolute; inset: 0; }
   .choice-list a { position: relative; z-index: 1; }
-  .bubble .choice-list > li:hover { background: var(--accent-soft); border-color: var(--accent-text); }
+  .bubble .choice-list > li:hover { background: var(--option-number); border-color: var(--accent-text); }
   .choice-number:focus-visible { outline: none; }
   .bubble .choice-list > li:has(.choice-number:focus-visible) { outline: 2px solid var(--accent-text); outline-offset: 2px; }
   .bubble li.message-list-depth-2 { margin-left: 18px; }
   .bubble li.message-list-depth-3 { margin-left: 36px; }
   .message-quote {
-    margin: 8px 0 10px; padding: 8px 12px;
+    margin: var(--message-gap) 0; padding: 6px 10px;
     border-left: 3px solid rgb(var(--accent-rgb) / 0.62);
     border-radius: 0 8px 8px 0;
     background: rgb(var(--accent-rgb) / 0.08);
@@ -2054,7 +2079,7 @@ _HTML = r"""<!DOCTYPE html>
     white-space: normal;
   }
   .message-table-wrap {
-    max-width: 100%; overflow-x: auto; margin: 8px 0 10px;
+    max-width: 100%; overflow-x: auto; margin: var(--message-gap) 0;
     border: 1px solid var(--border); border-radius: var(--radius);
     background: rgb(var(--ink-rgb) / 0.025);
   }
@@ -2090,10 +2115,11 @@ _HTML = r"""<!DOCTYPE html>
     color: var(--text); font: 0.92em/1.35 var(--mono);
   }
   .bubble pre {
-    margin: 10px 0 0; padding: 10px 12px; overflow: auto;
+    margin: var(--message-gap) 0; padding: 10px 12px; overflow: auto;
     border-radius: var(--radius); background: var(--code-bg); border: 1px solid var(--border);
     white-space: pre; box-shadow: inset 0 1px 0 rgb(var(--ink-rgb) / 0.03);
   }
+  .bubble pre:first-child { margin-top: 0; }
   .bubble pre code {
     padding: 0; border: 0; background: transparent;
     color: var(--text); font-size: var(--text-sm);
@@ -2895,7 +2921,9 @@ _HTML = r"""<!DOCTYPE html>
   .settings-panel-title { margin-bottom: 12px; }
   #tab-phone :is(ol, ul) { margin: 10px 0; padding-left: 20px; }
   #tab-phone li { margin-bottom: 6px; }
-  #tab-phone .settings-panel > .btn-sm { margin-top: 12px; }
+  #tab-phone .settings-panel :is(.btn-sm, .service-feedback:not(:empty)) { margin-top: 12px; }
+  #tab-phone .settings-panel :is(.row .btn-sm, .form-group + .btn-sm) { margin-top: 0; }
+  #tab-phone .btn-sm ~ .form-hint, #phone-link, #phone-code { margin-top: 12px; }
   #tab-phone p, #tab-phone details { margin: 0 0 8px; }
   #phone-code-picture svg { display: block; margin-top: 12px; max-width: 100%; height: auto; border-radius: 8px; }
   .pref-card-note { color: var(--muted); font-size: var(--text-sm); }
@@ -3156,6 +3184,7 @@ _HTML = r"""<!DOCTYPE html>
     gap: 16px; padding: 11px 0;
     border-bottom: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
   }
+  .feat-row:has(+ .btn-sm) { padding-bottom: 0; border-bottom: 0; }        /* The line is only between rows. */
   .settings-panel > .feat-row:last-child {
     border-bottom: 0;
     padding-bottom: 0;
@@ -3323,7 +3352,7 @@ _HTML = r"""<!DOCTYPE html>
     html[data-window=mac]:not([data-full-screen]) .page:not(.page-settings) .page-top { padding-left: 68px; }
     #window-offline.shown { left: 0; }
   }
-  .bubble .message-heading { font-size: 1em; line-height: inherit; margin: 1em 0 0.3em; font-weight: 600; }
+  .bubble .message-heading { font-size: 1em; line-height: inherit; margin: var(--message-entry) 0 3px; font-weight: 600; }
   .bubble .message-heading:first-child { margin-top: 0; }
 </style>
 </head>
@@ -3401,6 +3430,7 @@ _HTML = r"""<!DOCTYPE html>
     <div id="drop-overlay" aria-hidden="true">Drop file to attach</div>
     <div id="input-wrap">
       <div id="slash-suggestions"></div>
+    <div id="reply-bar" hidden><button class="reply-quote" type="button" title="Go to this message" onclick="if (_replyTo) goToMessage(_replyTo.id)"></button><button class="reply-close" type="button" title="Don’t reply to this message" aria-label="Don’t reply to this message" onclick="stopReply()"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
     <div id="input-row">
       <label id="attach-btn" title="Attach file" aria-label="Attach file" data-tooltip="Attach file" data-tooltip-side="bottom"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/></svg><input type="file" id="file-input" style="display:none" multiple></label>
       <textarea id="user-input" placeholder="Ask Nullion" rows="1" autofocus></textarea>
@@ -5607,6 +5637,8 @@ function installMessagesScrollObserver() {
   if (!messages || messages.dataset.scrollObserverInstalled === 'true') return;
   messages.dataset.scrollObserverInstalled = 'true';
   messages.addEventListener('scroll', updateChatAutoStickState, { passive: true });
+  // More lines in the message box, a reply or a file make the chat lower. Its last words stay above the box.
+  new ResizeObserver(() => { if (_chatAutoStickToBottom) messages.scrollTop = messages.scrollHeight; }).observe(messages);
 }
 
 function scrollMessagesToBottom({ force = false } = {}) {
@@ -6523,7 +6555,7 @@ function assistantNoticeHtml(title, body) {
   const titleText = String(title || '').trim();
   const bodyText = String(body || '');
   if (!titleText) return escHtml(bodyText);
-  return `<strong>${escHtml(titleText)}</strong><br>${escHtml(bodyText)}`;
+  return `<strong class="notice-title">${escHtml(titleText)}</strong>${escHtml(bodyText)}`;
 }
 
 function updateBubbleWithNotice(bubble, title, body, turnId = null) {
@@ -6633,6 +6665,7 @@ function ensureBubbleTimestamp(bubble, value = null) {
   timeEl.textContent = label;
   timeEl.setAttribute('datetime', iso);
   timeEl.title = formatUserDateTime(iso);
+  if (bubble.dataset.rawText) timeEl.insertAdjacentHTML('beforeend', REPLY_BUTTON);
   bubble.appendChild(timeEl);
   return timeEl;
 }
@@ -7092,11 +7125,59 @@ document.addEventListener('focusout', hideTooltip);
 document.addEventListener('scroll', hideTooltip, true);
 window.addEventListener('resize', hideTooltip);
 
+// ── A reply to one message ───────────────────────────────────────────────────
+let _replyTo = null;  // { id, role, text, conversation }
+const REPLY_BUTTON = '<button class="reply-btn" type="button" title="Reply to this message" aria-label="Reply to this message"><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 5.500L4 11l5.500 5.500M4.500 11H14a6 6 0 016 6v1.500"/></svg></button>';
+function quoteWords(text) {  // Without the signs that format it.
+  const shown = document.createElement('div');
+  shown.innerHTML = renderMessageText(text, { inline: true });
+  return shown.textContent.trim().replace(/\s+/g, ' ').slice(0, 200) || 'File';
+}
+// A message that Nullion sent on its own is on the page before the page knows its ID.
+async function savedMessageId(bubble) {
+  if (bubble.dataset.messageId) return Number(bubble.dataset.messageId);
+  const role = bubble.closest('.msg').classList.contains('user') ? 'user' : 'bot';
+  const words = String(bubble.dataset.rawText || '').trim();
+  const data = await _fetchConversationHistory(conversationId).catch(() => null);
+  const saved = (data?.messages || []).filter(message => message.role === role).reverse();
+  const found = (bubble.dataset.turnId && saved.find(message => message.metadata?.runtime_turn_id === bubble.dataset.turnId))
+    || saved.find(message => (role === 'bot' ? cleanRestoredBotText(message.text) : String(message.text).trim()) === words);
+  if (found) bubble.dataset.messageId = found.id;
+  return found ? found.id : null;
+}
+async function replyTo(bubble) {
+  const conversation = conversationId;
+  const id = await savedMessageId(bubble);
+  if (conversation !== conversationId) return;
+  const shown = document.getElementById('reply-bar');
+  _replyTo = id && { id, role: bubble.closest('.msg').classList.contains('user') ? 'user' : 'bot', text: quoteWords(bubble.dataset.rawText), conversation };
+  shown.hidden = false;
+  shown.querySelector('.reply-quote').textContent = _replyTo ? _replyTo.text : 'This message isn’t saved, so it can’t be replied to.';
+  focusComposer({ force: true });
+}
+function stopReply() {
+  _replyTo = null;
+  document.getElementById('reply-bar').hidden = true;
+}
+function goToMessage(id) {
+  const bubble = document.querySelector(`#messages .bubble[data-message-id="${Number(id)}"]`);
+  if (!bubble) return openPanel('history');  // Further back than what this page shows.
+  bubble.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  bubble.classList.remove('found');
+  void bubble.offsetWidth;
+  bubble.classList.add('found');
+}
+document.addEventListener('click', event => {
+  const button = event.target.closest?.('.reply-btn');
+  if (button) replyTo(button.closest('.bubble'));
+});
+
 async function sendMessage(option = '') {
   const input = document.getElementById('user-input');
   const rawText = option || input.value.trim();
   const outgoingAttachments = !option && Array.isArray(window._pendingMessageAttachments) ? window._pendingMessageAttachments.slice() : [];
-  if (!option && !outgoingAttachments.length && ['1', '2', '3', '4'].includes(rawText)) {
+  const replying = !option && _replyTo && _replyTo.conversation === conversationId ? _replyTo : null;
+  if (!option && !replying && !outgoingAttachments.length && ['1', '2', '3', '4'].includes(rawText)) {
     const lastMessage = document.querySelector('#messages > .msg:last-child');
     const bubble = lastMessage?.querySelector('.approval-bubble:not(.approval-resolved)');
     const action = bubble?.querySelector('[data-budget-choice="' + rawText + '"], [data-approval-choice="' + rawText + '"]');
@@ -7155,26 +7236,27 @@ async function sendMessage(option = '') {
   // The saved question names its request, so a page opened later can still ask for the answer.
   const userMetadata = {
     runtime_turn_id: turnId,
+    ...(replying ? { reply_to: { id: replying.id, role: replying.role, text: replying.text } } : {}),
     ...(outgoingAttachments.length ? { attachments: outgoingAttachments, history_text: messageText } : {}),
   };
   _pendingUserMessageMetadata = userMetadata;
   addMessage('user', displayText, false, userMetadata);
   _pendingUserMessageMetadata = null;
   recordActivity('Sent message', `${mode[0].toUpperCase()}${mode.slice(1)} mode`);
-  if (!option) { input.value = ''; input.style.height = 'auto'; }
+  if (!option) { input.value = ''; input.style.height = 'auto'; stopReply(); }
   botMsgEl = null;
   resetRunActivity(turnId);
   if (plannerRequested && activityTraceEnabled) _activityForcedTurnIds.add(turnId);
   beginTurnUi(turnId, displayText);
   setBotProgress(window.__NULLION_REQUEST_ACK__ || 'Thinking', turnId);
   if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ text, attachments: outgoingAttachments, conversation_id: conversationId, activity_trace: activityTraceEnabled, show_thinking: thinkingDisplayEnabled, stream: chatStreamingEnabled, turn_id: turnId, started_anew: _startedAnew() }));
+    ws.send(JSON.stringify({ text, attachments: outgoingAttachments, reply_to: replying ? replying.id : null, conversation_id: conversationId, activity_trace: activityTraceEnabled, show_thinking: thinkingDisplayEnabled, stream: chatStreamingEnabled, turn_id: turnId, started_anew: _startedAnew() }));
     return;
   }
-  await sendHttpMessage(text, turnId, outgoingAttachments);
+  await sendHttpMessage(text, turnId, outgoingAttachments, replying ? replying.id : null);
 }
 
-async function sendHttpMessage(text, turnId = null, attachments = []) {
+async function sendHttpMessage(text, turnId = null, attachments = [], replyId = null) {
   setBotProgress(window.__NULLION_REQUEST_ACK__ || 'Thinking', turnId);
   let progressClosed = false;
   const progressConversation = conversationId;
@@ -7197,7 +7279,7 @@ async function sendHttpMessage(text, turnId = null, attachments = []) {
     const r = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, attachments, conversation_id: conversationId, turn_id: turnId, show_thinking: thinkingDisplayEnabled, started_anew: _startedAnew() }),
+      body: JSON.stringify({ text, attachments, reply_to: replyId, conversation_id: conversationId, turn_id: turnId, show_thinking: thinkingDisplayEnabled, started_anew: _startedAnew() }),
     });
     const msg = await r.json();
     if (!r.ok || msg.type === 'error') {
@@ -7335,6 +7417,15 @@ function addMessage(role, text, isError = false, metadata = null) {
     bubble.innerHTML = renderMessageText(text);
   } else {
     bubble.textContent = String(text || '');
+  }
+  if (metadata && metadata.reply_to && Number(metadata.reply_to.id)) {
+    const quote = document.createElement('button');
+    quote.type = 'button';
+    quote.className = 'reply-quote';
+    quote.textContent = quoteWords(metadata.reply_to.text);
+    quote.setAttribute('aria-label', 'Go to the message this replies to: ' + quote.textContent);
+    quote.onclick = () => goToMessage(metadata.reply_to.id);
+    bubble.prepend(quote);
   }
   if (metadata && Array.isArray(metadata.attachments)) {
     addArtifactLinks(bubble, metadata.attachments);
@@ -8598,6 +8689,31 @@ async function rejectBuilderProposal(proposalId, buttonEl = null) {
 // Older saved answers can end with lines that named newly learned skills. They are left out.
 const withoutLearnedSkillLines = text => String(text || '').split('\n').filter(line => !line.startsWith('::builder-skill::')).join('\n');
 
+// _ and __ only around whole words, so file names, commands and paths keep theirs. The patterns don't look back, because
+// Safari before 16.4 can't read that and would then run nothing of this page.
+function emphasize(html) {
+  return html
+    .replace(/\*\*\*(\S|\S[^\n]*?\S)\*\*\*/g, '<strong><em>$1</em></strong>')
+    .replace(/\*\*([^*\n][\s\S]*?[^*\n]?)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^\p{L}\p{N}_/\\])__([^\s_]|[^\s_][^\n]*?[^\s_])__(?!\.?[\p{L}\p{N}_]|[/\\])/gmu, '$1<strong>$2</strong>')
+    .replace(/(^|[^\p{L}\p{N}_*])\*([^*\s\n][^*\n]*?[^*\s\n]?)\*(?![\p{L}\p{N}*])/gu, '$1<em>$2</em>')
+    .replace(/(^|[^\p{L}\p{N}_/\\])_([^\s_]|[^\s_][^\n]*?[^\s_])_(?!\.?[\p{L}\p{N}_]|[/\\])/gmu, '$1<em>$2</em>')
+    .replace(/~~(\S|\S[^\n]*?\S)~~/g, '<del>$1</del>');
+}
+// Where an address in the text ends. A sign like _ belongs to it, unless it closes what the same sign opened earlier in the line.
+function addressEnd(address, before, marks) {
+  const opened = sign => {
+    let open = false;
+    for (const { 0: { length }, index } of before.matchAll(new RegExp(`\\${sign}+`, 'g'))) {
+      const left = before[index - 1] || ' ', right = before[index + length] || 'x';
+      if (open ? /\S/.test(left) && !/[\p{L}\p{N}]/u.test(right) : !/[\p{L}\p{N}/\\]/u.test(left) && /\S/.test(right)) open = !open;
+    }
+    return open;
+  };
+  for (let end; (end = address.match(marks)); address = address.slice(0, end.index)) if (end[1] && !opened(end[1])) break;
+  return address;
+}
+
 function renderMessageText(text, options = {}) {
   const placeholders = [];
   const stash = (html) => {
@@ -8615,7 +8731,7 @@ function renderMessageText(text, options = {}) {
     stash(`<pre><code>${code.replace(/^\n|\n$/g, '')}</code></pre>`)
   );
   // An escaped character is text. It neither formats the message nor keeps its backslash. Code stays as written.
-  html = html.replace(/\\([\\*_`\[\]|]|&lt;|&gt;)|`([^`\n]+)`/g, (_, character, code) =>
+  html = html.replace(/\\([\\*_~`\[\]|]|&lt;|&gt;)|`([^`\n]+)`/g, (_, character, code) =>
     stash(character || `<code>${code}</code>`));
   const link = (label, escapedTarget) => {
     const decoder = document.createElement('textarea');
@@ -8625,20 +8741,22 @@ function renderMessageText(text, options = {}) {
       const parsed = new URL(target);
       if (!/^https?:\/\//i.test(target) || !['http:', 'https:'].includes(parsed.protocol)) return null;
     } catch (_) { return null; }
-    return stash(`<a href="${escAttr(target)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    return stash(`<a href="${escAttr(target)}" target="_blank" rel="noopener noreferrer">${label.includes('://') ? label : emphasize(label)}</a>`);
   };
   html = html.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/gi,
     (original, label, target) => link(label, target) || original);
-  html = html.replace(/https?:\/\/[^\s<>\u0000]+/gi, (original) => {
-    let target = original.replace(/[.,;!]+$/, '');
+  // A phone number or a mail address can be a link too. Nothing else can, and a mail has no text that somebody else wrote.
+  html = html.replace(/\[([^\]\n]+)\]\((tel:\+?\d[\d.-]{1,24}(?:;ext=\d{1,8})?|mailto:[\w.+-]+@[\w.-]+)\)/g,
+    (_, label, target) => stash(`<a href="${target}">${emphasize(label)}</a>`));
+  html = html.replace(/https?:\/\/[^\s<>\u0000]+/gi, (original, at, whole) => {
+    let target = addressEnd(original, whole.slice(whole.lastIndexOf('\n', at) + 1, at), /(?:[.,;!]+|([*_~])\1*)$/);
     while (target.endsWith(')') && (target.match(/\)/g) || []).length > (target.match(/\(/g) || []).length) {
       target = target.slice(0, -1);
     }
     return (link(target, target) || target) + original.slice(target.length);
   });
-  html = html.replace(/\*\*([^*\n][\s\S]*?[^*\n]?)\*\*/g, '<strong>$1</strong>');
-  html = html.replace(/(^|[^\w*])\*([^*\s\n][^*\n]*?[^*\s\n]?)\*(?!\*)/g, '$1<em>$2</em>');
-  if (!options.inline) html = renderMessageBlocks(html);
+  html = emphasize(html);
+  if (!options.inline) html = renderMessageBlocks(html, placeholders);
   // Last first, because a link can hold an earlier escaped character.
   for (let index = placeholders.length - 1; index >= 0; index--) {
     html = html.replaceAll(`\u0000${index}\u0000`, () => placeholders[index]);
@@ -8646,13 +8764,21 @@ function renderMessageText(text, options = {}) {
   return html;
 }
 
-function renderMessageBlocks(html) {
+function renderMessageBlocks(html, placeholders = []) {
   const lines = String(html || '').split('\n');
   const out = [];
   let inList = false;
   let listTag = null;
   let listContinuationIndent = 2;
   let quoteLines = [];
+  // A line that begins with a bold name, also as a link: 'alone' if nothing else is in the line. Its form counts, not its words.
+  const boldName = text => {
+    const shown = text.replace(/\u0000(\d+)\u0000/g, (_, index) => placeholders[index] || '').trim();
+    const name = shown.match(/^[^\p{L}\p{N}<]*(?:<a [^>]*>)?<strong>.*?<\/strong>(?:<\/a>)?/u);
+    return name ? (name[0].length === shown.length ? 'alone' : 'more') : '';
+  };
+  const isItem = line => /^\s*(?:[-*•]|\d+[.)])\s+\S/.test(line || '');
+  const nextFilled = at => lines.slice(at + 1).find(line => line.trim()) || '';
   const closeList = () => {
     if (inList) {
       out.push(`</${listTag}>`);
@@ -8727,13 +8853,19 @@ function renderMessageBlocks(html) {
       const indent = row[1].replace(/\t/g, '  ').length;
       const depth = Math.min(3, Math.floor(indent / 2) + 1);
       if (inList && listTag !== tag) closeList();
+      const startsList = !inList, below = lines[i + 1] || '', later = nextFilled(i);
+      const deeper = line => line.trim() && line.match(/^\s*/)[0].replace(/\t/g, '  ').length > indent;
+      const name = out.length ? boldName(ordered ? ordered[3] : match[2]) : '';
+      const entry = !name ? '' : ordered
+        ? (deeper(later) || (startsList && /^\s*[-*•]\s+\S/.test(later)) ? ' message-entry' : '')
+        : (name === 'alone' && deeper(below) && !isItem(below) ? ' message-entry' : '');
       if (!inList) {
-        out.push(`<${tag}>`);
+        out.push(`<${tag}${entry && ' class="message-entry"'}>`);
         inList = true;
         listTag = tag;
       }
       const ordinal = ordered ? ` value="${ordered[2]}"` : '';
-      out.push(`<li class="message-list-depth-${depth}"${ordinal}>${ordered ? ordered[3] : match[2]}</li>`);
+      out.push(`<li class="message-list-depth-${depth}${startsList ? '' : entry}"${ordinal}>${ordered ? ordered[3] : match[2]}</li>`);
       listContinuationIndent = indent + (ordered ? ordered[2].length + 2 : 2);
       continue;
     }
@@ -8752,7 +8884,16 @@ function renderMessageBlocks(html) {
     closeList();
     // Lists, headings and tables bring their own space, so a blank line after one adds none.
     if (!line.trim() && /<\/(?:[uo]l|h\d|div|blockquote)>$/.test(out[out.length - 1] || '')) continue;
-    out.push(line ? `${line}<br>` : '<br>');
+    const gap = '<span class="message-gap"></span>', last = out[out.length - 1];
+    if (last && line.trim() && (last === gap || /<\/(?:[uo]l|h\d|div|blockquote)>$/.test(last))) {
+      const below = lines[i + 1] || '', name = boldName(line);
+      const goesOn = below.trim() && !isItem(below) && !/^\s*(?:&gt;|\||#{1,6}\s)/.test(below);
+      if (name === 'alone' || (name && (goesOn || isItem(nextFilled(i))))) {
+        if (last === gap) out.pop();
+        out.push('<span class="message-gap message-entry"></span>');
+      }
+    }
+    out.push(line ? `${line}<br>` : gap);
   }
   flushQuote();
   closeList();
@@ -14222,6 +14363,7 @@ document.addEventListener('keydown', e => {
   if (e.key !== 'Escape' || e.defaultPrevented) return;
   if (document.getElementById('image-preview-overlay').style.display !== 'none') closeImagePreview();
   else if (currentPage) openPanel(null);
+  else if (_replyTo) stopReply();
 });
 
 // ── Chat history persistence ──────────────────────────────────────────────────
@@ -14231,14 +14373,15 @@ let _chatSaveEnabled = false;
 
 // Save a single message to the backend store
 async function _chatSaveMsg(role, text, isError = false, metadata = null) {
-  if (!_chatSaveEnabled) return;
+  if (!_chatSaveEnabled) return null;
   try {
-    await fetch(`/api/chat/history/${encodeURIComponent(conversationId)}/message`, {
+    const saved = await fetch(`/api/chat/history/${encodeURIComponent(conversationId)}/message`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ role, text, is_error: isError, metadata: metadata || {} }),
     });
-  } catch (_) { /* best-effort */ }
+    return (await saved.json()).id || null;
+  } catch (_) { return null; }
 }
 
 // Patch addMessage to auto-save new user messages
@@ -14254,7 +14397,7 @@ addMessage = function(role, text, isError = false, metadata = null) {
       historyMetadata = { ...effectiveMetadata };
       delete historyMetadata.history_text;
     }
-    _chatSaveMsg('user', historyText, false, historyMetadata);
+    _chatSaveMsg('user', historyText, false, historyMetadata).then(id => { if (id) bubble.dataset.messageId = id; });
   }
   return bubble;
 };
@@ -14277,7 +14420,7 @@ finalizeBotMsg = function(fallback = null, isError = false, turnId = null) {
     const artifacts = metadata && Array.isArray(metadata.artifacts) ? metadata.artifacts : [];
     if (cleanText && cleanText !== '(no reply)') rememberDisplayedBotReply(text, artifacts);
     if (cleanText && cleanText !== '(no reply)') clearPendingTerminalReply(turnId || null);
-    if (cleanText && cleanText !== '(no reply)' && !skipSave) _chatSaveMsg('bot', text, isError, { ...(metadata || {}), ...(turnId ? { runtime_turn_id: turnId, history_message_kind: 'terminal_reply' } : {}) });
+    if (cleanText && cleanText !== '(no reply)' && !skipSave) _chatSaveMsg('bot', text, isError, { ...(metadata || {}), ...(turnId ? { runtime_turn_id: turnId, history_message_kind: 'terminal_reply' } : {}) }).then(id => { if (id) bubble.dataset.messageId = id; });
     _messageMetadataByTurn.delete(metadataKey);
     _activityEventsByTurn.delete(metadataKey);
   }
@@ -14322,10 +14465,11 @@ function renderRestoredMessages(messages, { preserveLiveTaskCards = false } = {}
     const role = m.role === 'user' ? 'user' : 'bot';
     const text = role === 'bot' ? cleanRestoredBotText(m.text) : String(m.text || '');
     const metadata = role === 'user'
-      ? { attachments: m.attachments || [], created_at: m.created_at || '' }
+      ? { attachments: m.attachments || [], created_at: m.created_at || '', reply_to: m.metadata && m.metadata.reply_to }
       : { artifacts: m.artifacts || [], activity: (m.metadata && Array.isArray(m.metadata.activity)) ? m.metadata.activity : [], created_at: m.created_at || '' };
     if (text) {
       const bubble = _origAddMessage(role, text, !!m.is_error, metadata);
+      if (m.id) bubble.dataset.messageId = m.id;
       const savedTurnId = m.metadata && m.metadata.runtime_turn_id;
       if (role === 'bot' && typeof savedTurnId === 'string' && savedTurnId) {
         bubble.dataset.turnId = savedTurnId;
@@ -14490,6 +14634,7 @@ async function clearConversation() {
 // Reset the chat UI without changing conversationId (shared helper)
 function resetWebConversationUI() {
   clearPendingTerminalReply();
+  stopReply();
   _chatSaveEnabled = false;
   document.getElementById('messages').innerHTML = '';
   _taskStatusBubbles = new Map();
@@ -19096,6 +19241,7 @@ def create_app(runtime, orchestrator, registry):
                     text=user_text,
                     turn_id=str(payload.get("turn_id") or "") or None,
                     attachments=attachments if isinstance(attachments, list) else None,
+                    reply_context=payload.get("reply_context"),
                     settings=app_settings,
                     request_id=str(payload.get("request_id") or "") or None,
                     message_id=str(payload.get("message_id") or "") or None,
@@ -26122,6 +26268,8 @@ def create_app(runtime, orchestrator, registry):
             if not user_text:
                 return JSONResponse({"type": "error", "text": "Message is empty."}, status_code=400)
             _note_fresh_web_chat(runtime, payload)
+            await asyncio.to_thread(_with_reply_context, payload)
+            attachments = payload.get("attachments")
 
             if _is_new_command(user_text):
                 _record_web_conversation_reset(runtime, conv_id)
@@ -26150,7 +26298,7 @@ def create_app(runtime, orchestrator, registry):
                     active_turn_followup_evidence=has_structured_turn_relationship_evidence(
                         user_text, attachments=attachments,
                     ),
-                    attachments=attachments,
+                    attachments=attachments, reply_context=payload["reply_context"],
                 )
                 progress_key = (conv_id, payload['turn_id'])
                 with http_progress_lock:
@@ -26781,6 +26929,7 @@ def create_app(runtime, orchestrator, registry):
                 turn_id = str(payload.get("turn_id") or f"turn-web-{uuid4().hex[:12]}")
                 payload["turn_id"] = turn_id
                 _note_fresh_web_chat(runtime, payload)
+                await asyncio.to_thread(_with_reply_context, payload)
                 if is_stop_command_text(user_text):
                     conv_id = str(payload.get("conversation_id") or "web:0")
                     await stop_active_web_session(conv_id, turn_id)
@@ -26800,7 +26949,7 @@ def create_app(runtime, orchestrator, registry):
                             str(current_payload.get("text") or ""),
                             attachments=current_payload.get("attachments"),
                         ),
-                        attachments=current_payload.get("attachments"),
+                        attachments=current_payload.get("attachments"), reply_context=current_payload["reply_context"],
                     )
                     turn_registrations[registration.turn_id] = registration
                     try:
@@ -27119,6 +27268,17 @@ def _delete_chat_day(runtime, store, channel: str, date: str) -> int:
     for conversation_id in empty:
         _record_web_conversation_reset(runtime, conversation_id)
     return count
+
+
+def _with_reply_context(payload: dict[str, Any]) -> None:
+    """Which saved message the person replies to. The page only names it, and its files come along."""
+    from nullion.reply_to import quoted_files, quoted_message, reply_context
+
+    quoted = quoted_message(str(payload.get("conversation_id") or "web:0"), payload.get("reply_to"))
+    files = quoted_files(quoted, "attachments") if quoted else []
+    if files:
+        payload["attachments"] = [*(payload.get("attachments") or []), *files]
+    payload["reply_context"] = reply_context(quoted, "web", has_files=bool(files)) if quoted else None
 
 
 def _note_fresh_web_chat(runtime, payload: Mapping[str, object]) -> None:

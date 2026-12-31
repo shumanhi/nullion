@@ -1,7 +1,8 @@
-import { Link, forget, load, pair, readCode, save } from "/link.js";
+import { Link, forget, isIPad, load, pair, readCode, save } from "/link.js";
 import { contentView, normalSize, pictureView, watchFingers } from "/zoom.js";
 import { alertsChanged, noAlerts } from "/alerts.js";
 import { Uploads, asJpeg } from "/uploads.js";
+import { appear, calm, glide, pullMessages, swipeAway } from "/motion.js";
 
 const $ = id => document.getElementById(id);
 const standalone = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
@@ -23,20 +24,52 @@ function icon(name) {
   svg.append(use);
   return svg;
 }
+// _ and __ only around whole words, so file names, commands and paths keep theirs.
+const EMPHASIS = new RegExp([
+  String.raw`\*\*\*(?=\S)([^\n]+?)(?<=\S)\*\*\*`,
+  String.raw`\*\*([^\n]+?)\*\*(?!\*)`,
+  String.raw`(?<![\p{L}\p{N}_/\\])__(?=[^\s_])([^\n]+?)(?<=[^\s_])__(?!\.?[\p{L}\p{N}_]|[/\\])`,
+  String.raw`(?<![\p{L}\p{N}*])\*(?=[^\s*])((?:[^*\n]|\*\*[^*\n]+\*\*)+?)(?<=\S)\*(?![\p{L}\p{N}*])`,
+  String.raw`(?<![\p{L}\p{N}_/\\])_(?=[^\s_])([^\n]+?)(?<=[^\s_])_(?!\.?[\p{L}\p{N}_]|[/\\])`,
+  String.raw`~~(?=\S)([^\n]+?)(?<=\S)~~`,
+].join("|"), "gu");
+// Where an address in the text ends. A sign like _ belongs to it, unless it closes what the same sign opened earlier in the line.
+function addressEnd(address, before, marks) {
+  const opened = sign => {
+    let open = false;
+    for (const { 0: { length }, index } of before.matchAll(new RegExp(`\\${sign}+`, "g"))) {
+      const left = before[index - 1] || " ", right = before[index + length] || "x";
+      if (open ? /\S/.test(left) && !/[\p{L}\p{N}]/u.test(right) : !/[\p{L}\p{N}/\\]/u.test(left) && /\S/.test(right)) open = !open;
+    }
+    return open;
+  };
+  for (let end; (end = address.match(marks)); address = address.slice(0, end.index)) if (end[1] && !opened(end[1])) break;
+  return address;
+}
 function inline(source) {
-  const out = [], pattern = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>)\]]+)|\*\*([^*\n]+)\*\*|`([^`\n]+)`|\\([\\*_`[\]|<>])/g;
-  let at = 0;
-  for (const m of source.matchAll(pattern)) {
-    if (m.index > at) out.push(source.slice(at, m.index));
-    at = m.index + m[0].length;
-    if (m[1] || m[3]) {
-      const trailing = m[3]?.match(/[.,;:!?]+$/)?.[0] || "";
-      const href = m[2] || m[3].slice(0, m[3].length - trailing.length);
-      out.push(el("a", { href, target: "_blank", rel: "noopener noreferrer", textContent: m[1] || href }), trailing);
-    } else out.push(m[4] ? el("strong", {}, ...inline(m[4])) : m[5] ? el("code", { textContent: m[5] }) : m[6]);
+  // Links, code and escaped characters are taken out first: what is in them formats nothing.
+  // A phone number or a mail address can be a link too. Nothing else can, and a mail has no text that somebody else wrote.
+  const kept = [], pattern = /\[((?:\\.|[^\]\\\n])+)\]\((https?:\/\/[^\s)]+|tel:\+?\d[\d.-]{1,24}(?:;ext=\d{1,8})?|mailto:[\w.+-]+@[\w.-]+)\)|(https?:\/\/[^\s<>)\]]+)|`([^`\n]+)`|\\([\\*_~`[\]|<>])/g;
+  const text = source.replaceAll("\0", "").replace(pattern, (_, label, target, bare, code, character, at, whole) => {
+    const href = target || (bare && addressEnd(bare, whole.slice(whole.lastIndexOf("\n", at) + 1, at), /(?:[.,;:!?]+|([*_~])\1*)$/));
+    const trailing = bare?.slice(href.length) || "";
+    kept.push(href ? el("a", { href, ...(/^http/.test(href) ? { target: "_blank", rel: "noopener noreferrer" } : {}) }, ...(label && !label.includes("://") ? inline(label) : [label || href]))
+      : code ? el("code", { textContent: code }) : character);
+    return `\0${kept.length - 1}\0${trailing}`;
+  });
+  const plain = words => words.split(/\0(\d+)\0/).map((part, i) => i % 2 ? kept[part] : part).filter(part => part !== "");
+  function marks(words) {
+    const out = [];
+    let at = 0;
+    for (const m of words.matchAll(EMPHASIS)) {
+      out.push(...plain(words.slice(at, m.index)));
+      at = m.index + m[0].length;
+      const inside = marks(m.slice(1).find(Boolean));
+      out.push(m[1] ? el("strong", {}, el("em", {}, ...inside)) : el(m[2] || m[3] ? "strong" : m[4] || m[5] ? "em" : "del", {}, ...inside));
+    }
+    return [...out, ...plain(words.slice(at))];
   }
-  if (at < source.length) out.push(source.slice(at));
-  return out;
+  return marks(text);
 }
 const cells = line => line.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map(c => c.trim());
 function render(source) {
@@ -66,7 +99,21 @@ function render(source) {
       else out.push(el("p", {}, ...inline(line)));
     }
   }
+  // A name that begins the next entry stands clearly apart from the entry above it. Its form tells it, not its words.
+  out.forEach((block, i) => {
+    const rows = /^[OU]L$/.test(block.tagName) ? [...block.children] : [block];
+    rows.forEach((row, n) => { if ((i || n) && beginsEntry(row, rows.length === 1 && out[i + 1])) (n ? row : block).classList.add("entry"); });
+  });
   return out;
+}
+// A heading, or bold words at the start: alone in their line, or with more lines or a list that belong to them.
+function beginsEntry(row, next) {
+  if (row.tagName === "H3") return true;
+  const parts = [...row.childNodes], at = parts.findIndex(part => part.nodeType !== 3 || /[\p{L}\p{N}]/u.test(part.data));
+  const name = parts[at];
+  if (name?.tagName !== "STRONG" && !(name?.tagName === "A" && name.firstElementChild?.tagName === "STRONG")) return false;
+  if (row.tagName === "LI" && row.parentNode.tagName === "UL") return parts[at + 1]?.tagName === "BR";
+  return (row.tagName === "P" && parts.length === at + 1) || parts.some(part => part.tagName === "BR") || /^[OU]L$/.test(next?.tagName) && next.tagName !== row.parentNode?.tagName;
 }
 
 // ── The chat ─────────────────────────────────────────────────────────────────
@@ -75,21 +122,28 @@ let chat = null, older = null;           // The chat on the screen, and from whi
 // Whether the person is at the end. Only a person leaves it. When the keyboard or a larger field takes room away, or
 // pictures still load, the end only has to be brought back. An iPhone can also move the list a moment after that.
 let following = true, sized = 0, moved = 0;       // When the room changed last, and when a finger moved the list since then.
-const nearEnd = () => list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+// The list's own height counts a message where it is while it glides. This is the end once everything has arrived.
+function lowest() {
+  let last = list.lastElementChild;
+  while (last && !last.offsetHeight) last = last.previousElementSibling;
+  const height = last ? last.offsetTop + last.offsetHeight + parseFloat(getComputedStyle(list).paddingBottom) : 0;
+  return Math.max(0, Math.ceil(height) - list.clientHeight);
+}
+const nearEnd = () => lowest() - list.scrollTop < 80;
 const roomChanges = () => !moved && Date.now() - sized < 900;
 function atBottom() { return nearEnd() || (following && roomChanges()); }
-function toBottom() { following = true; list.scrollTop = list.scrollHeight; showJump(); }
+function toBottom() { following = true; list.scrollTop = lowest() + 1; showJump(); }
 // Who has scrolled up gets a button back to the newest message. It counts what came meanwhile.
 let fresh = 0;
 function showJump() {
   if (following) fresh = 0;
-  $("jump").hidden = following || (!fresh && list.scrollHeight - list.scrollTop - list.clientHeight < 240);
+  $("jump").hidden = following || (!fresh && lowest() - list.scrollTop < 240);
   $("jump").ariaLabel = `To the newest message${fresh ? `, ${fresh} new` : ""}`;
   $("fresh").hidden = !fresh;
   $("fresh").textContent = fresh > 99 ? "99+" : fresh;
 }
 $("jump").onclick = () => {
-  const far = list.scrollHeight - list.clientHeight;
+  const far = lowest();
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) return toBottom();
   list.scrollTop = Math.max(list.scrollTop, far - 2 * list.clientHeight);       // From far away only the last part glides.
   list.scrollTo({ top: far, behavior: "smooth" });
@@ -100,11 +154,13 @@ list.addEventListener("scroll", () => {
   else if (!roomChanges()) following = false;
   else if (following) toBottom();
   showJump();
+  $("chat").classList.toggle("scrolled", list.scrollTop > 4);
 }, { passive: true });
 ["touchmove", "wheel"].forEach(name => list.addEventListener(name, () => { moved = Date.now(); }, { passive: true }));
 new ResizeObserver(() => { if (following) toBottom(); }).observe(list);
-// The row for writing lies over the chat, so the chat gets as much room below as the row is high.
-new ResizeObserver(() => { list.style.setProperty("--composer", `${$("composer").offsetHeight}px`); if (following) toBottom(); }).observe($("composer"));
+// The row for writing lies over the chat, so the chat gets as much room below as the row is high. Its edge
+// changes too: without the keyboard it also has the room for the line at the bottom of an iPhone.
+new ResizeObserver(() => { list.style.setProperty("--composer", `${$("composer").offsetHeight}px`); if (following) toBottom(); }).observe($("composer"), { box: "border-box" });
 // Changes something in a chat without moving what the person reads.
 function inPlace(view, change) {
   const box = view.closest(".messages"), above = box && view.getBoundingClientRect().bottom < box.getBoundingClientRect().top, before = box?.scrollHeight;
@@ -116,6 +172,7 @@ function place(node, stay = atBottom()) {
   list.querySelector(".empty, .ghosts")?.remove();
   if (!node.isConnected) list.append(node);
   inOrder(node);
+  list.append(...list.querySelectorAll(":scope > .older-cards"));        // Always below everything else.
   showQuestions(list);
   markDays(list);
   if (stay) toBottom();
@@ -155,7 +212,7 @@ function showQuestions(view) {
     last = turn;
     if (node.classList.contains("user")) { if (turn) questions.set(turn, node); continue; }
     if (!question) { shown?.remove(); continue; }
-    const words = question.innerText.trim().replace(/\s+/g, " ").slice(0, 200) || "Your file";
+    const words = wordsOf(question) || "Your file";
     if (shown?.textContent === words) continue;
     shown?.remove();
     node.prepend(el("button", { type: "button", className: "question", textContent: words, ariaLabel: `Go to your question: ${words}`, onclick: () => {
@@ -164,6 +221,8 @@ function showQuestions(view) {
     } }));
   }
 }
+// What a message says, without what stands around its words.
+const wordsOf = node => [...node.children].filter(part => !part.matches(".question, .reply-here")).map(part => part.innerText).join(" ").trim().replace(/\s+/g, " ").slice(0, 200);
 function goTo(node) {
   moved = Date.now();                    // The person leaves the end, also right after the keyboard went away.
   node.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
@@ -183,25 +242,34 @@ function markDays(into) {
   }
 }
 
-function fillUser(bubble, { text = "", artifacts = [], location = false }) {
-  bubble.replaceChildren(...artifacts.map(fileView),
-    ...(location ? [el("div", { className: "place" }, icon("place"), "Your location")] : []), ...(text ? [el("div", { textContent: text })] : []));
+// When a message was written or arrived, small behind its last words. It is drawn by app.css, so it is never copied with them.
+function markTime(bubble, at) {
+  let last = bubble.lastElementChild;
+  if (last?.matches("ul, ol")) last = last.lastElementChild;
+  if (!last?.matches("p, li, .words")) bubble.append(last = el("div", { className: "alone" }));
+  last.dataset.time = clock(at);
+}
+function fillUser(bubble, { text = "", artifacts = [], location = false, reply = null }) {
+  bubble.replaceChildren(...(reply ? [quoteView(reply)] : []), ...artifacts.map(fileView),
+    ...(location ? [el("div", { className: "place" }, icon("place"), "Your location")] : []), ...(text ? [el("div", { className: "words", textContent: text })] : []));
 }
 function showUser(turn, message, waiting) {
   const bubble = bubbleOf(turn, "user") || el("div");
   bubble.className = `msg user${waiting ? " waiting" : ""}`;
   bubble.dataset.turn = turn;
   bubble.dataset.day ||= today();
-  fillUser(bubble, message);
-  return place(bubble, true);
+  return glide(list, $("input"), () => { fillUser(bubble, message); markTime(bubble, message.at || Date.now()); return place(bubble, true); });
 }
 function showBot(turn, words, { working = false, draft = false } = {}) {
   const stay = atBottom(), bubble = (turn && bubbleOf(turn, "bot:not([data-id])")) || el("div");
-  bubble.className = `msg bot${working ? " working" : ""}${draft ? " draft" : ""}`;
-  if (turn) bubble.dataset.turn = turn;
-  bubble.dataset.day = today();
-  bubble.replaceChildren(...(working ? [el("p", { className: "now", textContent: words })] : render(words)));
-  return place(bubble, stay);
+  const change = () => {
+    bubble.className = `msg bot${working ? " working" : ""}${draft ? " draft" : ""}`;
+    if (turn) bubble.dataset.turn = turn;
+    bubble.dataset.day = today();
+    bubble.replaceChildren(...(working ? [el("p", { className: "now", textContent: words })] : render(words)));
+    return place(bubble, stay);
+  };
+  return stay ? glide(list, $("input"), change) : change();          // What somebody reads further up stays still.
 }
 // The saved answer comes a moment after the work on it ends, and takes the place of this message. Until then it stays, so
 // that nothing disappears in between. Whatever writes into it takes the mark away.
@@ -224,12 +292,15 @@ function savedBubble(m, live) {
   if (live) bubble.querySelectorAll("[data-sent]").forEach((view, i) => { if (m.artifacts[i] && fetched.has(view.dataset.sent)) fetched.set(m.artifacts[i].id, fetched.get(view.dataset.sent)); });
   if (role === "user") fillUser(bubble, m);
   else bubble.replaceChildren(...render(m.text), ...m.artifacts.map(fileView));
+  markTime(bubble, m.at);
+  // For a keyboard and for someone who hears the page. A finger swipes the message or stays on it.
+  bubble.append(el("button", { type: "button", className: "reply-here", ariaLabel: "Reply to this message", onclick: () => replyTo(bubble) }, icon("reply")));
   return bubble;
 }
 const cardOf = card => list.querySelector(`[data-approval="${CSS.escape(card.approval)}"]`);
 function approvalBubble(card) {
   const buttons = card.choices.map((choice, i) => el("button", {
-    textContent: `${i + 1}. ${choice}`, className: i ? "" : "primary",
+    textContent: `${i + 1}. ${choice}`, className: i ? "" : "primary", disabled: early,
     onclick: () => {
       if (link?.send({ t: "decide", id: `phone:${crypto.randomUUID()}`, approval: card.approval, choice: i })) buttons.forEach(b => { b.disabled = true; });
       else note("Your computer isn’t connected right now.");
@@ -487,20 +558,23 @@ function lostFiles() {
   }
 }
 
-// The end of the chat stays on the phone, only its text, so that it is there at once. Requests for an OK aren't kept,
-// because they may be answered by now. The computer's own list takes its place as soon as it comes.
+// The end of the chat stays on the phone, only its text and what waited for an OK, so that it is there at once. The
+// computer's own list takes its place as soon as it comes, and looks the same when nothing has happened meanwhile.
 const KEEP_RECENT = 30;
-let recent = [], copied = false;
-function keepRecent(messages) {
+let recent = [], copied = false, early = false;       // early: nothing has come from the computer yet.
+function keepRecent({ messages, approvals, choices }) {
   const ids = new Set(messages.map(m => m.id));
   recent = [...recent.filter(m => !ids.has(m.id)), ...messages].slice(-KEEP_RECENT);
-  if (pairing) save("recent", { of: pairing.publicKey, chat, messages: recent }).catch(() => {});
+  if (pairing) save("recent", { of: pairing.publicKey, chat, messages: recent, approvals, choices, cards: cardsHad && Object.fromEntries(cardsHad) }).catch(() => {});
 }
 async function showRecent() {
   const copy = await load("recent").catch(() => null);
   if (!copy?.messages.length || copy.of !== pairing?.publicKey || chat !== null) return;
-  showHistory({ chat: copy.chat, messages: copy.messages, more: null, running: [], approvals: [], choices: [] });
+  early = true;
+  cardsHad = copy.cards ? new Map(Object.entries(copy.cards)) : null;
+  showHistory({ chat: copy.chat, messages: copy.messages, more: null, running: [], approvals: copy.approvals || [], choices: copy.choices || [] });
   copied = true;
+  if (!copy.cards) cardsHad = null;      // Kept by an earlier version of this page.
 }
 function showHistory(data) {
   const first = data.messages[0]?.id, known = [...list.querySelectorAll("[data-id]")].map(node => Number(node.dataset.id));
@@ -508,12 +582,15 @@ function showHistory(data) {
   const goesOn = !copied && data.chat === chat && first !== undefined && known.some(id => id >= first);
   const stay = atBottom() || !known.length || data.chat !== chat;
   const reads = [...list.querySelectorAll("[data-id]")].find(node => node.getBoundingClientRect().bottom > list.getBoundingClientRect().top);
-  const at = reads?.getBoundingClientRect().top;
-  if (!stay) fresh += data.messages.filter(m => m.role !== "user" && m.id > Math.max(...known)).length;      // Came during a break.
+  const at = reads?.getBoundingClientRect().top, cards = new Set(openCards), last = Math.max(...known);
+  if (!stay) fresh += data.messages.filter(m => m.role !== "user" && m.id > last).length;      // Came during a break.
   const same = new Map([...list.querySelectorAll("[data-id]")].filter(node => node.saved).map(node => [node.saved, node]));      // These stay as they are.
   if (goesOn) [...list.children].forEach(node => { if (!(Number(node.dataset.id) < first) && !node.classList.contains("day")) node.remove(); });
   else { list.replaceChildren(); older = data.more; }
+  if (chat !== null && data.chat !== chat) appear(list);
+  if (data.chat !== chat) stopReply();
   chat = data.chat;
+  if ("can_reply" in data) list.classList.toggle("replies", canReply = data.can_reply);
   newestDraft.clear();
   list.append(...data.messages.map(m => same.get(JSON.stringify(m)) || savedBubble(m, false)));
   for (const turn of data.running) showBot(turn, "Working on it…", { working: true });
@@ -530,31 +607,46 @@ function showHistory(data) {
   const asked = new Set([...list.querySelectorAll(".user")].map(node => node.dataset.turn));
   if (!goesOn && older && !askedOlder && data.messages.slice(1).some(m => m.role !== "user" && m.turn && !asked.has(m.turn)))
     askedOlder = Boolean(link?.send({ t: "page", chat, before: older }));
-  if (stay) toBottom(); else if (again) list.scrollTop += again.getBoundingClientRect().top - at;
-  showJump();
+  // What came meanwhile moves in from below, at most until its beginning is at the top. Without news nothing moves.
+  const news = stay && again && [...list.children].find(node => Number(node.dataset.id) > last || (node.dataset.approval && !cards.has(node.dataset.approval)));
+  if (stay && !news) toBottom(); else if (again) list.scrollTop += again.getBoundingClientRect().top - at;
+  if (news) {
+    const end = lowest(), top = Math.min(end, news.offsetTop - 12);
+    following = top === end && end - list.scrollTop < 1;        // Already there. Otherwise arriving sets it.
+    list.scrollTo({ top, behavior: calm.matches ? "auto" : "smooth" });
+  } else showJump();
   copied = false;
+  showWanted();
   // A picture that was on the screen without a connection comes now.
   list.querySelectorAll("button.file:not([data-sent])").forEach(view => { if (kind(view.file) === "picture" && (view.file.size || 0) < 4e6) seen.observe(view); });
 }
 
 // What still waits: requests for an OK, and the numbered options of the newest answer.
 const OPEN_CARDS = 2;
-let allCards = false;
+// The requests this phone has had, each with the newest message of that moment, and those that are open on the screen.
+let cardsHad = null;
+const openCards = new Set();
 function showOpen(data) {
   const stay = atBottom();
   const open = new Set(data.approvals.map(card => card.approval));
   list.querySelectorAll("[data-approval]").forEach(card => { if (!open.has(card.dataset.approval)) card.remove(); });
-  // Many old ones would push the chat away, so only the newest are open. The others are one tap away.
-  const folded = allCards ? [] : data.approvals.slice(0, -OPEN_CARDS).filter(card => !cardOf(card));
+  // Old ones would push the chat away. Only a new request opens by itself, one that this chat asked for, or one after which
+  // nothing was said. The others are one tap away.
+  const had = cardsHad, newest = Math.max(0, ...(had?.values() || []), ...[...list.querySelectorAll("[data-id]")].map(node => Number(node.dataset.id)));
+  const calls = card => card.here || (had && (had.get(card.approval) ?? newest) >= newest);
+  data.approvals.filter(card => !openCards.has(card.approval) && calls(card)).slice(-OPEN_CARDS).forEach(card => openCards.add(card.approval));
+  cardsHad = new Map(data.approvals.map(card => [card.approval, had ? had.get(card.approval) ?? newest : -1]));
+  openCards.forEach(id => { if (!open.has(id)) openCards.delete(id); });
+  const folded = data.approvals.filter(card => !openCards.has(card.approval));
   const which = folded.map(card => card.approval).join(), shown = list.querySelector(".older-cards");
   if (shown && shown.dataset.which !== which) shown.remove();        // Otherwise it stays, also under a finger.
   data.approvals.filter(card => !cardOf(card) && !folded.includes(card)).forEach(card => place(approvalBubble(card), stay));
   if (folded.length && !shown?.isConnected) {
     const row = el("button", { type: "button", className: "older-cards",
       textContent: folded.length === 1 ? "1 older request is waiting. Show it" : `${folded.length} older requests are waiting. Show them`,
-      onclick: () => { allCards = true; row.replaceWith(...folded.map(approvalBubble)); markDays(list); } });
+      onclick: () => { folded.forEach(card => openCards.add(card.approval)); row.replaceWith(...folded.map(approvalBubble)); markDays(list); } });
     row.dataset.which = which;
-    list.insertBefore(row, list.querySelector("[data-approval]"));
+    list.append(row);
   }
   endChoices();
   const answer = [...list.querySelectorAll(".msg.bot[data-id]")].at(-1);
@@ -563,10 +655,29 @@ function showOpen(data) {
   const options = [...answer.querySelectorAll("ol")].filter(list => list.children.length === data.choices.length).at(-1);
   if (options) {
     options.classList.add("choices");
+    moveTime(options.lastElementChild, options);         // Beside the options, not in the last one.
     [...options.children].forEach((row, i) => row.prepend(pick(i)));
   } else answer.append(el("div", { className: "numbers" }, ...data.choices.map((_, i) => pick(i))));
 }
+// An alert about a request leads to that request, also when it is an older one.
+let wanted = location.hash.match(/^#request=(.+)/)?.[1] || null;        // Behind a #, so no server learns it.
+if (wanted) history.replaceState(null, "", location.pathname);
+function showWanted() {
+  if (!wanted || !cardsHad || copied) return;
+  if (cardsHad.has(wanted) && !cardOf({ approval: wanted })) list.querySelector(".older-cards")?.click();
+  const card = cardOf({ approval: wanted });
+  if (!card) return;                     // The alert can be faster than the connection.
+  wanted = null;
+  goTo(card);
+}
+navigator.serviceWorker?.addEventListener("message", event => { wanted = event.data?.request || null; showWanted(); });
+function moveTime(from, to) {
+  if (!from?.dataset.time) return;
+  to.dataset.time = from.dataset.time;
+  delete from.dataset.time;
+}
 function endChoices() {
+  list.querySelectorAll(".choices[data-time]").forEach(node => moveTime(node, node.lastElementChild));
   list.querySelectorAll(".numbers, .choices > li > button").forEach(node => node.remove());
   list.querySelectorAll(".choices").forEach(node => node.classList.remove("choices"));
 }
@@ -582,6 +693,9 @@ function readsAt(view = list) {
 // New messages, also from this person's other phones and from scheduled jobs.
 function showNews(data) {
   if (data.chat !== chat) return link?.send({ t: "hello" });     // A new chat was started on another phone.
+  if (atBottom()) glide(list, $("input"), () => addNews(data)); else addNews(data);
+}
+function addNews(data) {
   const stay = atBottom(), reads = readsAt();
   for (const m of data.messages) {
     if (m.role !== "user") newestDraft.delete(m.turn);
@@ -593,7 +707,8 @@ function showNews(data) {
   showOpen(data);
   markDays(list);
   if (stay) toBottom(); else { reads(); showJump(); }
-  if (data.messages.length) keepRecent(data.messages);
+  keepRecent(data);
+  showWanted();
 }
 
 // Earlier messages come while the person scrolls up. What they are reading stays where it is.
@@ -611,7 +726,7 @@ function addAbove(into, messages) {
 }
 
 async function keepOutbox() { await save("outbox", { of: pairing?.publicKey, messages: outbox }); }
-const waitingView = m => ({ text: m.text, location: Boolean(m.location),
+const waitingView = m => ({ text: m.text, at: m.at, reply: m.quote, location: Boolean(m.location),
   artifacts: (m.files || []).map(f => ({ id: f.file, name: f.name, media_type: f.type, size: f.size, waiting: true })) });
 const uploads = new Uploads({
   send: message => Boolean(link?.send(message)),
@@ -625,12 +740,13 @@ const uploads = new Uploads({
     if (bubble) bubble.dataset.sending = words;
   },
 });
-async function say(words, files = [], location = null) {
+async function say(words, files = [], location = null, reply = null) {
   words = words.trim();
   if (!words && !files.length) return;
   endChoices();
-  const message = { id: `phone:${crypto.randomUUID()}`, text: words };
+  const message = { id: `phone:${crypto.randomUUID()}`, text: words, at: Date.now() };
   if (location) message.location = location;
+  if (reply) Object.assign(message, { reply: reply.id, quote: reply });       // The computer only needs to know which one.
   if (files.length) message.files = files.map(({ file, name, type, size }) => ({ file, name, type, size }));
   for (const { file, name, blob } of files) {
     fetched.set(file, new File([blob], name, { type: blob.type }));
@@ -644,10 +760,10 @@ async function say(words, files = [], location = null) {
 
 const handlers = {
   history(data) {
-    askedOlder = false;
+    askedOlder = early = false;
     showHistory(data);
     recent = [];
-    keepRecent(data.messages);
+    keepRecent(data);
     uploads.again();                    // The computer knows the messages it already has.
     if (viewing?.again) { viewing.again = false; fetchFile(viewing.file); }
     askForPaper();
@@ -727,7 +843,57 @@ function hide(node, after) {
   }, 200);
 }
 function endSheet() { hide($("sheet")); }
+swipeAway($("sheet").firstElementChild, false, endSheet);
 $("sheet").onclick = event => { if (event.target === $("sheet")) endSheet(); };
+
+// ── A reply to one message ───────────────────────────────────────────────────
+let canReply = false, replying = null;         // canReply: the computer is new enough for it.
+const quoteWords = quote => el("p", {}, ...inline(quote.text)).textContent || "File";        // Without the signs that format it.
+const quoteView = quote => el("button", { type: "button", className: "question", textContent: quoteWords(quote),
+  ariaLabel: `Go to the message this replies to: ${quoteWords(quote)}`, onclick: () => goToSaved(quote) });
+// Something further back than what is loaded opens as a page to read, at that message.
+function goToSaved({ id }) {
+  const node = (reading ? oldList : list).querySelector(`[data-id="${id}"]`);
+  if (node) goTo(node); else read({ ...(reading?.of || { chat, title: "Earlier in this chat", app: "" }), message: id });
+}
+function showReply() {
+  const stay = atBottom();
+  $("reply").hidden = !replying;
+  if (replying) {
+    $("reply-to").textContent = quoteWords(replying);
+    $("reply-to").ariaLabel = `Replying to: ${quoteWords(replying)}`;
+  }
+  if (stay) toBottom();
+}
+function replyTo(node) {
+  replying = { id: Number(node.dataset.id), role: node.classList.contains("user") ? "user" : "bot", text: wordsOf(node) };
+  showReply();
+  write(input.value);
+}
+function stopReply() { if (replying) { replying = null; showReply(); } }
+$("reply-to").onclick = () => goToSaved(replying);
+$("no-reply").onclick = stopReply;
+async function copyWords(node) {
+  endSheet();
+  const words = [...node.children].filter(part => !part.matches(".question, .reply-here")).map(part => part.innerText).join("\n\n");
+  try { await navigator.clipboard.writeText(words.trim()); note("Copied."); } catch { note("This couldn’t be copied."); }
+}
+function selectWords(node) {                   // A finger that stays on a message opens this menu, so selecting starts here.
+  endSheet();
+  node.classList.add("selectable");
+  getSelection().selectAllChildren(node);
+  const elsewhere = event => {
+    if (node.contains(event.target)) return;
+    document.removeEventListener("touchstart", elsewhere);
+    getSelection().removeAllRanges();
+    node.classList.remove("selectable");
+  };
+  document.addEventListener("touchstart", elsewhere, { passive: true });
+}
+pullMessages(list, node => canReply && node.matches("[data-id]:not(.selectable)"), replyTo, node => sheet(el("div", { className: "tiles" },
+  ...[["reply", "Reply", () => { endSheet(); replyTo(node); }], ["copy", "Copy", () => copyWords(node)], ["select", "Select text", () => selectWords(node)]]
+    .map(([name, words, onclick]) => el("button", { type: "button", onclick }, icon(name), words)))));
+list.addEventListener("contextmenu", event => { if (canReply && matchMedia("(pointer: coarse)").matches && !event.target.closest("a, .selectable")) event.preventDefault(); });
 
 // ── Photos, files and the location ───────────────────────────────────────────
 const MAX_FILES = 10, MAX_FILE = 25 * 1024 * 1024;
@@ -870,7 +1036,7 @@ $("history-tabs").onclick = event => {
 };
 // One earlier chat, to read. A found message opens where it is, with what followed below it.
 function read({ chat, title, app, archived, message }) {
-  reading = { chat, older: null, newer: null, asked: null };
+  reading = { chat, of: { chat, title, app, archived }, older: null, newer: null, asked: null };
   $("reader-title").textContent = title || "Chat";
   $("reader-app").textContent = archived ? `${app} · Archived` : app;
   $("delete-chat").hidden = !archived;
@@ -922,6 +1088,7 @@ function closePage(name) {
     if (name === "viewer" && !viewing) { $("viewed").replaceChildren(); cleanViewer(); }
   });
 }
+["history", "reader", "settings"].forEach(name => swipeAway($(name), true, () => closePage(name)));
 document.querySelectorAll("[data-close]").forEach(button => { button.onclick = () => closePage(button.dataset.close); });
 $("open-history").onclick = () => { $("input").blur(); openHistory(); };
 let busy = 0;                           // The computer had too much of this phone at once, so it is sent again.
@@ -1147,7 +1314,7 @@ async function scan() {
   look();
 }
 const waitingFiles = () => outbox.flatMap(m => (m.files || []).map(f => f.file));
-async function usePairing(code) {
+async function usePairing(code, before = "") {
   if (!code) { $("pair-status").textContent = "That is not a pairing code."; return; }
   $("pair-status").textContent = "Pairing…";
   document.querySelectorAll("#pair button").forEach(b => { b.disabled = true; });
@@ -1162,8 +1329,9 @@ async function usePairing(code) {
     if (unsent) note(unsent === 1 ? "1 unsent message was removed." : `${unsent} unsent messages were removed.`);
   } catch (error) {
     $("pair-status").textContent = ["today", "everyone"].includes(error.code) ? problemText(error.code).replace(WAITS, "") : error.code === "away" ? "Your computer doesn't answer. Is Nullion running there?"
-      : error.code === "refused" ? "This code was already used or is too old. Make a new one on your computer." : "That didn't work. Check your internet connection and try again.";
-  } finally { document.querySelectorAll("#pair button").forEach(b => { b.disabled = false; }); }
+      : error.code === "refused" ? before ? before : standalone ? "This link or code was already used, or is too old. If there is another Nullion icon on this phone, open that one. Otherwise ask for a new link, or make a new code on your computer."
+        : "This code was already used or is too old. Make a new one on your computer." : "That didn't work. Check your internet connection and try again.";
+  } finally { unfinished = null; document.querySelectorAll("#pair button").forEach(b => { b.disabled = false; }); }
 }
 // Only the Mac itself, over the direct channel, may make this phone forget its key. A refusal that came
 // through the meeting server could be anyone's.
@@ -1177,27 +1345,27 @@ async function unpaired(words, really = false) {
     outbox = [];
     await Promise.all([forget("pairing"), forget("outbox"), ...waiting.map(file => forget(`file:${file}`))]);
   }
-  history.replaceState(null, "", "/");
+  if (!readCode(location.hash)) history.replaceState(null, "", "/");
   list.replaceChildren();
   fetched.clear();
   chats = chat = older = null;
   ["history", "reader", "settings", "viewer"].forEach(closePage);
-  askToPair(words);
+  askToPair(words, !really);
 }
-function askToPair(words = "") {
+function askToPair(words = "", mayTry = true) {
   $("chat").hidden = true;
   $("pair").hidden = false;
-  const code = readCode(location.hash);
+  const code = readCode(location.hash) || readCode(unfinished?.code);
   // The home screen app keeps its own data, so pairing in Safari would not help it.
-  const install = !standalone && /iPhone|iPad/.test(navigator.userAgent);
+  const install = !standalone && (isIPad || /iPhone/.test(navigator.userAgent));
   $("install-steps").hidden = !install;
   if (!code) $("install-open").textContent = "Open Nullion from your home screen and scan the code on your computer.";
   $("scan").hidden = $("paste-row").hidden = $("use-code").hidden = install;
   $("copy").hidden = !(install && code);
   $("pair-text").textContent = install ? "Four short steps and you’re in." : "Open Settings > Connections > Phone on your computer and scan the code.";
   $("pair-status").textContent = words;
-  $("code").value = code || "";          // If it doesn't work at once, "Connect" tries it again.
-  if (code && standalone && !words) usePairing(code);
+  $("code").value = code ? `${code.room}.${code.mac}.${code.secret}` : "";          // If it doesn't work at once, "Connect" tries it again.
+  if (code && standalone && mayTry) usePairing(code, words);          // A link made after an earlier connection ended.
 }
 function openChat() {
   $("pair").hidden = true;
@@ -1227,7 +1395,8 @@ input.onpaste = event => {
 $("composer").onsubmit = event => {
   event.preventDefault();
   if ($("send").disabled) return;
-  say(input.value, added, sharedPlace);
+  say(input.value, added, sharedPlace, replying);
+  stopReply();
   input.value = "";
   added = [];
   sharedPlace = null;
@@ -1235,13 +1404,14 @@ $("composer").onsubmit = event => {
   input.oninput();
 };
 input.onkeydown = event => {
-  if (event.key === "Escape") $("commands").hidden = true;
+  if (event.key === "Escape") { if ($("commands").hidden) stopReply(); $("commands").hidden = true; }
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing && matchMedia("(pointer: fine)").matches) {
     event.preventDefault();
     $("composer").requestSubmit();
   }
 };
 pairing = await load("pairing");
+let unfinished = await load("trying");         // Pairing was interrupted.
 const kept = await load("outbox");         // An earlier version kept only the list.
 outbox = Array.isArray(kept) ? kept : kept && (!pairing || kept.of === pairing.publicKey) ? kept.messages : [];
 navigator.storage?.persist?.();
