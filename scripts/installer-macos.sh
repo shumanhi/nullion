@@ -122,7 +122,7 @@ run_installer() {
     expect "Protect local data encryption key with macOS Keychain?"
     send "$env(KEYCHAIN_ANSWER)\r"
     expect "Select one or more"
-    send "4\r"
+    send "5\r"
     expect "Enter 1-11"
     send "5\r"
     expect -exact {Model [llama3.3]:}

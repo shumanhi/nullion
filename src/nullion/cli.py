@@ -397,7 +397,7 @@ def _approval_review_text(approval, actions) -> str:
         lines.extend(["", f"Preview: {preview}"])
     lines.append("")
     for index, (label, action) in enumerate(actions, 1):
-        if action == "always_allow":
+        if action in {"always_allow", "allow_service"}:
             label += " (also applies in web and messaging chats)"
         lines.append(f"{index}. {label}")
     return textwrap.indent(_visible_text("\n".join(lines)), "  ")
@@ -437,7 +437,8 @@ def _apply_approval_action(runtime, approval, action: str) -> str:
     if multiplier is not None:
         mode = limit_extension_mode_for_multiplier(multiplier)
     else:
-        mode = {"allow_once": "once", "always_allow": "always", "allow_session": "run"}[action]
+        mode = {"allow_once": "once", "always_allow": "always", "allow_service": "service",
+                "allow_session": "run"}[action]
     expires_at = _web_session_allow_expires_at() if mode == "run" else None
     decision = approve_request_with_mode(
         runtime,

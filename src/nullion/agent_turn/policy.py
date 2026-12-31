@@ -1170,7 +1170,7 @@ def _recoverable_tool_contract_failure(result: ToolResult) -> bool:
 
 def _connector_failure_has_public_url_evidence(tool_results: list[ToolResult]) -> bool:
     for result in tool_results:
-        if result.tool_name != "connector_request" or result.status == "completed":
+        if result.tool_name != "connector_request" or result.status == "completed" or _names_the_right_request(result):
             continue
         error_text = str(result.error or "")
         if "Blocked URL for connector_request:" not in error_text:
@@ -1180,8 +1180,23 @@ def _connector_failure_has_public_url_evidence(tool_results: list[ToolResult]) -
     return False
 
 
-def _failed_tool_result_count(tool_results: list[ToolResult], *, tool_name: str) -> int:
-    return sum(1 for result in tool_results if result.tool_name == tool_name and result.status != "completed")
+def _names_the_right_request(result: ToolResult) -> bool:
+    from nullion.tool_repair_contract import tool_repair_kind
+
+    return (isinstance(result.output, Mapping) and result.output.get("executed") is False
+            and tool_repair_kind(result) == "correct_arguments")
+
+
+# A wrong name and then a wrong address are two different corrections. More than that is a failure like any other.
+_FREE_CORRECTIONS = 2
+
+
+def _connector_failure_count(tool_results: Iterable[ToolResult]) -> int:
+    """Failed requests to a connection. One that waited for the user's yes, or only had to be corrected, didn't fail there."""
+    failed = [row for row in tool_results if row.tool_name == "connector_request" and row.status != "completed" and not (
+        isinstance(row.output, Mapping) and row.output.get("reason") == "approval_required")]
+    corrected = sum(map(_names_the_right_request, failed))
+    return len(failed) - min(corrected, _FREE_CORRECTIONS)
 
 
 def _exhausted_lookups(tool_results: Iterable[ToolResult], metadata: Mapping, registry) -> set[str]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import threading
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -13,10 +14,10 @@ from langgraph.graph import END, START, StateGraph
 
 from nullion.approval_display import (
     approval_display_from_request,
-    calendar_approval_message,
+    numbered_approval_message,
     format_approval_detail_markdown,
 )
-from nullion.approvals import ApprovalRequest, ApprovalStatus, is_calendar_change_approval
+from nullion.approvals import ApprovalRequest, ApprovalStatus, has_numbered_choices
 from nullion.config import NullionSettings
 from nullion.connections import workspace_id_for_principal
 from nullion.events import make_event
@@ -35,9 +36,9 @@ def approval_workspace_id(approval: ApprovalRequest) -> str:
 
 
 def approval_notification_text(approval: ApprovalRequest) -> str:
-    if is_calendar_change_approval(approval):
+    if has_numbered_choices(approval):
         # Sent outside a chat turn, so a bare number could belong to another request.
-        return calendar_approval_message(approval, reply_here=False)
+        return numbered_approval_message(approval, reply_here=False)
     workspace_id = approval_workspace_id(approval)
     display = approval_display_from_request(approval)
     from nullion.member_approvals import requester_line
@@ -124,8 +125,8 @@ def _approval_origin_delivery_target(store, approval: ApprovalRequest) -> tuple[
     channel = channel.strip().lower()
     from nullion.users import parse_messaging_chat
 
-    if (chat := parse_messaging_chat(conversation_id)) is not None and chat.place is not None:
-        return chat.channel, chat.place
+    if (chat := parse_messaging_chat(conversation_id)) is not None and (chat.place or chat.chat):
+        return chat.channel, chat.target_id
     target_id = str(getattr(suspended_turn, "chat_id", "") or identity or "").strip()
     if target_id.startswith(f"{channel}:"):
         target_id = target_id.split(":", 1)[1].strip()
@@ -166,16 +167,55 @@ def _deliver_approval_notification_target(
     approval: ApprovalRequest,
     settings: NullionSettings | None,
     text: str,
+    receipt_callback=None,
 ) -> bool:
     reply_markup = None
+    if target.channel == "phone":
+        from nullion.phone_store import PhoneStore
+
+        PhoneStore().announce(target.user_id)  # Its app shows the request as a card.
+        return True
     if target.channel == "telegram":
         from nullion.telegram_app import _approval_card_text, _build_approval_markup
 
         text, reply_markup = _approval_card_text(approval), _build_approval_markup(approval=approval)
-    return deliver_text_to_target(target, text, settings=settings, reply_markup=reply_markup)
+    return deliver_text_to_target(target, text, settings=settings, reply_markup=reply_markup,
+                                  receipt_callback=receipt_callback)
 
 
-def deliver_text_to_target(target, text: str, *, settings: NullionSettings | None, reply_markup=None) -> bool:
+def _show_approval(deliveries, target, approval, *, text: str, settings) -> bool:
+    """Send a card and note where it is, so that it closes once it was answered in another app."""
+    receipts: list[Any] = []
+    sent = _deliver_approval_notification_target(target, approval=approval, settings=settings, text=text,
+                                                 receipt_callback=receipts.append)
+    if sent and receipts and target.channel == "telegram":
+        deliveries.remember_card("approval", approval.approval_id, f"{target.channel}:{target.target_id}",
+                                 receipts[-1].message_id)
+    return sent
+
+
+def send_waiting_approval(deliveries, target, approval_id: str, *, settings) -> str:
+    """Bring a card to an app that could not be reached before, unless it was answered meanwhile."""
+    from nullion.runtime_persistence import read_approval_checkpoint
+
+    # Another process may have asked, or taken the answer. Only what is saved counts.
+    try:
+        approval = read_approval_checkpoint(deliveries.runtime.checkpoint_path, approval_id).get_approval_request(approval_id)
+    except (OSError, sqlite3.Error):
+        return "pending"  # The database is busy, and nothing was sent.
+    if approval is None:
+        return "pending"  # Not saved yet.
+    if approval.status is not ApprovalStatus.PENDING:
+        return "obsolete"
+    sent = _show_approval(deliveries, target, approval, text=approval_notification_text(approval), settings=settings)
+    return "sent" if sent else "pending"
+
+
+def deliver_text_to_target(target, text: str, *, settings: NullionSettings | None, reply_markup=None,
+                           exact_artifact_paths: tuple[str, ...] | None = None, receipt_callback=None,
+                           chat_metadata: dict[str, object] | None = None) -> bool:
+    """Send one message to one app. ``chat_metadata`` is for an app whose delivery also saves the message in its chat."""
+    files = {} if exact_artifact_paths is None else {"exact_artifact_paths": exact_artifact_paths}
     if target.channel == "telegram":
         bot_token = getattr(getattr(settings, "telegram", None), "bot_token", None)
         if not bot_token:
@@ -189,6 +229,8 @@ def deliver_text_to_target(target, text: str, *, settings: NullionSettings | Non
             principal_id=target.principal_id,
             reply_markup=reply_markup,
             suppress_link_preview=True,
+            **({"receipt_callback": receipt_callback} if receipt_callback is not None else {}),
+            **files,
         ))
     if target.channel == "slack":
         bot_token = getattr(getattr(settings, "slack", None), "bot_token", None)
@@ -201,6 +243,7 @@ def deliver_text_to_target(target, text: str, *, settings: NullionSettings | Non
             channel=target.target_id,
             text=text,
             principal_id=target.principal_id,
+            **files,
         ))
     if target.channel == "discord":
         bot_token = getattr(getattr(settings, "discord", None), "bot_token", None)
@@ -213,7 +256,14 @@ def deliver_text_to_target(target, text: str, *, settings: NullionSettings | Non
             channel_id=target.target_id,
             text=text,
             principal_id=target.principal_id,
+            **files,
         ))
+    if target.channel == "phone":
+        from nullion.phone_chat import send_phone_platform_delivery
+
+        return _run_delivery(send_phone_platform_delivery(
+            user_id=target.target_id, text=text, principal_id=target.principal_id, metadata=chat_metadata,
+            receipt_callback=receipt_callback, **files))
     return False
 
 
@@ -226,6 +276,10 @@ def _approval_broadcast_prepare_node(state: _ApprovalBroadcastState) -> dict[str
         return {"delivered": (), "skip_reason": "settings_requester_only"}
     if is_bound_hard_limit(approval, None) or is_research_pause(approval):
         return {"delivered": (), "skip_reason": "tool_limit_requester_only"}
+    from nullion.member_approvals import is_memory_card
+
+    if is_memory_card(approval):
+        return {"delivered": (), "skip_reason": "memory_requester_only"}
     if approval.status is not ApprovalStatus.PENDING:
         return {"delivered": (), "skip_reason": "approval_not_pending"}
     runtime = state.get("runtime")
@@ -268,13 +322,24 @@ def _approval_broadcast_deliver_node(state: _ApprovalBroadcastState) -> dict[str
 
         # A scheduled job has no reply of its own that says why it paused.
         tell_member(approval, waiting_text(approval), settings=settings)
+    from nullion.app_deliveries import SharedResult, app_deliveries_for
+    from nullion.delivery_acknowledgement import UnconfirmedDelivery
+
+    deliveries = app_deliveries_for(state["runtime"])
     for target in state.get("targets") or ():
         if not include_origin and _is_origin_delivery_target(target, origin):
             skipped_origin = True
             continue
         try:
-            if _deliver_approval_notification_target(target, approval=approval, settings=settings, text=text):
-                delivered.append(f"{target.channel}:{target.target_id}")
+            app = f"{target.channel}:{target.target_id}"
+            if _show_approval(deliveries, target, approval, text=text, settings=settings):
+                delivered.append(app)
+            elif getattr(getattr(settings, target.channel, None), "bot_token", None):
+                deliveries.wait_for(app, SharedResult(
+                    id=f"approval:{approval.approval_id}:{app}", workspace_id=str(state.get("workspace_id") or ""), text=text,
+                    kind="approval", principal_id=target.principal_id, facts={"approval_id": approval.approval_id}))
+        except UnconfirmedDelivery:
+            log.warning("Whether an approval card arrived in %s is unknown", target.channel)
         except Exception:
             log.warning("Workspace approval notification failed for %s", target.channel, exc_info=True)
     return {"delivered": tuple(delivered), "skipped_origin": skipped_origin}

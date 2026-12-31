@@ -241,3 +241,29 @@ def test_personal_tools_are_refused_but_other_tools_still_run(world):
         assert refused.status == "failed" and FACT not in str(refused.output)
     assert run("file_read", {"path": str(world.tmp_path / "profile.json")}, False).output.get(
         "reason") != "personal_data_not_available_in_this_chat"
+
+
+@pytest.mark.parametrize("channel,person,is_private,target,told", [
+    ("telegram", "2222", None, None, True), ("slack", "UOWNER", True, "D1", True), ("discord", "9999", True, "71", True),
+    ("slack", "UOWNER", False, "C1", False), ("slack", "UOWNER", None, "C1", False), ("discord", "9999", False, "72", False),
+    ("telegram", "3333", None, None, False)])
+def test_only_a_private_chat_hears_which_services_its_person_connected(
+        world, monkeypatch, channel, person, is_private, target, told):
+    from nullion import connections, connector_prompt_context, tools
+
+    # Whose connections a chat may use is looked up in the saved settings, not in those handed to the service.
+    monkeypatch.setenv("NULLION_TELEGRAM_OPERATOR_CHAT_ID", "2222")
+    monkeypatch.setenv("NULLION_SLACK_OPERATOR_USER_ID", "UOWNER")
+    monkeypatch.setenv("NULLION_DISCORD_OPERATOR_USER_ID", "9999")
+    monkeypatch.setenv("NULLION_CONNECTOR_ACCESS_ENABLED", "true")
+    monkeypatch.setenv("TIDE_TOKEN", "made-up-key")
+    for name in ("_ACTIVE_CONNECTOR_APP_ID_MEMORY_CACHE", "_ACTIVE_CONNECTOR_PROVIDER_CONTEXT_MEMORY_CACHE"):
+        monkeypatch.setattr(connector_prompt_context, name, None)
+    connections.load_connection_registry().connections.append(connections.ProviderConnection(
+        connection_id="tide", workspace_id="workspace_admin", provider_id="custom_tide_connector_provider",
+        display_name="Harbour Tides", provider_profile="https://tides.example.org/mcp", credential_ref="TIDE_TOKEN",
+        permission_mode="write", active=True))
+    if "connector_request" not in {spec.name for spec in world.registry.list_specs()}:
+        tools.register_connector_plugin(world.registry)
+    connector_prompt_context.active_connector_provider_context_snapshot()
+    assert ("Harbour Tides" in world.ask(channel, person, is_private, target)) is told

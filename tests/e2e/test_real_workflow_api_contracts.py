@@ -201,7 +201,7 @@ def test_reminder_tool_lifecycle_and_workspace_delivery_rules_use_isolated_state
 
     sent: list[tuple[str, str]] = []
 
-    async def fake_workspace_send(target, text: str, *, settings: NullionSettings | None) -> bool:  # noqa: ANN001
+    async def fake_workspace_send(target, text: str, *, settings: NullionSettings | None, metadata=None) -> bool:  # noqa: ANN001
         sent.append((target.channel, target.target_id))
         return True
 

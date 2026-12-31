@@ -1003,6 +1003,26 @@ under a key made from its content, never under its position, because the same po
 loaded. If a damaged database is written anew from memory, `_restore_unloaded_history` brings these rows back from the
 damaged file and the newest readable backup.
 
+### Forgetting, and what is not saved
+
+`memory_forget` deletes the memories the person means from the database, with any earlier text kept beside them, and only
+then reports it. It takes IDs from `memory_search`, needs the person's own words like `memory_save`, and deletes all of the
+named ones or none. One memory goes at once if nothing but the memory search ran before it in the request. For several, for
+a second one, after a page, mail, file, old chat or other tool, and in a request that continues after a pause, the person
+confirms a card with the names (`_review_of`). It covers exactly those memories as they were shown, once. Everyone confirms
+this for their own memories, because it grants no access: a member's card is shown and answered only in their own chat
+(`require_own_answer` in `member_approvals.py`), and the admin's page and lists leave it out. Known limit: a page from an
+earlier request, or text pasted or attached in the message itself, doesn't bring up the card. Then at most one memory per
+request goes without a question, and the answer names it.
+
+After a delete nothing else is saved from the same message, not even another fact in it (`_memory_precheck_node`). If Nullion
+asks back first, `forget_request` in both prompts keeps the message out of memory. Earlier chats stay, and database backups
+hold the text until they are replaced.
+
+Which services are connected is read live and never saved by Nullion itself (`connection_state` in `builder_memory.py`). A
+wish such as "use my Cloudflare connection for visits" is saved. `SAVED_NOT_LIVE` goes with every shown memory: if that
+connection is gone later, the live list counts.
+
 ### A missing detail about the user
 
 Calendar entries, reminders, jobs and trackers are never copied into memory. A question about them reads them where they are.
@@ -1210,12 +1230,50 @@ Such a goal carries `not_checked`, so without a match the check counts as failed
 decision still compares the passages with the messages already sent. If it sees a match there, the run stays unconfirmed. An
 empty final text can mean "nothing new" or be a fault. After a check of public pages, the delivery decision judges the pages
 then (`_empty_alert_answer`), and a proven match goes out through `_proven_findings_text`. The text of a page is never the message itself. A step that is still open and isn't a finding keeps the run failed.
+A message about public pages without a link can be a mere closing sentence, so what was proven is put below it, or
+at least its pages. This doesn't touch a job with fixed words.
+
+An answer that was handed in is never lost, in a chat or a job (`agent_turn/held_answer.py`). A check can send it back for more
+reading or refuse the proof of one goal, and the request can then end with one closing sentence, a limit, an error or single
+passages of a page. `_accept_answer` keeps the last answer that was handed in, also a refused one. `_bring_back_held_answer` in
+`completion.py` looks, before anything else, whether the request would end with less, and then ends with the kept answer as if it had been handed in
+now. No model is asked again. Goals that were proven later stand below it, and `_with_open_goals` names what is open, also in a reply at a
+limit (an alert does it itself). Fulfilment stays with the usual checks, because a step can be missing that no goal names. A last text that the
+model only wrote stands alone if it has most of the kept answer's links or numbers and isn't much shorter. Otherwise it stays below the kept
+answer, and an alert leaves it out. A refused answer comes back only if at least one finding was proven, and in an alert only once
+every refused goal is. Until then an alert goes out with its proven goals and their pages. A report that stopped with open goals, after an error or
+over mail, is first composed from what it read. If no model wrote that text (`report_actions_beside_findings`), it gets the kept
+answer and the finished actions instead. A text that was composed after the kept answer stands. Requests for a file keep their own ending,
+and so do those with an action, unless a limit or an error stopped them.
+In a job over mail, a kept answer that is nothing but the private search never comes back (`is_only_a_search`).
 The delivery decision sees the goals and which of them were proven. If all are, the code takes that as settled and the model
 gets one short question with three answers (`_PROVEN_CHECK_QUESTION`). If it can't tell, or its answer is missing or unreadable,
 the run is no failed check: its message says so and shows the goals, the pages and the words of a mail, never the run's own draft
 (`_undecided_alert_text`). A goal whose proof is left out of the decision, such as a mail text with private data, says so
 (`proof_shown`). The next run doesn't see such a message as an earlier alert,
 and the same one goes out once a day (`_told_today`). So a weaker model can cost a needless message, but never the finished work.
+
+What was finished is never replaced on its way to an app either. A request that only looked at files sends its answer as it is
+(`_local_discovery_results_reply` in `chat_operator.py`, for every app). The names of the found files stand in only for a missing answer or
+one of Nullion's own fixed texts. A found file that the answer wanted to send is named in it, as not attached.
+
+The same holds for every other text that Nullion can write after the run: the output of a command, the text of a page, a list of
+search results or mails, "Created the requested ...", "Done — attached ..." and a missing file. `_own_words` in `chat_operator.py`
+is the one place that says whether a reply holds an answer, for the chat, the delivery to an app and the web page. With an answer,
+its files, the receipt of a real change and the reason for a missing file go below it, and the receipt of a sent mail above it.
+A voice message that could not be read is named below the answer too. If nothing else was sent, no answer can know
+what was said, so only that note goes out (`only_unread_audio` in `chat_attachments.py`). No separate model call asks back in place of the answer:
+whether something is unclear is up to the main model. A receipt with a deletion that was not confirmed goes above as well. A note about a missing file stays until every required file is there.
+Without one, the fixed text stands in. `response_sanitizer.py` follows the same rule, and never compares an answer with the
+sources word by word to replace it. No field of a tool result can put its own text in the place of an answer. It still replaces raw tool output, a copied mail text and a whole copied page.
+
+A number that picks one of several saved jobs goes through the normal run like every other choice. The chat only adds the job's
+saved ID (`_chosen_cron_id`), if the text of the chosen option is exactly the name of one job
+in that list. Otherwise no ID is added. With an ID, the run begins with the tools that start a job (`picked_job_registry`), so the model needn't ask for them first. If the model then runs a name that fits several jobs, the picked one is taken. The run then starts the job with the usual permission check, and the lease in `cron_scheduler_state`
+prevents a second start. A step that can answer without the model, such as a saved job change, a started job, a new tracker or a
+plain read, ends the request through `_confirm` in `agent_turn/native.py`, after the shared check `_open_for_confirmation`.
+If the message also asks for something else, the model answers. `_TurnCompletion` adds the receipt of the started job if that
+answer doesn't name the job. For a calculation that isn't proven yet, `code_mode` is offered beside the scheduler tools.
 
 A scheduled report over mail remembers which messages it has dealt with. Only message ids and
 dates are kept, in `job_mail_memory` of the runtime database, never text. Its searches leave those
@@ -1265,6 +1323,12 @@ history persistence immediately rather than waiting for startup restoration.
 The chat surfaces share routing, tool policy, persistence, and result
 presentation. Their transport and rendering code differs, so a passing Web
 workflow alone does not prove Telegram, Slack, or Discord delivery.
+
+`voice_messages.py` owns recorded voice messages for Telegram, Slack and Discord. A
+message that holds only one becomes the request itself; an uploaded audio file stays
+an attachment. A quoted photo or file stays with the request. The understood words go out as their own message beside the work on
+the answer, so a mishearing is visible early. That notice never delays or fails the
+request, and it stays when the request is stopped or changed.
 
 Telegram persists attachment input identity before dispatch admission and model
 work. This receipt is not a completed turn or permission to replay an action.
@@ -1327,6 +1391,20 @@ person's earlier messages in the chat and the files they sent
 (`_earlier_messages_prompt`), each with its local date. Reports of scheduled jobs and approval receipts are not in it, and
 neither are files of another person's workspace. A message that points back without a name, such as to a trip or a photo, is resolved from
 that list. For a lookup or a new file the likeliest match is taken and named. Changes, costs and messages still ask.
+
+Each chat stays a conversation of its own, but the same person can go on in another one (`other_chats.py`). A message
+without a linked request also gets the newest exchanges of that person's other private chats, at most three from the last
+48 hours, read from the saved chats without a model call. Once the person has written here again, only what was said
+elsewhere since then, or up to an hour before, still counts, so someone who stays in one chat gets nothing extra. The
+check of a short message against finished requests learns that the person went on elsewhere (`elsewhere`), so it doesn't
+take the message for an older request here. The check of a message with a file, a link or an open task doesn't know it. `users.is_same_persons_private_chat` alone decides whose chat it is. Groups, shared channels and other
+people's chats never count, on either side. A reset in one of the two chats is a fresh start, and so is a web chat opened with "New chat"
+(`started_anew`). A question, a number or an approval card is answered only in its own chat: for a bare number the model is
+told only where the question waits, not its options. Whether a card still waits is read from the approval itself.
+Words from another chat never open an account. If the model quotes them for a read instead of the current message
+(`quoted_other_chat_request`), the existing check of the account source sees both and decides whether the current message
+asks for the same again with another day or person. The read then runs on the current message and its usual permission.
+**Limit:** reports of scheduled jobs are left out. A question about one in another chat needs `chat_history_search`.
 
 A change to one of several active jobs or reminders is checked before it runs (`agent_turn/saved_items.py`). The model
 states how the user pointed to the item (`identified_by`). Unless the message names it, the user replied to a message or
@@ -1500,6 +1578,101 @@ Every amount on the page has to be the total or a named part of it, and before t
 The start of the order uses the permission up in the same transaction. This is the one place where a run without
 a chat turn makes the last press. Scheduled jobs never do.
 
+### One result for every app
+
+Whatever Nullion sends on its own is stored once and shown in every app its person uses: job reports with their files,
+reminders, tracker alerts and notices about jobs. `app_deliveries.py` is the only owner of that. A sender first delivers
+as always, with all its checks, and then calls `AppDeliveries.share` with what it sent and what became of it.
+
+- **One stored result, one state per app.** Text and files are prepared once. Every app gets exactly these. No app has its
+  own version, and no sender keeps its own list of apps.
+- **Only the person's own apps.** `apps_of_person` decides. A group, a channel and another person never get a copy. Members
+  have no web chat. An app that was disconnected meanwhile gets nothing.
+- **Once.** The state changes to `sending` before a send. After a restart or an unclear answer it is `unconfirmed` and is
+  never sent again. Only saving in the web chat is repeated, because its receipt makes that safe.
+- **An app that can't be reached catches up**, for three days, with longer and longer pauses. A late message says from when
+  it is. A job counts as delivered as soon as one app has the result. If nobody has it, the job fails as before. The web
+  app counts only while it runs (`web_is_there`). Without it, the process that sends reminders brings what is missing.
+- **One sender at a time.** Whoever stores a result for an unreachable first app holds it until its own tries are over,
+  for at most ten minutes. Once a result is stored, an error never makes its sender send it too.
+- **Files stay as they were.** While an app waits, a private copy is kept below the artifact folder of the person. If an app
+  can't take the files, its message names them and says where they are.
+- **No second archive.** Once no app waits, the text and the copies go. The first line and the file names stay for 30 days
+  for open pages. Deleting a chat removes these too, and an app that still waits then gets nothing.
+- **Answers.** A tracker's question counts only in the chat of the tracker, so its copies say where to answer. A card
+  answered in one app is closed in the others: the web app reads its state, and `close_answered_cards` edits Telegram's.
+  A tapped card is forgotten only after Telegram has changed it. Whether a card is still open is read from the database.
+- **Alerts.** `delivery_alert` tells open pages about each result in a web chat, also when another chat is open, and only
+  once that chat has it. The phone app has its own alerts.
+  `GET /api/deliveries/arrived?after=` returns what came while they were away.
+  It goes by the order in which results were stored. If the history was busy and a newer report was seen first, a page that
+  was closed gets no note about the older one. The report itself is in the chat.
+
+"Run now" answers only in the chat that asked, like any other answer. A new app needs an entry in `apps_of_person` and a
+way to send in `AppDeliveries._send`, nothing else.
+
+**Limit:** cards that Telegram shows as the answer to a message there are not closed when they are answered elsewhere.
+
+## The phone app
+
+A person's phone talks to the Nullion on their computer. The app is a web page on the home screen. A small server at
+Cloudflare (`phone_server/worker.js`) hands out that page and lets phone and computer find each other. People set
+it up in their own Cloudflare account (`phone_own_server.py`). A shared one for everyone is prepared, but closed
+(`SHARED_PHONE_SERVER_IS_OPEN` in `config.py`).
+
+- **The way of a message.** Phone and computer agree on a key when a code is scanned or a link is opened. After that they
+  connect directly (WebRTC). Without a direct way the same messages go sealed through the server, within a daily limit. The
+  server sees addresses and sizes. It can't read messages, but whoever controls it could hand out another page. Settings says so.
+- **Who.** Each phone belongs to one person. `phone_app.py` checks that person with every message, and drops the phone when
+  it was removed or the person may no longer use Nullion. A member's phone gets that member's chats and requests only.
+- **Connecting somebody who isn't here.** The admin makes a link for one member. It works once and for a day, a newer one or
+  "Cancel" ends it. When it was used, every app of the admin gets a message (`app_deliveries`), until one surely has it.
+- **Chats.** A person has one present chat, named by `PhoneStore.current_chat`: `phone:<person>`, later
+  `phone:<person>:chat:<id>`. `users.parse_messaging_chat` is the one place that reads these names. Reminders, reports and
+  results go to the present chat. "New chat" archives it like the web app does, once nothing runs in it.
+- **History.** `phone_history.py` lists, searches and opens the person's own private chats of every app. `may_read` decides
+  that by person, not by workspace, because two members can share one. The messages come page by page (`message_page`).
+- **Files.** A file from the phone comes in parts and goes on where it stopped. It becomes an ordinary attachment when its
+  message arrives (`save_messaging_attachment`), and until then it waits in a folder of that phone, for a day at most.
+  Photos are made into JPEG pictures on the phone, which also removes where they were taken.
+- **Location.** It is read after a tap and belongs to one message, like a location shared in Telegram.
+- **Requests for an OK.** `phone_chat._decisions` turns the shared choices of a request into the commands of the chat, so
+  only commands that a person could type are ever run. A member sees requests about more work on their own question only.
+- **The end of the chat stays on the phone**, the text of the last 30 messages, so that it shows before there is a connection.
+  The computer's list takes its place at every connection. Files and requests for an OK aren't kept. The phone deletes the
+  copy when it's paired anew or learns that it was removed, and shows it only for the pairing it came from.
+- **Files open in the app.** PDF pages are drawn by the computer and come as pictures, one by one, because an iPhone shows only
+  the first page of a PDF inside an app. An HTML file goes into `/frame`, a page with headers of its own: scripts of the file,
+  its forms and every request to the network are off, and it has no access to the app. The one script there is ours and is
+  named by its fingerprint in `_headers`. It first takes out what could still tell somebody that the file was opened, and
+  links without a full address. A link opens outside, and only after a tap. Each PDF page is drawn by a program of its own
+  that ends after 10 seconds or 700 MB, so a broken file holds up nothing else.
+- **The connection's packages** come with every installation and update: `phone_libraries.py` fetches exact versions when
+  Nullion starts and they are missing, about 2 MB, also while the phone app is off. It checks their fingerprints each time
+  the phone app starts. They aren't in `requirements.in`, because pip would add a large video package that isn't used.
+
+- **What the server may use.** A connection that the computer hasn't accepted may send three small envelopes, and has a
+  count of its own, so strangers can't use up the room of a person. All rooms together have one daily total (`DAILY_TOTAL`),
+  well below what Cloudflare's free plan allows. No network gets more than about a twentieth of it, and no IPv6 /48 more than a
+  fifth. These counts are saved for one day under names made with a key of that day, never with an address. When the total is
+  reached, new connections are told so and direct ones go on. Attempts that are turned away still are requests at
+  Cloudflare, and this limit doesn't cover them. A person's own server has no such total. It serves one room only.
+
+- **Commands.** The computer sends the ones that work for this person, from the one list in `operator_commands.py`. A tap
+  only writes a command into the field. Sending it is a second tap, because some change or delete something.
+- **Look and movement.** It follows Apple's Human Interface Guidelines. The values are at the top of `app.css`:
+  - Layers differ in brightness, not by lines. The chat lies lowest, cards one step above it, what can be tapped in a card
+    one more, and the bars at the top and bottom hold the chat. What opens over something is brighter in dark mode.
+  - Cards, bubbles, pictures and tables have one radius of 16 pixels, buttons 12. What lies inside is never rounder than
+    what holds it.
+  - Whatever can be tapped has 44 by 44 pixels, and changes its color while it is pressed. One or two filled blue buttons per view.
+  - Text keeps a contrast of at least 4.5 to 1 in both looks.
+  - Movement is short (a quarter of a second) and only for pages and what opens from below. They leave the way they came.
+    Messages and buttons, which people use all the time, don't move. With Reduce Motion nothing does.
+  - The chat stays where the person reads. Notices lie over it, and pictures keep their room.
+
+Browser tools never open the page of the phone app (`own_pages.py`): in a paired browser it speaks for the person.
+
 ## Ownership and durability
 
 Principals, workspaces, source permissions, chat destinations, approvals, and
@@ -1526,7 +1699,11 @@ fresh observations, or combine both. If the initial scope is undecided, the
 running turn can select an evidence policy through its existing scope tool.
 The main model starts without a separate scope decision before it. It sees the
 message, links, files, the waiting request and earlier results as reference, and
-selects its tools and the evidence policy itself. Only file formats named beside
+selects its tools and the evidence policy itself. That also holds for a named file that exists, a quoted report of a job
+and media inside a requested file. Finding the file is reference only: an existing file counts as the file to send when the
+scope of the main model asks for it (`source_artifact_delivery_requested`). If that plan also requires a tool that makes
+the same format from nothing, that tool stays closed unless the plan has an artifact goal for each of the two files. The result of the
+scope request says so. Only file formats named beside
 a link or file, or several at once, are settled first, because the turn must
 deliver every requested format; that wait is in the timing record
 (`tool_scope_decision_start`, `tool_scope_decision_done`).
@@ -1587,6 +1764,56 @@ prompt context. An installed reference catalogue advertises supported routes
 accounts or authorize reads. Account choices require user selection or verified
 connection evidence. Existing read tools can inspect an unambiguous requested
 source through normal permissions.
+
+`connector_mcp.call_mcp` owns the MCP protocol. It finds the server's protocol
+version, opens and reopens sessions, and repeats a message only when the server
+refused it before doing anything. The model sends only the message it means.
+An error inside an accepted MCP answer is a failed tool result, with the
+server's own reason. A sent action without an answer has an unknown outcome and
+is never repeated by itself.
+
+Running an MCP tool asks for that tool and its exact input. "Always allow"
+covers the tool with any input. A separate choice covers every tool of that
+connection, also ones it adds later, for the person who asked. Both are named
+after the saved connection and its address (`connector_mcp.service_key`), never
+after a name in the request, so they end when the connection is removed or gets
+another address. `connection_setup.end_permissions` compares the list before and
+after every save. No pattern reaches either permission, and a rule that allows
+everything doesn't either. A saved permission from before is carried over only
+if it belongs to exactly one connection. `carry_over_tool_permissions` does this
+at every start, and can be deleted once no version with the old names is in use.
+
+Cards with named choices (`has_numbered_choices`) show the same numbers in every
+chat, and `approval_decisions.card_modes` holds the decision behind each number.
+`mcp_input` writes what a tool's card says about the input: every field on a line
+of its own, long values by kind, size and first words. "Show all" reads the
+paused request and shows it only if it is exactly what the card asks about. Only
+the tool's name and arguments are sent, because only they are shown.
+
+A scheduled job that waited for a card continues as that job
+(`approval_resume.resumed_job_flow`). It keeps its duties, such as a file it
+owes, but no earlier permission. An answer of a connected service may only say
+what it offers, so it doesn't end the reading before a report is written.
+
+The first planning step hears which services the person connected
+(`connected_services_note`): their names and the names of their tools, but
+nothing else a server says about itself. It holds at most 12 services of this
+person and 800 characters of tool names. Nobody sees the services of someone
+else, and a shared channel gets no note. It needs no model call, and a changed
+list counts from the next message on. Limits apply after the choice by person,
+never before.
+
+A service connected by its own address is reached only there. Another address is
+corrected before anyone is asked. Replies never show IDs of Nullion's own steps
+or sources (`internal_ids`).
+
+Connecting and listing
+ask nothing, but only at the saved address of the connection. The same body at
+any other address is an ordinary write.
+
+A person hears of and uses only their own connections and shared ones. A
+connection found in the environment stays off once a saved one with its key is
+switched off, and stays removed once a person removed it.
 
 A completed, grounded public-source answer does not restart browser work merely
 because a tool advertises optional continuations or the request includes a URL.

@@ -201,7 +201,9 @@ reconnection and is not guaranteed to survive a browser restart.
 
 ## Delivery
 
-Alerts return to the originating workspace and chat. Delivery retries are
+Alerts return to the originating workspace and chat, and your other apps get the same
+alert. An app that can't be reached gets it later, with the time it is from. If an alert
+asks a question, answer it in the chat where the tracker started. In that chat, delivery retries are
 bounded: a match is sent only before the tracker deadline and within 60 seconds
 of detection. An alert that has become stale is marked undelivered instead of
 being presented as a fresh result. The Web panel shows delivery-retry and

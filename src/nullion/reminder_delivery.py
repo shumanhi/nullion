@@ -77,7 +77,7 @@ def _target_has_delivery_credentials(target: MessagingDeliveryTarget, settings: 
         return bool(getattr(getattr(settings, "slack", None), "bot_token", None))
     if target.channel == "discord":
         return bool(getattr(getattr(settings, "discord", None), "bot_token", None))
-    return False
+    return target.channel == "phone"  # A phone is only a target once it is paired.
 
 
 async def _send_workspace_reminder_target(
@@ -85,6 +85,7 @@ async def _send_workspace_reminder_target(
     text: str,
     *,
     settings: NullionSettings | None,
+    metadata: dict | None = None,
 ) -> bool:
     if settings is None:
         return False
@@ -125,6 +126,11 @@ async def _send_workspace_reminder_target(
             text=text,
             principal_id=target.principal_id,
         )
+    if target.channel == "phone":
+        from nullion.phone_chat import send_phone_platform_delivery
+
+        return await send_phone_platform_delivery(user_id=target.target_id, text=text, principal_id=target.principal_id,
+                                                  metadata=metadata)
     return False
 
 
@@ -134,6 +140,7 @@ async def _deliver_reminder(
     *,
     send: ReminderSend,
     settings: NullionSettings | None,
+    runtime: Any = None,
 ) -> bool:
     resolved_settings = _settings_for_reminder_delivery(settings)
     workspace_id = _workspace_id_for_reminder_chat_id(getattr(reminder, "chat_id", None), resolved_settings)
@@ -146,9 +153,12 @@ async def _deliver_reminder(
     uncertain_targets: set[str] = set()
     target_keys = {_target_key(target) for target in targets}
 
+    from nullion.delivered_notices import reminder_notice_metadata, save_reminder_notice
+
+    notice = reminder_notice_metadata(getattr(reminder, "task_id", None))
     for target in targets:
         try:
-            if await _send_workspace_reminder_target(target, text, settings=resolved_settings):
+            if await _send_workspace_reminder_target(target, text, settings=resolved_settings, metadata=notice):
                 delivered_targets.add(_target_key(target))
         except UnconfirmedDelivery:
             uncertain_targets.add(_target_key(target))
@@ -170,13 +180,15 @@ async def _deliver_reminder(
                 exc_info=True,
             )
 
-    from nullion.delivered_notices import save_reminder_notice
-
     for key in delivered_targets:
-        # The web chat saves its own copy before it shows the reminder.
-        if not key.startswith("web:"):
+        # The web chat and the phone app save their own copy before they show the reminder.
+        if not key.startswith(("web:", "phone:")):
             await asyncio.to_thread(save_reminder_notice, key, text, getattr(reminder, "task_id", None))
 
+    if runtime is not None and await asyncio.to_thread(
+            _share_reminder, runtime, reminder, text, workspace_id, target_keys, delivered_targets, uncertain_targets):
+        # An app that can't be reached now catches up later. Trying again would repeat the reminder in the others.
+        return True
     if uncertain_targets:
         exc = UnconfirmedDelivery()
         exc.confirmed_text = bool(delivered_targets)
@@ -186,6 +198,23 @@ async def _deliver_reminder(
     if target_keys:
         return target_keys.issubset(delivered_targets)
     return False
+
+
+def _share_reminder(runtime, reminder, text, workspace_id, tried, delivered, uncertain) -> bool:
+    from nullion.app_deliveries import DELIVERED, OPEN, UNKNOWN, SharedResult, app_deliveries_for, app_of_chat
+    from nullion.delivered_notices import reminder_notice_metadata
+
+    def outcome(key):
+        return DELIVERED if key in delivered else UNKNOWN if key in uncertain else OPEN
+
+    task_id, chat_id = str(getattr(reminder, "task_id", "") or ""), str(getattr(reminder, "chat_id", "") or "")
+    due = getattr(reminder, "due_at", None)
+    return app_deliveries_for(runtime).share(
+        SharedResult(id=f"reminder:{task_id}:{due.isoformat() if due else ''}", workspace_id=workspace_id, text=text,
+                     kind="reminder", facts={"chat_metadata": reminder_notice_metadata(task_id)}),
+        came_from=chat_id, state=outcome(_target_key_for_chat_id(chat_id)),
+        settled={app: outcome(app) for app in tried if app != app_of_chat(chat_id)},
+        conversation_id=chat_id if chat_id.startswith("web:") else None)
 
 
 async def deliver_due_reminders_once(
@@ -417,6 +446,7 @@ async def _due_reminder_deliver_node(state: _DueReminderDeliveryState) -> dict[s
             f"{presentation_prefix('scheduled')}Reminder: {reminder.text}",
             send=state["send"],
             settings=state.get("settings"),
+            runtime=state["runtime"],
         )
     except UnconfirmedDelivery as exc:
         # Keep the durable claim. Rolling it back would resend a message that
@@ -473,9 +503,12 @@ async def run_reminder_delivery_loop(
     interval_seconds: float = 15.0,
     settings: NullionSettings | None = None,
 ) -> None:
+    from nullion.app_deliveries import app_deliveries_for
+
     while True:
         try:
             await deliver_due_reminders_once(runtime, send=send, settings=settings)
+            await asyncio.to_thread(app_deliveries_for(runtime).stand_in_for_web)
         except asyncio.CancelledError:
             raise
         except Exception:

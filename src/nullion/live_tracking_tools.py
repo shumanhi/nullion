@@ -234,6 +234,7 @@ def pending_tracking_clarification(results):
 
 
 def _conversation(invocation):
+    from nullion.users import MESSAGING_CHANNELS
     from nullion.reminders import current_reminder_chat_id
 
     conversation = (
@@ -243,7 +244,7 @@ def _conversation(invocation):
     )
     if (
         not isinstance(conversation, str)
-        or conversation.split(":", 1)[0] not in {"web", "telegram", "slack", "discord"}
+        or conversation.split(":", 1)[0] not in {"web", *MESSAGING_CHANNELS}
         or ":" not in conversation
     ):
         raise ValueError(

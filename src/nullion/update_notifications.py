@@ -186,7 +186,7 @@ def _finish_notice(runtime, release, channel, target, status, now):
 async def deliver_update_notice(runtime, *, channel, target, send, now=None,
                                 replay_safety=send_error_replay_safety) -> bool:
     """Claim before sending. Never replay an accepted or uncertain delivery."""
-    if channel not in {'telegram', 'slack', 'discord'} or not target:
+    if channel not in {'telegram', 'slack', 'discord', 'phone'} or not target:
         return False
     now = time.time() if now is None else now
     target = str(target)

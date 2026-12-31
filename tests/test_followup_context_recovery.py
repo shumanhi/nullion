@@ -21,7 +21,7 @@ def test_history_alone_never_selects_scheduler_recovery(monkeypatch, prompt):
     result = TurnResult("failed-history", "Could not find the trip", tool_results=[
         ToolResult("history", "chat_history_search", "completed", {"matches": [{"summary": "Deleted cron f37b4270"}]})],
         response_fulfilled=False)
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", lambda **kwargs: pytest.fail("No family evidence: skip scheduler classifier"))
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", lambda **kwargs: pytest.fail("No family evidence: skip scheduler classifier"))
     actual, active, retried = chat_operator._run_chat_turn_scheduler_mutation_fallback_retry(
         initial_result=result, base_history=[], active_tool_registry=registry, base_tool_registry=registry,
         model_client=object(), user_message=prompt, evidence=SimpleNamespace(),

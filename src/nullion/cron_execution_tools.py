@@ -483,8 +483,8 @@ def _connected_connector_provider_summaries(principal_id: str | None) -> tuple[d
         seen.add(provider_id)
         summary: dict[str, object] = {
             "provider_id": provider_id,
-            "display_name": str(getattr(connection, "display_name", "") or provider_id),
-            "permission_mode": str(getattr(connection, "permission_mode", "") or "read"),
+            "display_name": str(getattr(scoped, "display_name", "") or provider_id),
+            "permission_mode": str(getattr(scoped, "permission_mode", "") or "read"),
         }
         active_context = active_context_by_provider.get(provider_id) or {}
         # Cron scope classification needs the same structured connector facts as
@@ -507,7 +507,7 @@ def _connected_connector_provider_summaries(principal_id: str | None) -> tuple[d
         skill_pack_id = str(active_context.get("skill_pack_id") or "").strip()
         if skill_pack_id:
             summary["skill_pack_id"] = skill_pack_id
-        profile = str(getattr(connection, "provider_profile", "") or "").strip()
+        profile = str(getattr(scoped, "provider_profile", "") or "").strip()
         if profile:
             summary["provider_profile"] = profile
         summaries.append(summary)

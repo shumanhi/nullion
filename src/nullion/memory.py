@@ -433,6 +433,12 @@ def memory_entries_for_owner(
     return [entry for entry in entries.values() if not entry.calendar_provider and not memory_has_expired(entry, now)]
 
 
+# A connection can be removed after someone said something about it.
+SAVED_NOT_LIVE = (
+    "These are saved notes. Which apps and services are connected now is told only by the live connections and tools of "
+    "this request. If a note names a connection that is not there, say so and do not offer it.")
+
+
 def format_memory_context(entries: list[UserMemoryEntry]) -> str | None:
     if not entries:
         return None

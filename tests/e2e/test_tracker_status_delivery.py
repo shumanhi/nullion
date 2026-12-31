@@ -694,6 +694,8 @@ def test_rendered_scheduler_health_and_optout_preserve_match_policy(tmp_path,mon
             row.locator('#cron-limit-'+j.id).fill('5')
             row.get_by_role('button',name='Save',exact=True).click()
         assert saved.value.ok and saved.value.json()['ok']
+        # The page draws the row again after saving and then says so. A change before that would be lost.
+        expect(page.locator('#cron-doctor-message-'+j.id)).to_have_text('Saved')
         expect(page.locator('#cron-doctor-'+j.id)).not_to_be_checked()
         updated=get_cron(j.id)
         assert updated.artifact_delivery_options['alert_delivery_mode']=='verified_matches_only'

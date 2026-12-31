@@ -93,6 +93,21 @@ def web_cron_publication_pending(
         return None
 
 
+def web_cron_publication_status(runtime_path: Path, run_id: str) -> str | None:
+    """Return how far a prepared result is. None means that this can't be told now."""
+    path = _path(Path(runtime_path))
+    if not path.exists():
+        return None
+    try:
+        with sqlite_connection(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1) as conn:
+            row = conn.execute("SELECT json_extract(payload,'$.status') FROM delivery_outbox WHERE group_id=?", (run_id,)).fetchone()
+        return row[0] if row else None
+    except sqlite3.Error as error:
+        if not _busy(error):
+            logger.warning("Could not read how far a scheduled Web publication is", exc_info=True)
+        return None
+
+
 def snapshot_verified_file(path: Path, expected_digest: str) -> Path | None:
     """Copy and verify one byte stream before the Web response can open it."""
     snapshot_path = None

@@ -161,6 +161,7 @@ class _TurnDispatchState(TypedDict, total=False):
     decision: TurnDispatchDecision
     candidate_contexts: tuple[dict, ...]
     open_question: dict[str, str] | None
+    elsewhere: dict[str, object] | None
     plausible_target_indexes: tuple[int, ...] | None
     model_effect: str | None
     model_confidence: float | None
@@ -211,6 +212,7 @@ def _model_turn_disposition(
     target_context_selected: bool = False,
     candidate_contexts: tuple[dict, ...] = (),
     open_question: dict[str, str] | None = None,
+    elsewhere: dict[str, object] | None = None,
 ) -> _StructuredTurnDisposition | None:
     if model_client is None or not active_turn_texts:
         return None
@@ -296,9 +298,15 @@ def _model_turn_disposition(
         system += (" The assistant has just asked which request open_question.original_message belongs to. "
             "If current_message answers that, choose the request it names with target_is_explicit=true. "
             "If it is a new request instead, choose separate.")
+    if elsewhere:
+        system += (" newer_in_another_chat is what the same person asked last in another chat, after everything in "
+            "active_requests. An answer to a last reply here, a yes, a no, a permission or a number never belongs to it. "
+            "But if the message points to something without naming it and fits that better than every item, choose "
+            "separate: it is no item of this chat, and the request itself finds it there.")
     user = json.dumps(
         {
             **({"open_question": open_question} if open_question else {}),
+            **({"newer_in_another_chat": elsewhere} if elsewhere else {}),
             "active_requests": active_payload,
             "current_message": current_text,
             "allowed_relationships": ["follow_up", "separate", "ambiguous"],
@@ -458,6 +466,7 @@ def _classify_node(state: _TurnDispatchState) -> dict[str, object]:
                 target_context_selected=bool(state.get("target_context_selected", False)),
                 candidate_contexts=tuple(state.get("candidate_contexts", ())),
                 open_question=state.get("open_question"),
+                elsewhere=state.get("elsewhere"),
             )
         except Exception:
             # The user can choose a typed target even when the optional
@@ -575,6 +584,7 @@ def route_turn_dispatch_with_context(
     target_context_selected: bool = False,
     candidate_contexts: tuple[dict, ...] = (),
     open_question: dict[str, str] | None = None,
+    elsewhere: dict[str, object] | None = None,
 ) -> TurnDispatchDecision:
     if decision := _operator_control_decision(text):
         return decision
@@ -588,6 +598,7 @@ def route_turn_dispatch_with_context(
             "target_context_selected": target_context_selected,
             "candidate_contexts": candidate_contexts,
             "open_question": open_question,
+            "elsewhere": elsewhere,
         },
         config={"configurable": {"thread_id": "turn-dispatch"}},
     )

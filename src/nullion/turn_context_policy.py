@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import re
 from typing import Annotated, Iterable, Mapping
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
@@ -28,6 +28,7 @@ from nullion.reasoning_guidance import CONTINUATION_ACTION_GUIDANCE, SCHEDULER_V
 from nullion.connector_prompt_context import (
     active_connector_provider_context_snapshot,
     cached_active_connector_app_id_providers,
+    connected_service_routes,
     identifier_stands_alone,
     mentioned_connector_app_ids,
 )
@@ -179,6 +180,7 @@ _SCOPE_ACTION_REQUIRED_TOOL_CANDIDATES = frozenset(
         "file_patch",
         "file_write",
         "image_generate",
+        "memory_forget",
         "memory_save",
         "pdf_create",
         "personal_task_save",
@@ -299,7 +301,8 @@ TRACKING_SETUP_TOOLS = _LIVE_TRACKING_TOOLS | _NEW_JOB_TOOLS
 _SCHEDULER_TOOLS = frozenset(_SCHEDULER_READ_TOOLS | _SCHEDULER_RUN_TOOLS | _SCHEDULER_MUTATE_TOOLS)
 _SKILL_PACK_TOOLS = frozenset({"skill_pack_read"})
 _SKILL_PACK_CAPABILITY_TAGS = frozenset({"skill_pack"})
-_CONVERSATION_HISTORY_TOOLS = frozenset({"chat_history_search", "memory_search", "memory_save"})
+_MEMORY_CHANGES = frozenset({"memory_save", "memory_forget"})
+_CONVERSATION_HISTORY_TOOLS = frozenset({"chat_history_search", "memory_search"}) | _MEMORY_CHANGES
 _LOCAL_FILE_READ_TOOLS = frozenset({"file_read", "file_search", "workspace_summary"})
 _LOCAL_FILE_TOOLS = frozenset({"archive_create", "archive_extract", "file_read", "file_search", "file_write", "file_patch", "workspace_summary"})
 _LOCAL_FILE_MUTATION_TOOLS = _LOCAL_FILE_TOOLS - _LOCAL_FILE_READ_TOOLS
@@ -372,8 +375,8 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
         "list_crons in both lists. To locate and run use scheduler_run, run, run_cron; delegate_one only when asked "
         "to choose one eligible job. Changes require mutate and exact mutation tool. Standalone cron writes: one "
         "action with cron_write.fields and saved update ID when fully representable. Separate independent lookups. "
-        "Use personal_tasks for task lists, conversation_history for past turns, memory_search for preferences. "
-        "Request authorized saves explicitly and verify receipts. Use skill_pack to read a listed skill or pack docs, settings_read for "
+        "Use personal_tasks for task lists, conversation_history for past turns, memory_search for preferences, "
+        "with memory_forget to delete them. Request authorized saves explicitly and verify receipts. Use skill_pack to read a listed skill or pack docs, settings_read for "
         "configuration, settings_update for reviewed changes. Prefer native file_search and file_read over local_shell. "
         "Search local_tools before creating reusable helpers; explicitly select local_tool_save if authorized. "
         "Existing documents: chat_history_search with artifact_extensions. For unchanged files set "
@@ -1174,7 +1177,6 @@ class TurnToolEvidence:
     requested_extensions: tuple[str, ...] = ()
     existing_named_artifact_extensions: tuple[str, ...] = ()
     existing_named_artifact_paths: tuple[str, ...] = ()
-    existing_named_artifact_requires_new_content: bool = False
     context_linked: bool = False
     saved_history_available: bool = False
     slash_prefixed_literal: bool = False
@@ -1189,6 +1191,8 @@ class TurnToolEvidence:
     quoted_message: bool = False
     recent_saved_items: tuple[str, ...] = ()
     previous_exchange: str = ""
+    # What the same person last asked in their other private chats. Never enough to open an account.
+    other_chat_requests: tuple[str, ...] = ()
 
     @property
     def artifact_requested(self) -> bool:
@@ -1250,6 +1254,13 @@ def _source_quote_is_verified(evidence, quote, *, tool_names=(), registry=None, 
             return False
     return account_source_seen and any(normalized in " ".join(message.split()).casefold()
                for message in evidence.linked_user_messages)
+
+
+def quoted_other_chat_request(evidence, quote) -> str | None:
+    """The request in another chat of this person that the quote was taken from instead of the current message."""
+    normalized = " ".join(str(quote or "").split()).casefold()
+    return next((request for request in getattr(evidence, "other_chat_requests", ())
+                 if normalized and normalized in " ".join(request.split()).casefold()), None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1498,6 +1509,12 @@ def _within_supplied_sources(invocation, evidence, *, captured_media=(), supplie
     return False
 
 
+def _plans_several_files(arguments):
+    """Whether this scope request has a goal of its own for each of at least two files."""
+    return sum(isinstance(row, Mapping) and row.get("kind") == "artifact"
+               for row in arguments.get("required_outcomes") or ()) > 1
+
+
 class ScopedTurnToolRegistry:
     """Read-through registry view that hides tools not backed by turn evidence."""
 
@@ -1683,6 +1700,11 @@ class ScopedTurnToolRegistry:
         if tool_name in {"calendar_list", "calendar_create", "calendar_update", "calendar_respond", "calendar_delete"}:
             return "google-calendar"
         if tool_name == "connector_request":
+            # A directly connected service is one app, whatever the path. Only a gateway's path names the app.
+            provider_id = str((invocation.arguments or {}).get("provider_id") or "").strip()
+            for provider in _connectors_of_this_person(self):
+                if provider["provider_id"] == provider_id and provider.get("app_inventory_kind") == "connected_service":
+                    return str(provider["active_app_ids"][0])
             raw_url = invocation.arguments.get("url") if isinstance(invocation.arguments, dict) else None
             if isinstance(raw_url, str) and raw_url.strip():
                 try:
@@ -1761,7 +1783,7 @@ class ScopedTurnToolRegistry:
             return self._active_connector_read_tools
         read_tools = {
             name
-            for name in _connector_structured_tools_from_context(_active_connector_provider_context())
+            for name in _connector_structured_tools_from_context(_connectors_of_this_person(self))
             if name in _CONNECTOR_FIRST_CLASS_READ_TOOLS
         }
         self._active_connector_read_tools = frozenset(read_tools)
@@ -1947,7 +1969,6 @@ class ScopedTurnToolRegistry:
         ).union(
             set(self.turn_tool_scope_decision.required_embedded_media_extensions)
         )
-        existing_named_extensions = set(self._evidence.existing_named_artifact_extensions)
         if tool_name == _SCOPE_REQUEST_TOOL_NAME:
             return True
         if tool_name in {"personal_tasks_list", "personal_task_save"}:
@@ -1956,16 +1977,6 @@ class ScopedTurnToolRegistry:
             return tool_name in self.turn_tool_scope_decision.requested_tool_names
         if self._artifact_scheduler_scope_is_ambiguous():
             return False
-        if existing_named_extensions and not self._evidence.existing_named_artifact_requires_new_content:
-            if tool_name == "spreadsheet_create" and existing_named_extensions.intersection(_SPREADSHEET_EXTENSIONS):
-                return False
-            if tool_name == "presentation_create" and existing_named_extensions.intersection(_PRESENTATION_EXTENSIONS):
-                return False
-            if tool_name == "document_create" and existing_named_extensions.intersection(
-                    _DOCUMENT_EXTENSIONS | {".pdf", ".html", ".htm"}):
-                return False
-            if tool_name == "pdf_create" and existing_named_extensions.intersection(_PDF_EXTENSIONS):
-                return False
         try:
             producer_spec = self._delegate.get_spec(tool_name)
         except KeyError:
@@ -2133,7 +2144,7 @@ class ScopedTurnToolRegistry:
                 )
             )
         if tool_name in _CONVERSATION_HISTORY_TOOLS:
-            if tool_name == "memory_save":
+            if tool_name in _MEMORY_CHANGES:
                 return tool_name in requested_tool_names
             return (
                 tool_name in requested_tool_names
@@ -2541,7 +2552,7 @@ class ScopedTurnToolRegistry:
         )
         generic_single_connector_source_selected = False
         if generic_connector_scope_requested:
-            active_app_ids = _active_connector_app_ids_from_context(_active_connector_provider_context())
+            active_app_ids = _active_connector_app_ids_from_context(_connectors_of_this_person(self))
             generic_single_connector_source_selected = len(active_app_ids) == 1
         source_request_has_selected_target = bool(
             requested_connector_app_ids
@@ -2666,7 +2677,7 @@ class ScopedTurnToolRegistry:
             elif capability == "skill_pack":
                 requested.extend(sorted(_SKILL_PACK_TOOLS))
             elif capability == "conversation_history":
-                requested.extend(sorted(_CONVERSATION_HISTORY_TOOLS - {"memory_save"}))
+                requested.extend(sorted(_CONVERSATION_HISTORY_TOOLS - _MEMORY_CHANGES))
             elif capability == "personal_tasks":
                 requested.append("personal_tasks_list")
             elif capability == "weather":
@@ -2745,7 +2756,7 @@ class ScopedTurnToolRegistry:
         ):
             requested.append("terminal_exec")
         if set(requested).intersection({"file_search", "file_read"}):
-            requested.extend(sorted((_CONVERSATION_HISTORY_TOOLS - {"memory_save"}).intersection(available)))
+            requested.extend(sorted((_CONVERSATION_HISTORY_TOOLS - _MEMORY_CHANGES).intersection(available)))
         source_formats = (set(self.turn_tool_scope_decision.source_artifact_extensions or ())
             if self.turn_tool_scope_decision.source_artifact_delivery_requested else
             _source_delivery_formats(self._delegate, exact_tool_names, tuple(arguments.get('required_tool_names') or ()), requested_artifact_extensions))
@@ -2757,7 +2768,7 @@ class ScopedTurnToolRegistry:
             # artifact producers merely because it names a desired extension.
             requested = [name for name in requested
                          if name not in (_STRUCTURED_ARTIFACT_TOOLS | _LOCAL_FILE_MUTATION_TOOLS)]
-            requested.extend(sorted(_LOCAL_FILE_READ_TOOLS | (_CONVERSATION_HISTORY_TOOLS - {"memory_save"})))
+            requested.extend(sorted(_LOCAL_FILE_READ_TOOLS | (_CONVERSATION_HISTORY_TOOLS - _MEMORY_CHANGES)))
         # Optional adapter tools can be selected by registered identity without
         # relying on a hardcoded family/name table. Their normal side-effect,
         # account-source and permission checks still apply below and at invoke.
@@ -2990,7 +3001,7 @@ class ScopedTurnToolRegistry:
                                        "a source, request its exact read tool with source_user_requested and "
                                        "source_evidence. If ambiguous, use ordinary connector metadata discovery."},
                 }, error="A choice before reading needs a metadata-only scope and evidence from the current request."), self
-            providers = _active_connector_provider_context()
+            providers = _connectors_of_this_person(self)
             source_tools = self._safe_connector_read_tools_for_active_sources(providers)
             return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
                 "scope_requested": True, "capabilities": ["connector"], "available_tools": [],
@@ -3121,7 +3132,9 @@ class ScopedTurnToolRegistry:
             source_formats = set(existing_capture.source_artifact_extensions or ())
             incompatible = [spec.name for spec in specs
                 if spec.name in requested-old_names and not getattr(spec,'source_artifact_only',False)
-                and source_formats.intersection(getattr(spec,'produced_artifact_extensions',()))]
+                and source_formats.intersection(getattr(spec,'produced_artifact_extensions',()))
+                and not (_plans_several_files(scope_arguments) and set(spec.produced_artifact_extensions).intersection(
+                    self._evidence.existing_named_artifact_extensions))]
             if incompatible:
                 return ToolResult(invocation.invocation_id, invocation.tool_name, 'failed', {
                     'reason':'source_artifact_generation_conflict','executed':False,'suppress_activity':True,
@@ -3522,7 +3535,7 @@ class ScopedTurnToolRegistry:
             and not connector_specific_requested_tools
             and not requested_connector_app_ids
         )
-        active_connector_providers = _active_connector_provider_context() if "connector" in capabilities else ()
+        active_connector_providers = _connectors_of_this_person(self) if "connector" in capabilities else ()
         active_app_ids = _active_connector_app_ids_from_context(active_connector_providers)
         generic_single_connector_source_selected = generic_connector_scope_requested and len(active_app_ids) == 1
         source_request_has_selected_target = bool(
@@ -3893,6 +3906,21 @@ class ScopedTurnToolRegistry:
             ])),
             scheduler_action,
         )
+        from nullion.tools import tool_definition
+
+        # The person wants a file that exists, and the plan has one file as its goal at most. A new one isn't owed then.
+        kept_file_creators = tuple(
+            name for name in merged_required_tool_names
+            if source_delivery_requested and name not in existing.required_tool_names
+            and capabilities.issubset({"conversation_history", "local_files"})
+            and not _plans_several_files(invocation.arguments)
+            and name in registered_names and not self._delegate.get_spec(name).source_artifact_only
+            # A tool that works on a file, such as pdf_edit, doesn't make the same one again.
+            and "input_path" not in tool_definition(self._delegate.get_spec(name), registered_names)["input_schema"].get("required", ())
+            and set(self._delegate.get_spec(name).produced_artifact_extensions).intersection(
+                self._evidence.existing_named_artifact_extensions)
+        )
+        merged_required_tool_names = tuple(name for name in merged_required_tool_names if name not in kept_file_creators)
         web_action = (
             existing.web_action
             if scheduler_mutation_scope and not answers_beside_change
@@ -4106,11 +4134,11 @@ class ScopedTurnToolRegistry:
                 current = nested
             logger.warning(
                 "scope required tools unavailable conversation_id=%s tools=%s delegate_chain=%s "
-                "registered_count=%s existing_formats=%s requires_new_content=%s requested_formats=%s",
+                "registered_count=%s existing_formats=%s requested_formats=%s",
                 (invocation.flow_context or {}).get("conversation_id", invocation.principal_id),
                 list(unavailable_required_tool_names), delegates, len(self._delegate_tool_names()),
                 list(self._evidence.existing_named_artifact_extensions),
-                self._evidence.existing_named_artifact_requires_new_content, list(artifact_extensions),
+                list(artifact_extensions),
             )
         connector_source_unavailable = bool(
             "connector" in capabilities
@@ -4242,6 +4270,8 @@ class ScopedTurnToolRegistry:
                     "embedded_media_artifact_extensions": list(embedded_media_extensions),
                     "connector_app_ids": list(connector_app_ids),
                     "available_sources": available_sources,
+                    **({"connected_services": services} if "connector_request" in selected_tool_names and (
+                        services := connected_service_routes(active_connector_providers, connector_app_ids)) else {}),
                     "source_selection_required": source_selection_required,
                     "source_resolution_required": source_resolution_required,
                     "connector_source_evidence_required": connector_source_evidence_required,
@@ -4286,6 +4316,9 @@ class ScopedTurnToolRegistry:
                         else (
                         "Tool scope updated. Continue the same user request using the newly available tools."
                         + (source_rules(explicitly_requested_tools.intersection(callable_tool_names)) if owner_private_chat(self) else "")
+                        + (f" {', '.join(kept_file_creators)}: closed, because the named file already exists and is sent as it is. "
+                           "If the user wants a new file as well, request the scope again and list both files as artifact goals in that request."
+                           if kept_file_creators else "")
                         + (f" {', '.join(sorted(waits_for_job))}: closed, because a change named with a new job waits for "
                            "that job. If the user wants it done now, request it in a plan without create_cron."
                            if waits_for_job else "")
@@ -4470,7 +4503,6 @@ def supplies_page(message: str) -> bool:
 
     A website written as example.com only names the site, just as its plain name does. The main model
     plans that itself, so it needs no scope decision before it."""
-    from urllib.parse import urlsplit
 
     for token in message.split():
         target = extract_url_target(token)
@@ -4493,7 +4525,6 @@ def build_turn_tool_evidence(
     requested_extensions: Iterable[str] | None = None,
     existing_named_artifact_extensions: Iterable[str] | None = None,
     existing_named_artifact_paths: Iterable[str] | None = None,
-    existing_named_artifact_requires_new_content: bool = False,
     saved_history_available: bool = False,
     numbered_option_selected: bool = False,
     prior_tool_scopes: Iterable[str] | None = None,
@@ -4537,7 +4568,6 @@ def build_turn_tool_evidence(
         requested_extensions=normalized_extensions,
         existing_named_artifact_extensions=normalized_existing_named_artifact_extensions,
         existing_named_artifact_paths=tuple(str(path) for path in existing_named_artifact_paths or ()),
-        existing_named_artifact_requires_new_content=bool(existing_named_artifact_requires_new_content),
         context_linked=turn_is_context_linked(conversation_result),
         saved_history_available=bool(saved_history_available),
         slash_prefixed_literal=is_slash_prefixed_literal_message(user_message),
@@ -4777,6 +4807,12 @@ def _tool_scope_classifier_timeout_seconds() -> float:
     return max(0.5, value)
 
 
+def _connectors_of_this_person(registry: object) -> list[dict[str, object]]:
+    from nullion.connector_prompt_context import connectors_for_tools
+
+    return connectors_for_tools(_active_connector_provider_context(), registry)[:12]
+
+
 def _active_connector_provider_context() -> list[dict[str, object]]:
     """Structured connector/package facts for the scope classifier.
 
@@ -4784,7 +4820,9 @@ def _active_connector_provider_context() -> list[dict[str, object]]:
     connections describe which connector-backed tool families may be relevant.
     """
     try:
-        from nullion.connections import load_connection_registry
+        from nullion.connections import ProviderConnection, connection_has_runtime_credentials, load_connection_registry
+        from nullion.connector_mcp import known_tool_names
+        from nullion.mcp_input import plain_line
         from nullion.skill_pack_installer import (
             get_installed_skill_pack,
             list_installed_skill_packs,
@@ -4801,6 +4839,8 @@ def _active_connector_provider_context() -> list[dict[str, object]]:
         installed_packs = tuple(list_installed_skill_packs())
     except Exception:
         installed_packs = ()
+    addresses: dict[str, str] = {}
+    tool_names: dict[str, list[str]] = {}
     for connection in connections:
         provider_id = str(getattr(connection, "provider_id", "") or "").strip()
         if not provider_id or not getattr(connection, "active", True):
@@ -4808,12 +4848,18 @@ def _active_connector_provider_context() -> list[dict[str, object]]:
         normalized = provider_id.lower()
         if not (normalized.startswith("skill_pack_connector_") or normalized.endswith("_connector_provider")):
             continue
+        connection_id = str(getattr(connection, "connection_id", "") or provider_id)  # Two people can have the same name.
+        if not isinstance(connection, ProviderConnection) or connection_has_runtime_credentials(connection):
+            addresses[connection_id] = str(getattr(connection, "provider_profile", None) or "")
+            tool_names[connection_id] = known_tool_names(connection)
         permission_mode = str(getattr(connection, "permission_mode", "") or "read")
         entry: dict[str, object] = {
             "provider_id": provider_id,
-            "display_name": str(getattr(connection, "display_name", "") or provider_id),
+            "connection_id": connection_id,
+            "display_name": plain_line(getattr(connection, "display_name", ""))[:60].rstrip() or provider_id,
             "permission_mode": permission_mode,
             "credential_scope": str(getattr(connection, "credential_scope", "") or "workspace"),
+            "workspace_id": str(getattr(connection, "workspace_id", "") or "workspace_admin"),
             "structured_tools": ["connector_request"],
         }
         raw_structured_tools = getattr(connection, "structured_tools", None)
@@ -4825,7 +4871,7 @@ def _active_connector_provider_context() -> list[dict[str, object]]:
             ]
             if structured_tools:
                 entry["structured_tools"] = list(dict.fromkeys(["connector_request", *structured_tools]))
-        elif normalized.endswith("_connector_provider"):
+        elif normalized.endswith("_connector_provider") and getattr(connection, "protocol", None) != "mcp":
             structured_tools = ["connector_request", "email_search", "email_read", "email_attachment_read", "calendar_list"]
             if permission_mode == "write":
                 structured_tools.extend(
@@ -4873,13 +4919,41 @@ def _active_connector_provider_context() -> list[dict[str, object]]:
                     structured_tools = ["connector_request", *read_tools, *write_tools]
                     entry["structured_tools"] = structured_tools
         providers.append(entry)
+    _name_directly_connected_services(providers, addresses)
+    for provider in providers:
+        if provider.get("app_inventory_kind") == "connected_service" and (names := tool_names.get(provider["connection_id"])):
+            provider["service_tools"] = names
     try:
         from nullion.connector_prompt_context import cache_active_connector_app_ids
 
         cache_active_connector_app_ids(providers)
     except Exception:
         logger.debug("Unable to cache active connector app ids", exc_info=True)
-    return providers[:12]
+    return providers
+
+
+def _name_directly_connected_services(providers: list[dict[str, object]], addresses: Mapping[str, str]) -> None:
+    """Make a connection without an app catalogue selectable by its own name, because sources are chosen by app ID.
+
+    `addresses` holds the connections that have their key. The others can't be used, so they get no name here.
+    """
+    catalogue = any(provider.get("active_app_ids") for provider in providers)
+    for provider in providers:
+        if provider.get("active_app_ids") or provider["connection_id"] not in addresses:
+            continue
+        app_ids = [re.sub(r"\s+", "-", _normalize_connector_app_id(provider["display_name"]))]
+        if not catalogue:
+            # Without any catalogue its mail and calendar tools were open. They stay open beside its name.
+            app_ids += filter(None, map(_connector_app_id_for_typed_tool, provider["structured_tools"]))
+        else:
+            # Mail and calendar go through the gateway that lists those apps, not through any other service.
+            provider["structured_tools"] = ["connector_request"]
+        provider["active_app_ids"] = list(dict.fromkeys(app_ids))
+        provider["app_inventory_kind"] = "connected_service"
+        # The model needs the exact address. Anything secret someone put into it stays out.
+        address = urlsplit(addresses[provider["connection_id"]])
+        if address.scheme in {"http", "https"} and address.hostname:
+            provider["address"] = urlunsplit((address.scheme, address.netloc.rpartition("@")[2], address.path, "", ""))
 
 
 def _installed_connector_skill_pack_id_for_connection(
@@ -5756,7 +5830,7 @@ def build_turn_tool_scope_decision(
         or (not force_model_decision and not turn_tool_evidence_needs_model_scope_decision(evidence))
     ):
         return TurnToolScopeDecision()
-    active_connector_providers = _active_connector_provider_context()
+    active_connector_providers = _connectors_of_this_person(registry)
     if str(assistant_no_tool_draft or "").strip():
         skill_pack_index = ""
     else:
@@ -5954,6 +6028,7 @@ def build_turn_tool_scope_decision(
         "Use requested_tool_names=[\"chat_history_search\"] when the answer may be in saved workspace conversations or earlier document references that are not visible in the prompt context. "
         "Use memory_search for saved preferences and temporary context. For an explicit request to remember relevant context or a preference, "
         "request memory_save and require its persisted receipt before claiming it was saved. "
+        "For an explicit request to forget something saved, request memory_search and memory_forget. "
         "Use connector only when the user explicitly asks this turn to use a connected external API/account/source, "
         "or this turn is linked to prior connector source selection. Set connector_source_user_requested=true only in those cases. "
         "For a new source request, copy the shortest exact substring from user_turn that names or selects the connected source into "
@@ -6477,6 +6552,19 @@ def tracking_choice_registry(registry, *, evidence, answer, prior_results, princ
     return planned if result.status == "completed" and planned.can_invoke_tool(action) else None
 
 
+def picked_job_registry(registry, *, evidence, principal_id):
+    """Start with the tools that run a scheduled task, because the person has just picked which one is started.
+
+    Without them the main model would have to ask for the tool first, one more step for an answer of one number.
+    Returns None without that tool; the turn then starts like any other.
+    """
+    result, planned = ScopedTurnToolRegistry(registry, evidence=evidence).apply_scope_request(ToolInvocation(
+        "job-choice", _SCOPE_REQUEST_TOOL_NAME, principal_id, {
+            "capabilities": ["scheduler_run"], "scheduler_action": "run", "scheduler_selection_policy": "user_selected",
+            "tool_names": ["list_crons", "run_cron"], "required_tool_names": ["run_cron"]}))
+    return planned if result.status == "completed" and planned.can_invoke_tool("run_cron") else None
+
+
 def _turn_needs_active_connector_context(
     evidence: TurnToolEvidence,
     *,
@@ -6520,7 +6608,7 @@ def scoped_turn_tool_registry(
                 user_message=user_message or "",
                 registry=registry,
                 active_connector_providers=(
-                    _active_connector_provider_context()
+                    _connectors_of_this_person(registry)
                     if _turn_needs_active_connector_context(evidence, user_message=user_message)
                     else ()
                 ),

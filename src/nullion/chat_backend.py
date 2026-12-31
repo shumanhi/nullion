@@ -13,6 +13,7 @@ from urllib.parse import urlencode, urlparse
 
 from nullion.connector_prompt_context import (
     active_connector_provider_context_snapshot,
+    connectors_for_tools,
     format_active_connector_provider_context_for_prompt,
 )
 from nullion.approval_markers import ORPHAN_APPROVAL_REQUEST_REPLY, split_tool_approval_marker
@@ -507,7 +508,9 @@ def _build_system_prompt(
     if conversation_context:
         sections.append(f"Recent conversation:\n{conversation_context}")
     if memory_context:
-        sections.append(f"Known user memory:\n{memory_context}")
+        from nullion.memory import SAVED_NOT_LIVE
+
+        sections.append(f"Known user memory:\n{memory_context}\n\n{SAVED_NOT_LIVE}")
     if connector_context:
         sections.append(connector_context)
     if not sections:
@@ -677,7 +680,7 @@ def generate_chat_reply(
         raise ChatBackendUnavailableError("No model client configured for chat backend.")
 
     connector_context = format_active_connector_provider_context_for_prompt(
-        _active_connector_context_for_chat_backend(tool_registry)
+        connectors_for_tools(_active_connector_context_for_chat_backend(tool_registry), tool_registry)
     )
     # The chat caller has already assembled authorized profile, preferences and
     # linked history. Recovery must retain that context instead of rebuilding

@@ -92,7 +92,7 @@ def test_saved_connection_reaches_a_strict_mcp_server(tmp_path, monkeypatch):
             listed = client.get("/api/connections").json()["connections"][0]
             assert listed["auth_header"] == "x-api-key" and listed["request_headers"] == {"connection-id": "account-1"}
             page = client.get("/").text
-            assert 'id="new-connection-auth-header"' in page and 'id="new-connection-request-headers"' in page
+            assert "field('auth_header'" in page and "field('request_headers'" in page
 
         opened = send("initialize", id=1, params={"protocolVersion": "2025-06-18", "capabilities": {}})
         assert opened.status == "completed", opened.error

@@ -1009,8 +1009,12 @@ def _email_attachment_artifact_guard_for_paths(
     from nullion.artifact_lifecycle import identity
 
     produced = {identity(path) for path in artifacts}
-    if not getattr(evidence, "existing_named_artifact_requires_new_content", False):
-        produced.update(identity(path) for path in getattr(evidence, "existing_named_artifact_paths", ()) or ())
+    scope = getattr(state.get("tool_registry"), "turn_tool_scope_decision", None)
+    if getattr(scope, "source_artifact_delivery_requested", False):
+        # The primary asked for the existing file itself. A format that is made in this turn is not among
+        # the source formats, so an old file never goes out in the place of the new one.
+        produced.update(identity(path) for path in getattr(evidence, "existing_named_artifact_paths", ()) or ()
+                        if artifact_format_extension(path) in (getattr(scope, "source_artifact_extensions", None) or ()))
     missing_extensions = sorted(
         {
             artifact_format_extension(path)

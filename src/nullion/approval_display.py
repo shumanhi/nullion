@@ -14,8 +14,9 @@ from nullion.agent_turn_limits import (
     AGENT_TURN_LIMIT_EXTENSION_TOOL_NAME,
     is_agent_turn_limit_extension_request,
 )
-from nullion.approvals import TERMINAL_DESTRUCTIVE_ACTION_REQUEST_KIND
-from nullion.policy import CONNECTOR_ADDRESS_PREFIX
+from nullion.approvals import TERMINAL_DESTRUCTIVE_ACTION_REQUEST_KIND, is_mcp_tool_approval
+from nullion.mcp_input import as_block, plain_line, shorten_middle
+from nullion.policy import CONNECTOR_ADDRESS_PREFIX, MCP_SERVICE_PREFIX, MCP_TOOL_PREFIX
 from nullion.redaction import REDACTION
 
 
@@ -127,6 +128,7 @@ def _conversation_source_label(conversation_id: object) -> str:
         "telegram": "Telegram",
         "slack": "Slack",
         "discord": "Discord",
+        "phone": "Phone",
     }.get(channel.strip().lower())
     return f"Source: {label}" if label else ""
 
@@ -336,14 +338,91 @@ def _format_calendar_datetime(value: object, *, source_timezone: str = '') -> st
     return format_user_datetime(parsed, naive_is_local=True)
 
 
-def calendar_approval_message(approval: Any, *, reply_here: bool) -> str:
+def _plain_name(value: object) -> str:
+    """A name for the card. It comes from outside, so it stays short and on one line."""
+    return shorten_middle(plain_line(_string(value)))
+
+
+def _mcp_names(context: dict[str, object]) -> tuple[str, str]:
+    """The exact name of the tool, because two tools can differ in one sign, and the name of its connection."""
+    return f"“{_plain_name(context.get('mcp_tool'))}”", _plain_name(context.get("connection_name")) or "this connection"
+
+
+def _mcp_approval_display(approval: Any, context: dict[str, object]) -> ApprovalDisplay:
+    from nullion.approval_decisions import approval_selector
+    from nullion.member_approvals import approval_member, member_display_name
+
+    member = approval_member(approval)
+    tool, service = _mcp_names(context)
+    everything = approval_selector(approval, "service") is not None
+    count, lines = context.get("mcp_field_count"), context.get("mcp_fields")
+    detail = f"Nullion wants to use {tool} on {service}."
+    if count is not None:  # A card from before an update doesn't know it.
+        detail += f" It sends {'nothing' if not count else '1 thing' if count == 1 else f'{count} things'}."
+    detail = "\n".join((detail, *map(str, lines or ())))
+    copy = (f"Allow once covers only this request. Always allow {tool} covers this tool with any input, "
+            f"also in {f'{member_display_name(member)}’s' if member else 'your'} scheduled jobs.")
+    if everything:
+        copy += (f" Everything from {service} also includes its other tools and ones it adds later, even if they can "
+                 "change or delete things, as far as its key permits.")
+    if member and context.get("connection_shared"):
+        copy += " This connection is shared, so it works with your key."
+    copy += " You can take a lasting permission back under “Always allowed” in the web app."
+    return ApprovalDisplay(
+        label=f"{tool} on {service}", title=f"Use {tool} on {service}?", copy=copy, detail=detail, is_web_request=False,
+        facts=tuple(map(str, lines or ())) or (("No input",) if count == 0 else ()),
+        choices=("Allow once", f"Always allow {tool}", *((f"Always allow everything from {service}",) if everything else ()),
+                 "Deny"))
+
+
+def mcp_decision_text(approval: Any, mode: str) -> str:
+    """Say what was decided about a connection's tool, without internal names or its input."""
+    tool, service = _mcp_names(getattr(approval, "context", None) or {})
+    if mode == "service":
+        return f"Always allowed: everything from {service}. You can take this back under “Always allowed” in the web app."
+    said = {"once": "Allowed once", "always": "Always allowed", "deny": "Denied"}[mode]
+    return f"{said}: {tool} on {service}." + (" You can take this back under “Always allowed” in the web app." if mode == "always" else "")
+
+
+def account_permission_words(selector: str) -> str:
+    """Name a saved permission for a connection's tools. Other selectors have no better name than their own."""
+    from nullion.connections import load_connection_registry
+    from nullion.connector_mcp import service_key
+
+    if selector.startswith(MCP_SERVICE_PREFIX):
+        key, tool = selector.removeprefix(MCP_SERVICE_PREFIX), None
+    elif selector.startswith(MCP_TOOL_PREFIX):
+        key, _, tool = selector.removeprefix(MCP_TOOL_PREFIX).partition("#")[0].rpartition(":")
+    else:
+        return ""
+    try:
+        saved = next((row for row in load_connection_registry().connections if service_key(row) == key), None)
+    except Exception:
+        saved = None
+    service = _plain_name(saved.display_name) if saved is not None else "a connection that no longer exists"
+    return f"Everything from {service}" if tool is None else f"“{_plain_name(tool)}” on {service}"
+
+
+def numbered_approval_message(approval: Any, *, reply_here: bool) -> str:
     """The full card for chats without buttons. A number is enough to decide."""
+    from nullion.member_approvals import requester_line
+
     display = approval_display_from_request(approval)
     command = f"/approve {approval.approval_id}"
     how = (f"Reply with a number here, or use {command} followed by the number." if reply_here
            else f"To decide, use {command} followed by the number, for example {command} 1")
-    return "\n".join((display.title, display.copy, "", display.detail, "",
+    if is_mcp_tool_approval(approval):
+        how += f"\nShow all it sends: /approval {approval.approval_id}"
+    # The admin has to see whose request this is before deciding.
+    return "\n".join((*filter(None, (requester_line(approval),)), display.title, display.copy, "",
+                      card_detail_for_chat(approval, display), "",
                       *(f"{number}. {choice}" for number, choice in enumerate(display.choices, 1)), "", how))
+
+
+def card_detail_for_chat(approval: Any, display: ApprovalDisplay) -> str:
+    """Chats turn some signs into links or bold words. The input of a connection's tool is shown exactly as written."""
+    first, _, lines = display.detail.partition("\n")
+    return f"{first}\n{as_block(lines)}" if lines and is_mcp_tool_approval(approval) else display.detail
 
 
 def _calendar_event_time(value: object) -> tuple[str, str]:
@@ -781,6 +860,13 @@ def approval_display_from_request(approval: Any) -> ApprovalDisplay:
             is_web_request=False,
             choices=("Delete", "Cancel"),
         )
+    if tool_name == "memory_forget":
+        names = [f"- {_string(name)}" for name in context.get("memory_names") or ()]
+        what = "this saved memory" if len(names) == 1 else f"these {len(names)} saved memories"
+        return ApprovalDisplay(
+            label=f"delete {what}", detail="\n".join(names),
+            title=f"Delete {what}?", copy="They can't be brought back in Memory. Earlier chats stay.",
+            is_web_request=False, choices=("Delete", "Cancel"))
     if tool_name == "delete_cron":
         target = context.get("scheduler_target")
         target = target if isinstance(target, dict) else {}
@@ -855,6 +941,8 @@ def approval_display_from_request(approval: Any) -> ApprovalDisplay:
             if target.startswith(CONNECTOR_ADDRESS_PREFIX):
                 provider_id, address = target.removeprefix(CONNECTOR_ADDRESS_PREFIX).split(":", 1)
                 detail = f"Send the key of {provider_id} to {address}"
+            elif target.startswith(MCP_TOOL_PREFIX):
+                return _mcp_approval_display(approval, context)
         else:
             detail = "Boundary request" + (f" · Target: {target}" if target else "")
     else:

@@ -370,8 +370,10 @@ def report_flow_context(flow) -> dict:
         "scheduled_task_run", "scheduled_chat_delivery_mode", "scheduled_artifact_deliverables",
         "scheduled_single_html_report", "requires_artifact_delivery", "artifact_extensions",
         "required_artifact_extensions", "requested_artifact_extensions", "required_embedded_media_extensions",
-        "scheduled_job_binding", "scheduled_check_id", "cron_id", "conversation_id",
-        "scheduled_delivery_conversation_id", "planned_action_tool_names") if key in flow}
+        "scheduled_job_binding", "scheduled_check_id", "cron_id", "cron_name", "conversation_id",
+        "scheduled_delivery_conversation_id", "planned_action_tool_names",
+        # An answer from one source doesn't prove that the report's data was read. The tools that read stay available.
+        "defer_artifact_focus", "artifact_focus_min_source_results") if key in flow}
 
 
 def _checkpoint_calendar_run(store, flow, **outcome):
@@ -650,6 +652,23 @@ def scheduled_report_flow(approval, conversation_id):
     if flow and (flow.get("scheduled_chat_delivery_mode") == "report" or _report_requires_files(flow)):
         return flow
     return None
+
+
+def resumed_job_flow(approval, conversation_id):
+    """The contract of the scheduled job that waited for this card, whichever tool the card was about.
+
+    Without it the rest of the run would count as an ordinary chat request.
+    """
+    from nullion.approvals import ApprovalStatus
+
+    if flow := scheduled_report_flow(approval, conversation_id):
+        return flow
+    flow = ((getattr(approval, "context", None) or {}).get("trigger_flow")) or {}
+    if (approval is None or approval.status is not ApprovalStatus.APPROVED or not isinstance(flow, Mapping)
+            or flow.get("scheduled_task_run") is not True or not flow.get("cron_id")
+            or flow.get("conversation_id") != conversation_id):
+        return None
+    return flow
 
 
 def _saved_program_change(approval, results, paused_rows):

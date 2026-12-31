@@ -37,6 +37,21 @@ class DiscordSettings:
     operator_user_id: str | None = None
 
 
+DEFAULT_PHONE_SERVER = "https://phone.nullion.ai"
+# While it is not open to everyone, the phone app is offered only with a person's own Cloudflare account.
+SHARED_PHONE_SERVER_IS_OPEN = False
+
+
+def shared_phone_server() -> str:
+    return DEFAULT_PHONE_SERVER if SHARED_PHONE_SERVER_IS_OPEN else ""
+
+
+@dataclass(slots=True)
+class PhoneSettings:
+    enabled: bool = False
+    server: str = field(default_factory=shared_phone_server)  # Empty while there is none to use.
+
+
 @dataclass(slots=True)
 class TerminalExecutionSettings:
     backend_mode: str = "subprocess"
@@ -107,6 +122,7 @@ class NullionSettings:
     visibility_mode: VisibilityMode = VisibilityMode.STANDARD
     telegram: TelegramSettings = field(default_factory=TelegramSettings)
     slack: SlackSettings = field(default_factory=SlackSettings)
+    phone: PhoneSettings = field(default_factory=PhoneSettings)
     discord: DiscordSettings = field(default_factory=DiscordSettings)
     terminal_execution: TerminalExecutionSettings = field(default_factory=TerminalExecutionSettings)
     model: ModelSettings = field(default_factory=ModelSettings)
@@ -324,6 +340,10 @@ def load_settings(
             "NULLION_TELEGRAM_OPERATOR_CHAT_ID",
         ),
         chat_enabled=chat_enabled,
+    )
+    settings.phone = PhoneSettings(
+        enabled=_env_flag(_first_nonempty_env_value(merged_env, "NULLION_PHONE_ENABLED")),
+        server=_first_nonempty_env_value(merged_env, "NULLION_PHONE_SERVER") or shared_phone_server(),
     )
     settings.slack = SlackSettings(
         enabled=_env_flag(_first_nonempty_env_value(merged_env, "NULLION_SLACK_ENABLED")),
@@ -574,6 +594,8 @@ __all__ = [
     "ModelSettings",
     "NullionSettings",
     "ProviderBinding",
+    "DEFAULT_PHONE_SERVER",
+    "PhoneSettings",
     "SlackSettings",
     "TelegramSettings",
     "TerminalExecutionSettings",

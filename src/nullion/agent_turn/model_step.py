@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Mapping
 
 from langgraph.graph import END, START, StateGraph
+from nullion.agent_turn import held_answer
 from nullion.agent_turn.artifacts import (
     _completed_required_artifact_paths_for_turn,
     _completed_required_artifact_reply,
@@ -41,7 +42,7 @@ from nullion.agent_turn.native import (
 )
 from nullion.agent_turn.policy import (
     _completion_review_original_request,
-    _failed_tool_result_count,
+    _connector_failure_count,
     _missing_scope_action_final_reply,
     _scheduler_action_contract_missing,
     _scope_execution_contract,
@@ -222,46 +223,6 @@ def _close_repeating_research(state):
     return repeats
 
 
-def _answer_sent_back(state):
-    """The last answer written in this turn that a check sent back, with what is still open below it.
-
-    A check can add to an answer or ask for a correction. When no step is left for that, the person still gets
-    the answer. Jobs and files keep their own rules for what may be delivered.
-    """
-    from nullion.redaction import redact_text
-    from nullion.request_outcomes import RESEARCH_ANSWER_OUTCOME_KINDS, pending
-
-    if _state_is_scheduled_task_run(state) or _turn_has_artifact_delivery_contract(state):
-        return None
-    request = str(state.get("user_message") or "").strip()
-
-    def text_of(message):
-        content = message.get("content")
-        if isinstance(content, str):
-            return content
-        return "\n".join(str(block.get("text") or "") for block in content or ()
-                         if isinstance(block, Mapping) and block.get("type") == "text")
-
-    messages = state.get("messages") or ()
-    asked = next((position for position in range(len(messages) - 1, -1, -1) if messages[position].get("role") == "user"
-                  and request and request in text_of(messages[position])), None)
-    if asked is None:
-        return None  # Without its place, an answer to an earlier question could pass for this one.
-    for message in reversed(messages[asked + 1:]):
-        text = text_of(message).strip()
-        if message.get("role") != "assistant" or not text or any(
-                isinstance(block, Mapping) and block.get("type") == "tool_use"
-                for block in message["content"] if not isinstance(message["content"], str)):
-            continue
-        workflow = state.get("workflow_checkpoint")
-        # The answer names missing facts itself. An open change must never pass as done.
-        left = [" ".join(redact_text(row["description"]).split())[:240]
-                for row in (pending(workflow.outcomes) if workflow is not None else {}).values()
-                if row["kind"] not in RESEARCH_ANSWER_OUTCOME_KINDS]
-        return "\n".join((text, "", "**Not done yet**", *(f"- {item}" for item in left))) if left else text
-    return None
-
-
 def _prepared_end(state, compact_listing=None):
     """End with the listing or the checked report that is already there when no further model call can run."""
     if compact_listing is not None:
@@ -385,10 +346,11 @@ def _model_preflight(state: _AgentTurnGraphState):
             return done
         prepared = _current_prepared_answer(state)
         message = prepared.outcome.user_visible_message if prepared else None
-        if message is None and (written := _answer_sent_back(state)):
+        if message is None and (written := held_answer.sent_back(state)):
             return _complete_agent_turn(
                 state, final_text=written, response_fulfilled=False, completion_failure_reply=written,
                 retain_verified_partial=True,
+                last_text_written=True,
             )
         if _state_is_scheduled_task_run(state) and _turn_has_artifact_delivery_contract(state):
             state = {
@@ -687,7 +649,7 @@ def _recover_model_scope(turn: _ModelRequest):
                     },
                 ],
             }
-    if _failed_tool_result_count(turn.results, tool_name="connector_request") >= _connector_recovery_failure_limit(
+    if _connector_failure_count(turn.results) >= _connector_recovery_failure_limit(
         turn.state
     ):
         last_connector_failure = next(

@@ -207,6 +207,7 @@ dependencies = [
   "rtree==1.4.1",
   "scipy==1.17.1",
   "secretstorage==3.5.0 ; sys_platform == 'linux'",
+  "segno==1.6.6",
   "setuptools==84.2.1",
   "shapely==2.2.0",
   "six==1.17.0",
@@ -278,7 +279,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-nullion = ["assets/*.svg", "assets/*.png", "assets/*.css", "plugins/browser_plugin/README.md"]
+nullion = ["assets/*.svg", "assets/*.png", "assets/*.css", "plugins/browser_plugin/README.md", "phone_libraries.json", "phone_server/*.js", "phone_server/*.jsonc", "phone_server/public/*"]
 
 [tool.setuptools_scm]
 tag_regex = "^v(?P<version>[0-9]+(?:\\.[0-9]+)*)$"

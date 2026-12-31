@@ -10,6 +10,7 @@ from typing import Mapping
 from uuid import uuid4
 
 from nullion import notebook
+from nullion.agent_turn import held_answer
 from nullion.agent_turn.artifacts import _is_scheduled_report, _job_report_form, _turn_has_artifact_delivery_contract
 from nullion.agent_turn.completion import (
     _cancelled_agent_turn_update,
@@ -606,6 +607,7 @@ class _ResearchReply:
             "work_usage": turn.usage,
             "tool_results": turn.results,
             "workflow_checkpoint": turn.checkpoint,
+            held_answer.FIELD: turn.state.get(held_answer.FIELD),
         }
 
     def _retained_items(self):
@@ -769,6 +771,7 @@ class _ResearchReply:
                 preferred_links=self.attempt.preferred_links if self.itemized else None,
                 headline=answer_headline(turn.state, {**self.layout, **self.proposal}) if self.itemized else None,
             )
+            turn.state[held_answer.FIELD] = None  # This answer takes the place of an earlier one.
             record(turn.state, "review", results=answer_results, iteration=turn.iterations,
                    answer=self.answer, items=self.items, diagnostics=self.item_diagnostics)
             if _state_is_scheduled_task_run(turn.state) and any(r.tool_name == "email_read" for r in turn.results):
@@ -1163,7 +1166,7 @@ class _ResearchReply:
             self.findings = self.verified_drafts
 
     def _accept_answer(self):
-        from nullion.request_outcomes import RESEARCH_ANSWER_OUTCOME_KINDS, research_has_account_reads
+        from nullion.request_outcomes import RESEARCH_ANSWER_OUTCOME_KINDS, ground_research_links, research_has_account_reads
 
         turn = self.prepared.turn
         writer = self.prepared.writer
@@ -1197,6 +1200,9 @@ class _ResearchReply:
         self.attempt.next_steps = menu_below(self.attempt.next_steps, reply)
         self.parsed.content = [{"type": "text", "text": reply}] if self.parsed.accepted else []
         self.parsed.stop_reason = "end_turn"
+        held_answer.hold(turn.state, ground_research_links(
+            reply, turn.results, turn.budget.source_completed, turn.checkpoint.discovered_sources,
+        ), turn.checkpoint.outcomes, {error["id"] for error in self.parsed.errors})
 
     def _plan_destinations(self, unresolved_links_only):
         from nullion.request_outcomes import (
@@ -1832,4 +1838,5 @@ def _model_result(
         "content": parsed.content,
         "thinking_parts": thinking_parts,
         "workflow_checkpoint": turn.checkpoint,
+        held_answer.FIELD: turn.state.get(held_answer.FIELD),
     }

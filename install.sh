@@ -721,7 +721,9 @@ existing_messaging_summary() {
         discord="Discord"
         [[ -n "$EXISTING_DISCORD_BOT_TOKEN" ]] && discord+=" token $(mask_secret "$EXISTING_DISCORD_BOT_TOKEN" 10)"
     fi
-    join_summary_parts "$telegram" "$slack" "$discord"
+    local phone=""
+    [[ "$PHONE_ENABLED" == "true" ]] && phone="Phone app"
+    join_summary_parts "$telegram" "$slack" "$discord" "$phone"
 }
 
 existing_ai_provider_summary() {
@@ -1415,6 +1417,9 @@ EXISTING_DISCORD_ENABLED="$(env_value NULLION_DISCORD_ENABLED)"
 EXISTING_DISCORD_BOT_TOKEN="$(env_value NULLION_DISCORD_BOT_TOKEN)"
 EXISTING_DISCORD_OPERATOR_USER_ID="$(env_value NULLION_DISCORD_OPERATOR_USER_ID)"
 EXISTING_MESSAGING_DONE="$(env_value NULLION_SETUP_MESSAGING_DONE)"
+# The phone app is set up and turned off in Settings, so another install keeps what is there.
+PHONE_ENABLED="$(env_value NULLION_PHONE_ENABLED)"
+PHONE_SERVER="$(env_value NULLION_PHONE_SERVER)"
 
 if [[ "$EXISTING_MESSAGING_DONE" == "true" || -n "$EXISTING_TELEGRAM_TOKEN$EXISTING_SLACK_BOT_TOKEN$EXISTING_DISCORD_BOT_TOKEN" ]]; then
     EXISTING_MESSAGING_SUMMARY="$(existing_messaging_summary)"
@@ -1447,13 +1452,14 @@ print_bold "  Choose messaging apps to configure:"
 print_menu_item "1" "Telegram" "Best mobile setup, voice notes, and direct chats" "[recommended]"
 print_menu_item "2" "Slack" "Team workspace messaging through Slack Socket Mode"
 print_menu_item "3" "Discord" "Server/community bot with Message Content intent"
-print_menu_item "4" "Skip" "Set up messaging later from the web dashboard"
+print_menu_item "4" "Phone app (Beta)" "Nullion on your phone, without another chat app. Needs a free Cloudflare account"
+print_menu_item "5" "Skip" "Set up messaging later from the web dashboard"
 echo
 prompt_read -rp "  Select one or more [1]: " MESSAGING_CHOICES
 MESSAGING_CHOICES="${MESSAGING_CHOICES:-1}"
 MESSAGING_CHOICES="$(echo "$MESSAGING_CHOICES" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
 
-if [[ "$MESSAGING_CHOICES" == *"4"* || "$MESSAGING_CHOICES" == "skip" || "$MESSAGING_CHOICES" == "none" ]]; then
+if [[ "$MESSAGING_CHOICES" == *"5"* || "$MESSAGING_CHOICES" == "skip" || "$MESSAGING_CHOICES" == "none" ]]; then
     MESSAGING_CHOICES=""
     print_ok "Skipped messaging apps. You can set them up later from the web dashboard at http://localhost:${NULLION_WEB_PORT}"
 fi
@@ -1596,7 +1602,12 @@ if [[ "$MESSAGING_CHOICES" == *"3"* || "$MESSAGING_CHOICES" == *"discord"* ]]; t
     fi
 fi
 
-if [[ "$TELEGRAM_ENABLED" == "true" || "$SLACK_ENABLED" == "true" || "$DISCORD_ENABLED" == "true" || "$SKIP_MESSAGING_SETUP" == "true" ]]; then
+if [[ "$MESSAGING_CHOICES" == *"4"* || "$MESSAGING_CHOICES" == *"phone"* ]]; then
+    PHONE_ENABLED=true
+    print_ok "Phone app turned on. You connect your phone in Nullion, once it is installed."
+fi
+
+if [[ "$TELEGRAM_ENABLED" == "true" || "$SLACK_ENABLED" == "true" || "$DISCORD_ENABLED" == "true" || "$PHONE_ENABLED" == "true" || "$SKIP_MESSAGING_SETUP" == "true" ]]; then
     checkpoint_env_raw "NULLION_SETUP_MESSAGING_DONE" true
     checkpoint_env_raw "NULLION_WEB_PORT" "$NULLION_WEB_PORT"
     checkpoint_env_raw "NULLION_TELEGRAM_CHAT_ENABLED" "$TELEGRAM_ENABLED"
@@ -1616,6 +1627,7 @@ if [[ "$TELEGRAM_ENABLED" == "true" || "$SLACK_ENABLED" == "true" || "$DISCORD_E
         checkpoint_env_value "NULLION_DISCORD_BOT_TOKEN" "$DISCORD_BOT_TOKEN"
         checkpoint_env_value "NULLION_DISCORD_OPERATOR_USER_ID" "$DISCORD_OPERATOR_USER_ID"
     fi
+    [[ -n "$PHONE_ENABLED" ]] && checkpoint_env_raw "NULLION_PHONE_ENABLED" "$PHONE_ENABLED"
     print_ok "Messaging setup checkpoint saved to $NULLION_ENV_FILE"
 fi
 fi
@@ -2858,6 +2870,8 @@ fi
     else
         echo "NULLION_DISCORD_ENABLED=false"
     fi
+    [[ -n "$PHONE_ENABLED" ]] && echo "NULLION_PHONE_ENABLED=$PHONE_ENABLED"
+    [[ -n "$PHONE_SERVER" ]] && echo "NULLION_PHONE_SERVER=\"$PHONE_SERVER\""
     [[ -n "$ANTHROPIC_KEY" ]] && echo "ANTHROPIC_API_KEY=\"$ANTHROPIC_KEY\""
     [[ -n "$OPENAI_KEY" ]] && model_key_belongs_in_env && echo "OPENAI_API_KEY=\"$OPENAI_KEY\""
     [[ -n "$MODEL_PROVIDER" ]] && echo "NULLION_MODEL_PROVIDER=\"$MODEL_PROVIDER\""
@@ -3253,6 +3267,9 @@ if [[ -n "$APP_ICON" && "$PLATFORM" == "macos" ]]; then
     print_info "Open it any time with the Nullion app: $APP_ICON"
 elif [[ -n "$APP_ICON" ]]; then
     print_info "Open it any time with Nullion in your app menu."
+fi
+if [[ "$PHONE_ENABLED" == "true" ]]; then
+    print_info "To connect your phone, open Nullion and go to Settings > Connections > Phone. You set it up once."
 fi
 echo
 

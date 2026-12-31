@@ -169,6 +169,8 @@ def _configured_actor(channel: str, settings) -> str:
         "slack": ("slack", "operator_user_id"),
         "discord": ("discord", "operator_user_id"),
     }
+    if channel == "phone":
+        return "admin"
     if channel not in fields:
         return ""
     group, field = fields[channel]

@@ -232,9 +232,15 @@ from nullion.response_fulfillment_contract import (
     user_visible_text_from_output,
 )
 from nullion.runtime_persistence import load_runtime_store
+from nullion.chat_deletion import (
+    delete_chat as _delete_chat,
+    delete_runtime_messages as _delete_runtime_messages,
+    end_waiting_requests as _end_waiting_requests,
+    has_runtime_database as _has_runtime_database,
+    record_conversation_reset as _record_web_conversation_reset,
+)
 from nullion.session_stop import (
     SessionStopResult,
-    reset_conversation_session,
     stop_session_async,
     stop_session_reply,
 )
@@ -1061,7 +1067,7 @@ _HTML = r"""<!DOCTYPE html>
     position: absolute; right: 0; top: calc(100% + 6px); z-index: 60; width: 260px; padding: 6px;
     background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); box-shadow: var(--shadow-md);
   }
-  .pop-label { padding: 8px 10px 4px; color: var(--muted); font-size: var(--text-sm); font-weight: 600; }
+  .pop-label { padding: 12px 10px 4px; }
   .pop-item {
     position: relative; display: flex; align-items: center; gap: 10px; width: 100%; min-height: 40px; padding: 6px 10px;
     border: 0; border-radius: var(--radius); background: none; color: var(--text);
@@ -1887,7 +1893,8 @@ _HTML = r"""<!DOCTYPE html>
   /* ── Chat panel ── */
   #chat-panel {
     flex: 1; display: flex; flex-direction: column; min-width: 0;
-    background: var(--bg); position: relative; isolation: isolate;
+    background: var(--chat-bg);
+    position: relative; isolation: isolate;
   }
   #attention-chip {
     display: inline-flex; align-items: center; min-height: 36px; padding: 0 12px;
@@ -1903,20 +1910,24 @@ _HTML = r"""<!DOCTYPE html>
   .msg { flex: none; }
   .msg.user { display: flex; justify-content: flex-end; }
   .msg.user .avatar { display: none; }
-  /* The robot and its name stand above an answer, once per run of answers. */
-  .msg.bot { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 8px 10px; align-items: center; }
-  .msg.bot::before { content: 'Nullion'; grid-area: 1 / 2; color: var(--text); font-size: var(--text-md); font-weight: 600; }
-  .msg.bot .avatar { grid-area: 1 / 1; }
-  .msg.bot .bubble { grid-column: 1 / -1; }
-  .msg.bot + .msg.bot::before, .msg.bot + .msg.bot .avatar { display: none; }
+  /* The robot sits on the corner of an answer, clear of its text, once per run of answers. Only a screen reader hears the name. */
+  .msg.bot { display: grid; grid-template-columns: minmax(0, 1fr); position: relative; }
+  .msg.bot::before { content: 'Nullion'; position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .msg.bot .avatar { position: absolute; z-index: 1; top: -11px; left: -9px; width: 24px; height: 24px; box-shadow: 0 0 0 2px var(--chat-bg); }
+  .msg.bot + .msg.bot .avatar { display: none; }
   .bubble { line-height: 1.5; max-width: 100%; white-space: pre-wrap; word-break: break-word; }
   .message-time { display: block; margin-top: 8px; color: var(--muted); font-size: var(--text-xs); line-height: 1; user-select: none; }
   .msg.user .message-time { text-align: right; }
   .msg.user .bubble {
-    max-width: 82%; padding: 10px 15px; background: var(--user-message);
+    max-width: 82%; padding: 10px 15px; background: linear-gradient(150deg, var(--user-message), var(--user-message-end));
     border-radius: var(--radius-bubble); border-bottom-right-radius: 5px;
   }
-  /* An answer sits on the page. What runs, waits or asks sits in a card. */
+  .msg.bot .bubble {
+    justify-self: start; padding: 12px 15px; background: linear-gradient(150deg, var(--answer), var(--answer-end));
+    border-radius: var(--radius-bubble);
+  }
+  .msg .bubble > .message-time { color: var(--chat-muted); }
+  /* What runs, waits or asks sits in a card. */
   .msg.bot .bubble:is(.task-status-bubble, .approval-bubble, .has-run-activity, .thinking) {
     padding: 12px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
   }
@@ -2095,7 +2106,7 @@ _HTML = r"""<!DOCTYPE html>
     display: inline-flex; align-items: center; gap: 7px;
     min-height: 34px; padding: 7px 10px; border-radius: var(--radius);
     border: 1px solid rgb(var(--green-rgb) / 0.34);
-    color: var(--green); background: rgb(var(--green-rgb) / 0.08);
+    color: var(--green); background: var(--surface);
     font-weight: 600; text-decoration: none;
   }
   .artifact-link::before { content: ""; display:inline-block; width:12px; height:12px; margin-right:5px; vertical-align:middle; background: currentColor; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M13 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V9z'/%3E%3Cpolyline points='13 2 13 9 20 9'/%3E%3C/svg%3E") no-repeat center/contain; -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M13 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V9z'/%3E%3Cpolyline points='13 2 13 9 20 9'/%3E%3C/svg%3E") no-repeat center/contain; }
@@ -2294,6 +2305,10 @@ _HTML = r"""<!DOCTYPE html>
     display: flex; flex-wrap: wrap;
     gap: 10px; align-items: center;
   }
+  .approval-input { font-size: var(--text-sm); }
+  .approval-input summary { cursor: pointer; color: var(--accent2); }
+  .approval-input .approval-detail { margin-top: 8px; max-height: 320px; overflow: auto; }
+  .approval-actions.one-per-line { flex-direction: column; align-items: stretch; }
   .approval-actions.web-scope {
     display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
     align-items: stretch;
@@ -2739,13 +2754,15 @@ _HTML = r"""<!DOCTYPE html>
   .settings-nav {
     width: 200px; flex: none; display: flex; flex-direction: column; gap: 1px; padding: 12px 10px; overflow-y: auto; border-right: 1px solid var(--border);
   }
-  .snav-label { padding: 12px 10px 4px; color: var(--muted); font-size: var(--text-xs); font-weight: 600; }
-  .snav-label:first-child { padding-top: 0; }
+  /* Group names are small and dim, their entries bright and further in. */
+  .snav-label, .pop-label { color: var(--muted); font-size: var(--text-xs); font-weight: 600; }
+  .snav-label { padding: 20px 10px 6px; }
+  .snav-label:first-child { padding-top: 4px; }
   .snav-btn {
-    flex: none; min-height: 36px; padding: 6px 12px; border: 0; border-radius: var(--radius); background: none; color: var(--muted);
+    flex: none; min-height: 36px; padding: 6px 12px 6px 22px; border: 0; border-radius: var(--radius); background: none; color: var(--text);
     font: inherit; font-size: var(--text-md); text-align: left; white-space: nowrap; cursor: pointer;
   }
-  .snav-btn:hover { background: var(--surface2); color: var(--text); }
+  .snav-btn:hover { background: var(--surface2); }
   .snav-btn.active { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
   .users-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, .75fr); gap: 14px; align-items: start; }
   .user-card {
@@ -2800,45 +2817,27 @@ _HTML = r"""<!DOCTYPE html>
   .user-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; }
   .user-actions > .form-hint { min-width: 0; overflow-wrap: anywhere; }
   .user-action-buttons { display: flex; align-items: center; gap: 9px; margin-left: auto; }
-  .connection-add-grid {
-    border-top: 1px solid var(--border);
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px; padding-top: 12px; align-items: start;
-  }
-  .connection-add-grid .form-group { margin-bottom: 0; min-width: 0; }
-  .connection-add-grid .connection-action { display: flex; justify-content: flex-end; align-items: center; gap: 9px; grid-column: 1 / -1; }
-  .connection-add-grid .connection-action .btn-sm { min-width: 140px; }
-  .connection-card { border: 1px solid var(--border); background: rgb(var(--ink-rgb) / 0.035); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 8px; }
-  .connection-card:last-child { margin-bottom: 0; }
-  .connection-summary { margin-top: 10px; overflow-wrap: anywhere; color: var(--muted); font-size: var(--text-sm); line-height: 1.45; }
-  .connection-test-feedback { color: var(--muted); font-size: var(--text-sm); line-height: 1.45; }
-  .connection-test-feedback.ok { color: var(--green); }
-  .connection-test-feedback.err { color: var(--red); }
-  .connection-permission-select { max-width: 180px; min-height: 34px; padding: 6px 28px 6px 10px; font-size: var(--text-sm); }
-  .connection-setup {
-    margin-top: 10px; color: var(--muted); font-size: var(--text-sm); line-height: 1.45;
-    border: 1px solid var(--border); border-radius: var(--radius);
-    background: var(--surface2); padding: 8px 10px;
-  }
-  .connection-setup summary { color: var(--text); cursor: pointer; font-weight: 600; }
-  .connection-setup ol { margin: 8px 0 0 18px; padding: 0; }
-  .connection-setup li { margin: 4px 0; }
-  .connection-remove-btn {
-    height: 30px; padding: 0 10px; border-radius: var(--radius);
-    border: 1px solid rgb(var(--red-rgb) / 0.28);
-    background: rgb(var(--red-rgb) / 0.08); color: var(--red);
-    font: inherit; font-size: var(--text-sm); font-weight: 600; cursor: pointer;
-    transition: border-color 0.15s, background 0.15s, color 0.15s, transform 0.15s;
-  }
-  .connection-remove-btn:hover { border-color: rgb(var(--red-rgb) / 0.52); background: rgb(var(--red-rgb) / 0.13); color: var(--red); transform: translateY(-1px); }
-  .connection-secondary-btn {
-    height: 30px; padding: 0 10px; border-radius: var(--radius);
-    border: 1px solid var(--border);
-    background: rgb(var(--ink-rgb) / 0.045); color: var(--text);
-    font: inherit; font-size: var(--text-sm); font-weight: 600; cursor: pointer;
-    transition: border-color 0.15s, background 0.15s, color 0.15s, transform 0.15s;
-  }
-  .connection-secondary-btn:hover { border-color: rgb(var(--accent-rgb) / 0.46); background: rgb(var(--accent-rgb) / 0.10); transform: translateY(-1px); }
+  .page-intro { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 20px; }
+  .page-intro > div { flex: 1; min-width: 0; }
+  .page-intro > button { flex: none; }
+  .connection-form { margin-bottom: 16px; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
+  .connection-form .pref-card-title { margin-bottom: 14px; }
+  .connection-form .connection-error { margin-top: 14px; color: var(--red); font-size: var(--text-sm); line-height: 1.5; overflow-wrap: anywhere; }
+  .connection-form .connection-error:empty { display: none; }
+  .connection-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 16px; }
+  .connection-fields .form-group { margin: 0; min-width: 0; }
+  .connection-fields .wide { grid-column: 1 / -1; }
+  .connection-form details { margin-top: 14px; }
+  .connection-form summary { margin-bottom: 12px; color: var(--text); cursor: pointer; font-size: var(--text-md); font-weight: 600; }
+  .connection-buttons { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 9px; margin-top: 16px; }
+  .connection-buttons .mini-btn.danger { margin-right: auto; }
+  .connection-kinds { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .connection-kind { padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface2); color: var(--text); cursor: pointer; font: inherit; font-size: var(--text-md); font-weight: 600; text-align: left; }
+  .connection-kind small { display: block; margin-top: 3px; color: var(--muted); font-size: var(--text-sm); font-weight: 400; }
+  .connection-kind[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
+  .connection-state { color: var(--muted); }
+  .connection-state.ok { color: var(--green); }
+  .connection-state.bad { color: var(--red); }
   .member-remove-btn {
     height: 30px; padding: 0 10px; border-radius: var(--radius);
     border: 1px solid rgb(var(--red-rgb) / 0.28);
@@ -2854,9 +2853,8 @@ _HTML = r"""<!DOCTYPE html>
   }
   @media (max-width: 900px) {
     .users-layout, .user-edit-grid { grid-template-columns: minmax(0, 1fr); }
-    .connection-add-grid { grid-template-columns: minmax(0, 1fr); }
-    .connection-add-grid .connection-action { justify-content: stretch; flex-wrap: wrap; }
-    .connection-add-grid .connection-action .btn-sm { width: 100%; }
+    .connection-fields { grid-template-columns: minmax(0, 1fr); }
+    .connection-kinds { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
 
   /* ── Scheduled jobs ── */
@@ -2895,6 +2893,11 @@ _HTML = r"""<!DOCTYPE html>
   .settings-tab .settings-panel + .settings-panel { margin-top: 16px; }
   .settings-panel-title, .pref-card-title, .setup-card-title, .sentinel-policy-title, .domain-management-title { color: var(--text); font-size: var(--text-base); font-weight: 600; }
   .settings-panel-title { margin-bottom: 12px; }
+  #tab-phone :is(ol, ul) { margin: 10px 0; padding-left: 20px; }
+  #tab-phone li { margin-bottom: 6px; }
+  #tab-phone .settings-panel > .btn-sm { margin-top: 12px; }
+  #tab-phone p, #tab-phone details { margin: 0 0 8px; }
+  #phone-code-picture svg { display: block; margin-top: 12px; max-width: 100%; height: auto; border-radius: 8px; }
   .pref-card-note { color: var(--muted); font-size: var(--text-sm); }
   .settings-tab { display: none; }
   .settings-tab.active {
@@ -3206,6 +3209,7 @@ _HTML = r"""<!DOCTYPE html>
   #save-feedback.ok { color: var(--green); }
   #save-feedback.err { color: var(--red); }
 
+  .page-settings:has(.own-save.active) .modal-footer { display: none; }
   .modal-footer {
     display: flex; align-items: center; justify-content: space-between;
     padding: 14px 20px; border-top: 1px solid var(--border); flex-shrink: 0;
@@ -3273,7 +3277,7 @@ _HTML = r"""<!DOCTYPE html>
     .card-btn, .mini-btn, .btn-sm, .view-all-btn { min-height: 44px; }
     #settings-overlay .settings-body { flex-direction: column; }
     .settings-nav { width: auto; flex-direction: row; gap: 4px; padding: 10px 12px; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--border); }
-    .snav-btn { min-height: 40px; }
+    .snav-btn { min-height: 40px; padding-left: 12px; }
     .snav-label { display: none; }
     #settings-overlay .modal-body { padding: 16px 14px 24px; }
     #settings-overlay .settings-feature-grid, #settings-overlay .pref-layout { grid-template-columns: minmax(0, 1fr); }
@@ -3288,6 +3292,12 @@ _HTML = r"""<!DOCTYPE html>
   @media (prefers-reduced-motion: reduce) { #sidebar { transition: none; } }
 
   /* ── In the Nullion window (data-window), which should feel like an app and not like a page ── */
+  #arrived-note { display: none; }
+  #arrived-note.shown {
+    position: fixed; top: 64px; right: 24px; z-index: 65; display: flex; align-items: center; gap: 10px; max-width: min(460px, calc(100vw - 32px));
+    padding: 10px 14px; background: var(--surface2); border: 1px solid var(--border); border-radius: 12px; font-size: var(--text-md);
+  }
+  #arrived-note span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #window-offline { display: none; }
   #window-offline.shown {
     position: fixed; inset: auto 0 0 236px; z-index: 70; display: flex; align-items: center; justify-content: space-between;
@@ -3349,6 +3359,7 @@ _HTML = r"""<!DOCTYPE html>
   </nav>
   <button id="menu-scrim" type="button" aria-label="Close menu" onclick="toggleMenu(false)"></button>
 
+  <div id="arrived-note" role="status"><span></span><button class="card-btn primary" type="button" onclick="openArrivedChat()">Open</button><button class="card-btn" type="button" onclick="closeArrivedNote()">Close</button></div>
   <div id="window-offline" role="status"><span>Nullion doesn't answer. If an update is running, it comes back by itself.</span><button class="card-btn primary" type="button" onclick="startNullionFromWindow(this)">Start Nullion</button></div>
   <div id="chat-panel">
     <header id="topbar">
@@ -3633,20 +3644,23 @@ _HTML = r"""<!DOCTYPE html>
     <header class="page-head"><div><h2 id="settings-title">Settings</h2></div></header>
     <div class="settings-body">
     <nav class="settings-nav" aria-label="Settings">
-      <div class="snav-label">You</div>
+      <div class="snav-label">You and others</div>
       <button class="snav-btn active" data-tab="general" onclick="showTab('general',this)">General</button>
       <button class="snav-btn" data-tab="profile" onclick="showTab('profile',this)">Profile</button>
       <button class="snav-btn" data-tab="preferences" onclick="showTab('preferences',this)">Preferences</button>
+      <button class="snav-btn" data-tab="users" onclick="showTab('users',this)">Users</button>
       <div class="snav-label">Connections</div>
-      <button class="snav-btn" data-tab="model" onclick="showTab('model',this)">Model</button>
+      <button class="snav-btn" data-tab="mcp" onclick="showTab('mcp',this)">MCP servers</button>
+      <button class="snav-btn" data-tab="accounts" onclick="showTab('accounts',this)">Accounts and APIs</button>
       <button class="snav-btn" data-tab="messaging" onclick="showTab('messaging',this)">Messaging</button>
+      <button class="snav-btn" data-tab="phone" onclick="showTab('phone',this)">Phone</button>
+      <div class="snav-label">Nullion</div>
+      <button class="snav-btn" data-tab="model" onclick="showTab('model',this)">Model</button>
       <button class="snav-btn" data-tab="setup" onclick="showTab('setup',this)">Setup</button>
-      <div class="snav-label">Work</div>
       <button class="snav-btn" data-tab="builder" onclick="showTab('builder',this)">Packages</button>
       <button class="snav-btn" data-tab="execution" onclick="showTab('execution',this)">How it works</button>
       <div class="snav-label">Safety</div>
       <button class="snav-btn" data-tab="security" onclick="showTab('security',this)">Security</button>
-      <button class="snav-btn" data-tab="users" onclick="showTab('users',this)">Users</button>
       <button class="snav-btn" data-tab="doctor" onclick="showTab('doctor',this)">Doctor</button>
       <button class="snav-btn" data-tab="logs" onclick="showTab('logs',this)">Logs</button>
     </nav>
@@ -3781,6 +3795,97 @@ _HTML = r"""<!DOCTYPE html>
           </div>
         </div>
 
+      </div>
+
+      <!-- Phone tab -->
+      <div id="tab-phone" class="settings-tab">
+        <div class="connector-card">
+          <div class="connector-header with-toggle">
+            <div>
+              <div class="connector-name">Nullion on your phone <span class="badge">Beta</span></div>
+              <div class="connector-status missing" id="phone-status" role="status">Loading…</div>
+            </div>
+            <label class="toggle-switch"><input type="checkbox" id="phone-enabled" aria-label="Nullion on your phone" onchange="switchPhone(this)"><span class="toggle-slider"></span></label>
+          </div>
+          <div class="connector-toggle-hint">Chat with Nullion from anywhere. Send photos, files and your location, get finished files on your phone, and an alert when something is ready. It works while this computer is on.</div>
+          <button class="btn-sm" id="phone-again" type="button" onclick="switchPhone(document.getElementById('phone-enabled'))" hidden>Try again</button>
+        </div>
+
+        <div class="settings-panel">
+          <div class="settings-panel-title" id="phone-own-title">Use my own Cloudflare</div>
+          <div class="feat-desc" id="phone-own-text"></div>
+          <button class="btn-sm" id="phone-own-start" type="button" onclick="showOwnServer(true)">Set it up</button>
+          <div id="phone-own-steps" hidden>
+            <ol class="feat-desc">
+              <li>If you have no Cloudflare account yet, <a href="https://dash.cloudflare.com/sign-up" target="_blank" rel="noopener noreferrer">make a free one</a>. No credit card is needed.</li>
+              <li><a id="phone-key-page" target="_blank" rel="noopener noreferrer">Open the page for the key</a>. If Cloudflare asks, choose your account. Everything is filled in already. Press <strong>Review token</strong>, then <strong>Create token</strong>.</li>
+              <li>Copy the key and paste it here. Nullion does the rest.</li>
+            </ol>
+            <div class="form-group"><label for="phone-own-key">Key from Cloudflare</label><input type="password" id="phone-own-key" autocomplete="off" spellcheck="false">
+              <div class="form-hint">It works for this one account, and can change and delete all “Workers” (small programs) there. If you already have some, use a separate free account for Nullion.</div></div>
+            <div class="form-group" id="phone-account-row" hidden><label for="phone-account">Which Cloudflare account?</label><select id="phone-account"></select></div>
+            <div class="feat-row"><div class="feat-info"><div class="feat-name">Keep the key for updates</div>
+              <div class="feat-desc">Nullion then updates its part in your account by itself. The key is stored encrypted on this computer. With this off, Nullion forgets the key right away and asks for a new one when an update is needed.</div></div>
+              <label class="toggle-switch"><input type="checkbox" id="phone-own-keep" aria-label="Keep the key for updates"><span class="toggle-slider"></span></label></div>
+            <button class="btn-sm" id="phone-own-go" type="button" onclick="setUpOwnServer()">Use my account</button>
+          </div>
+          <button class="btn-sm btn-ghost" id="phone-shared" type="button" onclick="useSharedServer()" hidden>Use the shared service again</button>
+          <div class="service-feedback" id="phone-own-status" role="status"></div>
+          <a class="form-hint" id="phone-keys-page" target="_blank" rel="noopener noreferrer" hidden>See and delete your keys at Cloudflare</a>
+        </div>
+
+        <div class="settings-panel" id="phone-pair-panel" hidden>
+          <div class="settings-panel-title">Connect a phone</div>
+          <div class="form-group" id="phone-person-row"><label for="phone-person">Whose phone is it?</label><select id="phone-person" onchange="showLinkButton(); hidePhoneLink(); endPhoneCode('')"></select>
+            <div class="form-hint">The phone shows only this person’s chats.</div></div>
+          <button class="btn-sm" id="phone-pair-btn" type="button" onclick="pairPhone()">Show the code</button>
+          <button class="btn-sm btn-ghost" id="phone-link-btn" type="button" onclick="makePhoneLink()" hidden>Make a link to send</button>
+          <div class="form-hint" id="phone-link-hint" hidden>The code is for a phone next to you. A link is for somebody who isn’t here: it works once and for one day.</div>
+          <div id="phone-link" hidden>
+            <div class="form-group"><label for="phone-link-text">Send them this message</label><textarea id="phone-link-text" rows="9" readonly></textarea></div>
+            <button class="btn-sm" type="button" onclick="copyPhoneLink(this)">Copy the message</button>
+            <div class="form-hint">The link connects the first phone that opens it, so send it only to them. You get a message in all your connected apps when it was used, and the phone appears in the list below.</div>
+          </div>
+          <div id="phone-links"></div>
+          <div id="phone-code" hidden>
+            <div id="phone-code-picture"></div>
+            <ol class="feat-desc">
+              <li>Scan the code with the camera of the phone and open the page.</li>
+              <li>On an iPhone, tap Share and then <strong>Add to Home Screen</strong>. On Android, choose <strong>Install app</strong> in the menu.</li>
+              <li>Open Nullion from the home screen. It connects by itself. If it asks for a code, scan this one again.</li>
+            </ol>
+            <div class="form-hint" id="phone-code-time" role="status"></div>
+          </div>
+        </div>
+
+        <div class="settings-panel" id="phone-list-panel" hidden>
+          <div class="settings-panel-title">Connected phones</div>
+          <div id="phone-list"></div>
+          <p class="feat-desc">Lost a phone? Remove it here, and it is out right away. The last 30 messages stay on it until its app reaches this computer again.</p>
+          <details>
+            <summary class="feat-desc">More for a lost phone</summary>
+            <p class="feat-desc">A removed phone still knows the place where this computer meets its phones, and could disturb them there. A new place ends that too, but then a lost phone also never learns that it should delete its last 30 messages. Afterwards, connect your phones again.</p>
+            <button class="btn-sm btn-ghost" id="phone-move" type="button" onclick="movePhones()">Move to a new place</button>
+          </details>
+          <div class="service-feedback" id="phone-move-status" role="status"></div>
+        </div>
+
+        <div class="settings-panel" id="phone-privacy">
+          <div class="settings-panel-title">How your chats are protected</div>
+          <p class="feat-desc" id="phone-server-text"></p>
+          <p class="feat-desc" id="phone-safe-text"></p>
+          <details>
+            <summary class="feat-desc">Learn more</summary>
+            <ul class="feat-desc">
+              <li><strong>The way:</strong> most messages and files go directly between your phone and this computer. If that isn’t possible, they go through Cloudflare’s cloud service, still encrypted.</li>
+              <li><strong>What Cloudflare’s cloud service sees:</strong> the internet addresses of your phone and this computer, when they connect, and how much they send.</li>
+              <li><strong>The Cloudflare account:</strong> your phone loads the app from Cloudflare’s cloud service. What runs there is Nullion’s own small program, in your own free Cloudflare account, or in the one this Nullion was set up with. Somebody signed in to that account could change the app page, and then read your chats, write to Nullion as you, and allow what Nullion asks you. So the account needs a strong password and two-step sign-in.</li>
+              <li><strong>With your own account:</strong> Nullion compares the app page there with its own. That can’t rule out that somebody signed in there shows your phone a different one.</li>
+              <li><strong>On your phone:</strong> the app keeps the text of the last 30 messages, so that they show at once. Somebody with your unlocked phone can read them, also while this computer is off. They’re deleted when you remove the phone here and the app next reaches this computer.</li>
+              <li><strong>Alerts</strong> contain the beginning of the new message, or what Nullion asks you. They go encrypted through Apple, Google, Mozilla or Microsoft, depending on the phone. Your phone can show them on its lock screen.</li>
+            </ul>
+          </details>
+        </div>
       </div>
 
       <!-- Messaging tab -->
@@ -4526,136 +4631,27 @@ _HTML = r"""<!DOCTYPE html>
             <button class="btn-sm" id="new-user-add-btn" onclick="addUserMember()" disabled>Add member</button>
           </aside>
         </div>
-        <div class="pref-card" id="connections-section" style="margin-top:18px;display:none">
-          <div class="pref-card-head">
-            <div>
-              <div class="pref-card-title">Connections</div>
-            </div>
-          </div>
-          <div class="form-hint" style="margin-bottom:12px">Choose a supported account or API connection type. Secrets pasted here are written to the local env file and the connection registry keeps only reference names. Members need their own connection unless the admin explicitly shares one credential across workspaces.</div>
-          <div id="connections-list"><div class="empty">No connections configured.</div></div>
-          <div class="connection-add-grid" style="margin-top:14px">
-            <div class="form-group">
-              <label>Workspace</label>
-              <select id="new-connection-workspace" onchange="updateConnectionProviderHelp()"></select>
-            </div>
-            <div class="form-group">
-              <label>Provider</label>
-              <select id="new-connection-provider" onchange="updateConnectionProviderHelp()">
-                <option value="">Loading connection providers…</option>
-              </select>
-              <div class="form-hint">Choose the account, email bridge, or connector gateway Nullion should use for this workspace.</div>
-            </div>
-            <div class="form-group">
-              <label>Credential use</label>
-              <select id="new-connection-scope" onchange="updateConnectionProviderHelp()">
-                <option value="workspace">This workspace only</option>
-                <option value="shared">Admin shared across workspaces</option>
-              </select>
-              <div class="form-hint">Sharing one credential lets every allowed workspace use the same account/API key.</div>
-            </div>
-            <div class="form-group">
-              <label>Permissions</label>
-              <select id="new-connection-permission-mode">
-                <option value="read">Read-only requests</option>
-                <option value="write">Read + write requests</option>
-              </select>
-              <div class="form-hint">Write requests allow POST, PUT, PATCH, and DELETE through connector skills after approval.</div>
-            </div>
-            <div class="form-group" id="new-connection-profile-group">
-              <label id="new-connection-profile-label">Provider profile</label>
-              <input type="text" id="new-connection-profile" placeholder="Himalaya account, IMAP profile, or key ref">
-              <div class="form-hint" id="connection-profile-hint">For Gmail, enter the Himalaya account profile name configured on this Nullion machine.</div>
-            </div>
-            <div class="form-group" id="new-connection-api-base-group" style="display:none">
-              <label id="new-connection-api-base-label">Base URL</label>
-              <input type="url" id="new-connection-api-base-url" placeholder="https://api.example.com">
-              <div class="form-hint" id="new-connection-api-base-hint">Stored as NULLION_CUSTOM_API_BASE_URL in the local env file.</div>
-            </div>
-            <div class="form-group" id="new-connection-token-group" style="display:none">
-              <label id="new-connection-token-label">API key / token</label>
-              <input type="password" id="new-connection-token-value" autocomplete="off" placeholder="Paste key or token to save on this computer">
-              <div class="form-hint" id="new-connection-token-hint">Stored under the reference name above; never saved to the connection registry.</div>
-            </div>
-            <div class="form-group" id="new-connection-auth-header-group" style="display:none">
-              <label for="new-connection-auth-header">Key header (optional)</label>
-              <input type="text" id="new-connection-auth-header" autocomplete="off" placeholder="Authorization: Bearer">
-              <div class="form-hint">Leave blank unless the service asks for the key in its own header, for example x-api-key.</div>
-            </div>
-            <div class="form-group" id="new-connection-request-headers-group" style="display:none">
-              <label for="new-connection-request-headers">Extra headers (optional)</label>
-              <textarea id="new-connection-request-headers" rows="2" placeholder="connection-id: my-connection"></textarea>
-              <div class="form-hint">One Name: value per line. These are saved as plain text, so don't put keys or passwords here.</div>
-            </div>
-            <div class="form-group" id="new-connection-imap-host-group" style="display:none">
-              <label>IMAP server</label>
-              <input type="text" id="new-connection-imap-host" placeholder="imap.example.com">
-            </div>
-            <div class="form-group" id="new-connection-imap-port-group" style="display:none">
-              <label>IMAP port</label>
-              <input type="number" id="new-connection-imap-port" min="1" max="65535" placeholder="993">
-            </div>
-            <div class="form-group" id="new-connection-imap-security-group" style="display:none">
-              <label>IMAP security</label>
-              <select id="new-connection-imap-security">
-                <option value="ssl">SSL/TLS</option>
-                <option value="starttls">STARTTLS</option>
-                <option value="plain">Plain / local bridge</option>
-              </select>
-            </div>
-            <div class="form-group" id="new-connection-mailbox-group" style="display:none">
-              <label>Mailbox</label>
-              <input type="text" id="new-connection-mailbox" placeholder="INBOX">
-            </div>
-            <div class="form-group" id="new-connection-smtp-host-group" style="display:none">
-              <label>SMTP server</label>
-              <input type="text" id="new-connection-smtp-host" placeholder="smtp.example.com">
-            </div>
-            <div class="form-group" id="new-connection-smtp-port-group" style="display:none">
-              <label>SMTP port</label>
-              <input type="number" id="new-connection-smtp-port" min="1" max="65535" placeholder="587">
-            </div>
-            <div class="form-group" id="new-connection-smtp-security-group" style="display:none">
-              <label>SMTP security</label>
-              <select id="new-connection-smtp-security">
-                <option value="starttls">STARTTLS</option>
-                <option value="ssl">SSL/TLS</option>
-                <option value="plain">Plain / local bridge</option>
-              </select>
-            </div>
-            <div class="form-group" id="new-connection-username-group" style="display:none">
-              <label>Username / email</label>
-              <input type="text" id="new-connection-username" autocomplete="username" placeholder="you@example.com">
-            </div>
-            <div class="form-group" id="new-connection-password-group" style="display:none">
-              <label>Password / app password</label>
-              <input type="password" id="new-connection-password" autocomplete="new-password" placeholder="Saved on this computer">
-            </div>
-            <div class="form-group" id="new-connection-smtp-username-group" style="display:none">
-              <label>SMTP username</label>
-              <input type="text" id="new-connection-smtp-username" autocomplete="username" placeholder="Defaults to username / email">
-            </div>
-            <div class="form-group" id="new-connection-smtp-password-group" style="display:none">
-              <label>SMTP password</label>
-              <input type="password" id="new-connection-smtp-password" autocomplete="new-password" placeholder="Defaults to password / app password">
-            </div>
-            <div class="form-group" id="new-connection-timeout-group" style="display:none">
-              <label>Timeout seconds</label>
-              <input type="number" id="new-connection-timeout" min="3" max="60" placeholder="15">
-            </div>
-            <div class="form-group">
-              <label>Label</label>
-              <input type="text" id="new-connection-label" placeholder="Nathan Gmail">
-            </div>
-            <div class="connection-action">
-              <span id="connection-test-feedback" class="connection-test-feedback"></span>
-              <button class="btn-sm btn-ghost" type="button" id="connection-test-btn" onclick="testProviderConnection()" style="display:none">Test connection</button>
-              <button class="btn-sm btn-ghost" type="button" id="connection-edit-cancel-btn" onclick="cancelConnectionEdit()" style="display:none">Cancel edit</button>
-              <button class="btn-sm" type="button" id="connection-submit-btn" onclick="addWorkspaceConnection()">Add connection</button>
-            </div>
-          </div>
-          <div class="form-hint" id="connection-provider-help" style="margin-top:12px"></div>
+      </div>
+
+      <!-- MCP servers tab -->
+      <div id="tab-mcp" class="settings-tab own-save">
+        <div class="page-intro">
+          <div><div class="pref-hero-title">MCP servers</div><div class="pref-hero-copy">Give Nullion the tools of another service. You need the server’s address and usually a key.</div></div>
+          <button class="btn-sm" type="button" id="mcp-add-btn" onclick="openConnectionForm('mcp')" disabled>Add server</button>
         </div>
+        <div id="mcp-form"></div>
+        <div id="mcp-list"><div class="empty">Loading…</div></div>
+        <div class="form-hint" style="margin-top:14px">The key decides what Nullion can do on a server. If Nullion should only look things up, give it a key that can only read.</div>
+      </div>
+
+      <!-- Accounts and APIs tab -->
+      <div id="tab-accounts" class="settings-tab own-save">
+        <div class="page-intro">
+          <div><div class="pref-hero-title">Accounts and APIs</div><div class="pref-hero-copy">Mailboxes, calendars and other services Nullion can use for you.</div></div>
+          <button class="btn-sm" type="button" id="accounts-add-btn" onclick="openConnectionForm('accounts')" disabled>Add account</button>
+        </div>
+        <div id="accounts-form"></div>
+        <div id="accounts-list"><div class="empty">Loading…</div></div>
       </div>
 
       <!-- Profile tab -->
@@ -5447,6 +5443,38 @@ function showBackgroundMessage(data, { afterRestoring = false } = {}) {
     if (!bubble) addMessage('bot', data.text || '', false, { artifacts });
   }
   refreshDashboard();
+}
+
+// Something Nullion sent on its own is in a web chat. It may be another one than the chat that is open here.
+let _arrivedConversation = '';
+function showDeliveryAlert(data, { attention = true } = {}) {
+  localStorage.setItem('nullion_arrived_seq', String(Math.max(Number(localStorage.getItem('nullion_arrived_seq')) || 0, data.seq || 0)));
+  if (attention) askForAttention();
+  if (data.conversation_id === conversationId) return;
+  _arrivedConversation = data.conversation_id;
+  const note = document.getElementById('arrived-note');
+  note.querySelector('span').textContent = data.title || 'A new message from Nullion';
+  note.classList.add('shown');
+}
+function closeArrivedNote() {
+  document.getElementById('arrived-note').classList.remove('shown');
+}
+function openArrivedChat() {
+  closeArrivedNote();
+  openPanel(null);
+  document.getElementById('messages').innerHTML = '';
+  _chatSaveEnabled = false;
+  _chatUserInteractedSinceLoad = false;
+  _restoreConversation(_arrivedConversation);
+}
+async function showWhatArrivedMeanwhile() {
+  const seen = localStorage.getItem('nullion_arrived_seq');
+  try {
+    const data = await fetch('/api/deliveries/arrived' + (seen === null ? '' : `?after=${Number(seen) || 0}`)).then(r => r.json());
+    if (!data.ok) return;
+    data.arrived.forEach(item => showDeliveryAlert(item, { attention: false }));
+    localStorage.setItem('nullion_arrived_seq', String(data.latest));
+  } catch (_) { /* The next connection asks again. */ }
 }
 
 // Messages that were saved while this page had no connection, such as a reminder. Answers have their own way back.
@@ -6731,6 +6759,7 @@ async function connect() {
       clearWebsocketReconnect();
       loadGatewayLifecycleEvents();
       syncLiveTrackerNotices();
+      _chatRestoration ? _chatRestoration.finally(showWhatArrivedMeanwhile) : showWhatArrivedMeanwhile();
     };
     socket.onmessage = (event) => {
       if (ws !== socket) return;
@@ -6816,6 +6845,8 @@ async function connect() {
         // The saved chat is still loading and will replace what is on the page.
         if (_chatRestoration) _messagesWhileRestoring.push(data);
         else showBackgroundMessage(data);
+      } else if (data.type === 'delivery_alert') {
+        showDeliveryAlert(data);
       } else if (data.type === 'gateway_notice') {
         showGatewayNotice(data);
       }
@@ -7137,7 +7168,7 @@ async function sendMessage(option = '') {
   beginTurnUi(turnId, displayText);
   setBotProgress(window.__NULLION_REQUEST_ACK__ || 'Thinking', turnId);
   if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ text, attachments: outgoingAttachments, conversation_id: conversationId, activity_trace: activityTraceEnabled, show_thinking: thinkingDisplayEnabled, stream: chatStreamingEnabled, turn_id: turnId }));
+    ws.send(JSON.stringify({ text, attachments: outgoingAttachments, conversation_id: conversationId, activity_trace: activityTraceEnabled, show_thinking: thinkingDisplayEnabled, stream: chatStreamingEnabled, turn_id: turnId, started_anew: _startedAnew() }));
     return;
   }
   await sendHttpMessage(text, turnId, outgoingAttachments);
@@ -7166,7 +7197,7 @@ async function sendHttpMessage(text, turnId = null, attachments = []) {
     const r = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, attachments, conversation_id: conversationId, turn_id: turnId, show_thinking: thinkingDisplayEnabled }),
+      body: JSON.stringify({ text, attachments, conversation_id: conversationId, turn_id: turnId, show_thinking: thinkingDisplayEnabled, started_anew: _startedAnew() }),
     });
     const msg = await r.json();
     if (!r.ok || msg.type === 'error') {
@@ -7211,7 +7242,13 @@ async function sendHttpMessage(text, turnId = null, attachments = []) {
 function _newConvId() {
   const id = 'web:' + Math.random().toString(36).slice(2);
   localStorage.setItem('nullion_conv_id', id);
+  // Only a chat that the person started anew. The first one on a device can go on from Telegram or the phone.
+  localStorage.setItem('nullion_fresh_conv_id', id);
   return id;
+}
+
+function _startedAnew() {
+  return localStorage.getItem('nullion_fresh_conv_id') === conversationId;
 }
 
 function _isNewCommandText(text) {
@@ -7864,6 +7901,20 @@ function approvalDetailHtml(toolName, detail, forceWeb = false, requestKind = ''
   return `<div class="${cls}">${escHtml(detail)}</div>`;
 }
 
+async function loadApprovalInput(details, approvalId) {
+  if (!details.open || details.dataset.loaded) return;
+  const box = details.querySelector('.approval-detail');
+  try {
+    const response = await fetch('/api/approvals/' + encodeURIComponent(approvalId) + '/input');
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error);
+    box.textContent = (data.complete ? 'This is everything it sends, except keys and passwords.' : 'Nullion can’t show the whole input here, only this part.') + '\n\n' + (data.text || 'No input');
+    details.dataset.loaded = '1';
+  } catch (error) {
+    box.textContent = 'The input could not be loaded. Close this and open it again.';
+  }
+}
+
 function approvalActionsHtml(approvalId, toolName, detail, sessionAllowLabel = 'for all workspaces', forceWeb = false, requestKind = '', budgetKind = '', displayChoices = []) {
   if (displayChoices.length === 2 && approvalIsAgentTurnLimitExtension(toolName, requestKind)) {
     return `<div class="approval-actions">
@@ -7875,6 +7926,15 @@ function approvalActionsHtml(approvalId, toolName, detail, sessionAllowLabel = '
     return `<div class="approval-actions">
       <button class="card-btn primary" data-approval-choice="1" onclick="approveRequest('${approvalId}', this, 'once')">1. ${escHtml(displayChoices[0])}</button>
       <button class="card-btn reject" data-approval-choice="2" onclick="rejectRequest('${approvalId}', this)">2. ${escHtml(displayChoices[1])}</button>
+    </div>`;
+  }
+  if (displayChoices.length === 4 && !approvalIsAgentTurnLimitExtension(toolName, requestKind)) {
+    return `<details class="approval-input" ontoggle="loadApprovalInput(this, '${approvalId}')"><summary>Show all it sends</summary><div class="approval-detail" role="status">Loading…</div></details>
+    <div class="approval-actions one-per-line">
+      <button class="card-btn primary" data-approval-choice="1" onclick="approveRequest('${approvalId}', this, 'once')">1. ${escHtml(displayChoices[0])}</button>
+      <button class="card-btn secondary" data-approval-choice="2" onclick="approveRequest('${approvalId}', this, 'always')">2. ${escHtml(displayChoices[1])}</button>
+      <button class="card-btn secondary" data-approval-choice="3" onclick="approveRequest('${approvalId}', this, 'service')">3. ${escHtml(displayChoices[2])}</button>
+      <button class="card-btn reject" data-approval-choice="4" onclick="rejectRequest('${approvalId}', this)">4. ${escHtml(displayChoices[3])}</button>
     </div>`;
   }
   if (displayChoices.length === 3) {
@@ -8194,9 +8254,6 @@ function escHtml(s) {
 function escAttr(s) {
   return escHtml(s).replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
-
-let installedConnectorSkillPacks = [];
-let skillAuthProviders = [];
 
 let _customCapabilitySummaryEdited = false;
 
@@ -8717,7 +8774,7 @@ async function postApprovalDecision(path, options) {
 }
 
 async function approveRequest(approvalId, btn, mode = 'once', expires = null) {
-  const always = mode === 'always';
+  const always = mode === 'always' || mode === 'service';
   const run = mode === 'run';
   const limitExtension = String(mode || '').startsWith('limit_');
   const limitLabel = String(mode || '').replace(/^limit_/, '').toUpperCase();
@@ -8969,7 +9026,7 @@ function decisionItemHtml(a) {
     ],
     more: a.display_facts?.length ? '' : targetCodeBlockHtml(detail.target, detail.targetLabel),
     actions: `${canAllow ? `<button class="mini-btn" onclick="allowDecision('${escHtml(a.approval_id)}','once')">Allow once</button>` : ''}
-      ${canAllow && (a.display_choices || ['Always allow']).includes('Always allow') ? `<button class="mini-btn" onclick="allowDecision('${escHtml(a.approval_id)}','always')">Always allow</button>` : ''}
+      ${canAllow && (a.display_choices || ['Always allow']).some(choice => choice.startsWith('Always allow')) ? `<button class="mini-btn" onclick="allowDecision('${escHtml(a.approval_id)}','always')">Always allow</button>` : ''}
       ${canRevoke ? `<button class="mini-btn danger" onclick="revokeDecision('${escHtml(a.approval_id)}')">Take back</button>` : ''}`.trim(),
   });
 }
@@ -9410,7 +9467,7 @@ function renderPermissions(data) {
     const isWeb = (isRule || isPermit) && item.boundary_kind === 'outbound_network';
     const title = isWeb
       ? (item.selector === '*' ? 'All websites' : `Website ${item.selector}`)
-      : permissionName(isRule || isPermit ? item.boundary_kind : item.permission);
+      : item.name || permissionName(isRule || isPermit ? item.boundary_kind : item.permission);
     const scope = item.owner_name ? `Only ${item.owner_name}` : item.principal_id === 'global:operator'
       ? 'In every chat'
       : (String(item.principal_id || '').startsWith('workspace:') ? 'In every chat of this person' : 'Only where you allowed it');
@@ -9420,7 +9477,7 @@ function renderPermissions(data) {
     return rowHtml({
       title,
       lines: [escHtml([scope, permissionExpiryLabel(item.expires_at), given ? `allowed ${given}` : ''].filter(Boolean).join(' · '))],
-      more: (isRule || isPermit) && !isWeb ? targetCodeBlockHtml(item.selector, 'Target') : '',
+      more: (isRule || isPermit) && !isWeb && !item.name ? targetCodeBlockHtml(item.selector, 'Target') : '',
       actions: `<button class="mini-btn danger" onclick="revokePermission('${revokeKind}','${escHtml(id)}')">Take back</button>`,
     });
   };
@@ -10701,7 +10758,6 @@ function settingsStateSnapshot() {
     .sort((a, b) => a.id.localeCompare(b.id));
   const dynamicState = {
     usersRegistry,
-    connectionRegistry,
     providerModels: typeof _providerModels === 'object' ? _providerModels : {},
     mediaProvidersEnabled: typeof _mediaProvidersEnabled === 'object' ? _mediaProvidersEnabled : {},
   };
@@ -10727,7 +10783,7 @@ function markSettingsDirty() {
 }
 
 function settingsHaveUnsavedChanges() {
-  return settingsDirtyExplicit;
+  return settingsDirtyExplicit || Object.values(connectionForms).some(form => form.touched);
 }
 
 // Nothing can be edited before the saved values are shown. After a failure the parts stay closed.
@@ -10768,6 +10824,8 @@ function openSettings() {
   window.__nullionProfileLoaded = false;
   usersTabLoaded = false;
   connectionsTabLoaded = false;
+  connectionChecks = {};
+  workspaceRenames = {};
   renderCapabilityDependencies([]);
   refreshSettingsBaseline();
   const activeTab = overlay.querySelector('.settings-tab.active');
@@ -10787,6 +10845,8 @@ async function maySettingsClose() {
     if (!discard) return false;
   }
   settingsDirtyExplicit = false;
+  closeConnectionForm('mcp');
+  closeConnectionForm('accounts');
   return true;
 }
 
@@ -10794,8 +10854,8 @@ function closeSettings() {
   return currentPage === 'settings' ? openPanel(null) : Promise.resolve(true);
 }
 
-document.getElementById('settings-overlay')?.addEventListener('input', event => event.target.closest('.limit-field') || markSettingsDirty(), true);
-document.getElementById('settings-overlay')?.addEventListener('change', event => event.target.closest('.limit-field') || markSettingsDirty(), true);
+document.getElementById('settings-overlay')?.addEventListener('input', event => event.target.closest('.limit-field, .own-save') || markSettingsDirty(), true);
+document.getElementById('settings-overlay')?.addEventListener('change', event => event.target.closest('.limit-field, .own-save') || markSettingsDirty(), true);
 document.getElementById('settings-overlay')?.addEventListener('click', (event) => {
   if (event.target.closest('.pref-chip')) markSettingsDirty();
 }, true);
@@ -10815,13 +10875,187 @@ function showTab(name, btn) {
     loadDomainPolicyPreview();
   }
   if (name === 'profile') loadProfileSettings();
-  if (name === 'users') {
-    loadUsersTab();
-    loadConnectionsTab();
-  }
-  if (name === 'setup') loadConnectionsTab();
+  if (name === 'users') loadUsersTab();
+  if (name === 'mcp' || name === 'accounts') loadConnectionsTab(name);
   if (name === 'execution') loadCronsTab();
   if (name === 'logs') loadLogs();
+  if (name === 'phone') loadPhoneTab().then(() => { if (_phone?.own) checkOwnServer(); });
+}
+
+// ── Settings > Connections > Phone ──────────────────────────────────────────
+let _phone = null, _phoneCode = null, _phoneLink = null, _phoneTimer = 0;
+async function phoneCall(path = '', method = 'GET', body) {
+  const response = await fetch('/api/phone' + path, { method, ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}) });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.ok) throw new Error(data.error || 'Nullion did not answer. Try again.');
+  return data;
+}
+function phoneNote(text, kind = '') {
+  const note = document.getElementById('phone-own-status');
+  note.className = `service-feedback ${kind}`;
+  note.textContent = text;
+}
+function showPhone(data) {
+  const el = id => document.getElementById(id), before = _phone;
+  _phone = data;
+  el('phone-enabled').checked = data.enabled;
+  el('phone-enabled').disabled = !data.available;
+  el('phone-status').className = `connector-status ${data.online ? 'ok' : 'missing'}`;
+  el('phone-status').textContent = !data.available ? 'Set up your Cloudflare account below to start' : !data.enabled ? 'Off' : data.online ? 'Ready' : data.problem ? data.problem : data.loading ? 'Downloading the part for the phone connection…' : data.running ? 'Connecting…' : 'Starting…';
+  el('phone-again').hidden = !data.enabled || !data.problem;
+  const shared = data.available && !data.own;
+  el('phone-server-text').textContent = `Your chats go encrypted between your phone and this computer. A service provided by Cloudflare${shared
+    ? '' : `, in your own account${data.own ? ` (${data.own.address})` : ''},`} connects the two and delivers the app page. The service is free. It can’t read your chats.${shared
+    ? ' We recommend creating your own free Cloudflare account and using that instead. You set it up once.' : data.own ? '' : ' You need a free Cloudflare account for it, without a credit card. You set it up once.'}`;
+  el('phone-safe-text').textContent = shared ? '' : 'Keep your Cloudflare account safe with a strong password and two-step sign-in.';
+  el('phone-safe-text').hidden = shared;
+  el('phone-pair-panel').hidden = !data.enabled;
+  el('phone-pair-btn').disabled = !data.online;
+  const chosen = el('phone-person').value;
+  el('phone-person').innerHTML = data.people.map(p => `<option value="${escHtml(p.id)}">${escHtml(p.name)}</option>`).join('');
+  if (data.people.some(p => p.id === chosen)) el('phone-person').value = chosen;
+  el('phone-person-row').hidden = data.people.length < 2;
+  showLinkButton();
+  el('phone-links').innerHTML = data.links.map(l => `<div class="row"><div class="row-text"><div class="feat-name">Waiting for ${escHtml(l.name)}</div>
+    <div class="feat-desc">Works until ${escHtml(new Date(l.expires_at * 1000).toLocaleString([], { weekday: 'long', hour: 'numeric', minute: '2-digit' }))}</div></div>
+    <div class="row-actions"><button class="btn-sm btn-ghost" type="button" onclick="withdrawPhoneLink('${escHtml(l.person)}')">Cancel</button></div></div>`).join('');
+  if (_phoneLink && !data.links.some(l => l.person === _phoneLink)) hidePhoneLink();
+  el('phone-list-panel').hidden = !data.enabled && !data.phones.length;
+  el('phone-list').innerHTML = data.phones.map(p => `<div class="row"><div class="row-text"><div class="feat-name">${escHtml(p.name)}</div>
+    <div class="feat-desc">${escHtml(p.person)} · ${p.seen_at ? 'last used ' + escHtml(new Date(p.seen_at * 1000).toLocaleString()) : 'not used yet'}</div></div>
+    <div class="row-actions"><button class="btn-sm btn-ghost" type="button" onclick="removePhone('${escHtml(p.id)}')">Remove</button></div></div>`).join('');
+  el('phone-key-page').href = data.key_page;
+  el('phone-keys-page').href = data.keys_page;
+  if (data.own) el('phone-keys-page').hidden = false;
+  el('phone-own-title').textContent = data.own ? 'Your own Cloudflare account' : shared ? 'Recommended: use your own Cloudflare account' : 'Set up your free Cloudflare account';
+  el('phone-own-text').textContent = data.own
+    ? `Your account is in use. ${data.own.keeps_key ? 'Nullion keeps it up to date.' : 'When it needs an update, Nullion asks you for a new key.'}`
+    : `Then only you control what connects your phone and this computer. The free plan is enough for a household, and you set it up once. ${data.phones.length ? 'Afterwards, connect your phones again.' : 'Do it before you connect a phone, then you connect it only once.'}`;
+  el('phone-shared').hidden = !data.own;
+  el('phone-shared').textContent = data.shared_open ? 'Use the shared service again' : 'Stop using my account';
+  el('phone-own-start').textContent = data.own ? 'Use a new key' : 'Set it up';
+  if (_phoneCode && before && data.phones.length > before.phones.length) endPhoneCode('Connected.');
+}
+async function loadPhoneTab() {
+  clearTimeout(_phoneTimer);
+  if (!document.getElementById('tab-phone').classList.contains('active') || document.getElementById('settings-overlay').style.display === 'none') return endPhoneCode('');
+  try { showPhone(await phoneCall()); }
+  catch (error) { document.getElementById('phone-status').textContent = error.message; }
+  if (_phoneCode) {
+    const left = Math.ceil((_phoneCode - Date.now()) / 60000);
+    if (left <= 0) endPhoneCode('This code has run out. Show a new one.');
+    else document.getElementById('phone-code-time').textContent = `For one phone. It works for another ${left} minute${left === 1 ? '' : 's'}.`;
+  }
+  _phoneTimer = setTimeout(loadPhoneTab, 3000);
+}
+function endPhoneCode(text) {
+  if (!_phoneCode) return;
+  _phoneCode = null;
+  document.getElementById('phone-code-picture').replaceChildren();
+  document.getElementById('phone-code').hidden = true;
+  if (text) document.getElementById('phone-status').textContent = text;
+}
+async function switchPhone(input) {
+  input.disabled = true;
+  try { showPhone(await phoneCall('/enabled', 'POST', { enabled: input.checked })); }
+  catch (error) { input.checked = !input.checked; document.getElementById('phone-status').textContent = error.message; }
+  finally { input.disabled = !_phone?.available; }
+}
+async function pairPhone() {
+  try {
+    const data = await phoneCall('/pair', 'POST', { user_id: document.getElementById('phone-person').value });
+    hidePhoneLink();
+    document.getElementById('phone-code-picture').innerHTML = data.picture;
+    document.getElementById('phone-code').hidden = false;
+    _phoneCode = Date.now() + data.seconds * 1000;
+    loadPhoneTab();
+  } catch (error) { document.getElementById('phone-status').textContent = error.message; }
+}
+function showLinkButton() {
+  const member = document.getElementById('phone-person').value !== 'admin';
+  document.getElementById('phone-link-btn').hidden = document.getElementById('phone-link-hint').hidden = !member;
+  document.getElementById('phone-link-btn').disabled = !_phone.online;
+}
+function hidePhoneLink() {
+  _phoneLink = null;
+  document.getElementById('phone-link').hidden = true;
+  document.getElementById('phone-link-text').value = '';
+}
+async function makePhoneLink() {
+  const select = document.getElementById('phone-person'), person = select.value, name = select.selectedOptions[0].textContent;
+  try {
+    endPhoneCode('');
+    const data = await phoneCall('/pair', 'POST', { user_id: person, link: true });
+    const until = new Date(Date.now() + data.seconds * 1000).toLocaleString([], { weekday: 'long', hour: 'numeric', minute: '2-digit' });
+    document.getElementById('phone-link-text').value = `Hi ${name}, this link connects your phone to Nullion:\n${data.address}\n\n`
+      + `1. Open it in Safari (on Android: in Chrome).\n2. Tap Share, then "Add to Home Screen" (on Android: the menu, then "Install app").\n`
+      + `3. Open Nullion from your home screen. It connects by itself.\n4. Tap "Turn on", then "Allow", to get alerts.\n\nIt works once, until ${until}. Please don't pass it on.`;
+    document.getElementById('phone-link').hidden = false;
+    _phoneLink = person;
+    loadPhoneTab();
+  } catch (error) { document.getElementById('phone-status').textContent = error.message; }
+}
+async function copyPhoneLink(button) {
+  await navigator.clipboard.writeText(document.getElementById('phone-link-text').value);
+  button.textContent = 'Copied';
+  setTimeout(() => { button.textContent = 'Copy the message'; }, 2000);
+}
+async function withdrawPhoneLink(person) {
+  try { showPhone(await phoneCall(`/links/${encodeURIComponent(person)}`, 'DELETE')); } catch (error) { document.getElementById('phone-status').textContent = error.message; }
+}
+async function removePhone(id) {
+  if (!await confirmAction({ title: 'Remove this phone?', message: 'It loses its connection to Nullion right away. The chat stays on this computer.', confirmText: 'Remove', icon: 'trash' })) return;
+  try { showPhone(await phoneCall(`/phones/${id}`, 'DELETE')); } catch (error) { document.getElementById('phone-status').textContent = error.message; }
+}
+function phonesMustPairAgain() {
+  const count = _phone?.phones.length || 0;
+  return !count || confirmAction({ title: 'Connect the phones again?', message: `${count === 1 ? 'One phone is' : `${count} phones are`} connected now and must be connected again with a new code afterwards. The chats stay.`, confirmText: 'Continue' });
+}
+function showOwnServer(open) {
+  document.getElementById('phone-own-steps').hidden = !open;
+  document.getElementById('phone-own-start').hidden = open;
+  document.getElementById('phone-own-key').value = '';
+}
+async function setUpOwnServer() {
+  const el = id => document.getElementById(id), button = el('phone-own-go');
+  if (!_phone?.own && !await phonesMustPairAgain()) return;
+  button.disabled = true;
+  phoneNote('Setting up your account. This can take a minute or two…');
+  try {
+    const data = await phoneCall('/own-server', 'POST', { key: el('phone-own-key').value, keep_key: el('phone-own-keep').checked, account: el('phone-account').value });
+    if (data.accounts) {
+      el('phone-account').innerHTML = data.accounts.map(a => `<option value="${escHtml(a.id)}">${escHtml(a.name)}</option>`).join('');
+      el('phone-account-row').hidden = false;
+      return phoneNote('This key opens several accounts. Choose one and press the button again.');
+    }
+    showOwnServer(false);
+    showPhone(data);
+    phoneNote(`Your own Cloudflare account is in use.${data.phones.length ? '' : ' Connect your phone with a new code now.'}${data.own.keeps_key ? '' : ' Nullion has forgotten the key, but it still works at Cloudflare. You can delete it there.'}`, 'ok');
+  } catch (error) { phoneNote(error.message, 'error'); }
+  finally { button.disabled = false; }
+}
+async function useSharedServer() {
+  if (!await phonesMustPairAgain()) return;
+  try {
+    const data = await phoneCall('/shared-server', 'POST');
+    showPhone(data);
+    phoneNote(`${data.shared_open ? 'The shared service is in use.' : 'The phone app is off.'} ${data.deleted ? 'Your own one was deleted. You can delete its key at Cloudflare too.' : 'You can delete your own one in your Cloudflare account, and its key too.'}`, 'ok');
+  } catch (error) { phoneNote(error.message, 'error'); }
+}
+async function movePhones() {
+  const note = document.getElementById('phone-move-status');
+  if (!await phonesMustPairAgain()) return;
+  note.className = 'service-feedback';
+  note.textContent = 'Moving…';
+  try { showPhone(await phoneCall('/new-room', 'POST')); note.classList.add('ok'); note.textContent = 'Done. Connect your phones with a new code.'; }
+  catch (error) { note.classList.add('error'); note.textContent = error.message; }
+}
+async function checkOwnServer() {
+  try {
+    const data = await phoneCall('/own-server/check');
+    if (data.reachable && !data.current) phoneNote('This version of Nullion needs an update in your Cloudflare account. Press “Use a new key” to do it. Connected phones stay connected.');
+    else if (data.page_unchanged === false) phoneNote('Your Cloudflare account hands out another app page than the one Nullion put there. Somebody may have changed it. Set it up again with a new key.', 'error');
+  } catch (_) {}
 }
 
 function setTextIfPresent(id, value) {
@@ -11969,7 +12203,8 @@ async function loadConfig(options = {}) {
     });
     renderCapabilityDependencies(cfg.capability_dependencies || []);
     onCustomCapabilityDependencySourceChange();
-    renderConnectionProviderOptions(cfg.installed_skill_packs, cfg.skill_auth_providers);
+    connectionServiceNames = Object.fromEntries((cfg.skill_auth_providers || []).map(item => [item.provider_id, item.provider_name]));
+    renderConnections();
     // NOTE: do NOT call onProviderChange() here. It was already called above
     // (with _providerChangeIsInitialLoad guarded). Calling it a second time
     // without the guard hits the "isConfigured → toggle ON" branch and
@@ -12644,13 +12879,10 @@ async function savePreferences() {
 
 let usersRegistry = { multi_user_enabled: false, users: [] };
 let connectionRegistry = { connections: [] };
-const CONNECTION_PROVIDER_SELECT_IDS = [
-  'google_workspace_provider',
-  'custom_api_provider',
-  'imap_smtp_provider',
-  'custom_connector_provider',
-];
-let editingConnectionIndex = null;
+let connectionForms = {};
+let connectionChecks = {};
+let connectionServiceNames = {};
+let workspaceRenames = {};
 
 function workspaceIdForName(name) {
   const slug = String(name || 'member').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'member';
@@ -12747,7 +12979,7 @@ function renderUsersTab() {
       </div>
     </div>`;
   }).join('');
-  renderConnectionsTab();
+  renderConnections();
 }
 
 function userWorkspacesForConnections() {
@@ -12770,403 +13002,260 @@ function userWorkspacesForConnections() {
   return workspaces;
 }
 
-const CONNECTION_PROVIDER_INFO = {
-  google_workspace_provider: {
-    name: 'Gmail / Google Workspace',
-    kind: 'profile',
-    label: 'Himalaya profile',
-    placeholder: 'Himalaya account name, for example nathan',
-    hint: 'Enter the local Himalaya profile name for this workspace. Do not paste a Gmail password or API key here.',
-    setup: [
-      'Install and configure Himalaya on the same computer or server that runs Nullion.',
-      'Create a Himalaya account profile for the mailbox this workspace should use.',
-      'Enter only that profile name here. It is usually a short name such as nathan or work-gmail.',
-      'Use one connection per workspace when different users or workspaces need different mailboxes.',
-      'Run Test Himalaya before saving so Nullion can verify the profile is readable.'
-    ],
-    example: 'Example profile: nathan'
-  },
-  custom_api_provider: {
-    name: 'Custom Email API bridge',
-    kind: 'api',
-    label: 'Token reference',
-    placeholder: 'Token env var, for example NULLION_CUSTOM_API_TOKEN',
-    hint: 'Use this for a native custom email bridge that needs a base URL plus a bearer token.',
-    baseEnv: 'NULLION_CUSTOM_API_BASE_URL',
-    baseLabel: 'Bridge base URL',
-    tokenLabel: 'API key / token',
-    defaultCredentialRef: 'NULLION_CUSTOM_API_TOKEN',
-    setup: [
-      'Use this only when your bridge implements Nullion email endpoints: GET /email/search and GET /email/read/{id}.',
-      'Enter the bridge base URL for this workspace. The base URL is saved on this connection.',
-      'Use a credential name such as NULLION_CUSTOM_API_TOKEN, or paste a token and Nullion will store it under that name in the local env file.',
-      'Choose Read-only for search/read access. Choose Read + write only if your bridge supports email sends or other write actions and this workspace should be allowed to use them.',
-      'For a general API gateway, MCP bridge, automation tool, or non-email service, choose Generic connector / MCP gateway instead.'
-    ],
-    example: 'Example token ref: NULLION_CUSTOM_API_TOKEN'
-  },
-  custom_connector_provider: {
-    name: 'Generic connector / MCP gateway',
-    kind: 'connector',
-    label: 'Credential name',
-    placeholder: 'Auto-generated from workspace and label, or enter ACME_API_KEY',
-    hint: 'Use a readable credential name. Nullion stores the secret in the local env file and keeps only this reference on the workspace connection.',
-    baseEnv: 'NULLION_CUSTOM_CONNECTOR_BASE_URL',
-    baseLabel: 'Connector base URL',
-    basePlaceholder: 'https://api.example.com',
-    tokenLabel: 'API key / token',
-    tokenPlaceholder: 'Paste the connector API key or token',
-    defaultCredentialRef: 'NULLION_CUSTOM_CONNECTOR_TOKEN',
-    setup: [
-      'Use this for an MCP bridge, API gateway, automation API, webhook bridge, or any connector that is not one of the native email providers.',
-      'Pick the workspace that should own this credential. Workspace credentials stay separate from other workspaces.',
-      'Give the connection a clear label, for example CRM gateway, Support desk, Maton Gmail, or Shipment API.',
-      'Paste the API key or token. Nullion creates a workspace-specific credential name automatically unless you type your own.',
-      'Enter the connector base URL. Nullion saves it on this workspace connection so different workspaces can use different endpoints.',
-      'Set Key header or Extra headers only when the service asks for them.',
-      'Use Read-only for lookups. Use Read + write when this workspace should be allowed to perform connector writes after approval. MCP servers need Read + write, because every MCP message is sent as a POST.'
-    ],
-    example: 'Example: label Acme CRM can become NULLION_WORKSPACE_ADMIN_ACME_CRM_API_KEY for the Admin workspace.'
-  },
-  imap_smtp_provider: {
-    name: 'IMAP / SMTP',
-    kind: 'imap',
-    label: 'Connection key',
-    placeholder: 'Reference name, for example NATHAN_IMAP',
-    hint: 'Use a short reference name. Server details and password are written to the local env file under that prefix.',
-    setup: [
-      'Use this for a mailbox that exposes IMAP for reading and SMTP for sending.',
-      'Enter a short connection key, then fill in the IMAP server, SMTP server, security modes, username, and password or app password.',
-      'Nullion writes the server settings and secret to the local env file using that key, then stores only the key on this workspace connection.',
-      'Use one key per mailbox or workspace when accounts should stay separate.',
-      'The connection test verifies incoming and outgoing login without sending an email.'
-    ],
-    example: 'Env prefix example: NULLION_IMAP_NATHAN_IMAP_HOST'
-  }
+const CONNECTION_KINDS = {
+  mail: {provider: 'imap_smtp_provider', title: 'Email account', hint: 'Any mailbox with IMAP', write: 'Read and send'},
+  gmail: {provider: 'google_workspace_provider', title: 'Gmail', hint: 'Through Himalaya', write: 'Read and send'},
+  api: {provider: 'custom_connector_provider', title: 'API or gateway', hint: 'An address and a key', write: 'Read and change'},
+  bridge: {provider: 'custom_api_provider', title: 'Email bridge', hint: 'Your own email API', write: 'Read and send'},
 };
+const MAIL_FORM_FIELDS = ['username', 'password', 'imap_host', 'smtp_host', 'imap_port', 'imap_security', 'mailbox', 'smtp_port',
+  'smtp_security', 'smtp_username', 'smtp_password', 'timeout_seconds'];
 
-const BUILTIN_CONNECTOR_PACK_IDS = new Set([
-  'google/skills',
-  'nullion/connector-skills',
-  'nullion/productivity-memory',
-]);
+function connectionPage(connection) { return connection.protocol === 'mcp' ? 'mcp' : 'accounts'; }
 
-function connectorProviderKey(value) {
-  return String(value || '')
-    .trim()
-    .replace(/[^a-zA-Z0-9_]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .toUpperCase();
+function connectionKind(connection) {
+  if (connection.protocol === 'mcp') return 'mcp';
+  return Object.keys(CONNECTION_KINDS).find(kind => CONNECTION_KINDS[kind].provider === connection.provider_id) || 'api';
 }
 
-function defaultCredentialRefForProvider(providerId, workspaceId, credentialScope, label = '') {
-  const info = providerSetupInfo(providerId);
-  if (credentialScope === 'shared') {
-    const sharedPrefix = connectorProviderKey(label || info.credentialEnvPrefix || providerId || 'CONNECTOR');
-    return sharedPrefix ? `${sharedPrefix}_API_KEY` : (info.defaultCredentialRef || 'NULLION_CUSTOM_CONNECTOR_TOKEN');
+function connectionById(id) { return connectionRegistry.connections.find(row => row.connection_id === id); }
+
+// Never shows what is behind the question mark. Some services put a key there.
+function shortAddress(value) {
+  try {
+    const address = new URL(value);
+    return address.host + address.pathname.replace(/\/$/, '');
+  } catch { return ''; }
+}
+
+function whoUses(connection) {
+  if (connection.credential_scope === 'shared') return 'Everyone';
+  if (connection.workspace_id === 'workspace_admin') return 'Only you';
+  return userWorkspacesForConnections().find(item => item.workspace_id === connection.workspace_id)?.label || connection.workspace_id;
+}
+
+function connectionRow(connection) {
+  const id = connection.connection_id, kind = connectionKind(connection), on = connection.active !== false;
+  const name = connection.display_name || connectionServiceNames[connection.provider_id] || connection.provider_id;
+  const check = connectionChecks[id];
+  const about = kind === 'mcp' ? [shortAddress(connection.provider_profile)] : [CONNECTION_KINDS[kind].title,
+    ['api', 'bridge'].includes(kind) ? shortAddress(connection.provider_profile) : kind === 'gmail' ? connection.provider_profile : ''];
+  about.push(whoUses(connection));
+  if (kind !== 'mcp') about.push(connection.permission_mode === 'write' ? CONNECTION_KINDS[kind].write : 'Only read');
+  let state = '';
+  if (!on) state = '<div class="row-line connection-state">Off</div>';
+  else if (check?.busy) state = '<div class="row-line connection-state">Checking…</div>';
+  else if (check) state = `<div class="row-line connection-state ${check.ok ? 'ok' : 'bad'}">${escHtml(check.ok ? check.summary : check.error)}</div>`;
+  const button = (label, call) => `<button class="mini-btn" type="button" aria-label="${escAttr(`${label}: ${name}`)}" onclick="${call}('${escAttr(id)}')">${label}</button>`;
+  return `<div class="row" data-connection="${escAttr(id)}"><div class="row-text"><div class="row-title">${escHtml(name)}</div>
+    <div class="row-line">${escHtml(about.filter(Boolean).join(' · '))}</div>${state}</div>
+    <div class="row-actions">${on && !check?.busy ? button('Check', 'checkConnection') : ''}${button(on && check?.key_refused ? 'Replace key' : 'Edit', 'editConnection')}
+    <label class="toggle-switch"><input type="checkbox" aria-label="Use ${escAttr(name)}" ${on ? 'checked' : ''} onchange="switchConnection('${escAttr(id)}', this.checked)"><span class="toggle-slider"></span></label></div></div>`;
+}
+
+function renderConnections() {
+  if (!connectionsTabLoaded) return;
+  for (const [page, none] of [['mcp', 'No MCP servers yet.'], ['accounts', 'No accounts yet.']]) {
+    const rows = connectionRegistry.connections.filter(row => connectionPage(row) === page);
+    document.getElementById(`${page}-list`).innerHTML = rows.length
+      ? `<div class="rows">${rows.map(connectionRow).join('')}</div>` : `<div class="empty">${none}</div>`;
+    document.getElementById(`${page}-add-btn`).disabled = false;
   }
-  const prefix = connectorProviderKey(label || info.credentialEnvPrefix || providerId || 'CONNECTOR');
-  const workspaceKey = connectorProviderKey(workspaceId || 'workspace_admin') || 'WORKSPACE_ADMIN';
-  if (prefix) return `NULLION_${workspaceKey}_${prefix}_API_KEY`;
-  return info.defaultCredentialRef || 'NULLION_CUSTOM_CONNECTOR_TOKEN';
 }
 
-function skillPackConnectorProviderId(packId) {
-  return `skill_pack_connector_${connectorProviderKey(packId).toLowerCase()}`;
+async function changeConnection(body) {
+  let answer;
+  try {
+    answer = await fetch('/api/connections/change', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  } catch (e) { throw new Error(friendlyFetchFailure('Not saved', 'Nullion', e)); }
+  const data = await answer.json().catch(() => ({}));
+  if (!answer.ok) throw new Error(data.error || 'This could not be saved.');
+  return data;
 }
 
-function skillPackConnectorEnvRef(packId) {
-  const key = connectorProviderKey(packId || 'CUSTOM_SKILL_PACK');
-  return `NULLION_${key || 'CUSTOM_SKILL_PACK'}_TOKEN`;
+function keepConnection(connection) {
+  if (!connection) return;
+  const rows = connectionRegistry.connections, at = rows.findIndex(row => row.connection_id === connection.connection_id);
+  if (at < 0) rows.push(connection); else rows[at] = connection;
 }
 
-function registerInstalledConnectorProviders(installedPacks) {
-  if (installedPacks !== undefined) {
-    installedConnectorSkillPacks = (Array.isArray(installedPacks) ? installedPacks : [])
-      .filter(pack => pack && pack.pack_id && !BUILTIN_CONNECTOR_PACK_IDS.has(String(pack.pack_id)));
+async function checkConnection(id) {
+  connectionChecks[id] = {busy: true};
+  renderConnections();
+  try {
+    const data = await changeConnection({action: 'check', connection_id: id});
+    keepConnection(data.connection);
+    connectionChecks[id] = data.check;
+  } catch (e) { connectionChecks[id] = {ok: false, error: e.message}; }
+  renderConnections();
+}
+
+async function switchConnection(id, active) {
+  try {
+    const data = await changeConnection({action: 'switch', connection_id: id, active});
+    keepConnection(data.connection);
+    delete connectionChecks[id];
+    renderConnections();
+    if (active && data.connection && connectionPage(data.connection) === 'mcp') await checkConnection(id);
+  } catch (e) {
+    connectionChecks[id] = {ok: false, error: e.message};
+    renderConnections();
   }
-  installedConnectorSkillPacks.forEach(pack => {
-    const packId = String(pack.pack_id);
-    const providerId = skillPackConnectorProviderId(packId);
-    const envRef = skillPackConnectorEnvRef(packId);
-    if (CONNECTION_PROVIDER_INFO[providerId]) return;
-    CONNECTION_PROVIDER_INFO[providerId] = {
-      name: `${packId} connector`,
-      kind: 'connector',
-      label: 'Token reference',
-      placeholder: envRef,
-      hint: 'Stores a credential reference for this installed custom skill pack.',
-      baseEnv: `${envRef.replace(/_TOKEN$/, '')}_BASE_URL`,
-      baseLabel: 'Connector base URL',
-      tokenLabel: 'Connector token',
-      defaultCredentialRef: envRef,
-      setup: [
-        `Use this for the ${packId} skill pack installed during setup or from the dashboard.`,
-        'Pick the workspace that should own this connector credential.',
-        'Enter the connector base URL when the provider or MCP bridge requires one.',
-        'Paste the token or API key. Nullion stores the secret in the local env file and keeps only the reference name on this connection.',
-        'Use Read + write only when this workspace should be allowed to perform connector writes after approval.'
-      ],
-      example: `Default env ref: ${envRef}`
-    };
-  });
 }
 
-function registerSkillAuthProviders(authProviders) {
-  if (authProviders !== undefined) {
-    skillAuthProviders = (Array.isArray(authProviders) ? authProviders : [])
-      .filter(provider => provider && provider.provider_id);
+function connectionField(page, name, label, {type = 'text', value = '', hint = '', wide = false, options = null, placeholder = ''} = {}) {
+  const id = `${page}-field-${name}`;
+  const control = options
+    ? `<select id="${id}" name="${name}">${options.map(([key, text]) => `<option value="${escAttr(key)}" ${key === value ? 'selected' : ''}>${escHtml(text)}</option>`).join('')}</select>`
+    : type === 'lines' ? `<textarea id="${id}" name="${name}" rows="2" placeholder="${escAttr(placeholder)}">${escHtml(value)}</textarea>`
+      : `<input id="${id}" name="${name}" type="${type}" value="${escAttr(value)}" placeholder="${escAttr(placeholder)}" autocomplete="${type === 'password' ? 'new-password' : 'off'}">`;
+  return `<div class="form-group ${wide ? 'wide' : ''}"><label for="${id}">${label}</label>${control}${hint ? `<div class="form-hint">${hint}</div>` : ''}</div>`;
+}
+
+function connectionFormFields(page, kind, saved, mail) {
+  const field = (name, label, options) => connectionField(page, name, label, options);
+  const owner = saved?.credential_scope === 'shared' ? 'shared' : saved?.workspace_id || 'workspace_admin';
+  const people = userWorkspacesForConnections().map(item => [item.workspace_id, item.workspace_id === 'workspace_admin' ? 'Only you' : item.label]);
+  if (owner !== 'shared' && !people.some(([id]) => id === owner)) people.push([owner, owner]);
+  const who = field('who', 'Who can use it', {value: owner, options: [...people, ['shared', 'Everyone']]});
+  const name = field('display_name', 'Name', {value: saved?.display_name || ''});
+  const may = kind === 'mcp' ? '' : field('permission_mode', 'Nullion may', {value: saved?.permission_mode || 'read',
+    options: [['read', 'Only read'], ['write', CONNECTION_KINDS[kind].write]]});
+  if (kind === 'mail') {
+    const secret = set => set ? 'Saved. Fill this in only to replace it.' : 'Kept on this computer.';
+    const security = [['ssl', 'SSL/TLS'], ['starttls', 'STARTTLS'], ['plain', 'None, only for this computer']];
+    return [field('username', 'Email address or user name', {value: mail.username, placeholder: 'you@example.com'})
+      + field('password', 'Password or app password', {type: 'password', hint: secret(mail.password_set)})
+      + field('imap_host', 'Incoming server (IMAP)', {value: mail.imap_host, placeholder: 'imap.example.com'})
+      + field('smtp_host', 'Outgoing server (SMTP)', {value: mail.smtp_host, placeholder: 'smtp.example.com', hint: 'Only needed for sending.'})
+      + who + may, name
+      + field('mailbox', 'Mailbox', {value: mail.mailbox || 'INBOX'})
+      + field('imap_port', 'Incoming port', {type: 'number', value: mail.imap_port, placeholder: '993'})
+      + field('imap_security', 'Incoming security', {value: mail.imap_security || 'ssl', options: security})
+      + field('smtp_port', 'Outgoing port', {type: 'number', value: mail.smtp_port, placeholder: '587'})
+      + field('smtp_security', 'Outgoing security', {value: mail.smtp_security || 'starttls', options: security})
+      + field('smtp_username', 'Outgoing user name', {value: mail.smtp_username, placeholder: 'Same as above'})
+      + field('smtp_password', 'Outgoing password', {type: 'password', placeholder: 'Same as above', hint: mail.smtp_password_set ? secret(true) : ''})
+      + field('timeout_seconds', 'Seconds to wait', {type: 'number', value: mail.timeout_seconds, placeholder: '15'})];
   }
-  skillAuthProviders.forEach(provider => {
-    const providerId = String(provider.provider_id || '');
-    if (!providerId || CONNECTION_PROVIDER_INFO[providerId]) return;
-    const envRef = providerId.startsWith('skill_pack_connector_')
-      ? skillPackConnectorEnvRef(provider.skill_pack_id || providerId)
-      : 'NULLION_PROVIDER_TOKEN';
-    CONNECTION_PROVIDER_INFO[providerId] = {
-      name: provider.provider_name || providerId,
-      kind: providerId.startsWith('skill_pack_connector_') || providerId.includes('connector') ? 'connector' : 'profile',
-      label: 'Credential reference',
-      placeholder: envRef,
-      hint: provider.notes || 'Stores a credential reference for this auth-required skill.',
-      baseEnv: providerId.startsWith('skill_pack_connector_') || providerId.includes('connector')
-        ? `${envRef.replace(/_TOKEN$/, '')}_BASE_URL`
-        : '',
-      baseLabel: 'Provider base URL',
-      tokenLabel: 'Provider token',
-      defaultCredentialRef: envRef,
-      setup: [
-        `Use this for the ${provider.skill_name || provider.skill_pack_id || providerId} skill when it needs account or API access.`,
-        'Pick the workspace that should own this provider credential.',
-        'Enter the provider base URL when the provider or MCP bridge requires one.',
-        'Paste the token or API key. Nullion stores the secret in the local env file and keeps only the reference name on this connection.',
-        'Use Read + write only when this workspace should be allowed to perform provider writes after approval.'
-      ],
-      example: `Default env ref: ${envRef}`
-    };
-  });
+  if (kind === 'gmail') return [name + field('profile', 'Himalaya account', {value: saved?.provider_profile || '',
+    hint: 'The name of the account you set up in Himalaya on this computer.'}) + who + may, ''];
+  const mcp = kind === 'mcp', hasKey = !!saved?.credential_ref;
+  return [name + who
+    + field('address', mcp ? 'Server address' : 'Address', {type: 'url', value: saved?.provider_profile || '', wide: true,
+      placeholder: mcp ? 'https://mcp.example.com/mcp' : 'https://api.example.com'})
+    + field('key', 'Key', {type: 'password', wide: mcp, hint: hasKey ? 'A key is saved. Fill this in only to replace it.'
+      : `Kept on this computer.${mcp ? ' Leave it empty if the server needs none.' : ''}`}) + may,
+    field('auth_header', 'Header for the key', {value: saved?.auth_header || '', placeholder: 'Authorization: Bearer',
+      hint: 'Only if the service asks for its own, for example x-api-key.'})
+    + field('key_name', 'Name of the saved key', {value: saved?.credential_ref?.replace(/^env:/, '') || '',
+      hint: 'Leave it empty and Nullion chooses one.'})
+    + field('request_headers', 'Extra headers', {type: 'lines', wide: true, placeholder: 'Name: value',
+      value: Object.entries(saved?.request_headers || {}).map(([header, value]) => `${header}: ${value}`).join('\n'),
+      hint: 'One per line. They are saved as plain text, so don’t put keys here.'})];
 }
 
-function authProviderMetadata(providerId) {
-  return skillAuthProviders.find(provider => String(provider.provider_id || '') === String(providerId || '')) || null;
+function openConnectionForm(page, kind = page === 'mcp' ? 'mcp' : 'mail', saved = null, mail = {}) {
+  const box = document.getElementById(`${page}-form`);
+  connectionForms[page] = {kind, id: saved?.connection_id || '', touched: false};
+  const [main, more] = connectionFormFields(page, kind, saved, mail);
+  const kinds = page === 'accounts' && !saved ? `<div class="connection-kinds">${Object.entries(CONNECTION_KINDS).map(([key, item]) =>
+    `<button class="connection-kind" type="button" aria-pressed="${key === kind}" onclick="openConnectionForm('accounts','${key}')">${item.title}<small>${item.hint}</small></button>`).join('')}</div>` : '';
+  const title = saved ? `Edit ${saved.display_name || 'connection'}` : page === 'mcp' ? 'Add an MCP server' : 'What do you want to connect?';
+  box.innerHTML = `<form class="connection-form" oninput="connectionForms.${page}.touched=true" onsubmit="event.preventDefault();saveConnection('${page}')">
+    <div class="pref-card-title">${escHtml(title)}</div>${kinds}<div class="connection-fields">${main}</div>
+    ${more ? `<details><summary>More options</summary><div class="connection-fields">${more}</div></details>` : ''}
+    <div class="connection-error" role="alert"></div>
+    <div class="connection-buttons">${saved ? `<button class="mini-btn danger" type="button" onclick="removeConnection('${page}')">Remove</button>` : ''}
+      <button class="btn-sm btn-ghost" type="button" onclick="closeConnectionForm('${page}')">Cancel</button>
+      <button class="btn-sm btn-ghost" type="button" data-anyway onclick="saveConnection('${page}', false)" hidden>Save anyway</button>
+      <button class="btn-sm" type="submit" data-connect>${saved ? 'Save' : 'Connect'}</button></div></form>`;
+  document.getElementById(`${page}-add-btn`).hidden = true;
+  box.scrollIntoView({block: 'nearest'});
+  box.querySelector('.connection-fields input')?.focus();
 }
 
-function connectionProviderOptionLabel(provider) {
-  const skill = String(provider.skill_name || provider.skill_pack_id || '').trim();
-  const name = String(provider.provider_name || provider.provider_id || '').trim();
-  return name || skill || provider.provider_id || 'Provider';
+function closeConnectionForm(page) {
+  delete connectionForms[page];
+  document.getElementById(`${page}-form`).innerHTML = '';
+  document.getElementById(`${page}-add-btn`).hidden = false;
 }
 
-function renderConnectionProviderOptions(installedPacks, authProviders) {
-  registerInstalledConnectorProviders(installedPacks);
-  registerSkillAuthProviders(authProviders);
-  const select = document.getElementById('new-connection-provider');
-  if (!select) return;
-  const current = select.value;
-  const uniqueProviders = [];
-  const seen = new Set();
-  CONNECTION_PROVIDER_SELECT_IDS.forEach(providerId => {
-    if (!providerId || seen.has(providerId) || !CONNECTION_PROVIDER_INFO[providerId]) return;
-    const provider = authProviderMetadata(providerId) || {
-      provider_id: providerId,
-      provider_name: CONNECTION_PROVIDER_INFO[providerId].name || providerId,
-    };
-    if (!providerId || seen.has(providerId)) return;
-    seen.add(providerId);
-    uniqueProviders.push(provider);
-  });
-  if (!uniqueProviders.length) {
-    select.innerHTML = '<option value="">No connection providers available</option>';
-    select.value = '';
-    updateConnectionProviderHelp();
-    return;
-  }
-  select.innerHTML = uniqueProviders
-    .map(provider => `<option value="${escAttr(provider.provider_id)}">${escHtml(connectionProviderOptionLabel(provider))}</option>`)
-    .join('');
-  const providerIds = uniqueProviders.map(provider => String(provider.provider_id || ''));
-  if (current && providerIds.includes(current)) select.value = current;
-  updateConnectionProviderHelp();
-}
-
-function providerSetupInfo(providerId) {
-  return CONNECTION_PROVIDER_INFO[providerId] || {
-    name: providerId || 'Provider',
-    kind: 'profile',
-    label: 'Provider profile',
-    placeholder: 'Provider profile or credential reference',
-    hint: 'Enter the profile name or credential reference this provider expects.',
-    setup: ['Create the provider profile outside this form, then reference it here.'],
-    example: ''
-  };
-}
-
-function providerLabel(providerId) {
-  return providerSetupInfo(providerId).name || providerId || 'Provider';
-}
-
-function providerSetupMarkup(providerId) {
-  const info = providerSetupInfo(providerId);
-  const steps = info.setup.map(step => `<li>${escHtml(step)}</li>`).join('');
-  const example = info.example ? `<div style="margin-top:6px">${escHtml(info.example)}</div>` : '';
-  return `<details class="connection-setup"><summary>How to set this up</summary><ol>${steps}</ol>${example}</details>`;
-}
-
-function connectionSummaryMarkup(connection) {
-  const provider = escHtml(providerLabel(connection.provider_id));
-  const profile = connection.provider_profile ? ` · Profile: ${escHtml(connection.provider_profile)}` : '';
-  const ref = connection.credential_ref ? ` · Ref: ${escHtml(connection.credential_ref)}` : '';
-  const scope = connection.credential_scope === 'shared' ? ' · Shared by admin' : ' · Workspace only';
-  const permission = connection.permission_mode === 'write' ? ' · Read + write' : ' · Read-only';
-  return `<div class="connection-summary">${provider}${profile}${ref}${scope}${permission}</div>`;
-}
-
-function providerCanTestConnection(providerId) {
-  const id = String(providerId || '');
-  return ['google_workspace_provider', 'custom_api_provider', 'imap_smtp_provider'].includes(id)
-    || providerSetupInfo(id).kind === 'connector';
-}
-
-function providerConnectionTestLabel(providerId) {
-  if (providerId === 'imap_smtp_provider') return 'Test IMAP/SMTP';
-  if (providerId === 'google_workspace_provider') return 'Test Himalaya';
-  if (providerId === 'custom_api_provider') return 'Test API';
-  if (providerSetupInfo(providerId).kind === 'connector') return 'Check connector setup';
-  return 'Test connection';
-}
-
-function connectionPermissionOptions(mode) {
-  const current = mode === 'write' ? 'write' : 'read';
-  return [
-    ['read', 'Read-only'],
-    ['write', 'Read + write'],
-  ].map(([value, label]) => `<option value="${value}" ${current === value ? 'selected' : ''}>${label}</option>`).join('');
-}
-
-function updateConnectionProviderHelp() {
-  const providerEl = document.getElementById('new-connection-provider');
-  const profileEl = document.getElementById('new-connection-profile');
-  const profileLabelEl = document.getElementById('new-connection-profile-label');
-  const hintEl = document.getElementById('connection-profile-hint');
-  const helpEl = document.getElementById('connection-provider-help');
-  const apiBaseLabelEl = document.getElementById('new-connection-api-base-label');
-  const apiBaseHintEl = document.getElementById('new-connection-api-base-hint');
-  const tokenLabelEl = document.getElementById('new-connection-token-label');
-  const tokenHintEl = document.getElementById('new-connection-token-hint');
-  const scopeEl = document.getElementById('new-connection-scope');
-  const providerId = providerEl ? providerEl.value : '';
-  const apiGroups = ['new-connection-api-base-group', 'new-connection-token-group'];
-  const imapGroups = [
-    'new-connection-imap-host-group',
-    'new-connection-imap-port-group',
-    'new-connection-imap-security-group',
-    'new-connection-mailbox-group',
-    'new-connection-smtp-host-group',
-    'new-connection-smtp-port-group',
-    'new-connection-smtp-security-group',
-    'new-connection-username-group',
-    'new-connection-password-group',
-    'new-connection-smtp-username-group',
-    'new-connection-smtp-password-group',
-    'new-connection-timeout-group',
-  ];
-  if (!providerEl) return;
-  const info = providerSetupInfo(providerId);
-  const authProvider = authProviderMetadata(providerId);
-  const sharedAllowed = !!providerId && (!authProvider || authProvider.shared_allowed !== false);
-  if (profileLabelEl) profileLabelEl.textContent = info.label || 'Provider profile';
-  if (profileEl) profileEl.placeholder = info.placeholder;
-  if (hintEl) hintEl.textContent = info.hint;
-  if (helpEl) helpEl.innerHTML = providerSetupMarkup(providerId);
-  if (apiBaseLabelEl) apiBaseLabelEl.textContent = info.baseLabel || 'Base URL';
-  const apiBaseInputEl = document.getElementById('new-connection-api-base-url');
-  if (apiBaseInputEl) {
-    apiBaseInputEl.placeholder = info.basePlaceholder || 'https://api.example.com';
-  }
-  if (apiBaseHintEl) {
-    apiBaseHintEl.textContent = providerId === 'custom_api_provider'
-      ? 'Saved on this connection so each workspace can use its own bridge URL.'
-      : (
-        info.kind === 'connector'
-          ? 'Saved on this workspace connection so each workspace can use its own gateway endpoint.'
-          : info.baseEnv
-          ? `Stored as ${info.baseEnv} in the local env file.`
-          : 'Stored in the local env file when this provider needs an endpoint.'
-      );
-  }
-  const tokenInputEl = document.getElementById('new-connection-token-value');
-  if (tokenLabelEl) tokenLabelEl.textContent = info.tokenLabel || 'API key / token';
-  if (tokenInputEl) tokenInputEl.placeholder = info.tokenPlaceholder || 'Paste key or token to save on this computer';
-  if (tokenHintEl) tokenHintEl.textContent = info.kind === 'connector'
-    ? 'Stored in the local env file under this workspace credential name; never saved to the connection registry.'
-    : 'Stored under the reference name above; never saved to the connection registry.';
-  if (scopeEl) {
-    scopeEl.disabled = !providerId;
-    const sharedOption = Array.from(scopeEl.options).find(option => option.value === 'shared');
-    if (sharedOption) sharedOption.disabled = !sharedAllowed;
-    if (!sharedAllowed && scopeEl.value === 'shared') scopeEl.value = 'workspace';
-  }
-  apiGroups.forEach(id => {
-    const el = document.getElementById(id);
-    if (!el) return;
-    if (id === 'new-connection-api-base-group') {
-      el.style.display = info.baseEnv ? '' : 'none';
+async function editConnection(id) {
+  const saved = connectionById(id);
+  if (!saved) return;
+  const page = connectionPage(saved), kind = connectionKind(saved);
+  let mail = {};
+  if (kind === 'mail') {
+    try {
+      const answer = await fetch('/api/connections/imap-settings', {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({connection_id: id})});
+      mail = await answer.json();
+      if (!answer.ok || mail.ok === false) throw new Error(mail.error || 'The saved settings could not be loaded.');
+    } catch (e) {
+      connectionChecks[id] = {ok: false, error: friendlyFetchFailure('Not loaded', 'Nullion', e)};
+      renderConnections();
       return;
     }
-    el.style.display = info.kind === 'api' || info.kind === 'connector' ? '' : 'none';
-  });
-  ['new-connection-auth-header-group', 'new-connection-request-headers-group'].forEach(id => {
-    const el = document.getElementById(id);
-    if (el) el.style.display = info.kind === 'connector' ? '' : 'none';
-  });
-  imapGroups.forEach(id => {
-    const el = document.getElementById(id);
-    if (el) el.style.display = providerId === 'imap_smtp_provider' ? '' : 'none';
-  });
-  updateConnectionFormActions();
+  }
+  openConnectionForm(page, kind, saved, mail);
 }
 
-function renderConnectionsTab() {
-  const section = document.getElementById('connections-section');
-  const list = document.getElementById('connections-list');
-  const workspaceSelect = document.getElementById('new-connection-workspace');
-  if (!section || !list || !workspaceSelect) return;
-  const workspaces = userWorkspacesForConnections();
-  section.style.display = '';
-  renderConnectionProviderOptions();
-  workspaceSelect.innerHTML = workspaces
-    .map(item => `<option value="${escHtml(item.workspace_id)}">${escHtml(item.label)} · ${escHtml(item.workspace_id)}</option>`)
-    .join('');
-  updateConnectionProviderHelp();
-  const connections = connectionRegistry.connections || [];
-  if (!connections.length) {
-    list.innerHTML = '<div class="empty">No workspace connections yet.</div>';
-    return;
-  }
-  list.innerHTML = connections.map((connection, index) => {
-    const active = connection.active !== false;
-    const canTest = providerCanTestConnection(connection.provider_id);
-    return `<div class="connection-card">
-      <div class="user-top">
-        <div class="user-name">${escHtml(connection.display_name || providerLabel(connection.provider_id))}</div>
-        <div class="user-role">${active ? 'ACTIVE' : 'OFF'}</div>
-      </div>
-      <div class="user-meta">${escHtml(connection.workspace_id)}</div>
-      ${connectionSummaryMarkup(connection)}
-      <div class="user-actions">
-        <select class="connection-permission-select" onchange="setWorkspaceConnectionPermission(${index}, this.value)" aria-label="Connection permissions">
-          ${connectionPermissionOptions(connection.permission_mode)}
-        </select>
-        <div class="user-action-buttons">
-          <button class="connection-secondary-btn" type="button" onclick="editWorkspaceConnection(${index})">Edit</button>
-          ${canTest ? `<button class="connection-secondary-btn" type="button" onclick="testProviderConnection(${index})">${escHtml(providerConnectionTestLabel(connection.provider_id))}</button>` : ''}
-          <button class="connection-remove-btn" type="button" onclick="removeWorkspaceConnection(${index})">Remove</button>
-          <label class="toggle-switch"><input type="checkbox" ${active ? 'checked' : ''} onchange="setWorkspaceConnectionActive(${index}, this.checked)"><span class="toggle-slider"></span></label>
-        </div>
-      </div>
-    </div>`;
-  }).join('');
-  updateConnectionFormActions();
+async function saveConnection(page, check = true) {
+  const form = connectionForms[page], box = document.getElementById(`${page}-form`);
+  const saved = form.id ? connectionById(form.id) : null;
+  const body = Object.fromEntries(new FormData(box.querySelector('form')));
+  if (form.kind === 'mail' && !body.display_name) body.display_name = body.username;
+  if (form.kind !== 'mcp' && saved && saved.permission_mode !== 'write' && body.permission_mode === 'write' && !await confirmAction({
+    title: 'Allow changes?',
+    message: 'Nullion can then send or change things through this connection. It still asks you for each account change you have not allowed.',
+    confirmText: 'Allow changes', icon: 'shield'})) return;
+  if (body.who === 'shared' && saved?.credential_scope !== 'shared' && !await confirmAction({
+    title: 'Let everyone use it?',
+    message: 'Everyone who uses this Nullion can then work with this account and its key.',
+    confirmText: 'Let everyone use it', icon: 'shield'})) return;
+  Object.assign(body, {action: 'save', connection_id: form.id, check,
+    provider_id: saved?.provider_id || CONNECTION_KINDS[form.kind]?.provider || 'custom_connector_provider',
+    ...(form.kind === 'mcp' ? {protocol: 'mcp'} : {})});
+  const buttons = [...box.querySelectorAll('button')], connect = box.querySelector('[data-connect]'), label = connect.textContent;
+  const error = box.querySelector('.connection-error'), anyway = box.querySelector('[data-anyway]');
+  buttons.forEach(button => { button.disabled = true; });
+  error.textContent = '';
+  if (check) connect.textContent = 'Connecting…';
+  let done = false;
+  try {
+    const data = await changeConnection(body);
+    if (data.ok) {
+      keepConnection(data.connection);
+      if (data.check) connectionChecks[data.connection.connection_id] = data.check;
+      else delete connectionChecks[data.connection.connection_id];
+      done = true;
+    } else {
+      error.textContent = `${(data.check?.error || 'The check failed').replace(/([^.!?])$/, '$1.')} Nothing was saved.`;
+      anyway.hidden = false;
+    }
+  } catch (e) { error.textContent = e.message; }
+  buttons.forEach(button => { button.disabled = false; });
+  connect.textContent = label;
+  if (!done) return;
+  if (connectionForms[page] === form) closeConnectionForm(page);
+  renderConnections();
+}
+
+async function removeConnection(page) {
+  const saved = connectionById(connectionForms[page]?.id);
+  if (!saved) return;
+  if (!await confirmAction({
+    title: `Remove ${saved.display_name || 'this connection'}?`,
+    message: 'Nullion can no longer use it. Its saved key is deleted too, unless another connection uses the same one.',
+    confirmText: 'Remove', icon: 'trash'})) return;
+  try {
+    await changeConnection({action: 'remove', connection_id: saved.connection_id});
+    connectionRegistry.connections = connectionRegistry.connections.filter(row => row !== saved);
+    closeConnectionForm(page);
+    renderConnections();
+  } catch (e) { document.querySelector(`#${page}-form .connection-error`).textContent = e.message; }
 }
 
 function updateNewUserChannelFields() {
@@ -13203,21 +13292,24 @@ async function loadUsersTab() {
   }
 }
 
-async function loadConnectionsTab() {
-  if (connectionsTabLoaded) return;
-  try {
-    const data = await savedSettings('/api/connections');
-    connectionsTabLoaded = true;
-    connectionRegistry = {
-      connections: Array.isArray(data.connections) ? data.connections : [],
-    };
-    renderConnectionsTab();
-    markSettingsCleanAfterLazyLoad();
-  } catch (e) {
-    connectionRegistry = { connections: [] };
-    renderConnectionsTab();
-    settingsNotLoaded(e);
+async function loadConnectionsTab(page) {
+  if (!connectionsTabLoaded) {
+    try {
+      const [data] = await Promise.all([savedSettings('/api/connections'), loadUsersTab()]);
+      connectionRegistry = {connections: Array.isArray(data.connections) ? data.connections : []};
+      connectionsTabLoaded = true;
+      renderConnections();
+    } catch (e) {
+      ['mcp', 'accounts'].forEach(name => {
+        document.getElementById(`${name}-list`).innerHTML = '<div class="empty">Your connections could not be loaded. Close Settings and open it again.</div>';
+      });
+      return;
+    }
   }
+  if (page !== 'mcp') return;
+  await Promise.all(connectionRegistry.connections
+    .filter(row => connectionPage(row) === 'mcp' && row.active !== false && !connectionChecks[row.connection_id])
+    .map(row => checkConnection(row.connection_id)));
 }
 
 function setUserActive(index, active) {
@@ -13242,9 +13334,8 @@ function setUserWorkspaceId(index, value) {
   const next = normalizeWorkspaceId(value, user.display_name || 'Member');
   user.workspace_id = next;
   if (previous && next && previous !== next) {
-    (connectionRegistry.connections || []).forEach(connection => {
-      if (connection.workspace_id === previous) connection.workspace_id = next;
-    });
+    const original = Object.keys(workspaceRenames).find(name => workspaceRenames[name] === previous) || previous;
+    workspaceRenames[original] = next;
   }
   markSettingsDirty();
   renderUsersTab();
@@ -13311,7 +13402,7 @@ async function removeUserMember(index) {
   const name = user.display_name || 'this member';
   const ok = await confirmAction({
     title: `Remove ${name}?`,
-    message: `Connections for ${user.workspace_id || 'their workspace'} are kept unless you remove them from Connections.`,
+    message: `Connections for ${user.workspace_id || 'their workspace'} are kept. You can remove them under Connections.`,
     confirmText: 'Remove member',
     icon: 'trash',
   });
@@ -13378,429 +13469,12 @@ function valueFor(id) {
   return el ? el.value.trim() : '';
 }
 
-function clearValues(ids) {
-  ids.forEach(id => {
-    const el = document.getElementById(id);
-    if (el) el.value = '';
-  });
-}
-
-function envKeyFromReference(value) {
-  return String(value || '')
-    .trim()
-    .replace(/^env:/i, '')
-    .replace(/[^a-zA-Z0-9_]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .toUpperCase();
-}
-
-function imapEnvPrefix(profile) {
-  const key = envKeyFromReference(profile || 'IMAP_ACCOUNT');
-  return `NULLION_IMAP_${key || 'ACCOUNT'}`;
-}
-
-function setConnectionFeedback(message, className = '') {
-  const fb = document.getElementById('connection-test-feedback') || document.getElementById('save-feedback');
-  if (!fb) return;
-  fb.textContent = message || '';
-  fb.className = fb.id === 'connection-test-feedback'
-    ? `connection-test-feedback ${className}`.trim()
-    : className;
-}
-
-function updateConnectionFormActions() {
-  const providerId = document.getElementById('new-connection-provider')?.value || '';
-  const submitBtn = document.getElementById('connection-submit-btn');
-  const cancelBtn = document.getElementById('connection-edit-cancel-btn');
-  const testBtn = document.getElementById('connection-test-btn');
-  if (submitBtn) submitBtn.textContent = editingConnectionIndex === null ? 'Add connection' : 'Update connection';
-  if (cancelBtn) cancelBtn.style.display = editingConnectionIndex === null ? 'none' : '';
-  if (testBtn) {
-    testBtn.style.display = providerCanTestConnection(providerId) ? '' : 'none';
-    testBtn.textContent = providerConnectionTestLabel(providerId);
-  }
-}
-
-function connectionFormImapPayload(existing = null) {
-  const profile = envKeyFromReference(valueFor('new-connection-profile') || existing?.credential_ref || existing?.provider_profile || '');
-  const payload = {
-    provider_id: 'imap_smtp_provider',
-    connection_id: existing?.connection_id || null,
-    credential_ref: profile || existing?.credential_ref || null,
-    provider_profile: profile || existing?.provider_profile || null,
-    imap_host: valueFor('new-connection-imap-host'),
-    imap_port: valueFor('new-connection-imap-port'),
-    imap_security: valueFor('new-connection-imap-security') || 'ssl',
-    mailbox: valueFor('new-connection-mailbox'),
-    smtp_host: valueFor('new-connection-smtp-host'),
-    smtp_port: valueFor('new-connection-smtp-port'),
-    smtp_security: valueFor('new-connection-smtp-security') || 'starttls',
-    username: valueFor('new-connection-username'),
-    password: valueFor('new-connection-password'),
-    smtp_username: valueFor('new-connection-smtp-username'),
-    smtp_password: valueFor('new-connection-smtp-password'),
-    timeout_seconds: valueFor('new-connection-timeout'),
-  };
-  return Object.fromEntries(Object.entries(payload).filter(([, value]) => value !== null && value !== ''));
-}
-
-function connectionFormProviderPayload(existing = null) {
-  const providerId = existing?.provider_id || document.getElementById('new-connection-provider')?.value || '';
-  if (providerId === 'imap_smtp_provider') return connectionFormImapPayload(existing);
-  const providerInfo = providerSetupInfo(providerId);
-  const workspaceId = document.getElementById('new-connection-workspace')?.value || existing?.workspace_id || 'workspace_admin';
-  const credentialScope = document.getElementById('new-connection-scope')?.value || existing?.credential_scope || 'workspace';
-  const label = valueFor('new-connection-label') || existing?.display_name || providerLabel(providerId);
-  let profile = valueFor('new-connection-profile') || existing?.credential_ref || existing?.provider_profile || '';
-  if (providerInfo.kind === 'connector' && !profile) {
-    profile = defaultCredentialRefForProvider(providerId, workspaceId, credentialScope, label);
-  }
-  if ((providerInfo.kind === 'api' || providerInfo.kind === 'connector') && profile) profile = envKeyFromReference(profile);
-  const payload = {
-    provider_id: providerId,
-    connection_id: existing?.connection_id || null,
-    credential_ref: profile || existing?.credential_ref || null,
-    provider_profile: providerId === 'custom_api_provider'
-      ? (valueFor('new-connection-api-base-url') || existing?.provider_profile || null)
-      : (
-        providerInfo.kind === 'connector'
-          ? (valueFor('new-connection-api-base-url') || existing?.provider_profile || null)
-          : (profile || existing?.provider_profile || null)
-      ),
-    api_base_url: valueFor('new-connection-api-base-url'),
-    token_value: valueFor('new-connection-token-value'),
-  };
-  return Object.fromEntries(Object.entries(payload).filter(([, value]) => value !== null && value !== ''));
-}
-
-function connectionFormFieldIds() {
-  return [
-    'new-connection-profile',
-    'new-connection-api-base-url',
-    'new-connection-token-value',
-    'new-connection-auth-header',
-    'new-connection-request-headers',
-    'new-connection-imap-host',
-    'new-connection-imap-port',
-    'new-connection-mailbox',
-    'new-connection-smtp-host',
-    'new-connection-smtp-port',
-    'new-connection-username',
-    'new-connection-password',
-    'new-connection-smtp-username',
-    'new-connection-smtp-password',
-    'new-connection-timeout',
-    'new-connection-label',
-  ];
-}
-
 function friendlyFetchFailure(action, url, error) {
   const message = error && error.message ? error.message : String(error || '');
   if (!message || /failed to fetch|networkerror|load failed/i.test(message)) {
     return `${action}: could not reach ${url}. Check that the Nullion web service is still running, then try again.`;
   }
   return `${action}: ${message}`;
-}
-
-function connectionHeaderLines(headers) {
-  if (typeof headers === 'string') return headers;
-  return Object.entries(headers || {}).map(([name, value]) => `${name}: ${value}`).join('\n');
-}
-
-async function editWorkspaceConnection(index) {
-  const connection = connectionRegistry.connections && connectionRegistry.connections[index];
-  if (!connection) return;
-  editingConnectionIndex = index;
-  const workspaceEl = document.getElementById('new-connection-workspace');
-  const providerEl = document.getElementById('new-connection-provider');
-  const scopeEl = document.getElementById('new-connection-scope');
-  const permissionEl = document.getElementById('new-connection-permission-mode');
-  const profileEl = document.getElementById('new-connection-profile');
-  const labelEl = document.getElementById('new-connection-label');
-  if (workspaceEl) workspaceEl.value = connection.workspace_id || 'workspace_admin';
-  if (providerEl) providerEl.value = connection.provider_id || '';
-  if (scopeEl) scopeEl.value = connection.credential_scope === 'shared' ? 'shared' : 'workspace';
-  if (permissionEl) permissionEl.value = connection.permission_mode === 'write' ? 'write' : 'read';
-  if (profileEl) profileEl.value = connection.credential_ref || connection.provider_profile || '';
-  if (labelEl) labelEl.value = connection.display_name || '';
-  updateConnectionProviderHelp();
-  clearValues(connectionFormFieldIds().filter(id => id !== 'new-connection-profile' && id !== 'new-connection-label'));
-  const passwordEl = document.getElementById('new-connection-password');
-  if (passwordEl) passwordEl.placeholder = 'Saved on this computer — paste to replace';
-  const smtpPasswordEl = document.getElementById('new-connection-smtp-password');
-  if (smtpPasswordEl) smtpPasswordEl.placeholder = 'Defaults to stored password — paste to replace separately';
-  if (connection.provider_id === 'imap_smtp_provider') {
-    setConnectionFeedback('Loading saved IMAP settings…');
-    try {
-      const res = await fetch('/api/connections/imap-settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          connection_id: connection.connection_id,
-          credential_ref: connection.credential_ref,
-          provider_profile: connection.provider_profile,
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || data.ok === false) throw new Error(data.error || 'Could not load IMAP settings');
-      const setValue = (id, value) => {
-        const el = document.getElementById(id);
-        if (el && value !== undefined && value !== null) el.value = String(value);
-      };
-      setValue('new-connection-imap-host', data.imap_host || '');
-      setValue('new-connection-imap-port', data.imap_port || '');
-      setValue('new-connection-imap-security', data.imap_security || 'ssl');
-      setValue('new-connection-mailbox', data.mailbox || 'INBOX');
-      setValue('new-connection-smtp-host', data.smtp_host || '');
-      setValue('new-connection-smtp-port', data.smtp_port || '');
-      setValue('new-connection-smtp-security', data.smtp_security || 'starttls');
-      setValue('new-connection-username', data.username || '');
-      setValue('new-connection-smtp-username', data.smtp_username || '');
-      setValue('new-connection-timeout', data.timeout_seconds || '');
-      setConnectionFeedback(data.password_set ? 'Editing saved connection. Password is stored; paste a new one only to replace it.' : 'Editing saved connection. Password is missing.');
-    } catch (e) {
-      setConnectionFeedback(friendlyFetchFailure('Load IMAP settings', '/api/connections/imap-settings', e), 'err');
-    }
-  } else {
-    const editProviderInfo = providerSetupInfo(connection.provider_id || '');
-    if ((connection.provider_id === 'custom_api_provider' || editProviderInfo.kind === 'connector') && connection.provider_profile) {
-      const baseEl = document.getElementById('new-connection-api-base-url');
-      if (baseEl) baseEl.value = connection.provider_profile || '';
-    }
-    if (editProviderInfo.kind === 'connector') {
-      const headerEl = document.getElementById('new-connection-auth-header');
-      if (headerEl) headerEl.value = connection.auth_header || '';
-      const extraEl = document.getElementById('new-connection-request-headers');
-      if (extraEl) extraEl.value = connectionHeaderLines(connection.request_headers);
-    }
-    setConnectionFeedback('Editing connection. Save changes to apply.');
-  }
-  document.getElementById('new-connection-profile')?.focus();
-}
-
-function cancelConnectionEdit() {
-  editingConnectionIndex = null;
-  clearValues(connectionFormFieldIds());
-  const passwordEl = document.getElementById('new-connection-password');
-  if (passwordEl) passwordEl.placeholder = 'Saved on this computer';
-  setConnectionFeedback('');
-  updateConnectionFormActions();
-}
-
-async function testProviderConnection(index = null) {
-  const existing = Number.isInteger(index)
-    ? (connectionRegistry.connections || [])[index]
-    : (
-      editingConnectionIndex !== null
-        ? (connectionRegistry.connections || [])[editingConnectionIndex]
-        : null
-    );
-  const providerId = existing?.provider_id || document.getElementById('new-connection-provider')?.value || '';
-  if (!providerCanTestConnection(providerId)) {
-    setConnectionFeedback('Choose a testable provider before testing.', 'err');
-    return;
-  }
-  const payload = Number.isInteger(index) && existing
-    ? {
-      provider_id: providerId,
-      connection_id: existing.connection_id,
-      credential_ref: existing.credential_ref || null,
-      provider_profile: existing.provider_profile || null,
-    }
-    : (
-      existing
-        ? {
-          ...connectionFormProviderPayload(existing),
-          connection_id: existing.connection_id,
-        }
-        : connectionFormProviderPayload()
-    );
-  setConnectionFeedback(
-    providerId === 'imap_smtp_provider'
-      ? 'Testing IMAP and SMTP login without sending email…'
-      : (providerSetupInfo(providerId).kind === 'connector' ? 'Checking connector setup…' : 'Testing provider connection…')
-  );
-  const btn = Number.isInteger(index)
-    ? null
-    : document.getElementById('connection-test-btn');
-  if (btn) btn.disabled = true;
-  try {
-    const res = await fetch('/api/connections/test-provider', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.ok === false) throw new Error(data.error || 'Connection test failed');
-    setConnectionFeedback(data.summary || 'Connection test passed.', 'ok');
-  } catch (e) {
-    setConnectionFeedback(friendlyFetchFailure('Connection test failed', '/api/connections/test-provider', e), 'err');
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-
-async function addWorkspaceConnection() {
-  const workspaceEl = document.getElementById('new-connection-workspace');
-  const providerEl = document.getElementById('new-connection-provider');
-  const scopeEl = document.getElementById('new-connection-scope');
-  const permissionEl = document.getElementById('new-connection-permission-mode');
-  const profileEl = document.getElementById('new-connection-profile');
-  const labelEl = document.getElementById('new-connection-label');
-  let workspaceId = workspaceEl.value;
-  const providerId = providerEl.value;
-  if (!workspaceId || !providerId) return;
-  const providerInfo = providerSetupInfo(providerId);
-  const authProvider = authProviderMetadata(providerId);
-  let credentialScope = scopeEl ? scopeEl.value : 'workspace';
-  if (credentialScope === 'shared' && authProvider && authProvider.shared_allowed === false) {
-    const fb = document.getElementById('save-feedback');
-    fb.textContent = `${connectionProviderOptionLabel(authProvider)} requires workspace-specific credentials.`;
-    fb.className = 'err';
-    return;
-  }
-  if (credentialScope === 'shared') {
-    const ok = await confirmAction({
-      title: 'Share this admin credential?',
-      message: 'Any workspace with this skill enabled will be allowed to use this account or API key. Use this only for service accounts or intentionally shared providers.',
-      confirmText: 'Share credential',
-      icon: 'shield',
-    });
-    if (!ok) return;
-    workspaceId = 'workspace_admin';
-  } else {
-    credentialScope = 'workspace';
-  }
-  let profile = profileEl.value.trim();
-  const isCustomApi = providerId === 'custom_api_provider';
-  const isImap = providerId === 'imap_smtp_provider';
-  const isConnector = providerInfo.kind === 'connector';
-  const tokenValue = valueFor('new-connection-token-value');
-  const apiBaseUrl = valueFor('new-connection-api-base-url');
-  const envUpdates = {};
-  if (isConnector && !profile) {
-    profile = defaultCredentialRefForProvider(
-      providerId,
-      workspaceId,
-      credentialScope,
-      labelEl.value.trim() || providerLabel(providerId)
-    );
-  } else if (isCustomApi && !profile && tokenValue) {
-    profile = providerInfo.defaultCredentialRef || 'NULLION_CUSTOM_API_TOKEN';
-  }
-  if ((isCustomApi || isConnector || isImap) && profile) profile = envKeyFromReference(profile);
-  if ((isCustomApi || isConnector) && profile && !/^[A-Z_][A-Z0-9_]*$/.test(profile)) {
-    const fb = document.getElementById('save-feedback');
-    fb.textContent = 'Credential reference must be an env var name like NULLION_PROVIDER_TOKEN.';
-    fb.className = 'err';
-    return;
-  }
-  if (isCustomApi || isConnector) {
-    if (apiBaseUrl && !/^https?:\/\//i.test(apiBaseUrl)) {
-      const fb = document.getElementById('save-feedback');
-      fb.textContent = 'Connector base URL must start with http:// or https://. Put env var names in the credential reference field.';
-      fb.className = 'err';
-      return;
-    }
-    if (profile && tokenValue) envUpdates[profile] = tokenValue;
-  }
-  if (isImap) {
-    const username = valueFor('new-connection-username');
-    if (!profile && username) profile = envKeyFromReference(username.split('@')[0] || 'IMAP_ACCOUNT');
-    if (!profile) profile = `IMAP_${Date.now().toString(36).toUpperCase()}`;
-    const prefix = imapEnvPrefix(profile);
-    const imapHost = valueFor('new-connection-imap-host');
-    const imapPort = valueFor('new-connection-imap-port');
-    const imapSecurity = valueFor('new-connection-imap-security') || 'ssl';
-    const mailbox = valueFor('new-connection-mailbox') || 'INBOX';
-    const smtpHost = valueFor('new-connection-smtp-host');
-    const smtpPort = valueFor('new-connection-smtp-port');
-    const smtpSecurity = valueFor('new-connection-smtp-security') || 'starttls';
-    const password = valueFor('new-connection-password');
-    const smtpUsername = valueFor('new-connection-smtp-username');
-    const smtpPassword = valueFor('new-connection-smtp-password');
-    const timeoutSeconds = valueFor('new-connection-timeout');
-    if (imapHost) envUpdates[`${prefix}_HOST`] = imapHost;
-    if (imapPort) envUpdates[`${prefix}_PORT`] = imapPort;
-    if (imapSecurity) envUpdates[`${prefix}_SECURITY`] = imapSecurity;
-    if (mailbox) envUpdates[`${prefix}_MAILBOX`] = mailbox;
-    if (smtpHost) envUpdates[`${prefix}_SMTP_HOST`] = smtpHost;
-    if (smtpPort) envUpdates[`${prefix}_SMTP_PORT`] = smtpPort;
-    if (smtpSecurity) envUpdates[`${prefix}_SMTP_SECURITY`] = smtpSecurity;
-    if (username) envUpdates[`${prefix}_USERNAME`] = username;
-    if (password) envUpdates[`${prefix}_PASSWORD`] = password;
-    if (smtpUsername) envUpdates[`${prefix}_SMTP_USERNAME`] = smtpUsername;
-    if (smtpPassword) envUpdates[`${prefix}_SMTP_PASSWORD`] = smtpPassword;
-    if (timeoutSeconds) envUpdates[`${prefix}_TIMEOUT_SECONDS`] = timeoutSeconds;
-  }
-  connectionRegistry.connections = connectionRegistry.connections || [];
-  const existing = editingConnectionIndex !== null ? connectionRegistry.connections[editingConnectionIndex] : null;
-  const connectionRecord = {
-    connection_id: existing?.connection_id || `conn_${Date.now().toString(36)}`,
-    workspace_id: workspaceId,
-    provider_id: providerId,
-    display_name: labelEl.value.trim() || providerLabel(providerId),
-    provider_profile: (isCustomApi || isConnector) ? (apiBaseUrl || providerInfo.defaultBaseUrl || existing?.provider_profile || null) : (profile || null),
-    credential_ref: profile || null,
-    credential_scope: credentialScope,
-    permission_mode: permissionEl && permissionEl.value === 'write' ? 'write' : 'read',
-    ...(isConnector ? {
-      auth_header: valueFor('new-connection-auth-header') || null,
-      request_headers: valueFor('new-connection-request-headers') || null,
-    } : {}),
-    _env_updates: Object.keys(envUpdates).length ? envUpdates : (existing?._env_updates || null),
-    active: existing ? existing.active !== false : true,
-    notes: existing?.notes || '',
-  };
-  if (editingConnectionIndex !== null && existing) {
-    connectionRegistry.connections[editingConnectionIndex] = connectionRecord;
-  } else {
-    connectionRegistry.connections.push(connectionRecord);
-  }
-  editingConnectionIndex = null;
-  markSettingsDirty();
-  profileEl.value = '';
-  clearValues(connectionFormFieldIds().filter(id => id !== 'new-connection-label'));
-  const passwordEl = document.getElementById('new-connection-password');
-  if (passwordEl) passwordEl.placeholder = 'Saved on this computer';
-  labelEl.value = '';
-  setConnectionFeedback('');
-  renderConnectionsTab();
-}
-
-function removeWorkspaceConnection(index) {
-  connectionRegistry.connections = (connectionRegistry.connections || []).filter((_, i) => i !== index);
-  markSettingsDirty();
-  renderConnectionsTab();
-}
-
-function setWorkspaceConnectionActive(index, active) {
-  const connection = connectionRegistry.connections && connectionRegistry.connections[index];
-  if (!connection) return;
-  connection.active = !!active;
-  markSettingsDirty();
-  renderConnectionsTab();
-}
-
-async function setWorkspaceConnectionPermission(index, mode) {
-  const connection = connectionRegistry.connections && connectionRegistry.connections[index];
-  if (!connection) return;
-  const next = mode === 'write' ? 'write' : 'read';
-  if (next === 'write' && connection.permission_mode !== 'write') {
-    const ok = await confirmAction({
-      title: 'Allow connector writes?',
-      message: 'This permits POST, PUT, PATCH, and DELETE through enabled connector skills. Individual account writes still require approval.',
-      confirmText: 'Allow writes',
-      icon: 'shield',
-    });
-    if (!ok) {
-      renderConnectionsTab();
-      return;
-    }
-  }
-  connection.permission_mode = next;
-  markSettingsDirty();
-  renderConnectionsTab();
 }
 
 async function saveUsers() {
@@ -13839,24 +13513,13 @@ async function saveUsers() {
   renderUsersTab();
 }
 
-async function saveConnections() {
-  if (!document.getElementById('connections-section')) return;
-  let r;
-  try {
-    r = await fetch('/api/connections', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(connectionRegistry),
-    });
-  } catch (e) {
-    throw new Error(friendlyFetchFailure('Connections save', '/api/connections', e));
-  }
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok || data.ok === false) throw new Error(data.error || 'Connections save failed');
-  connectionRegistry = {
-    connections: Array.isArray(data.registry?.connections) ? data.registry.connections : connectionRegistry.connections,
-  };
-  renderConnectionsTab();
+// A renamed workspace takes its connections along.
+async function moveRenamedConnections() {
+  const used = new Set((usersRegistry.users || []).map(user => user.workspace_id));
+  const names = Object.fromEntries(Object.entries(workspaceRenames).filter(([from, to]) => from !== to && !used.has(from)));
+  if (Object.keys(names).length) await changeConnection({action: 'rename_workspaces', names});
+  workspaceRenames = {};
+  connectionsTabLoaded = false;
 }
 
 async function checkForUpdates() {
@@ -13993,8 +13656,7 @@ async function saveConfig() {
 
   // Save lazy tabs only once they have been loaded in this settings session.
   const prefsSave = preferencesLoaded ? savePreferences() : Promise.resolve();
-  const usersSave = usersTabLoaded ? saveUsers() : Promise.resolve();
-  const connectionsSave = connectionsTabLoaded ? saveConnections() : Promise.resolve();
+  const usersSave = usersTabLoaded ? saveUsers().then(moveRenamedConnections) : Promise.resolve();
 
   // Save profile
   const profilePayload = {
@@ -14028,7 +13690,6 @@ async function saveConfig() {
       }),
       prefsSave,
       usersSave,
-      connectionsSave,
       profileSave,
     ]);
     const data = await res.json();
@@ -14715,8 +14376,8 @@ function _recoverUnseenReplies(turnIds) {
 
 let _chatRestoration = null;
 const _messagesWhileRestoring = [];
-function _restoreConversation() {
-  const restoration = _restoreSavedConversation().finally(() => {
+function _restoreConversation(chosen = '') {
+  const restoration = _restoreSavedConversation(chosen).finally(() => {
     if (_chatRestoration !== restoration) return;
     _chatRestoration = null;
     _messagesWhileRestoring.splice(0).forEach(data => showBackgroundMessage(data, { afterRestoring: true }));
@@ -14725,10 +14386,10 @@ function _restoreConversation() {
   return restoration;
 }
 
-async function _restoreSavedConversation() {
+async function _restoreSavedConversation(chosen = '') {
   let unanswered = [];
   try {
-    const latestConv = await _fetchLatestActiveWebConversation();
+    const latestConv = chosen ? { id: chosen } : await _fetchLatestActiveWebConversation();
     if (_chatUserInteractedSinceLoad) {
       _chatSaveEnabled = true;
       return;
@@ -15499,7 +15160,8 @@ function renderCronsTab(jobs) {
 
 function cronDeliveryLabel(job) {
   const channel = String((job && job.delivery_channel) || '').toLowerCase();
-  return { telegram: 'Telegram', slack: 'Slack', discord: 'Discord' }[channel] || 'This web chat';
+  const first = { telegram: 'Telegram', slack: 'Slack', discord: 'Discord' }[channel] || 'This web chat';
+  return `${first}, then your other apps`;
 }
 
 
@@ -17512,6 +17174,10 @@ def _web_preferred_deliverable_artifact_paths(
     )
 
 
+# Two changes at once would each save a list without the other's.
+_CONNECTION_CHANGES = threading.RLock()
+
+
 def _imap_prefix_for_connection_ref(ref: object) -> str:
     return f"NULLION_IMAP_{_connection_env_key_from_reference(ref)}"
 
@@ -18036,13 +17702,16 @@ def _web_artifact_delivery_notice(
     found_after_reply: bool = False,
 ) -> str:
     from nullion.artifact_lifecycle import partial_artifact_delivery
+    from nullion.chat_operator import _own_words
     from nullion.response_fulfillment_contract import EMPTY_USER_VISIBLE_TEXTS
 
     if artifact_payloads and partial_artifact_delivery(tool_results or ()):
         return _strip_web_media_directive_lines(text)
     email_notice = _web_completed_email_attachment_notice(tool_results, artifact_payloads)
     if email_notice is not None:
-        return email_notice
+        # The receipt of the mail is put above an answer, and only without one it is the whole reply.
+        words = _own_words(text, tool_results)
+        return _web_normalize_completed_email_send_reply(words, tool_results) if words else email_notice
     if artifact_paths and not artifact_payloads:
         return (
             f"{text}\n\n"
@@ -18090,7 +17759,9 @@ def _web_reply_is_local_discovery_results(
     paths = _web_local_discovery_paths_from_tool_results(tool_results)
     if not paths:
         return False
-    return str(text or "").strip() == _web_local_discovery_results_reply(paths)
+    from nullion.chat_operator import _local_discovery_results_reply
+
+    return str(text or "").strip() == _local_discovery_results_reply("", paths)
 
 
 def _web_completed_email_attachment_notice(
@@ -18597,11 +18268,7 @@ def _web_direct_existing_artifact_signal_paths(
             if isinstance(matches, (list, tuple))
             else False
         )
-        if not (
-            output.get("action") == "deliver"
-            or output.get("direct_existing_artifact") is True
-            or has_artifact_match
-        ):
+        if not has_artifact_match:
             continue
         paths.extend(_web_file_search_match_paths_from_output(output))
     return tuple(dict.fromkeys(path for path in paths if str(path or "").strip()))
@@ -18646,13 +18313,6 @@ def _web_direct_existing_artifact_discovery_paths(
     return tuple(dict.fromkeys(paths))
 
 
-def _web_local_discovery_results_reply(paths: Iterable[str]) -> str:
-    unique_paths = tuple(dict.fromkeys(str(path) for path in paths if str(path or "").strip()))
-    count = len(unique_paths)
-    heading = f"I found {count} file{'s' if count != 1 else ''}:"
-    return "\n".join([heading, *(f"- {Path(path).name or path}" for path in unique_paths)]).strip()
-
-
 def _web_local_discovery_reply_for_tool_results(
     tool_results: list[ToolResult] | tuple[ToolResult, ...] | None,
     *,
@@ -18680,27 +18340,9 @@ def _web_local_discovery_reply_for_tool_results(
     paths = _web_local_discovery_paths_from_tool_results(tool_results)
     if not paths:
         return None
-    from nullion.chat_operator import _composed_local_discovery_reply_paths
-    from nullion.response_sanitizer import is_raw_tool_payload_reply
-    if _composed_local_discovery_reply_paths(str(reply or ""), paths, tool_results) and not is_raw_tool_payload_reply(
-            reply=str(reply or ""), tool_results=tool_results):
-        return None
-    return _web_local_discovery_results_reply(paths)
+    from nullion.chat_operator import _local_discovery_results_reply
 
-
-def _web_completed_run_cron_receipt_reply(
-    tool_results: list[ToolResult] | tuple[ToolResult, ...] | None,
-) -> str | None:
-    for result in reversed(tuple(tool_results or ())):
-        if result.tool_name != "run_cron" or normalize_tool_status(result.status) != "completed":
-            continue
-        output = result.output if isinstance(result.output, dict) else {}
-        for key in ("message", "result_text", "text", "final_text", "summary", "result"):
-            value = output.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-        return "Manual scheduled task run started."
-    return None
+    return _local_discovery_results_reply(reply, paths, tool_results)
 
 
 def _materialize_fetch_artifact_for_web(
@@ -19161,6 +18803,13 @@ def _approval_confirmation_text_for_web(approval, *, action: str, mode: str | No
     display = approval_display_from_request(approval)
     normalized_action = str(action or "").strip().lower()
     normalized_mode = str(mode or "").strip().lower()
+    from nullion.approvals import is_mcp_tool_approval
+    if is_mcp_tool_approval(approval):
+        from nullion.approval_display import mcp_decision_text
+
+        denied = normalized_action in {"deny", "reject"}
+        return mcp_decision_text(approval, "deny" if denied else normalized_mode or "once") + (
+            " Nullion will wait for your next instruction." if denied else " Continuing...")
     research = (getattr(approval, "context", None) or {}).get("research_budget")
     if isinstance(research, dict) and normalized_action in {"deny", "reject"}:
         findings = research_progress_text(research)
@@ -20233,6 +19882,12 @@ def create_app(runtime, orchestrator, registry):
                     **({"message_only": True} if message_only else {}),
                     **delivery_options,
                 ))
+            if channel == "phone":
+                from nullion.phone_chat import send_phone_platform_delivery
+
+                return run_platform_delivery(lambda: send_phone_platform_delivery(
+                    user_id=target, text=message, principal_id=cron_principal_id(job, f"phone:{target}"),
+                    message_only=message_only, **delivery_options))
         except (UnconfirmedDelivery, VerifiedUploadChanged):
             raise
         except Exception:
@@ -20256,6 +19911,23 @@ def create_app(runtime, orchestrator, registry):
                 )
             except Exception:
                 logger.debug("Could not send live scheduled Web publication", exc_info=True)
+
+    from nullion.app_deliveries import (
+        DELIVERED, OPEN, UNKNOWN, SharedResult, app_deliveries_for, app_name, save_in_web_chat, share_cron_result,
+    )
+
+    def _alert_open_pages(arrival: dict) -> None:
+        loop = _WEB_DELIVERY_LOOP
+        if loop is not None and not loop.is_closed():
+            asyncio.run_coroutine_threadsafe(_send_to_open_pages({"type": "delivery_alert", **arrival}), loop)
+
+    # Everything Nullion sends on its own is stored here once and reaches every app of its person.
+    app_deliveries = app_deliveries_for(runtime)
+    app_deliveries.load_settings = load_settings
+    app_deliveries.alert_web = _alert_open_pages
+    app_deliveries.save_web = partial(
+        save_in_web_chat, runtime=runtime, publish=_broadcast_cron_web_publication,
+        describe_artifacts=lambda paths, **options: _web_artifact_descriptors(runtime, paths, **options))
 
     web_cron_publication = WebCronPublication(
         runtime, tracker_health_path, _broadcast_cron_web_publication,
@@ -20485,6 +20157,7 @@ def create_app(runtime, orchestrator, registry):
                 health_store_path=tracker_health_path,
                 publish_web_delivery=_publish_cron_web_delivery,
                 load_current_job=load_current_cron_job,
+                share_result=partial(share_cron_result, app_deliveries),
             )
         if budget_resume is not None:
             from nullion.scheduled_budget import run_scheduled_continuation
@@ -20544,7 +20217,12 @@ def create_app(runtime, orchestrator, registry):
                     checkpoint_request_completion(runtime, conversation_id=conv_id)
                 except Exception:
                     logger.warning("Could not checkpoint tracker notification receipt", exc_info=True)
-            return delivered
+            shared = app_deliveries.share(
+                SharedResult(id=f"job-status:{notice_id}", workspace_id=job.workspace_id or "workspace_admin", kind="notice",
+                             text=scheduled_task_delivery_text(display_job, text, run_label="Doctor"),
+                             facts={"chat_metadata": {"source": "doctor_cron_monitor", "notification_kind": kind}}),
+                came_from=conv_id, state=DELIVERED if delivered else OPEN, conversation_id=conv_id)
+            return delivered or shared
 
         from nullion.doctor_crons import sync_cron_doctor_action
         return dispatch_tracker_updates(tracker_health_path, jobs, resolve_route=route, send=send, now=now,
@@ -20770,6 +20448,29 @@ def create_app(runtime, orchestrator, registry):
                                 runtime_store_getter=lambda: runtime.store)
 
     def _deliver_live_tracker(job, text, notice_id):
+        from nullion.live_tracking import notice_asks
+
+        conv_id, asks = job["conversation_id"], notice_asks(_live_store, job, notice_id)
+        facts = {"chat_metadata": {"source": "live_tracker", "live_tracker_id": job["id"]}}
+        # A number counts only in the tracker's own chat, so the other apps say where that is.
+        copy = f"{text}\n\nAnswer in {app_name(conv_id)}, where you started this tracker." if asks else text
+
+        def share(state):
+            return app_deliveries.share(SharedResult(id=f"tracker:{notice_id}", workspace_id=job["workspace_id"], text=copy,
+                kind="tracker", facts=facts, principal_id=conv_id), came_from=conv_id, state=state, conversation_id=conv_id)
+
+        try:
+            delivered = _deliver_live_tracker_there(job, text, notice_id)
+        except UnconfirmedDelivery:
+            share(UNKNOWN)
+            raise
+        if delivered:
+            share(DELIVERED)
+            return True
+        # A question keeps trying in its own chat, because only there it can be answered.
+        return share(UNKNOWN if asks else OPEN) and not asks
+
+    def _deliver_live_tracker_there(job, text, notice_id):
         from nullion.events import make_event
         conv_id = job["conversation_id"]
         from nullion.users import parse_messaging_chat
@@ -20780,6 +20481,12 @@ def create_app(runtime, orchestrator, registry):
         history = get_chat_store()
         if any((m.get("metadata") or {}).get("live_notice_id") == notice_id for m in history.load_messages(conv_id, limit=100)):
             return True
+        metadata = {"source":"live_tracker", "live_tracker_id":job["id"], "live_notice_id":notice_id}
+        offer_id = job.get("extension_offer_id")
+        offer = _live_store.extension_offer(offer_id) if offer_id else None
+        if offer and offer["notice_id"] == notice_id:
+            metadata["live_tracker_extension_choice"] = offer_id
+            metadata["live_tracker_choice_created_at"] = utcnow().isoformat()
         if channel == "web":
             visible = prepare_reply_for_platform_delivery(text, principal_id=conv_id, allow_attachments=False).text
         else:
@@ -20803,17 +20510,16 @@ def create_app(runtime, orchestrator, registry):
                 if not token: return False
                 sent = run_platform_delivery(lambda: send_discord_platform_delivery(
                     bot_token=token, channel_id=target, text=text, principal_id=conv_id, message_only=True))
+            elif channel == "phone":
+                from nullion.phone_chat import send_phone_platform_delivery
+                sent = run_platform_delivery(lambda: send_phone_platform_delivery(
+                    user_id=target, text=text, principal_id=conv_id, message_only=True, metadata=metadata))
             else:
                 return False
             if not sent: return False
-        metadata = {"source":"live_tracker", "live_tracker_id":job["id"], "live_notice_id":notice_id}
-        offer_id = job.get("extension_offer_id")
-        offer = _live_store.extension_offer(offer_id) if offer_id else None
-        if offer and offer["notice_id"] == notice_id:
-            metadata["live_tracker_extension_choice"] = offer_id
-            metadata["live_tracker_choice_created_at"] = utcnow().isoformat()
         try:
-            history.save_message(conv_id, "bot", visible, channel=channel, channel_label=channel.title(),
+            if channel != "phone":  # There the delivery itself saves the message.
+                history.save_message(conv_id, "bot", visible, channel=channel, channel_label=channel.title(),
                 metadata=metadata)
         except Exception:
             if channel == "web":
@@ -21957,7 +21663,7 @@ def create_app(runtime, orchestrator, registry):
         from nullion.approvals import is_boundary_permit_active, is_permission_grant_active
         from nullion.connections import workspace_id_for_principal
         from nullion.policy import BoundaryKind, normalize_outbound_network_selector, permission_owner_candidates
-        from nullion.member_approvals import is_member_limit_card, member_display_name, requester_line
+        from nullion.member_approvals import decided_by_member, member_display_name, requester_line
         from nullion.users import load_user_registry, member_principal
 
         def requester_name(principal_id):
@@ -21986,6 +21692,9 @@ def create_app(runtime, orchestrator, registry):
                 "revoked_at": grant.revoked_at.isoformat() if grant.revoked_at else None,
                 "active": active,
             })
+        from nullion.approval_decisions import standing_selector
+        from nullion.approval_display import account_permission_words
+
         active_rules_by_approval: dict[str, list[str]] = {}
         boundary_rules = []
         now = datetime.now(UTC)
@@ -22007,6 +21716,7 @@ def create_app(runtime, orchestrator, registry):
                 "boundary_kind": str(getattr(rule.kind, "value", rule.kind)),
                 "mode": str(getattr(rule.mode, "value", rule.mode)),
                 "selector": rule.selector,
+                "name": account_permission_words(rule.selector),
                 "created_by": rule.created_by,
                 "created_at": rule.created_at.isoformat(),
                 "expires_at": rule.expires_at.isoformat() if rule.expires_at else None,
@@ -22017,8 +21727,7 @@ def create_app(runtime, orchestrator, registry):
         # Older rules did not store approval ids in reason; match by principal and selector.
         for approval in store.list_approval_requests():
             ctx = approval.context if isinstance(approval.context, dict) else {}
-            selectors = ctx.get("selector_candidates") if isinstance(ctx.get("selector_candidates"), dict) else {}
-            selector = selectors.get("always_allow") if isinstance(selectors.get("always_allow"), str) else None
+            selector = standing_selector(approval)
             boundary_kind_value = str(ctx.get("boundary_kind") or "")
             if selector and boundary_kind_value == BoundaryKind.OUTBOUND_NETWORK.value:
                 selector = normalize_outbound_network_selector(selector)
@@ -22104,7 +21813,7 @@ def create_app(runtime, orchestrator, registry):
             if status_value == "pending" and saved and saved[0] not in {"", "pending"}:
                 status_value, decided_at, decided_by = saved
                 approvals_answered += 1
-            if is_member_limit_card(a):
+            if decided_by_member(a):
                 continue  # Their own answer and their own choice, shown only in their chat.
             context = a.context if isinstance(a.context, dict) else {}
             approval_display = approval_display_from_request(a)
@@ -22758,9 +22467,9 @@ def create_app(runtime, orchestrator, registry):
                     revoked += 1
             approval = runtime.store.get_approval_request(approval_id)
             from nullion.policy import permission_owner_candidates
-            ctx = approval.context if approval is not None and isinstance(approval.context, dict) else {}
-            selectors = ctx.get("selector_candidates") if isinstance(ctx.get("selector_candidates"), dict) else {}
-            selector = selectors.get("always_allow") if isinstance(selectors.get("always_allow"), str) else None
+            from nullion.approval_decisions import standing_selector
+
+            selector = standing_selector(approval) if approval is not None else None
             for rule in runtime.store.list_boundary_policy_rules():
                 if rule.revoked_at is not None:
                     continue
@@ -22799,7 +22508,7 @@ def create_app(runtime, orchestrator, registry):
             from nullion.approval_decisions import approve_request_with_mode, normalize_approval_mode
 
             mode = normalize_approval_mode(body.get("mode", "once"))
-            expires_at = _permission_memory_expires_at(body.get("expires")) if mode == "always" else None
+            expires_at = _permission_memory_expires_at(body.get("expires")) if mode in {"always", "service"} else None
             with _runtime_turn_guard():
                 decision = await asyncio.to_thread(
                     approve_request_with_mode, runtime, approval_id,
@@ -23043,6 +22752,18 @@ def create_app(runtime, orchestrator, registry):
         except Exception as exc:
             return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
+    @app.get("/api/approvals/{approval_id}/input")
+    def approval_input(approval_id: str):
+        """The whole input of a connection's tool. Its card shows only the first words of long values."""
+        from nullion.approvals import is_mcp_tool_approval
+        from nullion.mcp_input import full_input
+
+        approval = runtime.store.get_approval_request(approval_id)
+        if not is_mcp_tool_approval(approval):
+            return JSONResponse({"error": "This request no longer exists."}, status_code=404)
+        text, complete = full_input(runtime.store, approval)
+        return JSONResponse({"text": text, "complete": complete})
+
     @app.post("/api/approve/{approval_id}")
     async def approve(approval_id: str, request: Request):
         with _runtime_turn_guard():
@@ -23088,7 +22809,7 @@ def create_app(runtime, orchestrator, registry):
                         return None
                     try:
                         origin = _suspended_turn_origin_channel(suspended_turn)
-                        if suspended_turn.task_id and suspended_turn.group_id and origin in {"telegram", "discord", "slack"}:
+                        if suspended_turn.task_id and suspended_turn.group_id and origin in {"telegram", "discord", "slack", "phone"}:
                             # Only the original service may consume this approval.
                             return {"type": "message", "text": "Approval saved for the original chat."}
                         if origin == "telegram":
@@ -23186,6 +22907,9 @@ def create_app(runtime, orchestrator, registry):
                         status_code=410,
                         )
                 from nullion.approvals import is_calendar_change_approval
+                from nullion.member_approvals import require_own_answer
+
+                require_own_answer(req)  # Before anything of an answered card continues here.
                 if suspended_turn is not None and (req.resource == "email_send" or is_calendar_change_approval(req)):
                     from nullion.approval_resume import scheduled_destination_matches
 
@@ -23275,7 +22999,7 @@ def create_app(runtime, orchestrator, registry):
                     run_expires_at = None
                 else:
                     mode = normalize_approval_mode(body.get("mode", "once"))
-                    expires_at = _permission_memory_expires_at(body.get("expires")) if mode == "always" else None
+                    expires_at = _permission_memory_expires_at(body.get("expires")) if mode in {"always", "service"} else None
                     run_expires_at = _web_session_allow_expires_at() if mode == "run" else None
                 decision = await asyncio.to_thread(
                     approve_request_with_mode, runtime,
@@ -25453,20 +25177,21 @@ def create_app(runtime, orchestrator, registry):
         if not isinstance(body, dict):
             return JSONResponse({"ok": False, "error": "invalid connection test payload"}, status_code=400)
         try:
-            return JSONResponse(_provider_connection_test_details(body))
+            return JSONResponse(await asyncio.to_thread(_provider_connection_test_details, body))
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=502)
 
-    @app.post("/api/connections")
-    async def post_connections(request: Request):
+    def _save_connection_list(body: dict[str, Any], *, own_keys: bool = False) -> JSONResponse:
+        """Save the whole list. `own_keys` says that the names of new keys were chosen by connection_setup."""
         from nullion.connections import (clean_auth_header, clean_request_headers, load_connection_registry,
-                                         normalize_connection_text, save_connection_registry)
+                                         name_new_connectors, normalize_connection_text, save_connection_registry)
+        from nullion.connection_setup import end_permissions, names_of_other_settings
 
-        body = await request.json()
-        if not isinstance(body, dict):
-            return JSONResponse({"ok": False, "error": "invalid connections payload"}, status_code=400)
+        if not isinstance(body.get("connections"), list):
+            return JSONResponse({"ok": False, "error": "The list of connections is missing."}, status_code=400)
+        before = load_connection_registry().connections
         try:
             env_updates: dict[str, str] = {}
             raw_connections = body.get("connections", [])
@@ -25556,6 +25281,9 @@ def create_app(runtime, orchestrator, registry):
                             status_code=400,
                         )
                     env_updates[credential_name] = credential_value
+            if not own_keys and (taken := sorted(names_of_other_settings().intersection(env_updates))):
+                return JSONResponse({"ok": False, "error": f"{taken[0]} belongs to another setting of Nullion. "
+                                     "Use a different name for this key."}, status_code=400)
             if has_connector_connection:
                 env_updates["NULLION_CONNECTOR_ACCESS_ENABLED"] = "true"
             bindings: dict[str, str] = {}
@@ -25598,9 +25326,14 @@ def create_app(runtime, orchestrator, registry):
                 _write_env_updates(env_path, env_updates)
                 os.environ.update(env_updates)
                 _hot_reload_live_config(reason="connection settings save")
+            name_new_connectors(raw_connections)
             save_connection_registry(body)
             _clear_web_stable_context_cache(reason="connection settings save")
             connection_registry = load_connection_registry()
+            # What was allowed for a service must not count for another one under its name.
+            if end_permissions(runtime.store, before, connection_registry.connections):
+                runtime.checkpoint()
+                _invalidate_status_cache()
             if email_disconnected:
                 for tool_name in ("email_search", "email_read", "email_send"):
                     registry.unregister(tool_name)
@@ -25628,6 +25361,101 @@ def create_app(runtime, orchestrator, registry):
         except Exception as exc:
             return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
         return JSONResponse({"ok": True, "registry": connection_registry.to_dict()})
+
+    def _answer_text(reply: JSONResponse) -> str:
+        return str(json.loads(reply.body).get("error") or "The connection could not be saved.")
+
+    def _change_connection(body: dict[str, Any]) -> dict[str, Any]:
+        """One change by one person, applied to the list as it is now. A page opened earlier can't undo others."""
+        from nullion import connection_setup as setup
+        from nullion.connections import _coerce_connection, load_connection_registry
+
+        action, connection_id = body.get("action"), str(body.get("connection_id") or "")
+        if action == "rename_workspaces":
+            names = body.get("names") if isinstance(body.get("names"), dict) else {}
+            with _CONNECTION_CHANGES:
+                records = [row.to_dict() for row in load_connection_registry().connections]
+                if any(record["workspace_id"] in names for record in records):
+                    for record in records:
+                        record["workspace_id"] = names.get(record["workspace_id"], record["workspace_id"])
+                    reply = _save_connection_list({"connections": records}, own_keys=True)
+                    if reply.status_code != 200:
+                        raise ValueError(_answer_text(reply))
+            return {"ok": True}
+        found = next((row for row in load_connection_registry().connections if row.connection_id == connection_id), None)
+        if action != "save" and found is None:
+            raise ValueError("This connection no longer exists. Someone removed it in the meantime.")
+        check = prepared = None
+        if action in {"save", "check"}:
+            # Contacting a service can take a while, so other changes don't wait for it.
+            prepared = (setup.prepare_connection(body, load_connection_registry().connections) if action == "save"
+                        else setup.PreparedConnection(found.to_dict()))
+            if action == "check" or body.get("check") is not False:
+                check = setup.check_connection(prepared, _provider_connection_test_details, look_for_mcp=action == "check")
+                if action == "save" and not check["ok"]:
+                    return {"ok": False, "check": check}
+            if action == "check" and not check.get("protocol"):
+                return {"ok": True, "check": check}
+        with _CONNECTION_CHANGES:
+            rows = load_connection_registry().connections
+            found = next((row for row in rows if row.connection_id == connection_id), None)
+            if action != "save" and found is None:
+                raise ValueError("This connection no longer exists. Someone removed it in the meantime.")
+            records = [row.to_dict() for row in rows]
+            position = rows.index(found) if found is not None else len(rows)
+            forget: dict[str, str] = {}
+            if action == "save":
+                checked = prepared.record
+                prepared = setup.prepare_connection({**body, "connection_id": connection_id}, rows)
+                # The check already kept what the service offers under this ID.
+                record = {**prepared.record, "connection_id": checked["connection_id"], **({"protocol": check["protocol"]} if check and check.get("protocol") else {})}
+                records[position:position + 1] = [{**record, "_env_updates": {
+                    name: value for name, value in prepared.settings.items() if value}}]
+                forget = {name: "" for name, value in prepared.settings.items() if not value}
+            elif action == "check":
+                if (found.provider_profile, found.credential_ref) != (
+                        prepared.record.get("provider_profile"), prepared.record.get("credential_ref")):
+                    raise ValueError("This connection was changed during the check. Check it again.")
+                records[position]["protocol"] = check["protocol"]
+            elif action == "switch":
+                records[position]["active"] = body.get("active") is True
+            elif action == "remove":
+                del records[position]
+            else:
+                raise ValueError("This change is not known.")
+            reply = _save_connection_list({"connections": records}, own_keys=True)
+            if reply.status_code != 200:
+                raise ValueError(_answer_text(reply))
+            now = load_connection_registry().connections
+            if action == "remove":
+                forget = setup.settings_to_forget(found, now)  # After saving: a failed removal keeps its key.
+            if forget:
+                _write_env_updates(_find_env_path(), forget)
+                os.environ.update(forget)
+        saved = next((row for row in now if row.connection_id == (
+            records[position]["connection_id"] if position < len(records) else "")), None)
+        return {"ok": True, "check": check, "connection": saved.to_dict() if saved and action != "remove" else None}
+
+    @app.post("/api/connections")
+    async def post_connections(request: Request):
+        body = await request.json()
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "invalid connections payload"}, status_code=400)
+        with _CONNECTION_CHANGES:
+            return _save_connection_list(body)
+
+    @app.post("/api/connections/change")
+    async def post_connection_change(request: Request):
+        body = await request.json()
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "invalid connection payload"}, status_code=400)
+        try:
+            return JSONResponse(await asyncio.to_thread(_change_connection, body))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=400)
+        except Exception as exc:
+            logger.exception("Could not change a connection")
+            return JSONResponse({"ok": False, "error": shown_error(exc)}, status_code=500)
 
     @app.post("/api/preferences")
     async def post_preferences(request: Request):
@@ -25774,6 +25602,23 @@ def create_app(runtime, orchestrator, registry):
             events = events[-5:]
         return JSONResponse({"ok": True, "events": [event.to_dict() for event in events]})
 
+    async def _send_to_open_pages(message: dict[str, object]) -> None:
+        payload = json.dumps(message)
+        stale: list[WebSocket] = []
+        for client in list(_WEB_GATEWAY_CLIENTS):
+            try:
+                await client.send_text(payload)
+            except Exception:
+                stale.append(client)
+        for client in stale:
+            _WEB_GATEWAY_CLIENTS.discard(client)
+
+    @app.get("/api/deliveries/arrived")
+    async def arrived_deliveries(after: int | None = None):
+        """What came on its own while this page or phone was away. Without ``after`` only the newest number."""
+        found = await asyncio.to_thread(app_deliveries.arrived, after if after is not None else 2 ** 62)
+        return JSONResponse({"ok": True, **found})
+
     async def _broadcast_web_background_message(
         conversation_id: str,
         text: str,
@@ -25795,7 +25640,7 @@ def create_app(runtime, orchestrator, registry):
         is_error: bool = False,
         created_at: str | None = None,
     ) -> None:
-        payload = json.dumps({
+        await _send_to_open_pages({
             "type": "task_status" if is_status and group_id else "background_message",
             "conversation_id": conversation_id,
             "text": text,
@@ -25814,14 +25659,6 @@ def create_app(runtime, orchestrator, registry):
             **({"tool_status": tool_status} if tool_status else {}),
             **({"artifacts": artifacts} if artifacts else {}),
         })
-        stale: list[WebSocket] = []
-        for client in list(_WEB_GATEWAY_CLIENTS):
-            try:
-                await client.send_text(payload)
-            except Exception:
-                stale.append(client)
-        for client in stale:
-            _WEB_GATEWAY_CLIENTS.discard(client)
 
     async def _send_web_reminder(chat_id: str, text: str) -> bool:
         if not str(chat_id or "").startswith("web:"):
@@ -25884,6 +25721,43 @@ def create_app(runtime, orchestrator, registry):
                 logger.warning("Could not scan pending Web cron publications", exc_info=True)
             await asyncio.sleep(1)
 
+    async def _repeat(work, seconds: float, what: str) -> None:
+        while True:
+            try:
+                await asyncio.to_thread(work)
+            except Exception:
+                logger.warning("Could not %s", what, exc_info=True)
+            await asyncio.sleep(seconds)
+
+    def _bring_to_web() -> None:
+        app_deliveries.deliver_due(web=True)
+        app_deliveries.alert_open_pages()
+
+    def _close_answered_cards() -> None:
+        from nullion.app_deliveries import edit_card, settled_cards
+
+        app_deliveries.close_answered_cards(settled_cards(runtime), partial(edit_card, app_deliveries))
+
+    async def _start_app_deliveries() -> None:
+        await asyncio.to_thread(app_deliveries.recover)
+        await asyncio.to_thread(app_deliveries.web_runs)
+        app.state.nullion_app_delivery_tasks = [asyncio.create_task(_repeat(*work)) for work in (
+            (_bring_to_web, 1, "bring results to the web chat"),
+            (partial(app_deliveries.deliver_due, web=False), 2, "bring results to the other apps"),
+            (_close_answered_cards, 5, "close answered cards"),
+            (app_deliveries.web_runs, 20, "say that the web app runs"),
+            (app_deliveries.clean_up, 6 * 3600, "remove old delivery records"),
+        )]
+
+    async def _stop_app_deliveries() -> None:
+        tasks = getattr(app.state, "nullion_app_delivery_tasks", ())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    app.router.on_startup.append(_start_app_deliveries)
+    app.router.on_shutdown.append(_stop_app_deliveries)
+
     async def _start_delivery_recovery() -> None:
         app.state.nullion_web_cron_publication_task = asyncio.create_task(_recover_web_cron_publications())
         if hasattr(orchestrator, "run_delivery_recovery"):
@@ -25892,6 +25766,14 @@ def create_app(runtime, orchestrator, registry):
                 orchestrator.run_delivery_recovery(runtime, surface="web"))
 
     app.router.on_startup.append(_start_delivery_recovery)
+
+    from nullion.phone_service import PhoneService
+    from nullion.phone_settings import add_phone_routes
+
+    add_phone_routes(
+        app, PhoneService(checkpoint=Path(getattr(runtime, "checkpoint_path", None) or Path.home() / ".nullion" / "runtime.db"),
+                          env_file=_find_env_path()),
+        save=lambda values: _write_env_updates(_find_env_path(), values), settings_changed=_refresh_live_app_settings)
     if add_event_handler is not None:
         add_event_handler("startup", _start_chat_startup_warmup)
         add_event_handler("startup", _start_reminder_delivery_loop)
@@ -25922,7 +25804,7 @@ def create_app(runtime, orchestrator, registry):
                 channel, _sep, target = normalized_conversation_id.partition(":")
                 if (chat := parse_messaging_chat(normalized_conversation_id)) is not None:
                     target = chat.target_id
-                if cron_job is None or channel not in {"telegram", "slack", "discord"}:
+                if cron_job is None or channel not in {"telegram", "slack", "discord", "phone"}:
                     return False
                 text = str(text or "").strip()
                 if not text:
@@ -26185,6 +26067,9 @@ def create_app(runtime, orchestrator, registry):
                 req = store.get_approval_request(approval_id)
                 if req is None:
                     return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
+                from nullion.member_approvals import require_own_answer
+
+                require_own_answer(req)
                 confirmation_text = _approval_confirmation_text_for_web(req, action="deny")
                 await asyncio.to_thread(runtime.deny_approval_request, approval_id, actor="operator")
                 from nullion.member_approvals import tell_member_denied
@@ -26236,6 +26121,7 @@ def create_app(runtime, orchestrator, registry):
             attachments = payload.get("attachments")
             if not user_text:
                 return JSONResponse({"type": "error", "text": "Message is empty."}, status_code=400)
+            _note_fresh_web_chat(runtime, payload)
 
             if _is_new_command(user_text):
                 _record_web_conversation_reset(runtime, conv_id)
@@ -26894,6 +26780,7 @@ def create_app(runtime, orchestrator, registry):
                     continue
                 turn_id = str(payload.get("turn_id") or f"turn-web-{uuid4().hex[:12]}")
                 payload["turn_id"] = turn_id
+                _note_fresh_web_chat(runtime, payload)
                 if is_stop_command_text(user_text):
                     conv_id = str(payload.get("conversation_id") or "web:0")
                     await stop_active_web_session(conv_id, turn_id)
@@ -27211,60 +27098,11 @@ def _is_new_command(text: str) -> bool:
     return is_new_command_text(text)
 
 
-def _delete_runtime_messages(runtime, belongs=None, *, conversation_ids=None):
-    """Remove messages where they are saved, and from the memory of this process."""
-    from nullion.chat_deletion import DeletedMessages, delete_messages, forget_deleted_messages
-    from nullion.history_index import forget_history_indexes
-
-    if not _has_runtime_database(runtime):
-        return DeletedMessages()
-    runtime.checkpoint()  # What only this process knows so far goes with the rest.
-    deleted = delete_messages(runtime.checkpoint_path, belongs, conversation_ids=conversation_ids)
-    forget_deleted_messages(runtime.store, runtime.checkpoint_path)
-    forget_history_indexes()
-    return deleted
-
-
-def _has_runtime_database(runtime) -> bool:
-    path = getattr(runtime, "checkpoint_path", None)
-    return path is not None and Path(path).suffix.lower() in {".db", ".sqlite", ".sqlite3"} and Path(path).exists()
-
-
-def _delete_chat(runtime, delete_from_list, conversation_id: str) -> None:
-    # The list goes last: if the database is busy, the chat stays visible and can be deleted again.
-    _delete_runtime_messages(runtime, conversation_ids=[conversation_id])
-    _end_waiting_requests(runtime, [conversation_id])
-    delete_from_list(conversation_id)
-    _record_web_conversation_reset(runtime, conversation_id)
-
-
-def _end_waiting_requests(runtime, conversation_ids, belongs=lambda _moment: True, *, turns=None) -> None:
-    """End what waits for a yes in deleted chats. It holds their words, and an answer would bring them back.
-
-    Not every request knows its question. Then the time of the request decides.
-    """
-    from nullion.approval_resume import end_request
-    from nullion.approvals import ApprovalStatus
-
-    for held in runtime.store.list_suspended_turns():
-        asked = held.created_at if held.created_at.tzinfo else held.created_at.replace(tzinfo=UTC)
-        question = held.conversation_id, (held.resume_token or {}).get("conversation_turn_id")
-        known = turns is not None and question[1]
-        if held.conversation_id not in conversation_ids or not (question in turns if known else belongs(asked)):
-            continue
-        approval = runtime.store.get_approval_request(held.approval_id)
-        try:
-            if approval is not None and approval.status is ApprovalStatus.PENDING:
-                runtime.deny_approval_request(held.approval_id, actor="runtime", reason="Its chat was deleted.")
-            elif approval is None or approval.status is ApprovalStatus.DENIED:
-                end_request(runtime, held.approval_id)
-        except (KeyError, ValueError):  # Somebody answered it at the same moment. What was allowed goes on.
-            logger.info("A request of a deleted chat was answered already", exc_info=True)
-
-
 def _delete_chat_day(runtime, store, channel: str, date: str) -> int:
     """Delete the messages of one day in the person's own time zone. Return how many the list lost."""
+    from nullion.app_deliveries import app_deliveries_for
     from nullion.chat_store import _local_history_timezone
+    from nullion.phone_store import forget_files_of_chats
 
     zone = _local_history_timezone()
 
@@ -27275,29 +27113,22 @@ def _delete_chat_day(runtime, store, channel: str, date: str) -> int:
     chats = [chat["id"] for chat in store.list_conversations_for_channel_date(channel, date)]
     deleted = _delete_runtime_messages(runtime, on_that_day, conversation_ids=chats)
     _end_waiting_requests(runtime, chats, on_that_day, turns=deleted.turns)
+    app_deliveries_for(runtime).forget_chats(on_that_day, conversation_ids=chats)
+    forget_files_of_chats(on_that_day, chats)
     count, empty = store.delete_messages(on_that_day, channel=channel, gone=deleted.turns, kept=deleted.kept)
     for conversation_id in empty:
         _record_web_conversation_reset(runtime, conversation_id)
     return count
 
 
-def _record_web_conversation_reset(runtime, conversation_id: str, *, history_retained: bool = False) -> None:
-    reset_conversation_session(runtime, conversation_id, history_retained=history_retained, checkpoint=False)
-    if not history_retained:
-        from nullion.history_index import forget_history_indexes
-
-        forget_history_indexes()  # Its rows come from the store that just let go of this chat.
-    checkpoint_events = getattr(runtime, "checkpoint_conversation_events", None)
-    if callable(checkpoint_events):
-        try:
-            checkpoint_events(conversation_id=conversation_id, timeout_seconds=0.1)
-        except Exception:
-            logger.debug("Conversation reset checkpoint deferred", exc_info=True)
-            _schedule_web_checkpoint(runtime)
-    else:
-        checkpoint = getattr(runtime, "checkpoint", None)
-        if callable(checkpoint):
-            checkpoint()
+def _note_fresh_web_chat(runtime, payload: Mapping[str, object]) -> None:
+    """Save that a new chat was started on purpose, so nothing from the person's other chats goes on in it."""
+    conversation_id = str(payload.get("conversation_id") or "")
+    if payload.get("started_anew") is not True or not conversation_id.startswith("web:"):
+        return
+    if not any(runtime.store.list_recent_conversation_events(conversation_id, event_type=kind, limit=1)
+               for kind in ("conversation.chat_turn", "conversation.session_reset")):
+        _record_web_conversation_reset(runtime, conversation_id, history_retained=True)
 
 
 def _parse_history_timestamp(value: object) -> datetime | None:
@@ -28338,7 +28169,9 @@ _OLD_CHATS_DELETED: dict[str, datetime] = {}  # Up to when, for each database. T
 
 
 def _delete_old_chats(runtime, cutoff: datetime) -> int:
+    from nullion.app_deliveries import app_deliveries_for
     from nullion.chat_store import get_chat_store
+    from nullion.phone_store import forget_files_of_chats
 
     database = str(runtime.checkpoint_path)
     if _OLD_CHATS_DELETED.get(database) == cutoff:
@@ -28348,6 +28181,8 @@ def _delete_old_chats(runtime, cutoff: datetime) -> int:
         return moment < cutoff
 
     deleted = _delete_runtime_messages(runtime, is_old)
+    app_deliveries_for(runtime).forget_chats(is_old)
+    forget_files_of_chats(is_old)
     get_chat_store().delete_messages(is_old, gone=deleted.turns, kept=deleted.kept)
     _OLD_CHATS_DELETED[database] = cutoff
     return deleted.count
@@ -29641,8 +29476,8 @@ def _resume_web_turn_from_snapshot(runtime, *, approval_id: str, orchestrator, r
     approval = store.get_approval_request(approval_id)
     if approval is None or getattr(approval.status, "value", approval.status) != "approved":
         return None
-    from nullion.member_approvals import approval_member
-    if approval_member(approval):
+    from nullion.member_approvals import approval_member, own_memory_member
+    if approval_member(approval) or own_memory_member(approval):
         # Only resume_member_request continues these. This path would use the browser's own permissions.
         return {"type": "message", "text": "This request continues in the chat of the person who asked."}
 
@@ -29874,14 +29709,16 @@ def _resume_web_turn_from_snapshot(runtime, *, approval_id: str, orchestrator, r
             tool_results=tool_results,
             source="agent",
         )
-    from nullion.chat_operator import _deferred_run_cron_receipt_reply, _manual_cron_has_independent_outcomes
+    from nullion.chat_operator import (
+        _completed_run_cron_receipt_reply, _deferred_run_cron_receipt_reply, _manual_cron_has_independent_outcomes, _own_words,
+    )
 
-    completed_run_cron_reply = _web_completed_run_cron_receipt_reply(tool_results)
+    completed_run_cron_reply = _completed_run_cron_receipt_reply(tool_results)
     mixed_manual_cron = (_manual_cron_has_independent_outcomes(result.response_presentation)
                         and _deferred_run_cron_receipt_reply(tool_results))
     if project_reply:
         if completed_run_cron_reply and not mixed_manual_cron:
-            final_text = completed_run_cron_reply
+            final_text = _own_words(final_text, tool_results) or completed_run_cron_reply
         filtered_artifact_paths = _web_filter_artifact_paths_to_reply_paths(
             runtime,
             reply=final_text,

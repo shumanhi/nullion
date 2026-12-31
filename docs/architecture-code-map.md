@@ -9,12 +9,17 @@ Part of [Runtime architecture](architecture.md), which holds the core rules.
 | Dispatch and amendments | `turn_dispatch_graph.py`, `messaging_turn_graph.py` |
 | Tool execution | `agent_orchestrator.py`, `tools.py`, `runtime.py` |
 | Presentation and files | `response_sanitizer.py`, `artifact_lifecycle.py`, `picture_files.py` (opening pictures), `static_html.py` (pages without scripts) |
-| Messaging delivery | `messaging_adapters.py` and each platform's `*_app.py` |
-| Recurring work | `crons.py`, `cron_delivery.py`, `doctor_crons.py` |
+| Messaging delivery | `messaging_adapters.py` and each platform's `*_app.py`, recorded voice messages in `voice_messages.py` |
+| Final answer of a request | `agent_turn/completion.py`, an answer that was handed in earlier in `agent_turn/held_answer.py` |
+| Saved connections and MCP | `connection_setup.py` (add, change, check, remove), `connector_mcp.py` (the protocol), `mcp_input.py` (what a card shows of a tool's input) |
+| Phone app | `phone_app.py` (who may do what), `phone_chat.py`, `phone_history.py`, `phone_store.py`, `phone_link.py` (the connection), `phone_envelopes.py` (keys and sealed messages), `phone_libraries.py`, `phone_service.py` (keeps it running), `phone_push.py` (alerts), `phone_settings.py`, `phone_own_server.py` (the person's own Cloudflare account), page and server in `phone_server/` |
+| The person's other chats as context | `other_chats.py` |
+| Recurring work | `crons.py`, `cron_delivery.py`, `app_deliveries.py`, `doctor_crons.py` |
 | Live observations | `live_tracking.py`, `live_tracking_tools.py`, `tracker_cart_step.py`, `tracker_order.py` |
 | Own trackers, jobs and reminders named in a message | `known_items.py` |
 | Browser | `plugins/browser_plugin/` |
 | Limits for terminal commands | `command_sandbox.py` |
+| IDs that no person sees | `internal_ids.py` |
 | Web controls and API | `web_app.py` |
 
 For contributor workflows and verification boundaries, use [Testing](e2e-testing.md)

@@ -48,6 +48,11 @@ Before running Nullion against sensitive workspaces or connected accounts:
   the accounts signed in there.
 - Follow along when a browser task involves money or a binding booking. Nullion asks
   before the last step, but it can't recognize that step on every website.
+- Connect a phone only from its home screen app, never in the browser that Nullion uses.
+  Send the link for a member only to that person: whoever opens it first is connected as
+  them. Remove a lost phone in Settings > Connections > Phone. The server of the phone app
+  can't read messages. But someone who took it over could hand out a changed page, and
+  then read your chats, write as you and allow what Nullion asks you to approve.
 - Ask about private matters in a private chat. Everyone in a Slack or Discord
   channel can read the answers there.
 - Approve shell commands with care. Nullion doesn't hand them the keys and tokens of

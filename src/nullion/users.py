@@ -29,6 +29,9 @@ _USERS_PATH = _nullion_home() / "users.json"
 log = logging.getLogger(__name__)
 
 _ADMIN_ID = "admin"
+# Chat apps. A conversation there is named "<channel>:<person>". For the phone app the person is the user ID.
+MESSAGING_CHANNELS = frozenset({"telegram", "slack", "discord", "phone"})
+_SHARED_CHANNELS = frozenset({"slack", "discord"})  # Here an ID can also name the place where several people read.
 _ADMIN_WORKSPACE_ID = "workspace_admin"
 
 
@@ -148,6 +151,7 @@ def _coerce_user(raw: object) -> NullionUser | None:
     if role not in {"admin", "member"}:
         role = "member"
     user_id = str(raw.get("user_id") or uuid.uuid4().hex).strip() or uuid.uuid4().hex
+    user_id = user_id.replace(":chat:", "-chat-")       # In the name of a phone chat that begins the chat.
     workspace_id = str(raw.get("workspace_id") or _workspace_id_for_name(display_name)).strip()
     if role == "admin":
         user_id = _ADMIN_ID
@@ -302,6 +306,8 @@ def is_authorized_messaging_identity(
     identity_text = _normalize_chat_id(identity)
     if channel_name == "telegram":
         return is_authorized_telegram_chat(identity_text, settings)
+    if channel_name == "phone":
+        return _phone_user(identity_text, settings) is not None
     if settings is None or identity_text is None:
         return False
     if channel_name == "slack" and _normalize_chat_id(settings.slack.operator_user_id) == identity_text:
@@ -319,6 +325,21 @@ def is_authorized_messaging_identity(
         and _normalize_chat_id(user.messaging_user_id) == identity_text
         for user in registry.users
     )
+
+
+def _phone_user(user_id: str | None, settings: NullionSettings | None) -> NullionUser | None:
+    """The person a paired phone belongs to, while they may use Nullion."""
+    if user_id == _ADMIN_ID:
+        return _admin_user(settings)
+    registry = load_user_registry(settings=settings)
+    if not registry.multi_user_enabled:
+        return None
+    return next((user for user in registry.users
+                 if user.active and user.role == "member" and user.user_id == user_id), None)
+
+
+def display_name_for_user_id(user_id: str) -> str:
+    return next((user.display_name for user in load_user_registry().users if user.user_id == user_id), user_id)
 
 
 def resolve_telegram_user(chat_id: str | int | None, settings: NullionSettings | None) -> NullionUser:
@@ -341,6 +362,11 @@ def resolve_messaging_user(
     identity_text = _normalize_chat_id(identity)
     if channel_name == "telegram":
         return resolve_telegram_user(identity_text, settings)
+    if channel_name == "phone":
+        user = _phone_user(identity_text, settings)
+        if user is None:
+            raise ValueError("This phone belongs to nobody who may use Nullion.")
+        return user
     if (
         channel_name == "slack"
         and settings is not None
@@ -377,6 +403,7 @@ def chat_audience_scope(is_private: bool | None):
 
 
 _SHARED_CHAT_PERSON = ":user:"
+_PHONE_CHAT = ":chat:"
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,6 +414,8 @@ class MessagingChat:
     person: str
     # Set for a channel other people can read. A private chat has only a person.
     place: str | None = None
+    # The phone app has several chats per person. The first one is only named after the person.
+    chat: str | None = None
 
     @property
     def target_id(self) -> str:
@@ -399,14 +428,21 @@ def shared_chat_id(channel: str, place: str, person: str) -> str:
     return f"{channel}:{place}{_SHARED_CHAT_PERSON}{person}"
 
 
+def phone_chat_id(person: str, chat: str | None = None) -> str:
+    return f"phone:{person}{_PHONE_CHAT}{chat}" if chat else f"phone:{person}"
+
+
 def parse_messaging_chat(chat_id: object) -> MessagingChat | None:
-    """Split a Telegram, Slack or Discord conversation ID. Other IDs return None."""
+    """Split the conversation ID of a chat app. Other IDs return None."""
     text = str(chat_id or "").strip().split(":background:", 1)[0]
     channel, separator, identity = text.partition(":")
     channel, identity = channel.strip().lower(), identity.strip()
-    if not separator or channel not in {"telegram", "slack", "discord"} or not identity:
+    if not separator or channel not in MESSAGING_CHANNELS or not identity:
         return None
-    if channel != "telegram":
+    if channel == "phone":
+        person, several, chat = identity.partition(_PHONE_CHAT)
+        return MessagingChat(channel, person, chat=chat or None) if person and bool(several) == bool(chat) else None
+    if channel in _SHARED_CHANNELS:
         place, shared, person = identity.partition(_SHARED_CHAT_PERSON)
         if shared:
             return MessagingChat(channel, person.strip(), place.strip()) if place.strip() and person.strip() else None
@@ -433,8 +469,19 @@ def is_owner_chat(chat_id: str | int | None, settings: NullionSettings | None) -
     if channel == "web":
         # The web server is the loopback-only operator surface.
         return bool(identity)
-    if channel not in {"telegram", "slack", "discord"} or not identity:
+    if channel not in MESSAGING_CHANNELS or not identity:
         return False
+    if channel == "phone":
+        chat = parse_messaging_chat(text)
+        identity = chat.person if chat is not None else ""
+    return _is_owner_identity(channel, identity, settings) and chat_has_one_reader(text)
+
+
+def _is_owner_identity(channel: str, identity: str, settings: NullionSettings | None) -> bool:
+    """Return whether the settings name this account as the owner's. Nothing configured means no."""
+    if channel == "phone":
+        # A phone chat names the user it was paired for.
+        return identity == _ADMIN_ID
     if settings is None:
         try:
             from nullion.config import load_settings
@@ -444,9 +491,28 @@ def is_owner_chat(chat_id: str | int | None, settings: NullionSettings | None) -
             return False
     field_name = "operator_chat_id" if channel == "telegram" else "operator_user_id"
     owner = _normalize_chat_id(getattr(getattr(settings, channel, None), field_name, None))
-    if owner is None or identity != owner:
+    return owner is not None and identity == owner
+
+
+def is_same_persons_private_chat(
+    other_chat_id: str, settings: NullionSettings | None, *, principal_id: str | None,
+) -> bool:
+    """Return whether another saved chat belongs to the person writing now and nobody else reads it.
+
+    The caller has checked with personal_details_allowed that the current chat may show their own history.
+    A saved chat has no report of who reads it, so only its ID counts: a shared channel names its place there,
+    and Telegram gives groups negative ids.
+    """
+    if other_chat_id == "web" or other_chat_id.startswith("web:"):
+        # Members have no web chat of their own.
+        return not str(principal_id or "").startswith("user:")
+    chat = parse_messaging_chat(other_chat_id)
+    if chat is None or chat.place is not None or chat.person.startswith("-"):
         return False
-    return chat_has_one_reader(text)
+    if str(principal_id or "").startswith("user:"):
+        return member_principal(other_chat_id, settings=settings) == principal_id
+    return (_is_owner_identity(chat.channel, chat.person, settings)
+            and member_principal(other_chat_id, settings=settings) is None)
 
 
 def chat_has_one_reader(chat_id: str | int | None) -> bool:
@@ -456,7 +522,7 @@ def chat_has_one_reader(chat_id: str | int | None) -> bool:
     if not separator:
         channel, identity = "telegram", text
     channel, identity = channel.lower(), identity.strip()
-    if channel == "web":
+    if channel in {"web", "phone"}:
         return bool(identity)
     chat = parse_messaging_chat(text)
     if chat is not None and chat.place is not None:
@@ -506,7 +572,7 @@ def user_id_for_authenticated_principal(principal_id: str | None) -> str | None:
 
 
 NO_ACCESS_WORKSPACE_ID = "workspace_no_access"
-_UNKNOWN_MEMBER_PRINCIPAL = "user:unknown"
+UNKNOWN_MEMBER_PRINCIPAL = "user:unknown"
 
 
 def member_principal(principal_id: str | None, *, settings: NullionSettings | None = None) -> str | None:
@@ -522,13 +588,16 @@ def member_principal(principal_id: str | None, *, settings: NullionSettings | No
     if kind == "user":
         if identity == _ADMIN_ID:
             return None
-        return f"user:{identity}" if identity else _UNKNOWN_MEMBER_PRINCIPAL
-    if kind not in {"telegram", "slack", "discord", "workspace"} or not identity:
+        return f"user:{identity}" if identity else UNKNOWN_MEMBER_PRINCIPAL
+    if kind not in {*MESSAGING_CHANNELS, "workspace"} or not identity:
         return None
     if (chat := parse_messaging_chat(text)) is not None:
         identity = chat.person
     if kind == "workspace" and identity == _ADMIN_WORKSPACE_ID:
         return None
+    if kind == "phone":
+        # Names the user itself, so nothing has to be looked up and nobody unknown can become the admin.
+        return None if identity == _ADMIN_ID else f"user:{identity}"
     registry = load_user_registry(settings=settings)
     members = [user for user in registry.users if user.role == "member"]
     if kind == "workspace":
@@ -541,10 +610,12 @@ def member_principal(principal_id: str | None, *, settings: NullionSettings | No
     if matches:
         # An old, inactive row must not hide the person's current one.
         return f"user:{next((user for user in matches if user.active), matches[0]).user_id}"
-    return None if _is_admin_identity(kind, identity, registry, settings) else _UNKNOWN_MEMBER_PRINCIPAL
+    return None if _is_admin_identity(kind, identity, registry, settings) else UNKNOWN_MEMBER_PRINCIPAL
 
 
 def _user_has_identity(user: NullionUser, channel: str, identity: str) -> bool:
+    if channel == "phone":
+        return user.user_id == identity
     if channel == "telegram" and _normalize_chat_id(user.telegram_chat_id) == identity:
         return True
     return (_normalize_channel(user.messaging_channel) == channel
@@ -556,6 +627,8 @@ def _is_admin_identity(
 ) -> bool:
     if any(user.role == "admin" and _user_has_identity(user, channel, identity) for user in registry.users):
         return True
+    if channel == "phone":
+        return identity == _ADMIN_ID
     if channel == "discord" and _normalize_chat_id(os.environ.get("NULLION_DISCORD_OPERATOR_CHANNEL_ID")) == identity:
         return True
     if settings is None:
@@ -698,6 +771,20 @@ def messaging_delivery_targets_for_workspace(
                     display_name="Admin",
                 )
             )
+    # Last, so a paired phone never takes the place of the chat somebody already gets their messages in.
+    from nullion.phone_store import users_with_phones
+
+    with_phone = users_with_phones(settings)
+    people = {user.user_id: user for user in workspace_users(requested_workspace, settings=settings)}
+    if requested_workspace == _ADMIN_WORKSPACE_ID:
+        people.setdefault(_ADMIN_ID, _admin_user(settings))
+    targets.extend(
+        MessagingDeliveryTarget(
+            channel="phone", target_id=user_id,
+            principal_id=f"user:{user_id}" if user.role == "member" else "telegram_chat",
+            workspace_id=requested_workspace, user_id=user_id, display_name=user.display_name)
+        for user_id, user in people.items()
+        if user_id in with_phone and is_authorized_messaging_identity("phone", user_id, settings))
     return tuple(targets)
 
 
@@ -758,6 +845,7 @@ __all__ = [
     "chat_audience_scope",
     "MessagingChat",
     "is_owner_chat",
+    "is_same_persons_private_chat",
     "messaging_target",
     "parse_messaging_chat",
     "shared_chat_id",

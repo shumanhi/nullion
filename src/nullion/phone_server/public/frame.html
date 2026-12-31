@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A file</title>
+<!-- The same as in _headers, in case the server ever leaves that out. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-5tVtYa9XgPVM4TMJHMQKmJvhVfl4qtC8IBF6VsIdtGU='; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'">
+<style>html, body, iframe { display: block; width: 100%; height: 100%; margin: 0; border: 0; overflow: hidden; background: #fff; }</style>
+</head>
+<body><script>
+// Shows an HTML file that Nullion made or found. It can hold anything, so there are two walls. This page has protection
+// headers of its own (see _headers): no network, no forms, and an origin of its own, so it can't reach the app. The file
+// is in a frame inside it, where no script runs at all. A tapped link opens in the browser.
+// Before that, what could still tell a stranger that the file was opened is taken out, and links that lead to the app.
+const GONE = "link, base, meta[http-equiv], template, script, iframe, frame, object, embed, portal, animate, set";
+function full(link) {                      // As the browser reads it. Without a place of its own it isn't a full address.
+  try {
+    const address = new URL(link);
+    return /^(https?|mailto|tel):$/.test(address.protocol) && address.href;
+  } catch { return ""; }
+}
+function clean(words) {
+  const page = new DOMParser().parseFromString(words, "text/html");
+  page.querySelectorAll(GONE).forEach(node => node.remove());
+  for (const node of page.querySelectorAll("*")) {
+    const link = /^(a|area)$/i.test(node.localName);
+    for (const attribute of [...node.attributes]) {
+      const { name, value } = attribute;
+      if (/^(ping|target|rel)$/i.test(name) && link) node.removeAttribute(name);
+      if (!/^(.*:)?href$/i.test(name)) continue;
+      const address = link ? full(value) : /^(#|data:)/i.test(value) && value;
+      if (address) attribute.value = address; else node.removeAttribute(name);
+    }
+    if (link) { node.setAttribute("target", "_blank"); node.setAttribute("rel", "noopener noreferrer"); }
+  }
+  return `<!doctype html>${page.documentElement.outerHTML}`;
+}
+addEventListener("message", event => {
+  if (event.source !== parent || typeof event.data?.html !== "string" || document.querySelector("iframe")) return;
+  // Written out and read again, a page can turn into another one. So it is cleaned until it stays the same.
+  let before, page = clean(event.data.html);
+  for (let i = 0; i < 5 && page !== before; i++) { before = page; page = clean(page); }
+  const file = document.createElement("iframe");
+  file.setAttribute("sandbox", "allow-popups allow-popups-to-escape-sandbox");
+  file.referrerPolicy = "no-referrer";
+  file.srcdoc = page === before ? page : "<!doctype html><p>This file can’t be shown here.</p>";
+  document.body.append(file);
+});
+parent.postMessage("ready", "*");
+</script></body>
+</html>

@@ -2,6 +2,7 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+from hypothesis import given, settings, strategies as st
 import pytest
 
 from tests.workflow_provider_protocol import is_tool_scope_request, workflow_provider_reply
@@ -42,9 +43,10 @@ def chat(tmp_path, monkeypatch):
     runtime.active_tool_registry = registry
 
     class Model:
-        scope_calls = 0
+        scope_calls = calls = 0
 
         def create(self, **kwargs):
+            self.calls += 1
             if is_tool_scope_request(kwargs):
                 self.scope_calls += 1
             return workflow_provider_reply(kwargs, completion=True) or {"content": [{"type": "text", "text": "{}"}]}
@@ -77,7 +79,8 @@ def chat(tmp_path, monkeypatch):
             runtime, message=f"/chat {message}", chat_id="100001", settings=settings, attachments=attachments,
             model_client=orchestrator.model_client, agent_orchestrator=orchestrator, append_activity_trace=False,
             turn_dispatch_decision=decision, **options)
-        return SimpleNamespace(scope_calls=orchestrator.model_client.scope_calls, ran=ran, turn=orchestrator.turn,
+        return SimpleNamespace(scope_calls=orchestrator.model_client.scope_calls,
+                               model_calls=orchestrator.model_client.calls, ran=ran, turn=orchestrator.turn,
                                registry=orchestrator.turn["tool_registry"],
                                context=str(orchestrator.turn["conversation_history"]))
     return send
@@ -151,3 +154,35 @@ def test_a_quoted_job_report_goes_straight_to_the_main_model(chat, monkeypatch):
     assert result.scope_calls == 0
     assert "Morgenbericht" in str(result.turn)
     assert result.ran == []
+
+
+@pytest.mark.parametrize("message", ["Any news in {}?", "¿Hay novedades en {}?", "{} を送って", "Send me {}"])
+def test_a_named_existing_file_goes_straight_to_the_main_model(chat, tmp_path, monkeypatch, message):
+    from nullion import chat_operator
+
+    (tmp_path / "zahlen-2026.html").write_text("<p>12</p>", encoding="utf-8")
+    monkeypatch.setattr(chat_operator, "_artifact_roots_for_delivery", lambda *_: (tmp_path,))
+    result = chat(message.format("zahlen-2026.html"))
+    # Finding the file decides nothing: no small model call sorts the request before the answer.
+    assert result.model_calls == 0 and result.ran == []
+    assert result.turn is not None
+
+
+@settings(max_examples=40, deadline=None)
+@given(asked=st.booleans(), extension=st.sampled_from([".pdf", ".xlsx", ".html"]), known=st.booleans(), made=st.booleans())
+def test_only_an_existing_file_the_main_model_selected_is_mailed_without_a_new_one(asked, extension, known, made):
+    from nullion.agent_turn.artifacts import _email_attachment_artifact_guard_for_paths
+    from nullion.tools import ToolInvocation
+    from nullion.turn_context_policy import TurnToolEvidence, TurnToolScopeDecision
+
+    path = f"/tmp/made-up/report{extension}"
+    decision = TurnToolScopeDecision(valid=True, source_artifact_delivery_requested=asked,
+        # A format that a selected tool makes in this turn is not a source format.
+        source_artifact_extensions=(".csv",) if made else (".csv", extension))
+    registry = SimpleNamespace(turn_tool_scope_decision=decision, _evidence=TurnToolEvidence(
+        existing_named_artifact_paths=(path,) if known else ()))
+    refused = _email_attachment_artifact_guard_for_paths(
+        {"tool_registry": registry, "tool_results": [],
+         "completion_requirement_contract_cache": {"requested_artifact_extensions": [extension]}},
+        invocation=ToolInvocation("send", "email_send", "p", {}), attachment_paths=[path], artifacts=[])
+    assert (refused is None) == (asked and known and not made)

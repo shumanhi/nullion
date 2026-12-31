@@ -1407,6 +1407,7 @@ def _apply_proposed_scope(batch: _ToolBatch, call: _ToolCall, apply_scope_reques
             SOURCE_CHOICE_CHECK_TOKENS,
             selected_read_sources,
         )
+        from nullion.turn_context_policy import quoted_other_chat_request
 
         sources = call.result.output.get("available_sources") or ()
         prior = next(
@@ -1437,7 +1438,8 @@ def _apply_proposed_scope(batch: _ToolBatch, call: _ToolCall, apply_scope_reques
             else tuple(prior["selected_read_tools"])
             if prior is not None
             else selected_read_sources(
-                check_client, original_request, sources, registry=batch.registry, timeout=timeout, max_tokens=budget
+                check_client, original_request, sources, registry=batch.registry, timeout=timeout, max_tokens=budget,
+                earlier_request=quoted_other_chat_request(evidence, call.invocation.arguments.get("source_evidence")),
             )
         )
         if selected is None:
@@ -2166,7 +2168,7 @@ def _consume_scheduler_receipt(batch: _ToolBatch, call: _ToolCall):
             "scheduler_selection_receipt": {
                 delegated_block["id"]: {
                     "selection_policy": delegated_selection_policy,
-                    "selected_from_tool": "list_crons",
+                    "selected_from_tool": call.result.tool_name,
                 },
             },
             "messages": [

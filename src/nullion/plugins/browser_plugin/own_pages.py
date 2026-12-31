@@ -1,5 +1,7 @@
 """Keep browser tools away from Nullion's own pages.
 
+That includes the page of the phone app, wherever its server is: in a browser that was paired, it answers for the person.
+
 Settings and approvals there belong to a person. Other pages on this computer stay available.
 A page is recognized by asking its server, so the port and the way the address is written don't matter.
 """
@@ -10,6 +12,7 @@ import http.client
 import ipaddress
 import json
 import logging
+import os
 import ssl
 import time
 from urllib.parse import urlsplit
@@ -27,6 +30,26 @@ _PORTS = {"http": 80, "https": 443}
 # A Nullion server answers requests for its data only under these names. Any other name gets a refusal from it.
 _LOCAL_NAMES = ("localhost", "127.", "[::")
 _answers: dict[tuple[str, str, int], tuple[float, str]] = {}
+_phone_hosts: tuple[float, frozenset[str]] = (float("-inf"), frozenset())
+
+
+def phone_page_hosts() -> frozenset[str]:
+    """Where the page of the phone app can be: at the usual server, the one in the settings and the person's own."""
+    global _phone_hosts
+    if time.monotonic() - _phone_hosts[0] > _REMEMBER_SECONDS:
+        from nullion.config import DEFAULT_PHONE_SERVER
+        from nullion.phone_store import own_server_address
+
+        addresses = (DEFAULT_PHONE_SERVER, os.environ.get("NULLION_PHONE_SERVER") or "", own_server_address())
+        _phone_hosts = time.monotonic(), frozenset(filter(None, (urlsplit(address).hostname for address in addresses)))
+    return _phone_hosts[1]
+
+
+def _is_phone_page(url: str) -> bool:
+    try:
+        return (urlsplit(url).hostname or "").rstrip(".") in phone_page_hosts()
+    except ValueError:
+        return False
 
 
 def _local_address(url: str) -> tuple[str, str, int] | None:
@@ -68,6 +91,8 @@ def _server_is_nullion(scheme: str, host: str, port: int) -> bool:
 
 def own_page_refusal(url: str) -> str:
     """Why browser tools must not open this address, or nothing when they may."""
+    if _is_phone_page(url):
+        return OWN_PAGE_MESSAGE
     if (address := _local_address(url)) is None:
         return ""
     known = _answers.get(address)
@@ -90,13 +115,13 @@ def own_page_refusal(url: str) -> str:
 
 async def find_own_page_refusal(url: str) -> str:
     """The same answer without holding up other work while the server is asked."""
-    return "" if _local_address(url) is None else await asyncio.to_thread(own_page_refusal, url)
+    return "" if _local_address(url) is None and not _is_phone_page(url) else await asyncio.to_thread(own_page_refusal, url)
 
 
 async def _refuse_own_pages(session) -> None:
     """Refuse Nullion's own pages in this tab, also through a link, a redirect, a frame or a script.
 
-    Only documents from this computer are held for the check. Everything else loads as before.
+    Only documents from this computer and from the phone app's server are held for the check. Everything else loads as before.
     """
     async def check(event):
         request = {"requestId": event["requestId"]}
@@ -115,7 +140,7 @@ async def _refuse_own_pages(session) -> None:
 
     session.on("Fetch.requestPaused", check)
     await session.send("Fetch.enable", {"patterns": [
-        {"urlPattern": f"{scheme}://{name}*", "resourceType": "Document"} for scheme in _PORTS for name in _LOCAL_NAMES]})
+        {"urlPattern": f"{scheme}://{name}*", "resourceType": "Document"} for scheme in _PORTS for name in (*_LOCAL_NAMES, *phone_page_hosts())]})
 
 
 async def _open_session(page):

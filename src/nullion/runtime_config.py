@@ -52,7 +52,8 @@ def refresh_access_tool_registry(registry, settings, *, runtime, messaging: bool
     from nullion.artifacts import ensure_artifact_root
     from nullion.messaging_adapters import messaging_file_allowed_roots
     from nullion.providers import resolve_plugin_provider_kwargs
-    from nullion.tools import ToolRegistry, register_search_plugin, register_web_fetch_tool, register_workspace_plugin
+    from nullion.tools import (ToolRegistry, _connector_access_enabled, register_connector_plugin, register_search_plugin,
+                               register_web_fetch_tool, register_workspace_plugin)
     from nullion.web_research_policy import configured_search_provider, direct_web_fetch_enabled, should_register_search_plugin
 
     if not isinstance(registry, ToolRegistry) or settings is None:
@@ -96,6 +97,8 @@ def refresh_access_tool_registry(registry, settings, *, runtime, messaging: bool
             plugin_names=("search_plugin", "workspace_plugin") if build else ("search_plugin",),
         )
         registry.set_filesystem_allowed_roots(roots)
+    if messaging and plugins and _connector_access_enabled():
+        register_connector_plugin(registry)  # The first connection may have been added while this service was running.
 
 
 def media_configuration_signature(settings: object) -> str:

@@ -841,7 +841,7 @@ def test_source_selection_scope_result_stops_before_exact_account_read_without_s
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", choose_calendar_scope)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", choose_calendar_scope)
 
     def run_turn(history, registry):  # noqa: ANN001
         raise AssertionError("source selection must stop before account reads")
@@ -931,7 +931,7 @@ def test_source_selection_scope_result_does_not_read_email_family_without_select
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", choose_email_scope)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", choose_email_scope)
     visible_tool_sets: list[set[str]] = []
 
     def run_turn(history, registry):  # noqa: ANN001
@@ -1011,8 +1011,7 @@ def test_source_selection_single_account_source_stops_before_account_tools(monke
     )
 
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: chat_operator.TurnToolScopeDecision(valid=True, confidence=0.52),
     )
     visible_tool_sets: list[set[str]] = []
@@ -1106,7 +1105,7 @@ def test_account_read_retry_includes_source_selection_scope_context(monkeypatch)
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", choose_calendar_scope)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", choose_calendar_scope)
 
     def run_turn(history, registry):  # noqa: ANN001
         visible = {
@@ -1193,8 +1192,7 @@ def test_failed_browser_plus_file_search_result_allows_exact_account_read_recove
     )
 
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **kwargs: chat_operator.TurnToolScopeDecision(
             skill_pack_action="connector",
             connector_source_user_requested=True,
@@ -1311,7 +1309,7 @@ def test_render_chat_turn_current_cron_reference_forces_scheduler_scope(monkeypa
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_turn_tool_scope_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_turn_tool_scope_decision)
 
     class Orchestrator:
         model_client = object()
@@ -1540,7 +1538,7 @@ def test_same_stem_text_sidecar_is_not_attached_with_primary_artifact(monkeypatc
         required_attachment_extensions=(),
     )
 
-    assert reply == f"Done — attached the requested PDF.\n\nMEDIA:{pdf_path}"
+    assert reply.startswith("I found your email tracker files.") and reply.endswith(f"MEDIA:{pdf_path}")
     assert str(txt_path) not in reply
 
     requested_text = chat_operator._append_chat_artifacts_to_reply(
@@ -1552,7 +1550,7 @@ def test_same_stem_text_sidecar_is_not_attached_with_primary_artifact(monkeypatc
         required_attachment_extensions=(".txt",),
     )
 
-    assert requested_text == f"Done — attached the requested text file.\n\nMEDIA:{txt_path}"
+    assert requested_text == f"Done.\n\nMEDIA:{txt_path}"
 
 
 def test_mixed_image_and_workbook_delivery_prefers_primary_non_image_artifact(monkeypatch, tmp_path: Path) -> None:
@@ -1578,7 +1576,7 @@ def test_mixed_image_and_workbook_delivery_prefers_primary_non_image_artifact(mo
         required_attachment_extensions=(),
     )
 
-    assert reply == f"Done — attached the requested spreadsheet.\n\nMEDIA:{workbook}"
+    assert reply == f"Done.\n\nMEDIA:{workbook}"
     assert str(image_a) not in reply
     assert str(image_b) not in reply
 
@@ -2134,7 +2132,6 @@ def test_email_send_receipt_attaches_sent_image_not_confirmation_sidecar(monkeyp
     assert "status 200" not in reply
     assert "message id" not in reply
     assert "msg-1" not in reply
-    assert "Done — attached the requested image." in reply
     assert f"MEDIA:{sent_image}" in reply
     assert str(confirmation) not in reply
     assert "email_delivery_confirmation.txt" not in reply
@@ -2730,7 +2727,7 @@ def test_chat_operator_conversation_memory_approval_and_artifact_helpers(tmp_pat
         tool_results=[ToolResult("pdf", "file_write", "completed", {"path": str(pdf_artifact)})],
         required_attachment_extensions=(".pdf",),
     )
-    assert "Done \u2014 attached the requested PDF." in pdf_reply
+    assert "I created the actual PDF now" in pdf_reply
     assert f"MEDIA:{pdf_artifact}" in pdf_reply
 
     embedded_pdf_reply = chat_operator._append_chat_artifacts_to_reply(
@@ -2761,7 +2758,7 @@ def test_chat_operator_conversation_memory_approval_and_artifact_helpers(tmp_pat
         ],
         required_attachment_extensions=(".xlsx",),
     )
-    assert "Created the requested spreadsheet" in workbook_reply
+    assert "the requested spreadsheet" in workbook_reply
     assert f"MEDIA:{workbook_artifact}" in workbook_reply
 
     poster_html = artifact_root / "community_night_market_poster_STAGE_FORMAT_QA.html"
@@ -2797,8 +2794,7 @@ def test_chat_operator_conversation_memory_approval_and_artifact_helpers(tmp_pat
         ],
         required_attachment_extensions=(".html", ".pdf", ".pdf"),
     )
-    assert package_reply.startswith("Done \u2014 attached the requested files.")
-    assert stale_pdf.name not in package_reply
+    assert package_reply.startswith("I found 4 files:") and f"MEDIA:{stale_pdf}" not in package_reply
     assert package_reply.count("MEDIA:") >= 2
 
 
@@ -2925,7 +2921,6 @@ def test_explicit_filename_extension_file_search_match_delivers_requested_artifa
 
     assert "MEDIA:" in verified_reply
     assert f"MEDIA:{workbook_artifact}" in verified_reply
-    assert "I ran the local command" not in verified_reply
 
 
 def test_local_file_discovery_results_are_not_uploaded_as_attachments(monkeypatch, tmp_path: Path) -> None:
@@ -2957,7 +2952,7 @@ def test_local_file_discovery_results_are_not_uploaded_as_attachments(monkeypatc
         required_attachment_extensions=(".pdf",),
     )
 
-    assert discovery_reply == f"I found 1 file:\n- {found_pdf.name}"
+    assert discovery_reply == f"Done.\n\n`{found_pdf.name}` (not attached)"
     assert "MEDIA:" not in discovery_reply
 
     sidecar_reply = chat_operator._append_chat_artifacts_to_reply(
@@ -3036,7 +3031,7 @@ def test_local_file_discovery_results_are_not_uploaded_as_attachments(monkeypatc
         required_attachment_extensions=(".pdf",),
     )
 
-    assert compressed_file_search_reply == f"I found 2 files:\n- {found_pdf.name}\n- {inventory.name}"
+    assert compressed_file_search_reply == f"I found the PDFs.\n\n`{found_pdf.name}` (not attached)\n`{inventory.name}` (not attached)"
     assert "MEDIA:" not in compressed_file_search_reply
     compressed_delivery = prepare_reply_for_platform_delivery(
         compressed_file_search_reply,
@@ -3531,7 +3526,7 @@ def test_chat_operator_foreground_delivery_uses_only_current_turn_artifacts(tmp_
         append_activity_trace=False,
     )
 
-    assert promoted_screenshot_reply == "No visible prices were found on the page"
+    assert promoted_screenshot_reply == "I could not find a clean price in the visible page text."
     assert "MEDIA:" not in promoted_screenshot_reply
     assert str(current_artifact) not in promoted_screenshot_reply
 
@@ -4537,11 +4532,6 @@ def test_chat_operator_does_not_auto_scan_saved_history_for_independent_plain_tu
         chat_operator,
         "_compact_clarification_followup_history_context",
         lambda **kwargs: (_ for _ in ()).throw(AssertionError("plain turns should not run clarification-history classifier")),
-    )
-    monkeypatch.setattr(
-        chat_operator,
-        "_compact_unstructured_target_clarification_reply",
-        lambda **kwargs: (_ for _ in ()).throw(AssertionError("plain turns should not run target-clarification classifier")),
     )
 
     class PlainOrchestrator:
@@ -6049,7 +6039,7 @@ def test_shared_account_read_retry_forces_scope_after_context_discovery_misroute
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     visible_tool_calls: list[set[str]] = []
 
     def run_turn(retry_history, retry_registry):  # noqa: ANN001
@@ -6155,7 +6145,7 @@ def test_shared_account_read_retry_leaves_no_tool_drafts_to_general_recovery(mon
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     retry_visible_tools: list[set[str]] = []
 
     def run_turn(retry_history, retry_registry):  # noqa: ANN001
@@ -6231,8 +6221,7 @@ def test_shared_account_read_retry_does_not_override_structured_web_scope(monkey
         final_text="I need another public source.",
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: (_ for _ in ()).throw(AssertionError("account classifier must not override web scope")),
     )
     calls: list[str] = []
@@ -6297,7 +6286,7 @@ def test_shared_account_read_retry_does_not_promote_numbered_draft_when_scope_cl
         assert kwargs["force_model_decision"] is True
         return chat_operator.TurnToolScopeDecision(valid=True, confidence=0.5)
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     visible_tool_calls: list[set[str]] = []
 
     def run_turn(retry_history, retry_registry):  # noqa: ANN001
@@ -6380,8 +6369,7 @@ def test_shared_account_read_retry_does_not_read_single_option_source_picker_wit
     )
 
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **kwargs: chat_operator.TurnToolScopeDecision(valid=True, confidence=0.5),
     )
 
@@ -6482,7 +6470,7 @@ def test_shared_account_read_retry_recovers_after_history_only_account_miss(monk
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     retry_visible_tools: list[set[str]] = []
 
     def run_turn(retry_history, retry_registry):  # noqa: ANN001
@@ -6547,8 +6535,7 @@ def test_shared_account_read_retry_requires_structured_connector_scope_after_dis
         final_text="I found no local files.",
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **kwargs: chat_operator.TurnToolScopeDecision(valid=True, confidence=0.88),
     )
     calls: list[str] = []
@@ -7536,12 +7523,7 @@ def test_chat_operator_attachment_format_words_require_structured_planner() -> N
         model_client=planner,
         allow_model_planning=True,
     ) == (".xlsx",)
-    assert chat_operator._requested_embedded_media_extensions(
-        prompt,
-        model_client=planner,
-        allow_model_planning=True,
-    ) == (".xlsx",)
-    assert planner.calls == 2
+    assert planner.calls == 1
 
 
 def test_chat_operator_attachment_extensions_skip_planner_for_plain_chat_even_when_allowed(monkeypatch) -> None:
@@ -8774,7 +8756,7 @@ def test_chat_operator_missing_tool_scope_retry_forces_structured_scope_after_sc
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     calls: list[set[str]] = []
 
     def run_turn(retry_history, retry_registry):  # noqa: ANN001
@@ -8829,7 +8811,7 @@ def test_chat_operator_missing_tool_scope_retry_ignores_reply_phrase_without_sco
     def forbidden_build_decision(**_kwargs):  # noqa: ANN003
         raise AssertionError("reply prose must not force a scope model call")
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", forbidden_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", forbidden_build_decision)
     result, retry_registry, retried = chat_operator._run_chat_turn_missing_tool_scope_retry(
         initial_result=initial_result,
         base_history=[],
@@ -8889,7 +8871,7 @@ def test_chat_operator_missing_tool_scope_retry_recovers_capability_denial_sched
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     calls: list[set[str]] = []
 
     def run_turn(retry_history, retry_registry):  # noqa: ANN001
@@ -8962,7 +8944,7 @@ def test_chat_operator_missing_tool_scope_retry_uses_scheduler_action_defaults(m
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     calls: list[set[str]] = []
 
     def run_turn(_retry_history, retry_registry):  # noqa: ANN001
@@ -9035,7 +9017,7 @@ def test_chat_operator_missing_tool_scope_retry_recovers_scheduler_clarification
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     calls: list[set[str]] = []
 
     def run_turn(_retry_history, retry_registry):  # noqa: ANN001
@@ -9143,7 +9125,7 @@ def test_chat_operator_media_directive_without_tools_recovers_file_scope(monkeyp
         assert kwargs["force_model_decision"] is True
         return chat_operator.TurnToolScopeDecision(confidence=1.0, valid=True)
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     calls: list[set[str]] = []
 
     def run_turn(_retry_history, retry_registry):  # noqa: ANN001
@@ -9206,7 +9188,7 @@ def test_chat_operator_missing_tool_scope_retry_recovers_local_shell_denial(monk
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     calls: list[set[str]] = []
 
     def run_turn(_retry_history, retry_registry):  # noqa: ANN001
@@ -9267,7 +9249,7 @@ def test_chat_operator_local_system_fallback_recovers_no_tool_shell_denial(monke
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     calls: list[set[str]] = []
 
     def run_turn(_retry_history, retry_registry):  # noqa: ANN001
@@ -9328,7 +9310,7 @@ def test_chat_operator_local_system_fallback_recovers_approval_command_draft(mon
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     calls: list[set[str]] = []
 
     def run_turn(_retry_history, retry_registry):  # noqa: ANN001
@@ -9380,7 +9362,7 @@ def test_chat_operator_missing_tool_scope_retry_does_not_slow_plain_reply(monkey
     def forbidden_build_decision(**_kwargs):  # noqa: ANN003
         raise AssertionError("plain replies must not run a forced scope model call")
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", forbidden_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", forbidden_build_decision)
 
     result, retry_registry, retried = chat_operator._run_chat_turn_missing_tool_scope_retry(
         initial_result=initial_result,
@@ -9647,7 +9629,7 @@ def test_chat_operator_no_tool_retry_verifies_model_media_path_before_delivery(t
         )
 
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", forbidden_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", forbidden_build_decision)
     try:
         result, _retry_registry, retried = chat_operator._run_chat_turn_no_tool_scope_decision_retry(
             initial_result=initial_result,
@@ -9704,7 +9686,7 @@ def test_chat_operator_no_tool_retry_uses_filename_extension_signal_without_medi
             final_text="Verified through file tools.",
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", forbidden_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", forbidden_build_decision)
 
     result, _retry_registry, retried = chat_operator._run_chat_turn_no_tool_scope_decision_retry(
         initial_result=initial_result,
@@ -9744,8 +9726,7 @@ def test_chat_operator_no_tool_retry_skips_completed_scheduler_read_only(monkeyp
         final_text="Here are your scheduled tasks.",
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: (_ for _ in ()).throw(AssertionError("read-only scheduler result must not rescope")),
     )
 
@@ -9794,8 +9775,7 @@ def test_chat_operator_no_tool_retry_keeps_complete_plain_reply_on_fast_path(mon
         final_text="Hello — how can I help?",
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: (_ for _ in ()).throw(AssertionError("plain reply must not run a scope classifier")),
     )
 
@@ -9862,8 +9842,7 @@ def test_chat_operator_no_tool_retry_clarifies_unanchored_local_discovery_reques
         final_text="I need local file access to identify the report.",
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: chat_operator.TurnToolScopeDecision(
             requested_tool_names=(
                 chat_operator.CHAT_HISTORY_SEARCH_TOOL_NAME,
@@ -9924,8 +9903,7 @@ def test_chat_operator_no_tool_retry_continues_after_partial_tool_unfulfilled_dr
         final_text="I checked scheduler state, but the toggle tool is not exposed yet.",
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: chat_operator.TurnToolScopeDecision(
             scheduler_action="mutate",
             scheduler_toggle_enabled=True,
@@ -9992,8 +9970,7 @@ def test_chat_operator_missing_tool_scope_retry_exposes_scope_request_from_base_
         final_text="I need the scheduler tool, but it is not exposed in this turn.",
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: chat_operator.TurnToolScopeDecision(confidence=0.0, valid=False),
     )
     visible_tool_calls: list[set[str]] = []
@@ -10058,8 +10035,7 @@ def test_chat_operator_missing_tool_scope_retry_preserves_reply_when_scope_tool_
         final_text="I opened the conversation entry, but I still need to read the live thread.",
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: chat_operator.TurnToolScopeDecision(confidence=0.0, valid=False),
     )
     calls: list[set[str]] = []
@@ -10149,7 +10125,7 @@ def test_chat_operator_no_tool_scope_retry_uses_explicit_connector_identifier(mo
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     calls: list[set[str]] = []
 
     def run_turn(retry_history, retry_registry):  # noqa: ANN001
@@ -10221,7 +10197,7 @@ def test_chat_operator_ambiguous_scope_markup_forces_typed_scope_decision(monkey
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     calls: list[set[str]] = []
 
     def run_turn(_retry_history, retry_registry):  # noqa: ANN001
@@ -10517,7 +10493,7 @@ def test_chat_operator_scheduler_run_fallback_recovers_after_browser_misroute(mo
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     calls: list[set[str]] = []
 
     def run_turn(retry_history, retry_registry):  # noqa: ANN001
@@ -10593,7 +10569,7 @@ def test_chat_operator_scheduler_run_fallback_recovers_from_structured_no_tool_s
     def forbidden_build_decision(**_kwargs):  # noqa: ANN003
         raise AssertionError("existing structured scheduler scope should avoid another model call")
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", forbidden_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", forbidden_build_decision)
     calls: list[set[str]] = []
 
     def run_turn(retry_history, retry_registry):  # noqa: ANN001
@@ -10649,7 +10625,7 @@ def test_chat_operator_scheduler_run_fallback_does_not_retry_plain_no_tool_reply
     def forbidden_build_decision(**_kwargs):  # noqa: ANN003
         raise AssertionError("plain no-tool replies must not force a scope model call")
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", forbidden_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", forbidden_build_decision)
     initial_result = SimpleNamespace(
         tool_results=[],
         artifacts=[],
@@ -10693,8 +10669,7 @@ def test_chat_operator_scheduler_run_fallback_requires_structured_scheduler_deci
             lambda invocation: ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {}),
         )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **kwargs: chat_operator.TurnToolScopeDecision(valid=True, confidence=0.9),
     )
     calls: list[object] = []
@@ -10760,7 +10735,7 @@ def test_chat_operator_scheduler_mutation_fallback_recovers_after_history_misrou
         confidence=0.92,
         valid=True,
     )
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", lambda **kwargs: pytest.fail("Existing typed scope must be reused"))
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", lambda **kwargs: pytest.fail("Existing typed scope must be reused"))
     visible_tool_calls: list[set[str]] = []
 
     def run_turn(retry_history, retry_registry):  # noqa: ANN001
@@ -10833,8 +10808,7 @@ def test_chat_operator_scheduler_mutation_fallback_recovers_after_read_only_list
         final_text="I found one disabled scheduler item but did not change it.",
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: (_ for _ in ()).throw(AssertionError("existing typed scope should be reused")),
     )
     visible_tool_calls: list[set[str]] = []
@@ -10913,7 +10887,7 @@ def test_chat_operator_scheduler_mutation_fallback_recovers_after_unfulfilled_re
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", build_decision)
     visible_tool_calls: list[set[str]] = []
 
     def run_turn(retry_history, retry_registry):  # noqa: ANN001
@@ -10991,8 +10965,7 @@ def test_chat_operator_scheduler_object_schema_cannot_authorize_mutation(
     )
 
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: chat_operator.TurnToolScopeDecision(
             scheduler_action="inspect",
             requested_tool_names=("list_crons",),
@@ -11076,8 +11049,7 @@ def test_chat_operator_scheduler_mutation_fallback_uses_active_retry_scope_after
         ),
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: (_ for _ in ()).throw(AssertionError("active retry scope should be reused")),
     )
     visible_tool_calls: list[set[str]] = []
@@ -11136,8 +11108,7 @@ def test_chat_operator_scheduler_mutation_fallback_allows_history_when_scope_is_
             lambda invocation: ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {}),
         )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **kwargs: chat_operator.TurnToolScopeDecision(
             requested_tool_names=("chat_history_search",),
             required_tool_names=(),
@@ -11481,7 +11452,7 @@ def test_chat_operator_account_read_retry_rejects_structured_calendar_tool_witho
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     calls: list[set[str]] = []
 
     def run_turn(_history, retry_registry):  # noqa: ANN001
@@ -12731,7 +12702,7 @@ def test_no_tool_scope_retry_keeps_weather_interpretation_with_primary(monkeypat
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
 
     class Planner:
         def create(self, **kwargs):  # noqa: ANN003
@@ -12882,7 +12853,7 @@ def test_safe_direct_read_preflight_does_not_choose_between_calendar_and_weather
     def fail_scope_decision(**_kwargs):  # noqa: ANN003
         raise AssertionError("preflight must not classify between multiple safe read tools")
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fail_scope_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fail_scope_decision)
 
     assert (
         chat_operator._safe_direct_read_scope_preflight_registry(
@@ -12915,7 +12886,7 @@ def test_safe_direct_read_preflight_uses_memory_only_connector_snapshot(monkeypa
         raise AssertionError("memory-only connector snapshot should not force a direct-read model decision")
 
     monkeypatch.setattr(connector_prompt_context, "active_connector_provider_context_snapshot", fake_snapshot)
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fail_scope_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fail_scope_decision)
 
     assert (
         chat_operator._safe_direct_read_scope_preflight_registry(
@@ -13241,8 +13212,7 @@ def test_chat_operator_no_tool_retry_reports_image_generation_setup_when_tool_ab
     )
 
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: chat_operator.TurnToolScopeDecision(confidence=0.0, valid=False),
     )
 
@@ -13306,8 +13276,7 @@ def test_chat_operator_numbered_no_tool_clarification_retries_structured_schedul
     )
 
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **kwargs: chat_operator.TurnToolScopeDecision(
             scheduler_action="mutate",
             scheduler_toggle_enabled=True,
@@ -13410,7 +13379,7 @@ def test_chat_operator_no_tool_second_chance_uses_structured_scheduler_scope(mon
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     visible_tool_calls: list[set[str]] = []
 
     def run_turn(retry_history, retry_registry):  # noqa: ANN001
@@ -13490,8 +13459,7 @@ def test_chat_operator_missing_scope_retry_wraps_raw_base_registry(monkeypatch) 
         final_text="I need to inspect the current cron list first.",
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: chat_operator.TurnToolScopeDecision(valid=False),
     )
     visible_tool_calls: list[set[str]] = []
@@ -13560,8 +13528,7 @@ def test_chat_operator_local_system_fallback_does_not_retry_after_discovery_matc
         final_text="I found 2 files:\n- python3\n- python3.11",
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: (_ for _ in ()).throw(AssertionError("must not ask for terminal fallback")),
     )
 
@@ -13645,7 +13612,7 @@ def test_chat_operator_local_system_fallback_retries_after_local_pdf_read_failur
     def forbidden_scope_decision(**_kwargs):  # noqa: ANN003
         raise AssertionError("local read failures should expose terminal_exec without another scope guess")
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", forbidden_scope_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", forbidden_scope_decision)
 
     def run_turn(retry_history, retry_registry):  # noqa: ANN001
         prompt = retry_history[-1]["content"][0]["text"]
@@ -13739,8 +13706,7 @@ def test_chat_operator_local_system_fallback_preserves_discovery_after_empty_ter
         final_text="I found 1 file:\n- stage_file_search_delivery_guard.pdf",
     )
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: (_ for _ in ()).throw(AssertionError("read failures use direct terminal fallback")),
     )
 
@@ -13826,8 +13792,7 @@ def test_chat_operator_local_system_fallback_does_not_retry_read_failure_after_w
     )
 
     monkeypatch.setattr(
-        chat_operator,
-        "build_turn_tool_scope_decision",
+        "nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **_kwargs: (_ for _ in ()).throw(AssertionError("must not ask for terminal fallback")),
     )
 
@@ -13893,7 +13858,7 @@ def test_chat_operator_local_system_fallback_does_not_retry_when_scope_declines_
             valid=True,
         )
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
 
     result, retry_registry, retried = chat_operator._run_chat_turn_local_system_fallback_retry(
         initial_result=initial_result,
@@ -13935,7 +13900,7 @@ def test_chat_operator_local_system_fallback_does_not_override_declined_scope(mo
         assert kwargs["force_model_decision"] is True
         return chat_operator.TurnToolScopeDecision(valid=True, confidence=0.4)
 
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", fake_build_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", fake_build_decision)
     visible_tool_calls: list[set[str]] = []
 
     def run_turn(_retry_history, retry_registry):  # noqa: ANN001
@@ -16252,7 +16217,7 @@ async def test_telegram_delivery_download_streamer_and_service_helpers(tmp_path,
     }
     voice_registry = VoiceRegistry()
     assert (
-        telegram_app._voice_instruction_transcript(
+        telegram_app.voice_message_text(
             [voice_audio],
             registry=voice_registry,
             principal_id="telegram:123",
@@ -16262,8 +16227,8 @@ async def test_telegram_delivery_download_streamer_and_service_helpers(tmp_path,
     assert voice_registry.invocations[0].arguments == {"path": str(voice_path)}
     assert voice_registry.invocations[0].principal_id == "telegram:123"
     uploaded_audio = {**voice_audio, "source_kind": "audio"}
-    assert telegram_app._voice_instruction_transcript([uploaded_audio], registry=voice_registry) is None
-    assert telegram_app._voice_instruction_transcript([voice_audio, uploaded_audio], registry=voice_registry) is None
+    assert telegram_app.voice_message_text([uploaded_audio], registry=voice_registry) is None
+    assert telegram_app.voice_message_text([voice_audio, uploaded_audio], registry=voice_registry) is None
 
     health_runtime = SimpleNamespace(issues=[], report_health_issue=lambda **kwargs: health_runtime.issues.append(kwargs))
     async def ok_action(action):

@@ -692,3 +692,282 @@ def test_a_limit_for_one_request_never_becomes_a_rule(facts, said, queued):
             assert "this_request" in json.dumps(model.request)
         after = saved(facts.runtime)
         assert after.keys() - before.keys() == {"mail_reading"} if count else after == before
+
+
+def personal_tools(world, said, resumed=None):  # noqa: F811
+    from nullion.conversation_history_tools import with_conversation_history_tool
+
+    return with_conversation_history_tool(world.registry, runtime=world.runtime, conversation_id="telegram:2222",
+                                          workspace_id="workspace_admin", user_message=said, resumed_turn=resumed)
+
+
+def forget(world, said, *ids, quote=None, tools=None, call="forget"):  # noqa: F811
+    from nullion.tools import ToolInvocation
+
+    return (tools or personal_tools(world, said)).invoke(ToolInvocation(call, "memory_forget", "telegram_chat", {
+        "memory_ids": list(ids), "source_quote": quote or said}))
+
+
+def decide(world, result, answer):  # noqa: F811
+    from nullion.approval_decisions import approve_request_with_mode
+
+    store, ident = world.runtime.store, result.output["approval_id"]
+    if answer == "allow":
+        approve_request_with_mode(world.runtime, ident, mode="once", source="web")
+    else:
+        world.runtime.deny_approval_request(ident, actor="operator")
+    return store.get_approval_request(ident)
+
+
+@pytest.mark.parametrize("answer", ["allow", "deny", "changed"])
+def test_several_memories_go_only_after_a_yes_to_exactly_those(facts, answer):
+    from nullion.approval_display import approval_display_from_request
+
+    said, before = "Forget that", saved(facts.runtime)
+    keys = [key for key in before if key.startswith("topic_")][:12]
+    ids = [before[key].entry_id for key in keys]
+    asked = forget(facts, said, *ids)
+    assert asked.output["reason"] == "approval_required" and asked.output["deleted"] is False
+    assert saved(facts.runtime) == before
+    assert forget(facts, said, *ids).output["approval_id"] == asked.output["approval_id"]
+    approval = facts.runtime.store.get_approval_request(asked.output["approval_id"])
+    card = approval_display_from_request(approval)
+    assert card.choices == ("Delete", "Cancel") and "12 saved memories" in card.title
+    assert card.detail.splitlines() == [f"- {key.replace('_', ' ')}" for key in keys]
+    decide(facts, asked, "deny" if answer == "deny" else "allow")
+    if answer == "changed":
+        assert web(facts).patch(f"/api/memory/{ids[0]}", json={"value": "Something newer"}).status_code == 200
+        before = saved(facts.runtime)
+    # The yes covers neither other memories nor another request.
+    other = forget(facts, said, *ids[1:], f"{OWNER}:dentist")
+    assert other.output["reason"] == "approval_required" and other.output["approval_id"] != approval.approval_id
+    assert forget(facts, said, *ids, call="later").output["reason"] == "approval_required"
+    assert saved(facts.runtime) == before
+
+    result = forget(facts, said, *ids)
+    if answer == "allow":
+        assert result.output["deleted_count"] == 12
+        assert saved(facts.runtime).keys() == before.keys() - set(keys)
+    else:
+        assert result.output["reason"] == ("memory_changed" if answer == "changed" else "memory_delete_not_approved")
+        assert saved(facts.runtime) == before
+    assert forget(facts, said, *ids).output["deleted"] is False
+
+
+@pytest.mark.parametrize("first", ["file_read", "chat_history_search", "memory_forget", "after a pause"])
+def test_one_memory_needs_a_yes_when_anything_else_came_first(facts, first):
+    from nullion.tools import ToolInvocation
+
+    said = "Summarize this page for me"
+    tools = personal_tools(facts, said, resumed=SimpleNamespace() if first == "after a pause" else None)
+    if first == "memory_forget":
+        assert forget(facts, said, f"{OWNER}:topic_1", quote="this", tools=tools).output["deleted"] is True
+    elif first != "after a pause":
+        tools.invoke(ToolInvocation("first", first, "telegram:2222", {"path": "/none", "query": "page"}))
+    tools.invoke(ToolInvocation("search", "memory_search", "telegram:2222", {"query": "dentist"}))
+    before = saved(facts.runtime)
+    result = forget(facts, said, f"{OWNER}:dentist", quote="this", tools=tools, call="second")
+    assert result.output["reason"] == "approval_required" and saved(facts.runtime) == before
+
+
+def member_chat(world, chat):  # noqa: F811
+    """A member with three memories, whose request to forget two of them waits for an answer. Returns how to go on."""
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.memory import memory_owner_for_workspace
+    from nullion.messaging_adapters import MessagingIngress, handle_messaging_ingress_result
+    from nullion.telegram_app import ChatOperatorService
+    from tests.e2e.test_code_mode_memory_scope import ForgetModel
+
+    channel, person, workspace = chat
+    owner, said = memory_owner_for_workspace(workspace), "Forget my shoe size and my allergy"
+    for key in ("shoe", "allergy", "bike"):
+        world.runtime.store.add_user_memory_entry(
+            UserMemoryEntry(f"{owner}:{key}", owner, UserMemoryKind.FACT, key, "38", source="app_edit"))
+    world.runtime.checkpoint(force=True)
+    model = ForgetModel(said, [f"{owner}:shoe", f"{owner}:allergy"])
+    service = ChatOperatorService(runtime=world.runtime, bot_token="123456:abcdefghijklmnopqrstuv",
+                                  operator_chat_id="2222", settings=world.settings, model_client=model,
+                                  agent_orchestrator=AgentOrchestrator(model_client=model))
+
+    def send(text):
+        if channel == "telegram":
+            return str(service.handle_text_message(text=text, chat_id=person, request_id=f"r-{text}"))
+        return handle_messaging_ingress_result(service, MessagingIngress(
+            channel=channel, user_id=person, text=text, delivery_target_id="D2", request_id=f"r-{text}",
+            is_private=True)).reply
+
+    shown = send(said)
+    approval, = [row for row in world.runtime.store.list_approval_requests() if row.resource == "memory_forget"]
+
+    def left():
+        return {row.key for row in memory_entries_for_owner(
+            world.runtime.store, owner, checkpoint_path=world.runtime.checkpoint_path) if row.owner == owner}
+
+    return SimpleNamespace(service=service, send=send, shown=shown, approval=approval, left=left)
+
+
+MEMBERS = [("telegram", "3333", "workspace_guest"), ("slack", "UGUEST", "workspace_slack")]
+
+
+@pytest.mark.parametrize("chat", MEMBERS)
+@pytest.mark.parametrize("answer", ["1", "2"])
+def test_a_member_confirms_deleting_their_own_memories(world, chat, answer):  # noqa: F811
+    asked = member_chat(world, chat)
+    if chat[0] == "slack":
+        assert "1. Delete" in asked.shown and "2. Cancel" in asked.shown and "allergy" in asked.shown
+    assert asked.left() >= {"shoe", "allergy", "bike"}
+    reply = asked.send(answer)
+    assert "bike" in asked.left() and asked.left().isdisjoint({"shoe", "allergy"}) == (answer == "1"), reply
+    assert "eleted" in reply or "gone" in reply
+
+
+@pytest.mark.parametrize("presser,action,gone", [
+    ("3333", "allow_once", True), ("3333", "deny", False), ("4444", "allow_once", False),
+    ("2222", "allow_once", False), ("2222", "deny", False)])
+def test_only_the_member_can_press_the_buttons_of_their_card(world, presser, action, gone):  # noqa: F811
+    import asyncio
+    from nullion.telegram_app import _approval_decision_card, _build_callback_data
+
+    asked = member_chat(world, MEMBERS[0])
+    card = _approval_decision_card(asked.approval)
+    assert "allergy" in card.text and card.reply_markup is not None
+    notices = []
+
+    class Message:
+        chat = SimpleNamespace(id=int(presser))
+        chat_id, message_id, text = int(presser), 5, "card"
+
+        async def reply_text(self, value, **kwargs):
+            return self
+
+        async def edit_text(self, value, **kwargs):
+            return self
+
+        async def delete(self):
+            pass
+
+    async def answer(text=None, **kwargs):
+        notices.append(text)
+
+    callback = SimpleNamespace(message=Message(), from_user=SimpleNamespace(id=int(presser)), answer=answer,
+                               data=_build_callback_data(kind="approval", action=action, record_id=asked.approval.approval_id))
+    asyncio.run(asked.service.on_callback_query(SimpleNamespace(callback_query=callback), None))
+    assert asked.left().isdisjoint({"shoe", "allergy"}) is gone, notices
+    status = world.runtime.store.get_approval_request(asked.approval.approval_id).status.value
+    assert status == ("pending" if presser != "3333" else "approved" if gone else "denied")
+
+
+def test_the_admin_neither_sees_nor_answers_a_members_memory_card(world):  # noqa: F811
+    from nullion.operator_commands import handle_operator_command
+    from nullion.workspace_notifications import broadcast_approval_request
+
+    asked = member_chat(world, MEMBERS[0])
+    ident, client = asked.approval.approval_id, web(world)
+    approvals = client.get("/api/status?full=1").json()["approvals"]
+    assert ident not in json.dumps(approvals) and "allergy" not in json.dumps(approvals)
+    for command in ("/approvals", f"/approval {ident}", f"/approve {ident}", f"/deny {ident}"):
+        reply = handle_operator_command(world.runtime, command)
+        assert "allergy" not in reply and "shoe" not in reply, reply
+    for path in (f"/api/approve/{ident}", f"/api/reject/{ident}", f"/api/decisions/{ident}/allow"):
+        assert client.post(path, json={"mode": "once"}).status_code == 409
+    assert broadcast_approval_request(world.runtime, asked.approval, settings=world.settings) == ()
+    assert world.runtime.store.get_approval_request(ident).status.value == "pending"
+    assert asked.left() >= {"shoe", "allergy", "bike"}
+
+
+def test_a_number_after_another_answer_deletes_nothing(world):  # noqa: F811
+    asked = member_chat(world, MEMBERS[1])
+    asked.send("Which one is better?")
+    asked.send("1")
+    assert asked.left() >= {"shoe", "allergy", "bike"}
+
+
+@pytest.mark.parametrize("said", ["Forget where my dentist is", "歯医者のことは忘れて", "Olvida lo de mi dentista"])
+def test_a_forgotten_memory_is_gone_everywhere_and_cannot_be_brought_back(facts, said):
+    from nullion.runtime import bootstrap_persistent_runtime
+
+    new = "Goes to Dr Maren on Birch Lane"
+    remember(facts, new, key="dentist")
+    before = saved(facts.runtime)
+    entry = before.pop("dentist")
+    assert "Vellum" in entry.replaced_value
+    other_program = bootstrap_persistent_runtime(facts.runtime.checkpoint_path)
+    other_program.store.add_user_memory_entry(replace(other_program.store.get_user_memory_entry(f"{OWNER}:topic_1"), use_count=4))
+
+    result = forget(facts, said, entry.entry_id)
+    assert result.status == "completed" and result.output["deleted"] is True
+    assert result.output["action_receipt"]["action"] == "deleted"
+    assert not any(word in json.dumps(result.output) for word in ("Maren", "Vellum"))
+    assert "Earlier chats still contain" in result.output["message"]
+
+    facts.runtime.checkpoint(force=True)
+    other_program.checkpoint(force=True)
+    restarted = bootstrap_persistent_runtime(facts.runtime.checkpoint_path)
+    assert saved(restarted).keys() == saved(facts.runtime).keys() == before.keys()
+    client = web(facts)
+    shown = json.dumps(client.get("/api/status?full=1").json()["memory"])
+    assert "Maren" not in shown and "Vellum" not in shown
+    assert client.post(f"/api/memory/{entry.entry_id}/bring-back").status_code == 404
+    seen = facts.ask("telegram", "2222", prompt="dentist tooth please")
+    assert "Maren" not in seen and "Vellum" not in seen
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("not said by the user", "unverified_memory_source"), ("one unknown", "memory_not_found"),
+    ("another person's", "memory_not_found"), ("database fails", "memory_persistence_failed")])
+def test_a_refused_forget_deletes_nothing_and_says_so(facts, monkeypatch, case, reason):
+    other = UserMemoryEntry("workspace:nora:shoe", "workspace:nora", UserMemoryKind.FACT, "shoe", "Size 38", source="app_edit")
+    facts.runtime.store.add_user_memory_entry(other)
+    facts.runtime.checkpoint(force=True)
+    before = saved(facts.runtime)
+    ids = [f"{OWNER}:dentist", *{"one unknown": ["made-up"], "another person's": [other.entry_id]}.get(case, [])]
+    if case == "database fails":
+        def fail(*args, **kwargs):
+            raise OSError("full")
+        monkeypatch.setattr("nullion.runtime_persistence.save_user_memory_entries", fail)
+    result = forget(facts, "Forget my dentist", *ids, quote="Delete it" if case == "not said by the user" else None)
+    assert result.status == "failed" and result.output["deleted"] is False and result.output["reason"] == reason
+    assert saved(facts.runtime) == before and facts.runtime.store.get_user_memory_entry(other.entry_id) == other
+
+
+def test_a_request_to_forget_is_not_saved_again_from_its_own_words(facts):
+    said = "Forget that my locker is 4182"
+    again = item("locker_number", "my locker is 4182", source_quote="my locker is 4182")
+    done = SimpleNamespace(tool_name="memory_forget", status="completed", output={"deleted": True}, error=None)
+    result, model = save(facts, again, message=said, results=[done])
+    assert result.skipped == "forget_request" and not hasattr(model, "request")
+
+
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("said", ["Forget that my locker is 4182", "ロッカーが4182番だということは忘れて"])
+def test_a_request_to_forget_is_not_saved_when_nullion_asks_back_first(facts, said, queued):
+    from nullion.builder_memory import memory_write_baseline
+
+    before = saved(facts.runtime)
+    again = item("locker_number", said, source_quote=said, content_type="forget_request")
+    if queued:
+        say(facts, said, again, baseline=memory_write_baseline(facts.runtime.store, OWNER), at=datetime.now(UTC))
+    else:
+        _, model = save(facts, again, message=said)
+        assert "forget_request" in json.dumps(model.request)
+    assert saved(facts.runtime) == before
+
+
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("state,wish", [
+    ("The Harbor connection has the visits of nullion.ai", "For nullion.ai visits use my Harbor connection"),
+    ("Harbor接続にはnullion.aiの訪問数があります", "nullion.aiの訪問数はHarbor接続を使って")])
+def test_what_is_connected_is_not_saved_but_how_to_use_it_is(facts, state, wish, queued):
+    from nullion.builder_memory import memory_write_baseline
+
+    before = saved(facts.runtime)
+    for said, change in ((state, {"kind": "environment_fact", "content_type": "connection_state"}), (wish, {"kind": "preference"})):
+        change = item("visits_source", said, source_quote=said) | change
+        if queued:
+            say(facts, said, change, baseline=memory_write_baseline(facts.runtime.store, OWNER), at=datetime.now(UTC))
+        else:
+            _, model = save(facts, change, message=said)
+            assert "connection_state" in json.dumps(model.request)
+        assert saved(facts.runtime).keys() - before.keys() == ({"visits_source"} if said == wish else set())
+    seen = facts.ask("telegram", "2222", prompt="nullion.ai Harbor visits")
+    assert wish in seen and "told only by the live connections" in seen

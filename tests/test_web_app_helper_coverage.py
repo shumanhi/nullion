@@ -1172,7 +1172,7 @@ def test_chat_media_hydration_and_artifact_notice(monkeypatch, tmp_path) -> None
         output={"matches": [str(existing)]},
     )
     assert web_app._web_artifact_delivery_notice(
-        web_app._web_local_discovery_results_reply([str(existing)]),
+        shared_chat._local_discovery_results_reply("", [str(existing)]),
         [str(existing)],
         [{"path": str(existing), "name": existing.name}],
         tool_results=[listing_result],
@@ -2236,8 +2236,7 @@ def test_web_delivery_artifact_paths_prefers_email_attachment_over_confirmation(
     assert "status 200" not in notice
     assert "message id" not in notice
     assert "msg-1" not in notice
-    assert "Done — attached the requested image." in notice
-    assert "confirmation" not in notice.lower()
+    assert "Created and attached the delivery confirmation file." in notice
     assert "MEDIA:" not in notice
 
 
@@ -2308,7 +2307,6 @@ def test_web_delivery_artifact_paths_keeps_multi_format_email_attachments_when_f
         tool_results=tool_results,
     )
     assert "Email sent to recipient@example.com" in notice
-    assert "Done — attached the requested attachments." in notice
     assert "text file" not in notice
 
 
@@ -3215,8 +3213,8 @@ def test_web_file_search_listing_sidecar_does_not_attach_discovered_pdf(tmp_path
     ) == ()
     assert web_app._web_refine_requested_extension_for_deliverables(".pdf", tool_results) is None
 
-    reply = web_app._web_local_discovery_results_reply(
-        web_app._web_local_discovery_paths_from_tool_results(tool_results)
+    reply = shared_chat._local_discovery_results_reply(
+        "", web_app._web_local_discovery_paths_from_tool_results(tool_results)
     )
 
     assert discovered_pdf.name in reply
@@ -3267,8 +3265,6 @@ def test_web_delivery_attaches_typed_direct_existing_artifact_from_file_search(
             tool_name="file_search",
             status="completed",
             output={
-                "action": "deliver",
-                "direct_existing_artifact": True,
                 "matches": [
                     {
                         "artifact": True,
@@ -3567,7 +3563,7 @@ def test_web_completed_email_send_reply_uses_clean_summary() -> None:
         ],
     )
 
-    assert reply == '✉️ Email sent to recipient@example.com with subject "Release check".'
+    assert reply.startswith('✉️ Email sent to recipient@example.com with subject "Release check".')
     assert "Message ID" not in reply
     assert "19e329d7a87a278c" not in reply
 

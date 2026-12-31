@@ -151,6 +151,25 @@ def build_telegram_bot(bot_cls: type[Any], token: str):
             return bot_cls(token)
 
 
+async def close_telegram_card(token: str, chat_id: str, message_id: str, text: str) -> bool:
+    """Replace a card that was answered elsewhere, so that its buttons can't mislead. Return whether it is settled."""
+    from telegram import Bot
+    from telegram.error import BadRequest, Forbidden
+
+    async with build_telegram_bot(Bot, token) as bot:
+        try:
+            await bot.edit_message_text(text=text, chat_id=chat_id, message_id=int(message_id), reply_markup=None)
+        except Forbidden:
+            return True
+        except BadRequest:
+            # A card on a file has no text to replace. A deleted card needs nothing.
+            try:
+                await bot.edit_message_reply_markup(chat_id=chat_id, message_id=int(message_id), reply_markup=None)
+            except BadRequest:
+                pass
+    return True
+
+
 def build_telegram_polling_bot(token: str):
     """Keep the polling and sending request pools separate, as PTB does."""
     from telegram.ext import ExtBot

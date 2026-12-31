@@ -178,7 +178,7 @@ def test_reply_changes_only_the_owners_response(tmp_path, monkeypatch):
 @pytest.mark.parametrize("channel", ["slack", "discord"])
 @pytest.mark.parametrize("choice", ["1", "2", "3"])
 def test_numbered_reply_decides_the_displayed_card(tmp_path, monkeypatch, channel, choice):
-    from nullion.chat_operator import _calendar_choice_command
+    from nullion.chat_operator import _numbered_choice_command
     from nullion.messaging_adapters import _approval_text_fallback_for_marker
     from nullion.operator_commands import handle_operator_command
 
@@ -196,11 +196,11 @@ def test_numbered_reply_decides_the_displayed_card(tmp_path, monkeypatch, channe
         "conversation_id": conversation, "event_type": "conversation.chat_turn", "turn_id": "calendar-turn",
         "created_at": datetime.now(UTC).isoformat(), "user_message": "予定", "assistant_reply": "確認",
         "tool_results": [{"tool_name": "calendar_delete", "status": "denied", "output": {"approval_id": approval_id}}]})
-    command = _calendar_choice_command(runtime, choice, chat_id=chat)
+    command = _numbered_choice_command(runtime, choice, chat_id=chat)
     assert command == f"/approve {approval_id} {choice}"
-    assert _calendar_choice_command(runtime, "4", chat_id=chat) is None
-    assert _calendar_choice_command(runtime, choice, chat_id=f"{channel}:456") is None
-    assert _calendar_choice_command(runtime, choice, chat_id=chat, reply_context={
+    assert _numbered_choice_command(runtime, "4", chat_id=chat) is None
+    assert _numbered_choice_command(runtime, choice, chat_id=f"{channel}:456") is None
+    assert _numbered_choice_command(runtime, choice, chat_id=chat, reply_context={
         "reply_to_message_id": "unrelated", "reply_to_from_bot": True}) is None
     handle_operator_command(runtime, command)
     status = runtime.store.get_approval_request(approval_id).status.value
@@ -208,7 +208,7 @@ def test_numbered_reply_decides_the_displayed_card(tmp_path, monkeypatch, channe
     assert len(grants(runtime, "calendar_delete")) == (choice == "2")
     if choice == "2":
         assert grants(runtime, "calendar_delete")[0].expires_at is None
-    assert _calendar_choice_command(runtime, choice, chat_id=chat) is None
+    assert _numbered_choice_command(runtime, choice, chat_id=chat) is None
 
 
 def scheduled(tmp_path, monkeypatch, tool, *, connector_rule=True, setup=None, channel="telegram", steps=None,

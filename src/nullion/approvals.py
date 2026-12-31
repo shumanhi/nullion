@@ -53,6 +53,20 @@ def is_calendar_change_approval(approval: ApprovalRequest | None) -> bool:
     return approval is not None and approval.action == "use_tool" and approval.resource in CALENDAR_CHANGE_TOOLS
 
 
+def is_mcp_tool_approval(approval: ApprovalRequest | None) -> bool:
+    """A card about running one tool of a connected MCP server."""
+    from nullion.policy import MCP_TOOL_PREFIX
+
+    context = getattr(approval, "context", None)
+    return (isinstance(context, dict) and context.get("boundary_kind") == "account_access"
+            and str(context.get("target") or "").startswith(MCP_TOOL_PREFIX))
+
+
+def has_numbered_choices(approval: ApprovalRequest | None) -> bool:
+    """These cards name what each lasting answer covers, so every chat shows the choices and takes their number."""
+    return is_calendar_change_approval(approval) or is_mcp_tool_approval(approval)
+
+
 def requires_exact_tool_review(approval: ApprovalRequest | None) -> bool:
     if approval is None or approval.action != "use_tool":
         return False

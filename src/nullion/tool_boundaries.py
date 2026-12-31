@@ -848,7 +848,7 @@ def _email_send_account_target(invocation: "ToolInvocation") -> str:
         try:
             from nullion.connections import default_email_connector_provider_id
 
-            provider_id = default_email_connector_provider_id(invocation.principal_id) or ""
+            provider_id = default_email_connector_provider_id(invocation.principal_id, require_write=True) or ""
         except Exception:
             provider_id = ""
     return f"{provider_id}:send" if provider_id else "email:send"
@@ -988,12 +988,24 @@ def extract_boundary_facts(invocation: ToolInvocation) -> list[BoundaryFact]:
     if invocation.tool_name == "connector_request":
         facts = []
         method = str(invocation.arguments.get("method") or "GET").strip().upper() or "GET"
-        account_operation = "read" if method in {"GET", "HEAD"} else "write"
         raw_url = invocation.arguments.get("url")
         provider_id = str(invocation.arguments.get("provider_id") or "").strip()
         if not provider_id or not isinstance(raw_url, str) or not raw_url.strip():
             return []
-        from nullion.tools import connector_address_needing_consent
+        from nullion.connections import connection_for_principal
+        from nullion.connector_mcp import MCP_READ_METHODS, mcp_tool_target
+        from nullion.mcp_input import field_lines
+        from nullion.tools import connector_address_needing_consent, own_mcp_message
+
+        try:
+            found = connection_for_principal(invocation.principal_id, provider_id)
+        except Exception:
+            found = None
+        # Several spellings lead to the same connection. A permission always carries its saved name.
+        provider_id = getattr(found, "provider_id", None) or provider_id
+        message, connection = own_mcp_message(invocation)
+        mcp_method = message.get("method") if message else None
+        account_operation = "read" if method in {"GET", "HEAD"} or mcp_method in MCP_READ_METHODS else "write"
 
         if address := connector_address_needing_consent(invocation):
             # First, because it also answers whether this address may be contacted at all.
@@ -1008,6 +1020,16 @@ def extract_boundary_facts(invocation: ToolInvocation) -> list[BoundaryFact]:
                     target=raw_url,
                 )
             )
+        if mcp_method == "tools/call":
+            params = message["params"]
+            facts.append(BoundaryFact(
+                kind=BoundaryKind.ACCOUNT_ACCESS, tool_name=invocation.tool_name, operation="run",
+                target=mcp_tool_target(connection, params),
+                attributes={"account_type": provider_id, "connection_name": connection.display_name or provider_id,
+                            "connection_shared": connection.credential_scope == "shared",
+                            "mcp_tool": params["name"], "mcp_fields": field_lines(params.get("arguments")),
+                            "mcp_field_count": len(params.get("arguments") or {})}))
+            return facts
         facts.append(
             _account_boundary_fact(
                 tool_name=invocation.tool_name,

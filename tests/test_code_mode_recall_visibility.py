@@ -85,4 +85,4 @@ def test_a_directly_offered_write_is_not_treated_as_reading_context(monkeypatch)
         registry.register(spec, lambda invocation: None)
     registry.turn_tool_scope_decision = TurnToolScopeDecision(requested_tool_names=('request_tool_scope',), valid=True)
     offered = {tool['name'] for tool in code_mode.offer_code_mode(registry.list_tool_definitions(), registry)}
-    assert offered == {'memory_search', 'memory_save', 'code_mode'}
+    assert offered == {'memory_search', 'memory_save', 'memory_forget', 'code_mode'}

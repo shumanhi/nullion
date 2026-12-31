@@ -53,6 +53,8 @@ def _provider_id_looks_external_connector(provider_id: object) -> bool:
 def _structured_tools_for_connection(connection: "ProviderConnection") -> tuple[str, ...]:
     if not _provider_id_looks_external_connector(connection.provider_id):
         return ()
+    if connection.protocol == "mcp":
+        return ("connector_request",)
     tools = ["connector_request", "email_search", "email_read", "email_attachment_read", "calendar_list"]
     if connection.permission_mode == "write":
         tools.extend(["email_send", "calendar_create", "calendar_update", "calendar_respond", "calendar_delete"])
@@ -75,6 +77,8 @@ class ProviderConnection:
     auth_header: str | None = None
     # Fixed, non-secret headers the service needs on every request.
     request_headers: dict[str, str] | None = None
+    # "mcp" for a server that is known to speak the Model Context Protocol.
+    protocol: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         record = {
@@ -93,15 +97,20 @@ class ProviderConnection:
             record["auth_header"] = self.auth_header
         if self.request_headers:
             record["request_headers"] = dict(self.request_headers)
+        if self.protocol:
+            record["protocol"] = self.protocol
         return record
 
 
 @dataclass(slots=True)
 class ConnectionRegistry:
     connections: list[ProviderConnection] = field(default_factory=list)
+    # Connections found in the environment that a person removed. They are not offered again by themselves.
+    removed: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"connections": [connection.to_dict() for connection in self.connections]}
+        return {"connections": [connection.to_dict() for connection in self.connections],
+                **({"removed": self.removed} if self.removed else {})}
 
 
 def _clean_id(value: object, *, default: str) -> str:
@@ -196,7 +205,65 @@ def _coerce_connection(raw: object) -> ProviderConnection | None:
         permission_mode=_clean_permission_mode(raw.get("permission_mode")),
         auth_header=_saved_header_setting(clean_auth_header, raw.get("auth_header")),
         request_headers=_saved_header_setting(clean_request_headers, raw.get("request_headers")),
+        protocol="mcp" if raw.get("protocol") == "mcp" else None,
     )
+
+
+def _connector_name_part(connection: ProviderConnection) -> str:
+    words = re.sub(r"[^a-z0-9]+", "_", connection.display_name.lower()).strip("_")
+    # A name without Latin letters or digits still has to be told apart from the others.
+    return words or re.sub(r"[^a-z0-9]+", "_", connection.connection_id.lower()).strip("_") or "service"
+
+
+def own_connector_name(connection: ProviderConnection, taken: set[str]) -> str:
+    """A provider ID only this connection has. The prefix keeps it from matching another service's key setting."""
+    base = name = f"custom_{_connector_name_part(connection)}"
+    number = 2
+    while f"{name}_connector_provider" in taken:
+        name = f"{base}_{number}"
+        number += 1
+    return f"{name}_connector_provider"
+
+
+def _separate_connectors(connections: list[ProviderConnection]) -> None:
+    """Give each service saved under one provider ID an ID of its own.
+
+    A request names a provider ID, and only the first active connection with it was ever used. That one keeps the
+    ID, and with it every permission given to it. The others could not be reached at all.
+    """
+    taken = {connection.provider_id for connection in connections}
+    groups: dict[tuple[str, str], list[ProviderConnection]] = {}
+    for connection in connections:
+        if _provider_id_looks_external_connector(connection.provider_id):
+            groups.setdefault((connection.workspace_id, connection.provider_id), []).append(connection)
+    for same_name in groups.values():
+        used = next((connection for connection in same_name if connection.active), same_name[0])
+        for connection in same_name:
+            if connection is used or (connection.provider_profile, connection.credential_ref) == (
+                    used.provider_profile, used.credential_ref):
+                continue
+            connection.provider_id = own_connector_name(connection, taken)
+            taken.add(connection.provider_id)
+
+
+def name_new_connectors(rows: object) -> None:
+    """Give a generic connector its own provider ID when it is first saved.
+
+    Otherwise it would take over the shared one, and the permissions given to it, once an older service is gone.
+    """
+    if not isinstance(rows, list):
+        return
+    known = load_connection_registry().connections
+    known_ids = {connection.connection_id for connection in known}
+    taken = {connection.provider_id for connection in known}
+    for row in rows:
+        connection = _coerce_connection(row)
+        if connection is None or connection.provider_id != "custom_connector_provider":
+            continue
+        if row.get("connection_id") and connection.connection_id in known_ids:
+            continue
+        row["provider_id"] = own_connector_name(connection, taken)
+        taken.add(row["provider_id"])
 
 
 def load_connection_registry(*, path: Path | str | None = None) -> ConnectionRegistry:
@@ -214,11 +281,22 @@ def load_connection_registry(*, path: Path | str | None = None) -> ConnectionReg
             connection
             for item in raw.get("connections", [])
             if (connection := _coerce_connection(item)) is not None
-        ]
+        ],
+        removed=[item for item in raw.get("removed") or () if isinstance(item, str)],
     )
+    _separate_connectors(registry.connections)
     if path is None:
         _append_inferred_env_connections(registry)
     return registry
+
+
+def connections_file_stamp() -> tuple[int, int] | None:
+    """Changes whenever a connection is saved, also by another Nullion process."""
+    try:
+        saved = _CONNECTIONS_PATH.stat()
+    except OSError:
+        return None
+    return saved.st_mtime_ns, saved.st_size
 
 
 def _has_connection(
@@ -266,6 +344,15 @@ def _external_provider_env_prefix(provider_id: str) -> str:
 
 
 def _external_provider_credential_candidates(connection: "ProviderConnection") -> tuple[str, ...]:
+    """The settings that may hold this connection's key. One that names its key never gets another service's."""
+    if connection.credential_ref:
+        return (connection.credential_ref.removeprefix("env:"),)
+    if connection.protocol == "mcp":
+        return ()  # A server that needs no key never gets one that happens to have a similar name.
+    return _credential_names_of_a_provider(connection)
+
+
+def _credential_names_of_a_provider(connection: "ProviderConnection") -> tuple[str, ...]:
     candidates: list[str] = []
     if connection.credential_ref:
         candidates.append(connection.credential_ref.removeprefix("env:"))
@@ -299,7 +386,7 @@ def _external_provider_credential_candidates(connection: "ProviderConnection") -
 def connection_secret_names() -> set[str]:
     """The settings that can hold the key of a saved connection."""
     return {name for connection in load_connection_registry().connections
-            for name in _external_provider_credential_candidates(connection)}
+            for name in _credential_names_of_a_provider(connection)}
 
 
 def _imap_env_prefix(connection: "ProviderConnection") -> str:
@@ -398,11 +485,11 @@ def _append_inferred_skill_pack_connections(registry: ConnectionRegistry) -> Non
         if not credential_ref:
             continue
         provider_id = _skill_pack_provider_id(pack_id)
-        if _has_connection(registry, workspace_id=_ADMIN_WORKSPACE_ID, provider_id=provider_id):
+        if (f"env_{provider_id}_admin" in registry.removed
+                or _has_connection(registry, workspace_id=_ADMIN_WORKSPACE_ID, provider_id=provider_id)):
             continue
         if any(
-            connection.active
-            and _provider_id_looks_external_connector(connection.provider_id)
+            _provider_id_looks_external_connector(connection.provider_id)
             and (connection.credential_ref or "").removeprefix("env:") == credential_ref
             for connection in registry.connections
         ):
@@ -429,15 +516,18 @@ def _append_inferred_env_connections(registry: ConnectionRegistry) -> None:
     if not gateway:
         _append_inferred_skill_pack_connections(registry)
         return
-    provider_id = f"{gateway}_connector_provider"
-    if _has_connection(
-        registry,
-        workspace_id=_ADMIN_WORKSPACE_ID,
-        provider_id=provider_id,
+    inferred = _env_gateway_connection(gateway, notes="Inferred from local environment.")
+    # A saved connection with this key speaks for it under any name, also while it is switched off.
+    if inferred.connection_id in registry.removed or any(
+        connection.workspace_id == _ADMIN_WORKSPACE_ID
+        and (connection.provider_id == inferred.provider_id
+             or inferred.credential_ref and _provider_id_looks_external_connector(connection.provider_id)
+             and (connection.credential_ref or "").removeprefix("env:") == inferred.credential_ref.removeprefix("env:"))
+        for connection in registry.connections
     ):
         _append_inferred_skill_pack_connections(registry)
         return
-    registry.connections.append(_env_gateway_connection(gateway, notes="Inferred from local environment."))
+    registry.connections.append(inferred)
     _append_inferred_skill_pack_connections(registry)
 
 
@@ -455,19 +545,24 @@ def _env_gateway_connection(gateway: str, *, notes: str, credential_scope: str =
     )
 
 
+def _refuse_damaged_file(path: Path) -> None:
+    """The loader shows a damaged file as empty. Saving on top of that would lose every connection."""
+    if not path.exists():
+        return
+    try:
+        current = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path} could not be read, so it was left unchanged.") from exc
+    if not isinstance(current, dict) or not isinstance(current.get("connections"), list):
+        raise ValueError(f"{path} has no list of connections, so it was left unchanged.")
+
+
 def save_installer_connections(gateways: list[str], *, path: Path | str) -> list[str]:
     """Save a connection for each key entered in the installer. The settings file can name only one gateway."""
-    if Path(path).exists():
-        # The loader shows a damaged file as empty. Saving on top of that would lose every connection.
-        try:
-            current = json.loads(Path(path).read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"{path} could not be read, so it was left unchanged.") from exc
-        if not isinstance(current, dict) or not isinstance(current.get("connections"), list):
-            raise ValueError(f"{path} has no list of connections, so it was left unchanged.")
+    _refuse_damaged_file(Path(path))
     saved = load_connection_registry(path=path)
     # Those listed without being saved: the named gateway, and skill packs that name their key.
-    listed = ConnectionRegistry(connections=list(saved.connections))
+    listed = ConnectionRegistry(connections=list(saved.connections), removed=saved.removed)
     _append_inferred_env_connections(listed)
     main = _clean_id(os.environ.get("NULLION_CONNECTOR_GATEWAY"), default="").lower()
     added = []
@@ -484,8 +579,18 @@ def save_installer_connections(gateways: list[str], *, path: Path | str) -> list
         # First in the list is the default for mail, so the named gateway stays ahead of the new ones.
         first = [connection for connection in listed.connections
                  if main and connection.provider_id == f"{main}_connector_provider" and connection not in saved.connections]
-        save_connection_registry(ConnectionRegistry([*saved.connections, *first, *added]), path=path)
+        # Entering a key again brings back a connection that was removed. The others stay removed.
+        again = {connection.connection_id for connection in added}
+        save_connection_registry(ConnectionRegistry(
+            [*saved.connections, *first, *added], [name for name in saved.removed if name not in again]), path=path)
     return [connection.provider_id for connection in added]
+
+
+def _removed_inferred_connections(kept: list[ProviderConnection]) -> list[str]:
+    before = load_connection_registry()
+    kept_ids = {connection.connection_id for connection in kept}
+    gone = [connection.connection_id for connection in before.connections if connection.connection_id.startswith("env_")]
+    return [name for name in dict.fromkeys([*before.removed, *gone]) if name not in kept_ids]
 
 
 def save_connection_registry(
@@ -494,6 +599,7 @@ def save_connection_registry(
     path: Path | str | None = None,
 ) -> None:
     registry_path = Path(path) if path else _CONNECTIONS_PATH
+    _refuse_damaged_file(registry_path)
     if isinstance(registry, dict):
         cleaned = ConnectionRegistry(
             connections=[
@@ -504,6 +610,8 @@ def save_connection_registry(
         )
     else:
         cleaned = registry
+    if path is None:
+        cleaned.removed = _removed_inferred_connections(cleaned.connections)
     registry_path.parent.mkdir(parents=True, exist_ok=True)
     # Other processes read this file at any time. A half-written one would look like no connections.
     temporary = registry_path.with_name(f".{registry_path.name}.{uuid.uuid4().hex}")
@@ -599,6 +707,12 @@ def connection_for_workspace(
     return shared
 
 
+def connection_reaches_workspace(connection: ProviderConnection, workspace_id: str) -> bool:
+    return connection.workspace_id == workspace_id or (
+        workspace_id != NO_ACCESS_WORKSPACE_ID and connection.workspace_id == _ADMIN_WORKSPACE_ID
+        and connection.credential_scope == "shared")
+
+
 def connection_for_principal(
     principal_id: str | None,
     provider_id: str,
@@ -627,7 +741,7 @@ def default_email_connector_provider_id(
         if not _provider_id_looks_external_connector(provider_id):
             continue
         scoped_connection = connection_for_principal(principal_id, provider_id, path=path)
-        if scoped_connection is None:
+        if scoped_connection is None or scoped_connection.protocol == "mcp":
             continue
         if require_write and scoped_connection.permission_mode != "write":
             continue
@@ -710,6 +824,8 @@ def format_workspace_connections_for_prompt(
             f"provider={connection.provider_id}",
             f"label={connection.display_name}",
         ]
+        if connection.protocol:
+            parts.append(f"protocol={connection.protocol}")
         if connection.provider_profile:
             parts.append(f"profile={connection.provider_profile}")
         if connection.credential_ref:
@@ -736,11 +852,8 @@ def infer_email_plugin_provider(*, principal_id: str | None = None, path: Path |
     active = [connection for connection in registry.connections if connection.active]
     if principal_id is not None:
         workspace_id = workspace_id_for_principal(principal_id)
-        active = [
-            connection
-            for connection in active
-            if connection.workspace_id in {workspace_id, _ADMIN_WORKSPACE_ID}
-        ]
+        active = [connection for connection in active if connection_reaches_workspace(connection, workspace_id)]
+        active.sort(key=lambda connection: connection.workspace_id != workspace_id)  # Their own account comes first.
     for connection in active:
         if connection.provider_id in _NATIVE_EMAIL_PROVIDER_IDS and (path is not None or connection_has_runtime_credentials(connection)):
             return connection.provider_id

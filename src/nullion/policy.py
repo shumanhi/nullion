@@ -80,8 +80,15 @@ class SentinelPolicy:
         return PolicyDecision.ALLOW
 
 
+def mcp_service_selector(tool_selector: str) -> str:
+    """The lasting permission for every tool of the connection that this tool belongs to. A tool's name holds no colon."""
+    return MCP_SERVICE_PREFIX + tool_selector.removeprefix(MCP_TOOL_PREFIX).rpartition(":")[0]
+
+
 OPERATOR_PERMISSION_PRINCIPAL = "global:operator"
 CONNECTOR_ADDRESS_PREFIX = "connector_address:"
+MCP_TOOL_PREFIX = "mcp_tool:"
+MCP_SERVICE_PREFIX = "mcp_service:"
 GLOBAL_PERMISSION_PRINCIPAL = OPERATOR_PERMISSION_PRINCIPAL
 _SHARED_PERMISSION_PRINCIPALS = frozenset({GLOBAL_PERMISSION_PRINCIPAL, "operator", "workspace:workspace_admin"})
 TOOL_PERMISSION_SCOPE_GLOBAL = "global"
@@ -251,7 +258,10 @@ def recorded_site(target: str) -> str:
 
 def _selector_specificity(rule: BoundaryPolicyRule, request: BoundaryPolicyRequest) -> int:
     if rule.selector == "*":
-        return 1
+        # Nobody who allowed everything saw a card about a connection's key or one of its tools. A no still counts.
+        own_card = request.boundary.kind is BoundaryKind.ACCOUNT_ACCESS and request.boundary.target.startswith(
+            (CONNECTOR_ADDRESS_PREFIX, MCP_TOOL_PREFIX))
+        return 0 if own_card and rule.mode is PolicyMode.ALLOW else 1
     if request.boundary.kind is BoundaryKind.OUTBOUND_NETWORK:
         return (
             1
@@ -265,6 +275,11 @@ def _selector_specificity(rule: BoundaryPolicyRule, request: BoundaryPolicyReque
         return 2
     if target.startswith(CONNECTOR_ADDRESS_PREFIX):
         return 0  # Consent to send a connector's key covers one address. No broader rule includes it.
+    if target.startswith(MCP_TOOL_PREFIX):
+        # A one-time answer covers the exact input behind the #. A lasting one covers this tool, or the whole
+        # connection when the person chose exactly that. No pattern reaches either of them.
+        tool = target.partition("#")[0]
+        return 1 if rule.selector in {tool, mcp_service_selector(tool)} else 0
     if request.boundary.kind is BoundaryKind.ACCOUNT_ACCESS and rule.selector.endswith(":*"):
         base_selector = rule.selector[:-2]
         if target == base_selector or target.startswith(f"{base_selector}:"):

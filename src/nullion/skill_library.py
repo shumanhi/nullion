@@ -374,14 +374,18 @@ def is_skill_owner(principal_id: str | None) -> bool:
     return workspace_id_for_principal(principal_id) == "workspace_admin"
 
 
-def owner_uses(registry: object) -> bool:
-    """Whether the tools of this request work for the owner. A request that says nothing about it is the owner's."""
+def tools_workspace(registry: object) -> str:
+    """The workspace that the tools of this request work for. A request that says nothing about it is the owner's."""
     while registry is not None:
         workspace = getattr(registry, "_workspace_id", None)
         if isinstance(workspace, str) and workspace:
-            return workspace == "workspace_admin"
+            return workspace
         registry = getattr(registry, "_delegate", None)
-    return True
+    return "workspace_admin"
+
+
+def owner_uses(registry: object) -> bool:
+    return tools_workspace(registry) == "workspace_admin"
 
 
 def pack_is_on(pack_id: str, *, owner: bool = True) -> bool:

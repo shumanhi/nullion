@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 import inspect
@@ -15,7 +16,7 @@ import time
 
 from nullion.approval_resume import ScheduledReportPublication
 from nullion.messaging_turn_graph import publish_approval_review
-from nullion.chat_attachments import is_supported_chat_file
+from nullion.chat_attachments import FILES_WITHOUT_WORDS, is_supported_chat_file
 from nullion.run_activity import task_planner_feed_enabled
 from nullion.config import NullionSettings, load_settings
 from nullion.entrypoint_guard import run_single_instance_entrypoint, run_user_facing_entrypoint, start_when_keys_open
@@ -52,6 +53,7 @@ from nullion.answer_preview import AnswerPreview, ChangeRefused
 from nullion.turn_dispatch_graph import GLOBAL_TURN_DISPATCH_TRACKER, TurnPublicationRevoked
 from nullion.turn_relationship_evidence import has_structured_turn_relationship_evidence
 from nullion.users import messaging_target, resolve_messaging_user
+from nullion.voice_messages import show_voice_message_text, voice_message_text
 
 
 from nullion.delivery_acknowledgement import (
@@ -469,6 +471,8 @@ async def _download_slack_attachments(
                 principal_id=principal_id,
             )
             if saved is not None:
+                if file_info.get("subtype") == "slack_audio":
+                    saved["source_kind"] = "voice"
                 attachments.append(saved)
     return tuple(attachments)
 
@@ -541,7 +545,7 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
     ingress = MessagingIngress(
         channel="slack",
         user_id=user_id,
-        text=text or "Please analyze the attached file(s).",
+        text=text or FILES_WITHOUT_WORDS,
         attachments=attachments,
         request_id=_optional_event_text(event.get("client_msg_id") or event.get("event_ts") or event.get("ts")),
         message_id=_optional_event_text(event.get("ts") or event.get("event_ts")),
@@ -554,6 +558,22 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
         turn_outcome = "unauthorized"
         _log_turn_timing(turn_outcome)
         return
+
+    voice_words = None if text else await asyncio.to_thread(
+        voice_message_text, attachments,
+        registry=getattr(getattr(service, "runtime", None), "active_tool_registry", None),
+        principal_id=principal_id_for_messaging_identity("slack", user_id, settings),
+    )
+    if voice_words:
+        text = voice_words
+        ingress = replace(ingress, text=voice_words, attachments=())
+        _mark_timing("voice_transcribed")
+
+        async def send_voice_text(words):
+            for formatted, plain in _slack_reply_chunks(words):
+                await _send_slack_callable_with_plain_fallback(
+                    partial(say, **topic), formatted_text=formatted, plain_text=plain)
+        show_voice_message_text(voice_words, send_voice_text)
 
     if is_stop_command_text(ingress.text):
         stop_result = await stop_session_async(

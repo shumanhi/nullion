@@ -137,8 +137,8 @@ auth-required:
 - Instruction-only packs are available to all workspaces once enabled.
 - Packs that mention API keys, OAuth, tokens, credentials, secrets, or login
   requirements become auth-required.
-- Auth-required packs expose provider options in Settings -> Users ->
-  Connections.
+- Auth-required packs expose provider options in Settings -> Connections ->
+  Accounts and APIs.
 - Admins choose whether a provider should use per-workspace credentials or, for
   providers that allow it, one shared admin credential across all workspaces.
   The UI requires explicit confirmation before saving an admin-shared
@@ -163,7 +163,7 @@ For Google-related work, keep these choices separate:
 - Enable `search_plugin` when Nulliøn should search or fetch public web pages.
 - Enable `browser_plugin` when Nulliøn should open pages or capture screenshots.
 - Enable `email_plugin` and bind it to `google_workspace_provider` when Gmail account access is needed.
-- Connect a connector under **Settings → Users → Connections** when Google Calendar access is needed.
+- Connect a connector under **Settings → Connections → Accounts and APIs** when Google Calendar access is needed.
 
 This avoids a vague “Google integration” switch that accidentally grants more
 power than the user expected.

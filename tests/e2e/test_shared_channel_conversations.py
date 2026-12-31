@@ -301,7 +301,7 @@ def test_admin_sees_that_a_member_is_waiting_but_not_the_text(world):  # noqa: F
     guest, own = pause("telegram:3333"), pause("telegram:2222")
     assert SECRET in handle_operator_command(world.runtime, f"/approval {own}")
     shown = handle_operator_command(world.runtime, f"/approval {guest}")
-    assert "Guest" in shown and "paused" in shown and SECRET not in shown
+    assert "Guest" in shown and "waits for them" in shown and SECRET not in shown
     line = next(row for row in handle_operator_command(world.runtime, "/approvals").splitlines() if guest in row)
     assert "Guest" in line and SECRET not in line
 

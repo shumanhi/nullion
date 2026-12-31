@@ -112,6 +112,16 @@ def audio_transcription_satisfied(tool_results: list[object] | tuple[object, ...
     return False
 
 
+# What every app hands over in place of the words when only files were sent. The web page writes the same text.
+FILES_WITHOUT_WORDS = "Please analyze the attached file(s)."
+
+
+def only_unread_audio(message: str, attachments: list[ChatAttachment]) -> bool:
+    """Whether a message holds nothing but audio, so that without its text no answer can be about it."""
+    return (str(message or "").strip() in {"", FILES_WITHOUT_WORDS} and bool(attachments)
+            and all(is_supported_audio_attachment(attachment) for attachment in attachments))
+
+
 def attachment_processing_failure_reply(
     message: str,
     attachments: list[ChatAttachment],
@@ -281,6 +291,7 @@ def chat_attachment_content_blocks(
 
 __all__ = [
     "ChatAttachment",
+    "FILES_WITHOUT_WORDS",
     "attachment_processing_failure_reply",
     "audio_transcription_satisfied",
     "chat_attachment_content_blocks",
@@ -291,6 +302,7 @@ __all__ = [
     "is_supported_image_attachment",
     "is_supported_video_attachment",
     "normalize_chat_attachments",
+    "only_unread_audio",
     "unavailable_chat_attachment_count",
     "unavailable_chat_attachment_names",
     "VIDEO_EXTENSIONS",

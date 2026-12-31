@@ -1,0 +1,289 @@
+/* The look of Nullion's web app on a phone. The colors have the names of assets/theme.css. The layers are further apart
+   than there: the chat lies lowest, cards one step above it, and the bars at the top and bottom hold it. Fills separate
+   them, not lines. */
+:root {
+  color-scheme: light;
+  --bg: #edf0f7; --surface: #ffffff; --surface2: #f1f4fa; --surface3: #e4e9f3; --press: #d6deed; --glass: rgb(255 255 255 / .78); --user-end: #5a48c9; --answer: #dfe3ea; --answer-end: #d2d7e0; --rim: rgb(20 32 74 / .1); --border: #d9dfeb; --text: #111725; --muted: #566074;
+  --accent: #1f4fd8; --accent-text: #1f4fd8; --on-accent: #ffffff; --accent-soft: #e3ebfd; --user-message: #2b57cc; --on-user: #ffffff;
+  --green: #1a7a45; --yellow: #8a5300; --red: #b3261e; --scrim: rgb(17 23 37 / 0.42); --code-bg: #f3f5f9;
+  --bar: #ffffff; --on-bar: #111725; --bar-muted: #566074; --bar-good: #1a7a45; --bar-bad: #8a5300; --bar-press: #e4e9f3;
+}
+/* An iPhone writes its clock black or white by its own setting, not by the one in the app. So the bar follows the iPhone. */
+@media (prefers-color-scheme: dark) { :root { --bar: #161c28; --on-bar: #eceff6; --bar-muted: #a6b0c3; --bar-good: #6dd39a; --bar-bad: #f0c069; --bar-press: #2c3546; } }
+/* An icon added before December 30, 2026: there the clock is always white and lies over the page. */
+:root.under-clock { --bar: #14204a; --on-bar: #ffffff; --bar-muted: #b9c6ea; --bar-good: #6dd39a; --bar-bad: #f0c069; --bar-press: rgb(255 255 255 / .14); }
+@media (prefers-color-scheme: dark) { :root:not([data-theme]) { --bg: #000000; } }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #000000; --surface: #1b212d; --surface2: #232a38; --surface3: #2c3546; --press: #38435a; --glass: rgb(38 45 60 / .74); --user-end: #54409f; --answer: #262a32; --answer-end: #363b46; --rim: rgb(255 255 255 / .11); --border: #303949; --text: #eceff6; --muted: #9ba5b8;
+  --accent: #8caeff; --accent-text: #8caeff; --on-accent: #0a1638; --accent-soft: #1b2745; --user-message: #2c4da3; --on-user: #ffffff;
+  --green: #6dd39a; --yellow: #f0c069; --red: #ff9a92; --scrim: rgb(0 0 0 / 0.6); --code-bg: #12161f;
+}
+/* The person sets the text size in the app. Everything follows it, but bars and buttons only as far as they fit.
+   Below 16 pixels an iPhone would zoom in when a field is tapped. */
+:root { --move: .25s cubic-bezier(.32, .72, 0, 1); --round: 16px; --text-size: 15px; --ui-size: clamp(14px, var(--text-size), 19px); --field-size: max(16px, var(--text-size)); }
+/* fit() in app.js sets these: an iPhone reports the wrong height for a home screen app and none for the keyboard. */
+:root { --screen: 100dvh; --height: 100dvh; --top: 0px; --inset-top: env(safe-area-inset-top, 0px); --inset-bottom: env(safe-area-inset-bottom, 0px);
+  --inset-left: env(safe-area-inset-left, 0px); --inset-right: env(safe-area-inset-right, 0px); }
+:root.typing { --inset-bottom: 0px; }
+
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+/* Only the lists move under a finger, not the page. Two fingers don't enlarge the layout, the text size setting does. */
+html { touch-action: pan-x pan-y; }
+.bar, .notices, #composer { touch-action: none; }
+#input, .commands { touch-action: pan-y; }
+.chips { touch-action: pan-x; }
+body, button { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+input, textarea { -webkit-user-select: text; user-select: text; }
+[hidden] { display: none !important; }
+/* Behind the keyboard and the iPhone's own bar above it the page shows through. It goes on there like the chat. */
+html, body { margin: 0; height: var(--screen); background: var(--bg); color: var(--text); font: var(--text-size)/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  -webkit-text-size-adjust: 100%; -webkit-font-smoothing: antialiased; overflow: hidden; overscroll-behavior: none; }
+h1, h2, h3, p, ol, ul { margin: 0; }
+button, input, textarea { font: inherit; color: inherit; }
+input, textarea { font-size: var(--field-size); outline: none; -webkit-appearance: none; appearance: none; }
+:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+input:focus-visible, textarea:focus-visible { outline: none; }       /* The border of the box around them shows it. */
+.ni { width: 22px; height: 22px; flex: none; display: block; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+button { min-height: 44px; padding: 8px 18px; border: 1px solid transparent; border-radius: 12px; background: var(--surface3); font-size: var(--ui-size); font-weight: 600; touch-action: manipulation; }
+button:active { background: var(--press); }
+button:disabled { opacity: .5; }
+button.primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); font-weight: 600; }
+button.primary:active { opacity: .85; }
+button.danger { color: var(--red); }
+button.plain { padding: 0 8px; border: 0; background: none; color: var(--accent-text); }
+button.icon { width: 44px; padding: 0; display: grid; place-items: center; border: 0; background: none; color: var(--muted); }
+
+/* ── The bar at the top, the same on every page ── */
+.page { position: fixed; top: var(--top); left: 0; right: 0; height: var(--height); display: flex; flex-direction: column; background: var(--bg); }
+:root.closing #chat { transition: height var(--move); }
+.page .page { position: absolute; top: 0; height: 100%; z-index: 2; animation: page-in var(--move); }
+.page .page.leaving { animation: page-out .2s ease-in forwards; pointer-events: none; }
+@keyframes page-in { from { transform: translateX(100%); } }
+@keyframes page-out { to { transform: translateX(100%); } }
+/* iOS 26 blurs what lies at the top edge, unless a pinned box of one solid color and the full width is there. */
+.bar { position: sticky; top: 0; z-index: 1; flex: none; display: flex; align-items: center; gap: 2px; min-height: 56px; padding: calc(var(--inset-top) + 6px) calc(var(--inset-right) + 6px) 6px calc(var(--inset-left) + 14px);
+  background: var(--bar); color: var(--on-bar); }
+.bar .logo { width: 36px; height: 36px; flex: none; margin-right: 10px; border-radius: 50%; }
+.bar h1, .bar h2 { font-size: calc(var(--ui-size) + 3px); font-weight: 700; line-height: 1.2; }
+.bar button { color: var(--on-bar); }
+.bar button:active { background: var(--bar-press); }
+.bar .icon:first-child { margin-left: -10px; }
+.titles { flex: 1; min-width: 0; }
+.titles > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.under { display: flex; align-items: center; gap: 6px; color: var(--bar-muted); font-size: 12px; line-height: 1.4; }
+#dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--bar-bad); }
+#dot.on { background: var(--bar-good); }
+#state { overflow: hidden; text-overflow: ellipsis; }
+.notice { flex: none; display: flex; align-items: center; gap: 12px; padding: 10px calc(var(--inset-right) + 16px) 10px calc(var(--inset-left) + 16px); background: var(--surface2); color: var(--text); font-size: calc(var(--ui-size) - 1px); line-height: 1.35; }
+.notice p { flex: 1; }
+.notices { position: relative; z-index: 1; flex: none; height: 0; }      /* They lie over the chat, so nothing jumps. */
+.notice .ni { color: var(--yellow); }
+.notice button { padding: 4px 14px; font-size: inherit; }
+
+/* ── The chat ── */
+.messages { flex: 1; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; overflow-anchor: none; display: flex; flex-direction: column; gap: 16px; padding: 16px calc(var(--inset-right) + 16px) 20px calc(var(--inset-left) + 16px); }
+#messages { padding-bottom: calc(var(--composer, 70px) + 12px); }      /* The chat goes on below the row for writing. */
+.day { align-self: center; color: var(--muted); font-size: .8em; font-weight: 600; }
+.more { align-self: center; color: var(--muted); font-size: .85em; }
+.msg { flex: none; max-width: 100%; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.msg.user { align-self: flex-end; max-width: 84%; padding: 10px 14px; border-radius: var(--round); white-space: pre-wrap; }
+.msg.user.waiting { opacity: .6; }
+.msg[data-sending]::after { content: attr(data-sending); display: block; margin-top: 4px; opacity: .8; font-size: .85em; }
+/* The robot sits on the corner of an answer, clear of its text, once per run of answers. Only a screen reader hears the name. */
+.msg.bot::before { content: "Nullion"; position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.msg.bot { position: relative; }
+.msg.bot::after { content: ""; position: absolute; top: -10px; left: -8px; width: 22px; height: 22px; border-radius: 50%; background: url("/logo.png") center / contain; box-shadow: 0 0 0 2px var(--bg); }
+.msg.bot + .msg.bot::after { display: none; }
+/* The person's messages are blue, the answers gray. What lies in an answer stands out a little from it. */
+.msg.user { background: linear-gradient(150deg, var(--user-message), var(--user-end)); color: var(--on-user); }
+.msg.bot:not(.approval) { --surface: rgb(255 255 255 / .5); --surface2: rgb(255 255 255 / .35); --surface3: rgb(255 255 255 / .6); --border: rgb(17 23 37 / .14); --muted: #475066; --accent-text: #1a46c6; --red: #a3201a;
+  align-self: flex-start; min-width: 0; padding: 12px 14px; border-radius: var(--round); background: linear-gradient(150deg, var(--answer), var(--answer-end)); }
+:root[data-theme="dark"] .msg.bot:not(.approval) { --surface: rgb(0 0 0 / .24); --surface2: rgb(0 0 0 / .14); --surface3: rgb(255 255 255 / .1); --border: rgb(255 255 255 / .14); --muted: #b4bccb; --accent-text: #a3beff; --red: #ffaaa3; }
+.msg.error { color: var(--red); }
+.found { animation: found 1.8s ease-out; }
+@keyframes found { 0%, 60% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent-text) 55%, transparent); } }
+.question { display: block; width: 100%; min-height: 0; padding: 6px 10px; border: 0; border-left: 3px solid var(--accent-text); border-radius: 6px; background: var(--surface); color: var(--muted); font-size: .9em; font-weight: 400; line-height: 1.4; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.msg > * + * { margin-top: 10px; }
+.msg ul, .msg ol { padding-left: 1.6em; }
+.msg li + li { margin-top: 4px; }
+.msg h3 { font-size: 1.07em; font-weight: 700; }
+.msg a { color: var(--accent-text); text-underline-offset: 2px; }
+.msg code { padding: 1px 5px; border-radius: 6px; background: var(--surface3); font: .88em ui-monospace, Menlo, monospace; }
+.msg pre { margin: 0; margin-top: 10px; overflow-x: auto; padding: 12px 14px; border-radius: var(--round); background: var(--surface); }
+.msg pre code { padding: 0; background: none; }
+.table { overflow-x: auto; border-radius: var(--round); background: var(--surface); }
+table { width: 100%; border-collapse: collapse; font-size: .92em; line-height: 1.35; }
+th, td { max-width: 15em; padding: 9px 14px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; overflow-wrap: break-word; word-break: normal; }
+th { background: var(--surface2); font-weight: 600; }
+tr:last-child td { border-bottom: 0; }
+.working .now { display: inline-flex; align-items: center; gap: 10px; color: var(--muted); }
+.working .now::before { content: ""; width: 9px; height: 9px; flex: none; border-radius: 50%; background: var(--accent-text); animation: pulse 1.1s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .25; transform: scale(.75); } }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+/* Files and pictures */
+.file { width: 100%; max-width: 340px; min-height: 60px; display: flex; align-items: center; gap: 12px; padding: 8px 14px; border-radius: var(--round); background: var(--surface); text-align: left; font-size: 1em; }
+.file .ni { color: var(--accent-text); }
+.file span { min-width: 0; flex: 1; }
+.file b, .file small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; line-height: 1.35; }
+.file small { color: var(--muted); font-size: .85em; font-weight: 400; }
+.msg img { display: block; max-width: 100%; max-height: 45vh; border-radius: var(--round); }
+.msg.user .file { max-width: 100%; border-radius: 10px; background: var(--surface); color: var(--text); }
+.msg.user .place { display: flex; align-items: center; gap: 6px; font-size: .93em; }
+.place .ni { width: 18px; height: 18px; }
+/* The numbered options of an answer. The button reaches over its whole row, and a link in the row stays above it. */
+.msg ol.choices { display: grid; gap: 8px; padding: 0; list-style: none; }
+.choices li { position: relative; min-height: 48px; margin: 0; padding: 12px 14px 12px 50px; border-radius: var(--round); background: var(--surface); line-height: 1.45; }
+.choices li:active { background: var(--press); }
+.choices li > button { position: absolute; left: 13px; top: 12px; min-height: 26px; min-width: 26px; padding: 0 4px; border: 0; border-radius: 6px; background: var(--accent-soft); color: var(--accent-text); font-size: 14px; font-weight: 700; line-height: 26px; }
+.choices li > button::after { content: ""; position: absolute; inset: -12px -1000px -1000px -13px; }
+.choices li { overflow: hidden; }
+.choices a { position: relative; z-index: 1; }
+.numbers { display: flex; flex-wrap: wrap; gap: 8px; }
+.numbers button { min-width: 48px; }
+/* A request for an OK */
+.approval { align-self: stretch; }
+.approval .card { padding: 16px; border-radius: var(--round); background: var(--surface); }
+.card > * + * { margin-top: 10px; }
+.approval .head { display: flex; align-items: center; gap: 10px; }
+.approval .head .ni { width: 30px; height: 30px; padding: 6px; border-radius: 8px; background: var(--accent-soft); color: var(--accent-text); }
+.approval .detail { padding: 10px 12px; border-radius: 8px; background: var(--surface2); white-space: pre-wrap; font-size: .93em; }
+.approval .detail.written { white-space: normal; overflow-wrap: anywhere; }
+.approval .detail.long { max-height: 13em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 70%, transparent); mask-image: linear-gradient(#000 70%, transparent); }
+.approval .more, .older-cards { padding: 10px; border: 0; background: none; color: var(--accent); font: inherit; font-size: .93em; }
+.older-cards { align-self: center; }
+.actions { display: grid; gap: 8px; margin-top: 14px; }
+.decided { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+.decided .ni { color: var(--green); }
+/* Until the computer has answered */
+.ghosts { margin-top: auto; display: grid; gap: 16px; }
+.ghosts i { width: 78%; height: 84px; border-radius: var(--round); background: var(--surface); opacity: .55; }
+.ghosts i:nth-child(2) { justify-self: end; width: 46%; height: 44px; }
+/* A new chat */
+.empty { margin: auto; padding: 24px 8px; text-align: center; color: var(--muted); }
+.empty img { width: 76px; height: 76px; margin-bottom: 14px; border-radius: 50%; }
+.empty h2 { margin-bottom: 4px; color: var(--text); font-size: 1.35em; }
+
+/* ── The row for writing ── */
+/* It floats over the chat. Below it the chat fades out, so the screen ends in one solid color. */
+#composer { position: absolute; left: 0; right: 0; bottom: 0; z-index: 1; padding: 8px calc(var(--inset-right) + 10px) max(10px, calc(var(--inset-bottom) - 6px)) calc(var(--inset-left) + 10px); }
+#composer::before { content: ""; pointer-events: none; position: absolute; inset: -14px 0 -4px; z-index: -1; background: linear-gradient(transparent, var(--bg) calc(100% - max(14px, var(--inset-bottom)))); }
+.round, .field { border: 1px solid var(--rim); background: var(--glass); -webkit-backdrop-filter: blur(16px) saturate(1.5); backdrop-filter: blur(16px) saturate(1.5); box-shadow: 0 1px 6px rgb(0 0 0 / .12); }
+.round { flex: none; width: 46px; min-height: 46px; padding: 0; display: grid; place-items: center; border-radius: 50%; color: var(--text); }
+.field { flex: 1; min-width: 0; border-radius: 23px; }
+#jump { position: absolute; right: calc(var(--inset-right) + 10px); bottom: calc(100% + 6px); animation: fade .15s ease-out; }
+#fresh { position: absolute; top: -7px; left: 50%; min-width: 22px; height: 22px; padding: 0 6px; transform: translateX(-50%); border-radius: 11px; background: var(--accent); color: var(--on-accent); font-size: 12px; line-height: 22px; }
+.field:focus-within, .search label:focus-within, #code:focus { border-color: var(--accent-text); }
+.commands { max-height: min(236px, 38dvh); margin-bottom: 8px; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--rim); border-radius: var(--round); background: var(--surface2); box-shadow: 0 1px 6px rgb(0 0 0 / .12); }
+.commands button { width: 100%; display: block; padding: 9px 14px; border: 0; border-radius: 0; background: none; text-align: left; font-weight: 400; line-height: 1.35; }
+.commands button + button { border-top: 1px solid var(--border); }
+.commands button:active { background: var(--press); }
+.commands b { display: block; color: var(--accent-text); font-weight: 600; }
+.commands small { color: var(--muted); font-size: .87em; }
+.line { display: flex; align-items: flex-end; gap: 8px; }
+#input { display: block; width: 100%; max-height: 140px; padding: 10px 16px; border: 0; background: none; line-height: 24px; resize: none; }
+::placeholder { color: var(--muted); opacity: 1; }
+#send:not(:disabled) { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+#send:disabled { color: var(--muted); opacity: 1; }
+.chips { display: flex; gap: 8px; overflow-x: auto; padding: 8px 8px 0; border-radius: 22px 22px 0 0; }
+.chip { position: relative; flex: none; height: 60px; display: flex; align-items: center; gap: 8px; max-width: 210px; padding: 0 38px 0 12px; border-radius: 12px; background: var(--surface); font-size: 14px; }
+.chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip > .ni { color: var(--accent-text); }
+.chip.picture { width: 60px; padding: 0; overflow: hidden; }
+.chip img { width: 100%; height: 100%; object-fit: cover; }
+.chip button { position: absolute; top: 0; right: 0; width: 44px; padding: 0; display: grid; place-items: center; border: 0; background: none; }
+.chip button .ni { width: 20px; height: 20px; padding: 4px; border-radius: 50%; background: var(--text); color: var(--bg); stroke-width: 2.6; }
+
+/* ── What opens from below ── */
+.scrim { position: absolute; inset: 0; z-index: 3; display: flex; flex-direction: column; justify-content: flex-end; background: var(--scrim); animation: fade .2s ease-out; }
+.scrim.leaving { animation: fade-out .2s ease-in forwards; pointer-events: none; }
+.leaving > .sheet { animation: sink .2s ease-in forwards; }
+@keyframes fade { from { opacity: 0; } }
+@keyframes fade-out { to { opacity: 0; } }
+@keyframes sink { to { transform: translateY(100%); } }
+.sheet { padding: 20px 16px calc(var(--inset-bottom) + 16px); border-radius: 22px 22px 0 0; background: var(--surface); animation: rise var(--move); }
+.sheet p { margin-bottom: 16px; }
+@keyframes rise { from { transform: translateY(100%); } }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 10px; }
+.tiles button { min-height: 84px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 8px 2px; border: 0; border-radius: var(--round); background: var(--surface3); font-size: min(var(--ui-size), 16px); }
+.tiles .ni { width: 26px; height: 26px; color: var(--accent-text); }
+.sheet .wide { width: 100%; margin-top: 10px; }
+
+/* ── A file, opened in the app ── */
+#viewer { animation-name: rise; }
+#viewer.leaving { animation-name: sink; }
+#viewer:not(.photo) > .bar { min-height: 48px; padding-top: calc(var(--inset-top) + 2px); padding-bottom: 2px; }
+/* A picture has the whole screen, and only two round buttons lie on it. */
+#viewer.photo { background: rgb(0 0 0 / var(--shade, 1)); animation-name: fade; }
+#viewer.photo.leaving { animation-name: fade-out; }
+#viewer.photo.shrinks.leaving { animation-name: clear; }
+@keyframes clear { to { background: transparent; } }
+.photo > .bar { position: absolute; left: 0; right: 0; background: none; transition: opacity .2s; }
+.photo.bare > .bar { opacity: 0; pointer-events: none; }
+.photo .titles { visibility: hidden; }
+.photo .bar .icon { border-radius: 50%; background: rgb(44 46 54 / .8); color: #fff; }
+.photo .bar .icon:first-child { margin-left: 0; }
+.photo .bar .icon:last-child { margin-right: 8px; }
+.photo .viewed { overflow: hidden; background: none; color: #fff; touch-action: none; }
+.photo .viewed > img { display: block; width: 100%; height: 100%; object-fit: contain; transform-origin: 0 0; }
+.viewed { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; background: var(--bg); }
+.viewed iframe { display: block; width: calc(100% / var(--size, 1)); height: calc(100% / var(--size, 1)); transform: scale(var(--size, 1)); transform-origin: 0 0; border: 0; background: #fff; touch-action: pan-x pan-y; }
+.viewed .words { padding: 16px calc(var(--inset-right) + 16px) calc(var(--inset-bottom) + 24px) calc(var(--inset-left) + 16px); -webkit-user-select: text; user-select: text; }
+.viewed pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: .9em/1.5 ui-monospace, Menlo, monospace; }
+.viewed .sheet-table { width: max-content; min-width: 100%; background: var(--surface); }
+.papers { display: grid; gap: 8px; padding: 8px 8px calc(var(--inset-bottom) + 8px); }
+.papers img, .papers .blank { display: block; width: 100%; background: #fff; }
+.papers .blank { display: grid; place-items: center; color: #566074; }
+.viewed .other { display: grid; gap: 16px; justify-items: center; padding: 64px 24px; text-align: center; color: var(--muted); }
+.viewed .other .ni { width: 44px; height: 44px; color: var(--accent-text); }
+
+/* ── History and settings ── */
+.scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; padding: 0 calc(var(--inset-right) + 16px) calc(var(--inset-bottom) + 24px) calc(var(--inset-left) + 16px); }
+.search { flex: none; padding: 12px calc(var(--inset-right) + 16px) 4px calc(var(--inset-left) + 16px); }
+.search label { display: flex; align-items: center; gap: 8px; padding: 0 12px; border: 1px solid transparent; border-radius: 12px; background: var(--surface); color: var(--muted); }
+.search input { flex: 1; min-width: 0; height: 44px; padding: 0; border: 0; background: none; color: var(--text); }
+.search .ni { width: 18px; height: 18px; }
+.tabs { display: flex; margin-top: 10px; padding: 3px; border-radius: 12px; background: var(--surface3); }
+.tabs button { flex: 1; min-height: 38px; padding: 4px; border: 0; border-radius: 9px; background: none; color: var(--muted); font-size: calc(var(--ui-size) - 1px); }
+.tabs [aria-pressed="true"] { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: 0 1px 3px rgb(0 0 0 / .14); }
+:root[data-theme="dark"] .tabs { background: var(--surface); }
+:root[data-theme="dark"] .group .tabs { background: var(--surface2); }
+:root[data-theme="dark"] .tabs [aria-pressed="true"] { background: var(--press); }
+.scroll h3 { padding: 18px 0 6px; color: var(--muted); font-size: .87em; font-weight: 600; }
+.row { width: 100%; min-height: 60px; display: block; padding: 10px 0; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: none; text-align: left; font-size: 1em; font-weight: 400; }
+.row b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.row span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--muted); font-size: .9em; line-height: 1.4; }
+.row small { display: flex; align-items: center; gap: 5px; margin-top: 2px; color: var(--muted); font-size: .85em; }
+.row small .ni { width: 14px; height: 14px; }
+.messages .nothing { margin: auto; }
+.nothing { padding: 40px 0; color: var(--muted); text-align: center; }
+.group { padding: 16px; border-radius: var(--round); background: var(--surface); }
+.group + p { padding: 8px 4px 0; color: var(--muted); font-size: .87em; line-height: 1.4; }
+.group .sample { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
+.group .tabs { margin: 0; }
+#text-size { display: flex; align-items: center; gap: 12px; }
+#text-size button { width: 60px; padding: 0; border: 0; }
+#smaller { font-size: 14px; }
+#larger { font-size: 23px; }
+#text-size output { flex: 1; text-align: center; font-weight: 500; }
+.fact { display: flex; justify-content: space-between; gap: 16px; }
+.fact + .fact { margin-top: 10px; }
+.fact span { color: var(--muted); }
+
+/* ── Connecting this phone ── */
+#pair { height: 100%; overflow: auto; background: var(--bg); }
+.hello { padding: calc(var(--inset-top) + 36px) 24px 32px; background: var(--bar); color: var(--on-bar); text-align: center; }
+.hello img { width: 92px; height: 92px; border-radius: 50%; }
+.hello h1 { margin: 14px 0 6px; font-size: calc(var(--ui-size) + 10px); line-height: 1.2; }
+.hello p { max-width: 32ch; margin: 0 auto; color: var(--bar-muted); }
+.pair-body { max-width: 420px; margin: 0 auto; padding: 24px 20px calc(var(--inset-bottom) + 24px); display: grid; gap: 14px; }
+.pair-body button { width: 100%; min-height: 50px; }
+.steps { padding: 0; list-style: none; counter-reset: step; }
+.steps li { position: relative; min-height: 32px; padding: 3px 0 18px 46px; counter-increment: step; }
+.steps li::before { content: counter(step); position: absolute; left: 0; top: 0; width: 30px; height: 30px; border-radius: 50%; background: var(--accent-soft); color: var(--accent-text); font-size: 15px; font-weight: 700; line-height: 30px; text-align: center; }
+.steps .ni { display: inline-block; width: 19px; height: 19px; vertical-align: -3px; color: var(--accent-text); }
+.steps small { display: block; color: var(--muted); font-size: .9em; }
+#camera { width: 100%; border-radius: 16px; aspect-ratio: 1; object-fit: cover; background: #000; }
+#paste-row { display: grid; gap: 6px; color: var(--muted); font-size: .93em; }
+#code { width: 100%; height: 50px; padding: 0 14px; border: 1px solid transparent; border-radius: 12px; background: var(--surface); color: var(--text); }
+#pair-status:not(:empty) { padding: 12px 14px; border-radius: 12px; background: var(--surface); text-align: center; }

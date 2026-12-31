@@ -6,7 +6,10 @@
     "chat-rounds-removed": "The chat no longer runs a finished request again, so the functions these tests call are gone.",
     "picture-shortcut-removed": "The web chat has no shortcut for pictures before the model answers, so the function these tests call is gone.",
     "short-section-form-removed": "An answer about given addresses is written from the whole pages like any other, so the form with short sections that these tests call is gone.",
-    "chat-shortcuts-removed": "The chat opens pages, takes pictures and reads one source through the model's own steps, so the shortcuts that these tests call are gone."
+    "chat-shortcuts-removed": "The chat opens pages, takes pictures and reads one source through the model's own steps, so the shortcuts that these tests call are gone.",
+    "chat-guesses-removed": "The model that answers decides about a named file, a quoted job and media in a file, so the separate decisions before it that these tests call are gone.",
+    "texts-over-answers-removed": "A result field that no tool of Nullion writes can no longer replace an answer, and the unused rewriting of answers into fixed sections is gone.",
+    "answer-stays": "An answer of the model is no longer replaced by a list, a receipt or a page text of Nullion, which is what these tests ask for."
   },
   "faults": {},
   "tests": {
@@ -142,10 +145,24 @@
       "test_direct_open_url_allows_narrow_browser_interaction_navigation": "chat-shortcuts-removed",
       "test_direct_open_url_rejects_broad_browser_interaction_without_typed_navigation": "chat-shortcuts-removed",
       "test_direct_browser_screenshot_defers_without_a_verified_url_target": "chat-shortcuts-removed",
-      "test_direct_browser_screenshot_does_not_run_for_requested_only_continuation": "chat-shortcuts-removed"
+      "test_direct_browser_screenshot_does_not_run_for_requested_only_continuation": "chat-shortcuts-removed",
+      "test_current_cron_reference_gate_uses_runtime_metadata_not_english": "chat-guesses-removed",
+      "test_render_chat_turn_current_cron_reference_forces_scheduler_scope": "chat-guesses-removed",
+      "test_chat_operator_reply_to_scheduled_task_card_disables_quoted_cron": "chat-guesses-removed",
+      "test_chat_operator_detects_existing_named_workspace_artifact_without_language_trigger": "chat-guesses-removed",
+      "test_chat_operator_multi_artifact_pack_keeps_structured_embedded_media_requirement": "chat-guesses-removed",
+      "test_chat_operator_embedded_media_extensions_use_structured_planner_for_format_candidate": "chat-guesses-removed",
+      "test_chat_operator_numeric_reply_runs_structured_cron_selection_without_artifact_reuse": "chat-guesses-removed",
+      "test_compact_unstructured_target_clarification_uses_structured_model_output": "chat-guesses-removed",
+      "test_compact_unstructured_target_clarification_skips_complete_request": "chat-guesses-removed",
+      "test_completed_email_summary_replaces_transport_heavy_model_receipt": "answer-stays",
+      "test_chat_operator_reply_to_scheduled_task_card_delete_requires_approval": "chat-guesses-removed"
     },
     "tests/e2e/test_reviewed_failure_boundaries.py": {
       "test_analysis_storage_failure_returns_controlled_http_error": "chat-analysis-removed"
+    },
+    "tests/e2e/test_language_neutral_routing_contracts.py": {
+      "test_telegram_reply_to_scheduled_task_card_delete_requires_approval_e2e": "chat-guesses-removed"
     },
     "tests/e2e/test_memory_and_document_recall_contract.py": {
       "test_retrieval_repair_delivers_original_bytes_without_exposing_writers": "chat-rounds-removed"
@@ -269,7 +286,32 @@
       "test_schema_followup_synthesizes_completed_account_read_without_final_text": "chat-rounds-removed",
       "test_scoped_numbered_source_prompt_keeps_recovery_path_open": "chat-rounds-removed",
       "test_direct_open_url_respects_structured_read_request": "chat-shortcuts-removed",
-      "test_direct_browser_screenshot_uses_requested_tool_scope_and_opens_url": "chat-shortcuts-removed"
+      "test_direct_browser_screenshot_uses_requested_tool_scope_and_opens_url": "chat-shortcuts-removed",
+      "test_chat_embedded_media_attachment_contract_uses_structured_model_output": "chat-guesses-removed",
+      "test_embedded_media_scope_preserves_typed_excluded_formats": "chat-guesses-removed",
+      "test_direct_existing_named_artifact_rejects_new_content_from_structured_classifier": "chat-guesses-removed",
+      "test_direct_existing_named_artifact_skips_delivery_optimization_for_structured_followup": "chat-guesses-removed",
+      "test_direct_existing_named_artifact_accepts_multilingual_delivery_classifier": "chat-guesses-removed",
+      "test_sanitizer_repairs_missing_requested_tool_section": "texts-over-answers-removed",
+      "test_sanitizer_recognizes_requested_section_headers_without_colons": "texts-over-answers-removed",
+      "test_sanitizer_uses_structured_section_ids_with_localized_labels": "texts-over-answers-removed",
+      "test_sanitizer_uses_structured_contract_for_email_search_non_answer": "texts-over-answers-removed",
+      "test_sanitizer_uses_structured_contract_for_calendar_non_answer": "texts-over-answers-removed",
+      "test_sanitizer_removes_account_tool_internal_chatter_and_message_ids": "texts-over-answers-removed",
+      "test_sanitizer_falls_back_to_calendar_summary_for_internal_only_reply": "texts-over-answers-removed",
+      "test_sanitizer_prefers_primary_account_tool_when_internal_reply_mentions_wrong_later_tool": "texts-over-answers-removed",
+      "test_email_search_empty_result_overrides_unavailable_drift": "texts-over-answers-removed",
+      "test_browser_answer_preservation_preserves_requested_sections_after_verified_browser_synthesis": "texts-over-answers-removed",
+      "test_email_read_summary_survives_invalid_attachment_detour": "answer-stays",
+      "test_calendar_internal_tool_cleanup_preserves_current_request_relevance": "answer-stays",
+      "test_sanitizer_drops_source_pages_and_keeps_compact_entity_records": "answer-stays",
+      "test_sanitizer_prefers_completed_requested_artifact_over_reply_drift": "answer-stays",
+      "test_sanitizer_preserves_structured_numbered_choice_outputs": "answer-stays",
+      "test_sanitizer_ranks_concrete_entities_above_generic_source_pages": "answer-stays",
+      "test_sanitizer_summarizes_web_search_when_reply_only_offers_to_continue": "answer-stays",
+      "test_sanitizer_uses_completed_email_search_over_ungrounded_send_clarification": "answer-stays",
+      "test_sanitizer_uses_structured_calendar_selected_results_without_user_word_matching": "answer-stays",
+      "test_sanitizer_uses_structured_contract_for_unknown_result_schema": "answer-stays"
     },
     "tests/test_retained_followup_evidence.py": {
       "test_common_schema_recovery_does_not_reopen_an_external_read": "chat-rounds-removed",
@@ -351,6 +393,18 @@
     },
     "tests/test_weather_current_observation.py": {
       "test_no_model_weather_fallback_preserves_every_dated_forecast": "chat-shortcuts-removed"
+    },
+    "tests/test_web_ui_regressions.py": {
+      "test_platform_chat_attaches_direct_existing_artifact_delivery": "chat-guesses-removed"
+    },
+    "tests/test_turn_context_policy_tool_scope.py": {
+      "test_existing_named_artifact_scope_prefers_file_delivery_tools_over_same_format_creation": "chat-guesses-removed"
+    },
+    "tests/test_cron_report_completion.py": {
+      "test_sanitizer_records_source_provenance_without_parsing_language": "texts-over-answers-removed"
+    },
+    "tests/test_cron_delivery_workflow.py": {
+      "test_cron_delivery_blocks_structured_evidence_fallback": "answer-stays"
     }
   }
 }

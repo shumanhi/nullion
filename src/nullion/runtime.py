@@ -688,6 +688,10 @@ class PersistentRuntime:
         current_approval = self.store.get_approval_request(approval_id)
         if current_approval is not None:
             current_approval = require_matching_approval_review(current_approval)
+            if actor == "operator":
+                from nullion.member_approvals import require_own_answer
+
+                require_own_answer(current_approval)
 
         if self._uses_exact_research_decision(approval_id):
             def stop(store: RuntimeStore) -> ApprovalRequest:
@@ -4665,6 +4669,13 @@ def bootstrap_persistent_runtime(path: str | Path) -> PersistentRuntime:
         run_startup_maintenance(checkpoint_path)
     except Exception:
         logger.debug("Startup maintenance skipped for runtime checkpoint %s", checkpoint_path, exc_info=True)
+    if checkpoint_path.exists() and checkpoint_path.suffix.lower() in RUNTIME_SQLITE_SUFFIXES:
+        try:
+            from nullion.connection_setup import carry_over_tool_permissions
+
+            carry_over_tool_permissions(checkpoint_path)
+        except Exception:
+            logger.warning("Saved permissions for the tools of connections were not carried over", exc_info=True)
     store = bootstrap_runtime_store(checkpoint_path)
     store._memory_checkpoint_path = checkpoint_path
     fingerprint = (runtime_checkpoint_fingerprint(store, _checkpoint_payload(store, checkpoint_path))

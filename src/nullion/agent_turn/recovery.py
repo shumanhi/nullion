@@ -46,8 +46,8 @@ from nullion.agent_turn.policy import (
     _completed_tool_names,
     _completion_review_original_request,
     _public_read_request,
+    _connector_failure_count,
     _connector_failure_has_public_url_evidence,
-    _failed_tool_result_count,
     _filtered_scope_result,
     _scope_requested_capabilities,
     _scope_required_tool_names,
@@ -763,9 +763,12 @@ def _focus_tools_for_ready_artifact_production(
         # sources and producers together until the model finishes the work.
         return tool_registry
     completed = _completed_tool_names(tool_results)
+    if "connector_request" in completed:
+        # A service often answers first with what it offers and only then with the data. Its answer alone doesn't
+        # show which one this was, so the tool that asks it stays available next to the producers.
+        return tool_registry
     source_evidence_tools = _ARTIFACT_SOURCE_EVIDENCE_TOOLS | {
         "calendar_list",
-        "connector_request",
         "email_read",
         "email_search",
         "market_quote",
@@ -1273,7 +1276,7 @@ def _maybe_widen_scope_after_repeated_tool_failure(
         if {"web", "local_shell"}.issubset(skipped_scopes):
             return None
         failure_limit = _connector_recovery_failure_limit(state)
-        connector_failure_count = _failed_tool_result_count(tool_results, tool_name="connector_request")
+        connector_failure_count = _connector_failure_count(tool_results)
         if connector_failure_count < failure_limit and not _connector_failure_has_public_url_evidence(
             tool_results
         ):
@@ -1504,7 +1507,7 @@ def _maybe_widen_scope_after_scope_denial(
         return None
     output = result.output if isinstance(result.output, dict) else {}
     reason = str(output.get("reason") or "").strip().lower()
-    connector_failure_count = _failed_tool_result_count(tool_results or (), tool_name="connector_request")
+    connector_failure_count = _connector_failure_count(tool_results or ())
     repeated_connector_failure = (
         result.tool_name == "connector_request"
         and result.status == "failed"

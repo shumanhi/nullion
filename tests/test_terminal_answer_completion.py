@@ -41,7 +41,7 @@ def test_plain_answer_does_not_invoke_recovery_classifier_or_shell(monkeypatch, 
     original = result(answer)
     def forbidden(**kwargs):
         raise AssertionError('No recovery model or shell is needed for an ordinary answer')
-    monkeypatch.setattr(chat_operator, 'build_turn_tool_scope_decision', forbidden)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", forbidden)
     common = chat_operator._run_chat_turn_common_retries(initial_result=original, base_history=[],
         active_tool_registry=registry, base_tool_registry=registry, model_client=object(),
         user_message='接続時のプライバシー上の懸念は？', evidence=TurnToolEvidence(),
@@ -58,7 +58,7 @@ def test_structured_shell_scope_still_recovers_without_another_classifier(monkey
     registry = terminal_registry()
     scoped = ScopedTurnToolRegistry(registry, evidence=TurnToolEvidence(), tool_scope_decision=TurnToolScopeDecision(
         valid=True, requested_tool_names=('terminal_exec',), required_tool_names=('terminal_exec',)))
-    monkeypatch.setattr(chat_operator, 'build_turn_tool_scope_decision',
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision",
         lambda **kw: pytest.fail('Reuse validated scope'))
     approval = SimpleNamespace(final_text='承認が必要です。', tool_results=[], artifacts=[], suspended_for_approval=True)
     def retry(history, visible):
@@ -74,7 +74,7 @@ def test_structured_shell_scope_still_recovers_without_another_classifier(monkey
 def test_scope_without_shell_never_forces_shell_from_draft_words(monkeypatch, valid):
     registry = terminal_registry()
     original = result('<tool_request tool="request_tool_scope" capabilities="local_shell"></tool_request>')
-    monkeypatch.setattr(chat_operator, 'build_turn_tool_scope_decision', lambda **kw: TurnToolScopeDecision(valid=valid))
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", lambda **kw: TurnToolScopeDecision(valid=valid))
     actual, _, retried = chat_operator._run_chat_turn_local_system_fallback_retry(initial_result=original,
         base_history=[], active_tool_registry=registry, model_client=object(), user_message='対象の状態は？',
         evidence=TurnToolEvidence(), run_turn=lambda *args: pytest.fail('Scope did not authorize a shell retry'))

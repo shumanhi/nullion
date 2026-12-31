@@ -447,9 +447,14 @@ def offer_code_mode(definitions, registry, *, state=None, defer_control_visibili
                     'scheduler_run', 'scheduler_mutate', 'scheduler_inspect'}):
             # The scoped scheduler tools already resolve targets and return
             # action receipts. Keep the ordinary executor and control tools.
-            return [definition for definition in definitions if definition['name'] not in unavailable
-                    and (definition['name'] in scheduler_tools or definition['name'] not in names)
-                    and (defer_control_visibility or observation_ready(registry, definition['name'], results))]
+            checkpoint = (state or {}).get('workflow_checkpoint')
+            if not any(row['required'] and row['kind'] == 'computation' and row['status'] != 'verified'
+                       for row in (checkpoint.outcomes.values() if checkpoint is not None else ())):
+                return [definition for definition in definitions if definition['name'] not in unavailable
+                        and (definition['name'] in scheduler_tools or definition['name'] not in names)
+                        and (defer_control_visibility or observation_ready(registry, definition['name'], results))]
+            # A calculation in the same message can only be proven by a program. The scheduler tools stay beside its first call.
+            native_choices = {*native_choices, *scheduler_tools}
     from nullion.code_mode_modules import module_manifest
     from nullion.retained_work_context import INSPECT_TOOL
     from nullion.tools import allows_concurrent_read

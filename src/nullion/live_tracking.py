@@ -2261,6 +2261,19 @@ def trial_read(job, *, registry, runtime_store):
             cleanup(scope_id="live-tracker:" + job["id"])
 
 
+def notice_asks(store, job, notice_id) -> bool:
+    """Return whether a notice waits for a number: an order to confirm or a tracker to extend."""
+    from nullion.tracker_order import NOTICE_KIND
+
+    offer_id = job.get("extension_offer_id")
+    offer = store.extension_offer(offer_id) if offer_id else None
+    if offer and offer["notice_id"] == notice_id:
+        return True
+    with store.connection() as db:
+        row = db.execute("SELECT kind FROM live_tracker_notifications WHERE id=?", (notice_id,)).fetchone()
+    return row is not None and row[0] == NOTICE_KIND
+
+
 class LiveTrackerEngine:
     def __init__(
         self,

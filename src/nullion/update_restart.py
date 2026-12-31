@@ -157,6 +157,8 @@ def _other_apps(settings) -> list:
                 found.append((name, import_module(f"nullion.{name}_app").send_owner_message))
             except Exception:
                 log.warning("The message about the update can't go to %s", name, exc_info=True)
+    if settings.phone.enabled:
+        found.append(("phone", import_module("nullion.phone_app").send_owner_message))
     return found
 
 

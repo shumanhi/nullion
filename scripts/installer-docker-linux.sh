@@ -85,7 +85,7 @@ PY
       expect "Protect local data encryption key with the Linux system keyring?"
       send "$key_storage_answer\r"
       expect "Select one or more"
-      send "4\r"
+      send "5\r"
       expect "Enter 1-11"
       send "5\r"
       expect -exact {Model [llama3.3]:}

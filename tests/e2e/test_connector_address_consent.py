@@ -138,7 +138,7 @@ def test_key_without_a_connection_says_what_to_save(connector, monkeypatch):
     _client, _connect, call, seen, _port = connector
     _allow_web(monkeypatch)
     refused = call("acme.test")
-    assert refused.status == "failed" and "ACME_TOKEN" in refused.error and "Settings > Users > Connections" in refused.error
+    assert refused.status == "failed" and "ACME_TOKEN" in refused.error and "Settings > Connections" in refused.error
     assert seen == []
 
 

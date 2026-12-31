@@ -43,6 +43,21 @@ _DOM_VISIBILITY = """
         && getComputedStyle(el).visibility === 'visible'
         && (!el.checkVisibility || el.checkVisibility({opacityProperty:true, visibilityProperty:true}));
 """
+# What a read leaves out although it takes up space. An open window, such as a consent notice, makes the page behind it
+# unusable: with `inert`, or with aria-hidden on the part that holds the main content. That page is still shown, and its
+# text is read, so its links and headings are read as well. Only for reading. What may be pressed is decided elsewhere.
+SET_ASIDE = """
+  const setAside = node => {
+    if (node.closest('[hidden]')) return true;
+    const mark = node.closest('[aria-hidden="true" i]');
+    return !!mark && !mark.matches('main,[role="main"]') && !mark.querySelector('main,[role="main"],h1');
+  };
+  // A limited list starts with what can be used, so a closed menu that is only `inert` takes no place from it.
+  const usableFirst = nodes => {
+    const behind = node => !!node.closest('[inert],[aria-hidden="true" i]');
+    return [...nodes.filter(node => !behind(node)), ...nodes.filter(behind)];
+  };
+"""
 # What an entry of a list says about itself only in its markup. Needs textOf.
 ENTRY_NOTE = """  // A list can state an entry's condition only in its markup, such as a closed
   // ticket whose reason sits in a data attribute. Report it next to the text.

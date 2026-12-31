@@ -155,6 +155,65 @@ def render_single_page_pdf_png(data: bytes, *, width: int, height: int) -> bytes
         finally:
             page.close()
 
+
+def pdf_page_picture(path: Path, index: int, *, width: int, most: int, seconds: float = 10,
+                     memory: int = 700 * 1024 * 1024) -> tuple[bytes, int]:
+    """The same as _page_jpeg in a program of its own. A small prepared file can need minutes and gigabytes, or crash it."""
+    import subprocess
+    import sys
+    import time
+
+    import psutil
+
+    end = time.monotonic() + seconds
+    with subprocess.Popen([sys.executable, "-m", "nullion.pdf_preview", str(path), str(index), str(width), str(most)],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as program:
+        try:
+            while True:
+                try:
+                    answer, _ = program.communicate(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() > end:
+                        raise ValueError("The page takes too long") from None
+                    try:
+                        if psutil.Process(program.pid).memory_info().rss > memory:
+                            raise ValueError("The page needs too much memory")
+                    except psutil.Error:
+                        pass                    # It just ended.
+        finally:
+            if program.poll() is None:
+                program.kill()
+    pages, _, picture = answer.partition(b"\n")
+    if program.returncode or not picture:
+        raise ValueError("The page could not be drawn")
+    return picture, int(pages)
+
+
+def _page_jpeg(path: Path, index: int, *, width: int, most: int) -> tuple[bytes, int]:
+    """One page as a picture of at most ``most`` bytes, and how many pages there are."""
+    from io import BytesIO
+
+    import pypdfium2 as pdfium
+
+    with _pdfium_lock, pdfium.PdfDocument(path) as document:
+        with closing(document[index]) as page:
+            page_width, page_height = page.get_size()
+            if page_width <= 0 or page_height <= 0:
+                raise ValueError("Invalid PDF page size")
+            bitmap = page.render(scale=min(width / page_width, 3 * width / page_height))
+            with closing(bitmap), bitmap.to_pil() as image:
+                picture, pages = image.convert("RGB"), len(document)
+    for quality in (82, 60, 35):
+        output = BytesIO()
+        picture.save(output, format="JPEG", quality=quality, optimize=True)
+        if output.tell() <= most:
+            return output.getvalue(), pages
+        picture = picture.resize((max(1, picture.width * 3 // 4), max(1, picture.height * 3 // 4)))
+    raise ValueError("The page is too large")
+
+
 def render_pdf_previews(path: Path) -> dict:
     if path.stat().st_size > 20 * 1024 * 1024:
         return {"visual_preview_available": False, "preview_reason": "pdf_size_limit"}
@@ -205,3 +264,10 @@ def render_pdf_previews(path: Path) -> dict:
     except Exception:
         return {"visual_preview_available": False, "preview_reason": "pdf_render_unavailable",
                 "visual_content_verified": False}
+
+
+if __name__ == "__main__":
+    import sys
+
+    _picture, _pages = _page_jpeg(Path(sys.argv[1]), int(sys.argv[2]), width=int(sys.argv[3]), most=int(sys.argv[4]))
+    sys.stdout.buffer.write(b"%d\n" % _pages + _picture)

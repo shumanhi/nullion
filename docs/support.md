@@ -317,11 +317,11 @@ Email and calendar are preview capabilities. They require all of:
 - `email_plugin` or `calendar_plugin` in `NULLION_ENABLED_PLUGINS`
 - a provider binding such as `email_plugin=google_workspace_provider` or
   `email_plugin=custom_api_provider`
-- a matching provider connection in Settings -> Users -> Connections for the
+- a matching provider connection in Settings -> Connections -> Accounts and APIs for the
   workspace that made the request, unless an admin intentionally shared a
   supported credential across workspaces
 
-For Google Calendar, connect a connector under Settings → Users → Connections.
+For Google Calendar, connect a connector under Settings → Connections → Accounts and APIs.
 The local Google Workspace provider covers Gmail only.
 
 Skill packs alone do not grant account access.

@@ -217,7 +217,7 @@ PLUGIN_CATALOG: tuple[PluginCatalogEntry, ...] = (
                 notes="Planned local/calendar-account provider adapter.",
             ),
         ),
-        setup_hint="Connect Google Calendar through a connector in Settings > Users > Workspace connections.",
+        setup_hint="Connect Google Calendar through a connector in Settings > Connections > Accounts and APIs.",
     ),
     PluginCatalogEntry(
         plugin_id="messaging_plugin",

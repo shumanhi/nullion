@@ -24,7 +24,7 @@ This docs folder is written for a mixed audience:
 - For commands and setup, use [Commands](commands.md) and
   [Configuration](configuration.md).
 - For time-sensitive monitoring, use [Live tracking](live-tracking.md).
-- For release highlights, see the [v0.14.1 release notes](releases/v0.14.1.md).
+- For release highlights, see the [v0.14.2 release notes](releases/v0.14.2.md).
 - For contributors, use [Architecture](architecture.md) and
   [Testing](e2e-testing.md).
 
@@ -215,7 +215,7 @@ Google Cloud workflow, but Gmail, Calendar, browser, search, and filesystem
 access still require the matching plugin/provider setup and approval.
 Custom skill packs follow the same rule: instruction-only packs can be used by
 all enabled workspaces, while packs that require API keys, OAuth, tokens, or
-account credentials must be connected under Settings -> Users -> Connections.
+account credentials must be connected under Settings -> Connections -> Accounts and APIs.
 Admins can keep credentials per workspace or deliberately share a supported
 admin credential across workspaces.
 

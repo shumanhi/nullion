@@ -1,4 +1,5 @@
 """At a limit a request goes on by itself while it still gets somewhere, and then it hands over what it has."""
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -110,13 +111,15 @@ GOALS = {"send": {"kind": "action", "description": "Отправить пись�
 
 
 def _reply(text, goals, *, reason="question_limit", findings=(), late=False, **state):
-    state = {"research_final_text": reason == "question_limit", **state}
+    state = {"research_final_text": reason == "question_limit", "tool_registry": None, **state}
     from nullion.agent_turn.completion import _TurnCompletion
 
     turn = SimpleNamespace(final_text=text, raw_tool_payload_blocked=False, model_timed_out=False, model_response_failed=False,
+                           answer_brought_back=False,
                            state=state, research_submission={"reason": reason, "findings": list(findings)},
-                           workflow=SimpleNamespace(outcomes=goals), tool_registry=None,
+                           workflow=SimpleNamespace(outcomes=goals),
                            budget=ResearchBudget(left_unfinished=late))
+    turn._with_open_goals = partial(_TurnCompletion._with_open_goals, turn)
     return _TurnCompletion._reply_at_a_limit(turn)
 
 

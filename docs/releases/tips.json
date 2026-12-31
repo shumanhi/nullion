@@ -1,5 +1,9 @@
 [
   {
+    "version": "v0.14.2",
+    "text": "New: Nullion has an app for your phone (Beta), free with your own Cloudflare account. Set it up under **Settings > Connections > Phone**."
+  },
+  {
     "version": "v0.14.0",
     "text": "New: Write your own skills on the **Skills** page. Nullion uses them when a question fits."
   }

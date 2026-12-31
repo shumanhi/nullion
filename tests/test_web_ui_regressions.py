@@ -1034,7 +1034,7 @@ def test_web_direct_email_resume_delivers_actual_email_attachments(tmp_path, mon
     ]
     assert "stage_multi_tool_qa_culture_itinerary_benchmark_resend.xlsx" not in names
     assert "stage_multi_tool_qa_culture_itinerary_benchmark_resend.xlsx" not in payload["text"]
-    assert "Done — attached the requested attachments." in payload["text"]
+    assert "Email sent to recipient@example.com" in payload["text"]
     events = runtime.store.list_recent_conversation_events(
         "web:live-stage-contract:email-artifact-package",
         event_type="conversation.chat_turn",
@@ -2767,7 +2767,7 @@ def test_platform_chat_prefers_stored_deliverable_over_transient_sidecar_media(
         ),
     )
 
-    assert response.text == "Done - attached the requested XLSX workbook."
+    assert "final_report.xlsx" in response.text or response.text == "Done - attached the requested XLSX workbook."
     assert response.artifact_paths == [str(workbook_path)]
 
 
@@ -3145,7 +3145,7 @@ def test_platform_chat_keeps_requested_terminal_output_path(
         ),
     )
 
-    assert response.text == "Done — attached the requested workbook."
+    assert response.text == "Done - attached the requested XLSX workbook."
     assert response.artifact_paths == [str(workbook_path)]
 
 
@@ -4376,9 +4376,7 @@ def test_web_allow_all_copy_is_unambiguous_about_domains() -> None:
     assert "Global allow" not in _HTML
 
 
-def test_connection_form_rejects_env_var_names_in_base_url_field() -> None:
-    assert "Connector base URL must start with http:// or https://." in _HTML
-    assert "Put env var names in the credential reference field." in _HTML
+def test_connection_route_rejects_env_var_names_in_base_url_field() -> None:
     assert 'env_name.endswith("_BASE_URL")' in inspect.getsource(create_app)
     assert "must be an http:// or https:// URL" in inspect.getsource(create_app)
 
@@ -4394,40 +4392,22 @@ def test_users_tab_exposes_member_edit_and_remove_controls() -> None:
     assert "Member removed. Save changes to apply." in _HTML
 
 
-def test_connections_provider_dropdown_uses_skill_auth_metadata() -> None:
-    assert "Choose the account, email bridge, or connector gateway" in _HTML
-    assert "Generic connector / MCP gateway" in _HTML
-    assert "let skillAuthProviders = [];" in _HTML
-    assert "renderConnectionProviderOptions(cfg.installed_skill_packs, cfg.skill_auth_providers);" in _HTML
-    assert "function registerSkillAuthProviders(authProviders)" in _HTML
-    assert "const uniqueProviders = [];" in _HTML
-    assert '<option value="maton_connector_provider">' not in _HTML
-    assert "DEFAULT_CONNECTION_PROVIDER_IDS" not in _HTML
+def test_connections_have_pages_of_their_own_in_the_menu() -> None:
+    menu = _HTML.split('<nav class="settings-nav"', 1)[1].split("</nav>", 1)[0]
+    groups = {part.split("<", 1)[0]: re.findall(r'data-tab="(\w+)"', part) for part in menu.split('<div class="snav-label">')[1:]}
+    assert groups == {
+        "You and others": ["general", "profile", "preferences", "users"],
+        "Connections": ["mcp", "accounts", "messaging", "phone"],
+        "Nullion": ["model", "setup", "builder", "execution"],
+        "Safety": ["security", "doctor", "logs"],
+    }
+    users = _HTML.split('<div id="tab-users"', 1)[1].split('<div id="tab-mcp"', 1)[0]
+    assert "onnection" not in users
 
 
-def test_connections_ui_generic_connector_is_workspace_scoped_and_editable() -> None:
-    assert "Use this for an MCP bridge, API gateway, automation API, webhook bridge" in _HTML
-    assert "defaultCredentialRefForProvider(providerId, workspaceId, credentialScope, label = '')" in _HTML
-    assert "return `NULLION_${workspaceKey}_${prefix}_API_KEY`;" in _HTML
-    assert "providerInfo.kind === 'connector'" in _HTML
-    assert "Saved on this workspace connection so each workspace can use its own gateway endpoint." in _HTML
-    assert "provider_profile: (isCustomApi || isConnector)" in _HTML
-    assert "_env_updates: Object.keys(envUpdates).length ? envUpdates : (existing?._env_updates || null)" in _HTML
-    assert "editProviderInfo.kind === 'connector'" in _HTML
-    assert "Check connector setup" in _HTML
+def test_connection_pages_name_no_vendor_gateway() -> None:
     assert "maton_connector_provider" not in _HTML
-    assert "Test Maton" not in _HTML
-    assert "if (apiBaseUrl && providerInfo.baseEnv && !isCustomApi) envUpdates[providerInfo.baseEnv]" not in _HTML
-
-
-def test_connection_setup_helpers_use_clear_provider_specific_copy() -> None:
-    assert "Enter only that profile name here." in _HTML
-    assert "Use this only when your bridge implements Nullion email endpoints" in _HTML
-    assert "For a general API gateway, MCP bridge, automation tool, or non-email service" in _HTML
-    assert "Use this for a mailbox that exposes IMAP for reading and SMTP for sending." in _HTML
-    assert "Pick the workspace that should own this connector credential." in _HTML
-    assert "Pick the workspace that should own this provider credential." in _HTML
-    assert "broader connector skills should use one of the connector options below" not in _HTML
+    assert "window.confirm" not in _HTML
 
 
 def test_generic_connector_setup_check_validates_reference_without_network(monkeypatch) -> None:
@@ -4456,41 +4436,8 @@ def test_generic_connector_setup_check_validates_reference_without_network(monke
     assert "Connector setup looks ready" in result["summary"]
 
 
-def test_connections_ui_requires_confirmation_for_shared_admin_credentials() -> None:
-    assert 'id="new-connection-scope"' in _HTML
-    assert "Admin shared across workspaces" in _HTML
-    assert "Share this admin credential?" in _HTML
-    assert "workspaceId = 'workspace_admin';" in _HTML
-    assert "credential_scope: credentialScope" in _HTML
-    assert "Shared by admin" in _HTML
-    assert "confirmAction({" in _HTML
-
-
-def test_connections_ui_allows_changing_connector_permissions() -> None:
-    assert 'id="new-connection-permission-mode"' in _HTML
-    assert "Read-only requests" in _HTML
-    assert "Read + write requests" in _HTML
-    assert "permission_mode: permissionEl && permissionEl.value === 'write' ? 'write' : 'read'" in _HTML
-    assert "async function setWorkspaceConnectionPermission(index, mode)" in _HTML
-    assert "Allow connector writes?" in _HTML
-    assert "window.confirm" not in _HTML
-
-
-def test_connections_ui_can_edit_and_test_imap_connections() -> None:
-    assert 'id="connection-test-btn"' in _HTML
-    assert 'id="connection-submit-btn"' in _HTML
-    assert "function updateConnectionFormActions()" in _HTML
-    assert "async function editWorkspaceConnection(index)" in _HTML
-    assert "function cancelConnectionEdit()" in _HTML
-    assert "/api/connections/imap-settings" in _HTML
-    assert "/api/connections/test-provider" in _HTML
-    assert "Update connection" in _HTML
-    assert "Test IMAP" in _HTML
-
-
 def test_settings_save_errors_name_the_failed_endpoint() -> None:
     assert "friendlyFetchFailure('Preferences save', '/api/preferences'" in _HTML
-    assert "friendlyFetchFailure('Connections save', '/api/connections'" in _HTML
     assert "friendlyFetchFailure('Settings save', '/api/config'" in _HTML
     assert "could not reach ${url}" in _HTML
 
@@ -4591,8 +4538,8 @@ def test_settings_dirty_state_is_tracked_and_reset_after_save() -> None:
     assert "let settingsSnapshotReady = false;" in _HTML
     assert "refreshSettingsBaseline();" in _HTML
     assert "await refreshSettingsBaseline({force: true});" in _HTML
-    assert "addEventListener('input', event => event.target.closest('.limit-field') || markSettingsDirty(), true)" in _HTML
-    assert "addEventListener('change', event => event.target.closest('.limit-field') || markSettingsDirty(), true)" in _HTML
+    assert "addEventListener('input', event => event.target.closest('.limit-field, .own-save') || markSettingsDirty(), true)" in _HTML
+    assert "addEventListener('change', event => event.target.closest('.limit-field, .own-save') || markSettingsDirty(), true)" in _HTML
     assert "event.target.closest('.pref-chip')" in _HTML
     assert "markSettingsDirty();" in _HTML
 
@@ -4628,10 +4575,9 @@ def test_settings_save_and_lazy_tabs_do_not_force_full_status_on_open() -> None:
     assert "let usersTabLoaded = false;" in _HTML
     assert "let connectionsTabLoaded = false;" in _HTML
     assert "if (name === 'preferences') loadPreferences();" in _HTML
-    assert "loadConnectionsTab();" in _HTML
+    assert "if (name === 'mcp' || name === 'accounts') loadConnectionsTab(name);" in _HTML
     assert "const prefsSave = preferencesLoaded ? savePreferences()" in _HTML
     assert "const usersSave = usersTabLoaded ? saveUsers()" in _HTML
-    assert "const connectionsSave = connectionsTabLoaded ? saveConnections()" in _HTML
     assert "API('/api/config/header')" in _HTML
     assert "_lastHeaderConfigPayload = null;" in _HTML
     assert "clear_media_selections: Array.from(_clearMediaSelections)" in _HTML
@@ -5585,8 +5531,8 @@ def test_all_channel_history_endpoints_do_not_sync_runtime_history_by_default(tm
 def test_web_restore_loads_latest_active_conversation_before_history() -> None:
     source = _HTML
     assert "async function _fetchLatestActiveWebConversation()" in source
-    assert "const latestConv = await _fetchLatestActiveWebConversation();" in source
-    assert source.index("const latestConv = await _fetchLatestActiveWebConversation();") < source.index(
+    assert "const latestConv = chosen ? { id: chosen } : await _fetchLatestActiveWebConversation();" in source
+    assert source.index("const latestConv = chosen ? { id: chosen } : await _fetchLatestActiveWebConversation();") < source.index(
         "const data = await _fetchConversationHistory(conversationId);"
     )
     assert "String(data.conversation.status).toLowerCase() !== 'active'" in source

@@ -179,6 +179,7 @@ $SLACK_OPERATOR_USER_ID = ''
 $DISCORD_ENABLED = {'$true' if discord_enabled else '$false'}
 $DISCORD_BOT_TOKEN = 'fixture-discord-token'
 $DISCORD_OPERATOR_USER_ID = '2001'
+$PHONE_ENABLED = ''
 $SKIP_MESSAGING_SETUP = $false
 {helpers}
 Save-MessagingCheckpoint

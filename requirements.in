@@ -68,3 +68,9 @@ pydantic-monty==1.6.0
 # Their newest versions need Python 3.11.5, but some systems still come with an older 3.11.
 soupsieve>=4.1.6; python_full_version >= '3.11.5'
 wcmatch>=13.0.2; python_full_version >= '3.11.5'
+# The rest of the phone connection is fetched when it is turned on, see scripts/lock_phone_libraries.py.
+aiohttp>=3.11,<4
+pyee>=13,<14
+pyopenssl>=25
+cffi>=1.17
+segno>=1.6.6,<2

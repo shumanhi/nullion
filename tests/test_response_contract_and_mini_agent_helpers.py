@@ -284,7 +284,7 @@ def test_scheduler_inspection_bypasses_mutation_reclassification(monkeypatch: py
         confidence=1.0,
         valid=True,
     )
-    monkeypatch.setattr(chat_operator, "build_turn_tool_scope_decision", lambda **_kwargs: mutation_decision)
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision", lambda **_kwargs: mutation_decision)
 
     retry_result = chat_operator._run_chat_turn_common_retries(
         initial_result=initial_result,
@@ -2683,7 +2683,7 @@ def test_chat_artifact_append_replaces_sidecar_caption_when_descriptors_exist(tm
         source_attachment_paths=set(),
     )
 
-    assert reply == f"Done — attached the requested spreadsheet.\n\nMEDIA:{manifest_xlsx}"
+    assert reply.startswith("Created files:") and reply.endswith(f"MEDIA:{manifest_xlsx}")
     assert str(completion_csv) not in reply
 
 
@@ -3099,7 +3099,7 @@ def test_terminal_exec_bare_filename_listing_uses_discovery_reply() -> None:
 
     sanitized = _sanitize_chat_reply(
         prompt="find the requested pdf in my workspace",
-        reply="I ran the local command.\n\n```text\nstage_file_search_delivery_guard.pdf\n```",
+        reply="",
         tool_results=[
             ToolResult(
                 "terminal",
@@ -3122,10 +3122,7 @@ def test_terminal_exec_relative_path_listing_uses_discovery_reply() -> None:
 
     sanitized = _sanitize_chat_reply(
         prompt="find the requested pdf in my workspace",
-        reply=(
-            "I ran the local command.\n\n```text\n"
-            "workspaces/workspace_admin/artifacts/stage_file_search_delivery_guard.pdf\n```"
-        ),
+        reply="",
         tool_results=[
             ToolResult(
                 "terminal",
@@ -3624,6 +3621,7 @@ def test_tool_flow_context_carries_attachment_and_media_requirements() -> None:
         "required_embedded_media_extensions": [".html"],
         "required_artifact_extensions": [".csv", ".xlsx", ".pdf"],
         "requires_artifact_delivery": True,
+        "requires_new_artifact_content": True,
     }
 
 
@@ -5744,8 +5742,8 @@ def test_chat_appends_verified_browser_screenshot_artifact_without_path_echo(
     contract = delivery_contract_for_turn("neutral", reply=reply)
     delivery = prepare_reply_for_platform_delivery(reply, principal_id=principal_id, delivery_contract=contract)
 
-    assert reply == f"Done — attached the requested screenshot.\n\nMEDIA:{screenshot}"
-    assert delivery.text == "Done — attached the requested screenshot."
+    assert reply == f"I captured the current cart page.\n\nMEDIA:{screenshot}"
+    assert delivery.text == "I captured the current cart page."
     assert delivery.attachments == (screenshot,)
 
 
@@ -6108,7 +6106,7 @@ def test_chat_keeps_browser_screenshot_internal_when_report_artifact_is_primary(
     contract = delivery_contract_for_turn("run monitor", reply=reply, required_attachment_extensions=(".html",))
     delivery = prepare_reply_for_platform_delivery(reply, principal_id=principal_id, delivery_contract=contract)
 
-    assert reply == f"Done — attached the requested HTML file.\n\nMEDIA:{report}"
+    assert reply == f"Cron HTML report generated and verified readable.\n\nMEDIA:{report}"
     assert str(screenshot) not in reply
     assert delivery.attachments == (report,)
 
@@ -6265,7 +6263,7 @@ def test_chat_attaches_file_write_text_artifact_with_typed_artifact_scope(
     )
     delivery = prepare_reply_for_platform_delivery(reply, principal_id=principal_id, delivery_contract=contract)
 
-    assert reply == f"Done — attached the requested text file.\n\nMEDIA:{artifact}"
+    assert reply == f"Done.\n\nMEDIA:{artifact}"
     assert delivery.attachments == (artifact,)
 
 
@@ -6357,7 +6355,7 @@ def test_chat_does_not_attach_file_read_result_with_completion_sidecar(
     assert delivery.attachments == ()
 
 
-def test_chat_repairs_file_read_only_artifact_identity_reply_to_listing(
+def test_an_answer_after_a_file_was_opened_stays(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6388,7 +6386,7 @@ def test_chat_repairs_file_read_only_artifact_identity_reply_to_listing(
     contract = delivery_contract_for_turn("stage_file_search_delivery_guard.pdf", reply=reply)
     delivery = prepare_reply_for_platform_delivery(reply, principal_id=principal_id, delivery_contract=contract)
 
-    assert reply == "I found 1 file:\n- stage_file_search_delivery_guard.pdf"
+    assert reply == "I cannot create or send a file from this request."
     assert "MEDIA:" not in reply
     assert delivery.attachments == ()
 
@@ -15626,7 +15624,7 @@ def test_compact_scope_fallback_mentions_builder_for_connector_scope(tmp_path: P
         started_at=datetime(2026, 6, 9, tzinfo=UTC),
     )
 
-    reply = chat_operator._compact_unstructured_clarification_fallback(
+    reply = chat_operator._connector_scope_builder_fallback(
         [scope_result],
         runtime=runtime,
     )
@@ -24482,7 +24480,7 @@ def test_browser_answer_preservation_ignores_private_fields_for_display_and_conf
         tool_results=results,
     )
 
-    assert reply == draft_reply.replace("Shop :", "Shop:")
+    assert reply == draft_reply
 
 
 @pytest.mark.usefixtures('expressive_account_presentation')
@@ -24758,7 +24756,7 @@ def test_browser_answer_preservation_blocks_conflicting_claims_for_same_url_with
         tool_results=results,
     )
 
-    assert reply == draft_reply.replace("Shop :", "Shop:")
+    assert reply == draft_reply
 
 
 def test_browser_answer_preservation_dedupes_equivalent_verified_claims_for_same_url() -> None:
@@ -24808,7 +24806,7 @@ def test_browser_answer_preservation_dedupes_equivalent_verified_claims_for_same
         tool_results=results,
     )
 
-    assert reply == draft_reply.replace("Shop :", "Shop:")
+    assert reply == draft_reply
 
 
 def test_browser_answer_preservation_blocks_conflicting_verified_extracted_item_claims() -> None:

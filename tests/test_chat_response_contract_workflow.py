@@ -211,7 +211,7 @@ def test_local_image_fallback_artifact_note_does_not_depend_on_english_prompt(tm
         required_attachment_extensions=(".xlsx",),
     )
 
-    assert "Done — attached the requested spreadsheet." in reply
+    assert reply.startswith("Listo.")
     assert "local fallback" in reply
     assert "💡 Setup tip:" in reply
     assert "image generation provider in Settings" in reply

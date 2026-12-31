@@ -16,7 +16,7 @@ For example, Google is a provider family. It should not be a vague “Gmail
 plugin” that silently enables everything. A user enables `email_plugin` and,
 separately, a calendar connection. The local Google Workspace provider covers
 Gmail. Google Calendar currently works through a connector under
-**Settings → Users → Connections**. `calendar_plugin` can use
+**Settings → Connections → Accounts and APIs**. `calendar_plugin` can use
 `google_workspace_provider` only to read events, and only if you supply your own
 script through `NULLION_GOOGLE_WORKSPACE_SCRIPT`.
 
@@ -130,12 +130,15 @@ use. The service must support:
 
 ### Provider connections and skills
 
-Settings -> Users -> Connections is generated from auth-required skills and
-provider bindings. It should only list providers that need credentials. A
-custom skill pack that contains only workflow guidance is available to enabled
-workspaces without any connection row; a custom skill pack that declares or
-mentions API keys, OAuth, tokens, credentials, secrets, or login requirements
-gets a provider entry so the admin can attach credentials.
+Settings -> Connections has two pages. **MCP servers** takes the address of an
+MCP server and usually a key. **Accounts and APIs** takes mailboxes, Gmail
+through Himalaya, API gateways and your own email bridge. "Connect" checks the
+service first and shows its own reason if it refuses. Removing a connection also
+deletes its saved key, unless another connection uses the same one.
+
+Only auth-required skills need a connection. A custom skill pack that contains only workflow guidance is available to enabled
+workspaces without one; a pack that declares or mentions API keys, OAuth, tokens,
+credentials, secrets, or login requirements needs an entry here.
 
 Credential scope is explicit:
 

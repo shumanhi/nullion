@@ -2138,6 +2138,20 @@ def _reply_is_artifact_attachment_failure_reply(reply: str) -> bool:
     }
 
 
+def tried_to_make_a_file(tool_results: Iterable[object] | None) -> bool:
+    """Whether this request itself tried to make a file to send, also if that failed.
+
+    A failed producer may have no output. A shell preflight or an ordinary
+    edit with no deliverable, by itself, is not a request to send a file.
+    """
+    for result in tool_results or ():
+        if _tool_result_name(result) in STRUCTURED_ARTIFACT_PRODUCER_TOOLS or _tool_result_name(result) == "archive_create":
+            receipt = _result_like_output(result).get("action_receipt")
+            if not isinstance(receipt, Mapping) or receipt.get("object_type") != "file":
+                return True
+    return False
+
+
 def scheduler_only_delivery(tool_results: Iterable[object] | None, *, user_message: str) -> bool:
     """Defer a future job's outputs without cancelling this request's independent deliverables."""
     results = tuple(tool_results or ())
@@ -2148,14 +2162,7 @@ def scheduler_only_delivery(tool_results: Iterable[object] | None, *, user_messa
     # request, separate file scope or delivery receipt still applies immediately.
     if scoped_artifact_extensions_from_tool_results(results, user_message=user_message):
         return False
-    # A failed producer may have no output. A shell preflight or an ordinary
-    # edit with no deliverable, by itself, is not a request to send a file.
-    for result in results:
-        if _tool_result_name(result) in STRUCTURED_ARTIFACT_PRODUCER_TOOLS or _tool_result_name(result) == "archive_create":
-            receipt = _result_like_output(result).get("action_receipt")
-            if not isinstance(receipt, Mapping) or receipt.get("object_type") != "file":
-                return False
-    return True
+    return not tried_to_make_a_file(results)
 
 
 def _active_frame_for_contract(store, conversation_id: str):

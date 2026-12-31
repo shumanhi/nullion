@@ -133,8 +133,7 @@ def test_missing_calendar_helper_does_not_claim_the_calendar_tool(tmp_path, monk
     assert providers.plugin_provider_available(**binding)
 
 
-def test_an_unknown_connector_is_corrected_before_anyone_is_asked(monkeypatch, tmp_path):
-    monkeypatch.setenv("NULLION_HOME", str(tmp_path))
+def test_an_unknown_connector_is_corrected_before_anyone_is_asked(monkeypatch):
     monkeypatch.setenv("ACME_TOKEN", "secret")
 
     def ask(name, person="workspace_admin"):

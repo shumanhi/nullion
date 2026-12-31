@@ -42,6 +42,7 @@ from nullion.chat_text import UserMessage, render_user_message, WORKING_ACK_TEXT
 from nullion.config import NullionSettings
 from nullion.doctor_notices import CLOSE_COMMAND, doctor_notice
 from nullion.response_sanitizer import _sanitize_local_paths, sanitize_user_visible_reply
+from nullion.shared_location import SharedLocation
 from nullion.users import shared_chat_id, is_authorized_messaging_identity, resolve_messaging_user
 from nullion.workspace_storage import workspace_storage_roots_for_principal
 from nullion.task_frames import TaskFrameStatus
@@ -75,10 +76,16 @@ class MessagingIngress:
     reply_context: dict[str, object] | None = None
     # None means the platform did not say; treated as readable by other people.
     is_private: bool | None = None
+    # Which of the person's chats, in an app that has several.
+    conversation_id: str | None = None
+    # What the person shared for this one message.
+    shared_location: SharedLocation | None = None
 
     @property
     def operator_chat_id(self) -> str:
         """The conversation. A chat other people can read never shares the person's private one."""
+        if self.conversation_id:
+            return self.conversation_id
         if self.is_private is not True and self.delivery_target_id and self.channel != "telegram":
             return shared_chat_id(self.channel, self.delivery_target_id, self.user_id)
         return f"{self.channel}:{self.user_id}"
@@ -491,6 +498,8 @@ def messaging_chat_enabled(channel: str, settings: NullionSettings | None) -> bo
         return bool(getattr(getattr(settings, "slack", None), "enabled", False))
     if normalized == "discord":
         return bool(getattr(getattr(settings, "discord", None), "enabled", False))
+    if normalized == "phone":
+        return bool(getattr(getattr(settings, "phone", None), "enabled", False))
     if normalized == "web":
         return True
     return False
@@ -509,6 +518,8 @@ def _history_channel_label(ingress: MessagingIngress) -> str:
 
 def save_messaging_chat_history(ingress: MessagingIngress, reply: str | None) -> None:
     """Best-effort persistence for the admin all-channel history viewer."""
+    if ingress.channel == "phone":
+        return  # The phone shows this history, so its app saves each message when it shows it.
     try:
         from nullion.chat_store import get_chat_store
 
@@ -624,11 +635,11 @@ def _new_approval_text_fallbacks(
     from nullion.agent_turn_limits import is_bound_hard_limit, is_research_pause
     store = getattr(runtime, "store", None)
     list_approvals = getattr(store, "list_approval_requests", None)
-    if list_approvals is None:
-        return ()
-    from nullion.approval_display import calendar_approval_message
-    from nullion.approvals import is_calendar_change_approval
-    from nullion.member_approvals import approval_member
+    if list_approvals is None or conversation_id.startswith("phone:"):
+        return ()  # The phone app shows every open request as a card with buttons.
+    from nullion.approval_display import numbered_approval_message
+    from nullion.approvals import has_numbered_choices
+    from nullion.member_approvals import approval_member, is_memory_card
 
     def belongs_here(approval):
         return approval_belongs_to_conversation(store, approval, conversation_id)
@@ -643,6 +654,7 @@ def _new_approval_text_fallbacks(
             and not is_bound_hard_limit(approval, None)
             # This conversation's paused turn already shows its own card with the choices.
             and not (is_research_pause(approval) and belongs_here(approval))
+            and not is_memory_card(approval)
             # The admin gets a member's request directly, and the member's own reply says it is waiting.
             and approval_member(approval) is None
             and (not own_requests_only or belongs_here(approval))
@@ -654,8 +666,8 @@ def _new_approval_text_fallbacks(
         approval_id = str(getattr(approval, "approval_id", "") or "")
         if not approval_id:
             continue
-        if is_calendar_change_approval(approval):
-            fallbacks.append(calendar_approval_message(approval, reply_here=False))
+        if has_numbered_choices(approval):
+            fallbacks.append(numbered_approval_message(approval, reply_here=False))
             continue
         requested_by = str(getattr(approval, "requested_by", "") or "unknown")
         action = str(getattr(approval, "action", "") or "action")
@@ -706,25 +718,25 @@ def owned_hard_limit_control(runtime, approval_id, ingress) -> HardLimitControl 
     return HardLimitControl(approval.approval_id, display.choices, context.get("tool_limit_evidence"), display.title)
 
 
-def without_calendar_card(runtime, approval_id: str | None, fallbacks: tuple[str, ...]) -> tuple[str, ...]:
-    """The paused turn shows its own calendar card, so drop the general notice for the same request."""
-    from nullion.approval_display import calendar_approval_message
-    from nullion.approvals import is_calendar_change_approval
+def without_own_card(runtime, approval_id: str | None, fallbacks: tuple[str, ...]) -> tuple[str, ...]:
+    """The paused turn shows its own card, so drop the general notice for the same request."""
+    from nullion.approval_display import numbered_approval_message
+    from nullion.approvals import has_numbered_choices
 
     approval = runtime.store.get_approval_request(approval_id) if runtime is not None and approval_id else None
-    if not is_calendar_change_approval(approval):
+    if not has_numbered_choices(approval):
         return fallbacks
-    notice = calendar_approval_message(approval, reply_here=False)
+    notice = numbered_approval_message(approval, reply_here=False)
     return tuple(text for text in fallbacks if text != notice)
 
 
 def _approval_text_fallback_for_marker(runtime, approval_id: str | None, *, conversation_id=None) -> tuple[str, ...]:
     from nullion.admin_settings import SETTINGS_REQUEST_KIND, settings_review_detail
     from nullion.agent_turn_limits import hard_limit_checkpoint_matches, is_bound_hard_limit, is_research_pause
-    from nullion.approval_display import approval_display_from_request, calendar_approval_message
+    from nullion.approval_display import approval_display_from_request, numbered_approval_message
     from nullion.approval_context import approval_belongs_to_conversation
-    from nullion.approvals import is_calendar_change_approval
-    from nullion.member_approvals import approval_member, waiting_text
+    from nullion.approvals import has_numbered_choices
+    from nullion.member_approvals import approval_member, is_memory_card, waiting_text
     store = getattr(runtime, "store", None)
     if store is None:
         return ()
@@ -752,6 +764,8 @@ def _approval_text_fallback_for_marker(runtime, approval_id: str | None, *, conv
     for approval in approvals:
         if _approval_status_value(approval) != "pending":
             continue
+        if str(conversation_id or "").startswith("phone:") and approval_member(approval) is None:
+            continue  # The phone app shows it as a card with buttons.
         current_id = str(getattr(approval, "approval_id", "") or "")
         if not current_id:
             continue
@@ -773,11 +787,17 @@ def _approval_text_fallback_for_marker(runtime, approval_id: str | None, *, conv
             fallbacks.append("\n".join(("Review settings change", settings_review_detail(approval),
                                        "", "1. Apply once", "2. Cancel")))
             continue
+        if is_memory_card(approval):
+            if approval_belongs_to_conversation(store, approval, conversation_id):
+                display = approval_display_from_request(approval)
+                fallbacks.append(render_user_message(UserMessage(paragraphs=(display.title, display.detail, display.copy),
+                    choices=display.choices, footer="Reply with a number in this conversation.")))
+            continue
         if approval_member(approval):
             fallbacks.append(waiting_text(approval))
             continue
-        if is_calendar_change_approval(approval):
-            fallbacks.append(calendar_approval_message(approval, reply_here=bool(approval_id)))
+        if has_numbered_choices(approval):
+            fallbacks.append(numbered_approval_message(approval, reply_here=bool(approval_id)))
             continue
         requested_by = str(getattr(approval, "requested_by", "") or "unknown")
         action = str(getattr(approval, "action", "") or "action")

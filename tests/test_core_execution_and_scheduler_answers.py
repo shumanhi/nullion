@@ -88,7 +88,7 @@ def test_scope_read_retry_keeps_untrusted_evidence_and_survives_backend_failure(
         side_effect_class=ToolSideEffectClass.READ,requires_approval=False,timeout_seconds=1,
         capability_tags=('scheduler',)),lambda inv:ToolResult(inv.invocation_id,inv.tool_name,'completed',{field:rows}))
     initial=SimpleNamespace(final_text='I requested read-only scheduler access, but the actual scheduled-task listing tool was not exposed.',tool_results=[],artifacts=[],suspended_for_approval=False)
-    monkeypatch.setattr(chat_operator,'build_turn_tool_scope_decision',lambda **kw:TurnToolScopeDecision(valid=False))
+    monkeypatch.setattr("nullion.turn_context_policy.build_turn_tool_scope_decision",lambda **kw:TurnToolScopeDecision(valid=False))
     calls=[]
     def run_turn(history,scoped):
         calls.append(history)
