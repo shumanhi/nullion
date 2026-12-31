@@ -177,8 +177,21 @@ and reads the reply.
   (`_stands_over_the_days`), if only the quote and other dates stand between them and no time follows below.
   Limit: code knows no words for closing. A closure that the writer quotes as an opening is not noticed, and
   a list of closed days outside the quote does not block the hours, but a closed run does.
+- `is_results_page` in `search_coverage.py` is the one rule for whether an address is a search engine's results page, for planning,
+  reading, the answer and files. `web_search_term` gives its words, `configured_search_term` those of the engines Nullion asks itself.
+  A store, map or library that searches itself is a source like any other. Whether its page only lists an item shows on the page (`_lists`),
+  never by words in its address.
+  Limits: an engine that is not configured is only known by the paths that the usual and the configured engines use, so Bing News, Google Scholar, Baidu,
+  Naver or lite.duckduckgo.com count as ordinary pages. If the model opens one, its results are ordinary links and no search leads.
+  Their maps and redirects can also become an item's link.
 - `_own_link` in `page_answer.py` decides which submitted link belongs to an item: its label,
-  page title or address has to name the item. Search pages are never an item's link. After every
+  page title or address has to name the item. A search engine's results page is never an item's link, but a
+  store's product page can carry the search words in its address. If the writer gives no link,
+  the list's own page or that of another item with the same name, `_link_at_its_place` takes the one the item's
+  price or rating stands with. It stays open if the page does not tell them apart or the link of another one can be
+  missing. A page titled like the item is a list only if every place of the name links elsewhere (`_lists`). It never meets a wish for the item's own website. An advert, whose address carries that of the page's
+  own link for the item, goes (`Page.named`). If not all links of a page fit, its entries stay before its menus, in the
+  browser (`mostTelling`) and for the writer (`_most_telling`). After every
   decision about an item, `with_listed_provider_link` in `research_item_review.py` fills a
   preferred link that is still empty, for display only, with the link that capture recorded for
   the item's own entry, when it leads to a service named in the words that asked for that link.
@@ -306,9 +319,9 @@ and reads the reply.
     the name and the price. It becomes a partial fact (`unclear`), so it is shown with the mark for unconfirmed facts and
     settles nothing. It never completes a list, meets a condition or triggers an alert.
   - Doubted: the quote is on the page, but the check can't settle that it is this item's, or a number differs
-    (`doubt`). It is a partial fact too. The reader gets it with the mark and, unless the fact holds them already, the page's
-    own words (`_Proof.said`). A row of a website visit names the item it was seen with. If the fact holds a number or a time that these
-    words don't, only the page's words are shown. A doubted fact never finds an item or makes it count as found.
+    (`doubt`). It is a partial fact too. The reader gets it with the mark. The page's own words stand beside it if they name another submitted
+    item, whose value it can be (`_Proof.said`). A row of a website visit names the item it was seen with. If the fact holds a number or
+    a time that these words don't, only the page's words are shown. A doubted fact never finds an item or makes it count as found.
     Its page did give something, so no other page is opened in its place.
     An item that a website visit reported under this name was found, so it stays in the list even if all its details are doubted.
 - In plain text the writer sets the mark. A row of a website visit that nothing ties to an item has a page mark of its own, such as
@@ -481,7 +494,8 @@ is unavailable, preserve the supported siblings and leave the gap open.
    characters inside it is replaced by a line that names the page. The ends of the run and table rows stay. Only lines that the
    named page really shows are left out. They still count for their own page, and the check of a quote reads the whole page.
    A page that an earlier answer read says when, in the person's time zone (`Page.read_before`), so the writer can name the day of a fact that can change.
-2. `items_schema` is a small form: a name, links by page or link number, and facts. Each fact has
+2. `items_schema` is a small form: a name, links by page or link number, and facts. Only an item found earlier can be given by its
+   number (`earlier`), so the form offers that number only if there is one. Each fact has
    the planned field, the text for the reader, the page number and an exact quote. The writer
    never handles evidence IDs.
 3. `answer_items` checks each fact on its own: the quote is on that page, a money amount belongs
@@ -519,7 +533,7 @@ Only these options are numbered then, so a number as a reply means one of them. 
 not on its page, that outcome stays open. The answer is still delivered, with one line that says so. A price in the answer
 that no page shows is named. The writer names an open part in its answer
 and copies that sentence into `still_open`. If the answer lacks it, `_prose_reply` adds it. Only required outcomes count. `writer.prose_pages` turns this on.
-After a visit to a website, `PageEvidence.left_open_message` gives the writer the points that the visit could not settle, as its words and not as page text. A list doesn't get them, because it keeps its own account of missing details.
+After a visit to a website, `PageEvidence.left_open_message` gives the writer the points that the visit could not settle, as its words and not as page text. A list gets them too, for example when the visit had to search for another number of people.
 This also holds for given addresses: once all of them are read, the writer is the only next step, and its form can still ask for what they leave open.
 The packet of excerpts and the general form in
 `llama_research_writer.py` serve turns that read no page, such as mail, scheduled reports, file deliveries and required actions.
@@ -540,12 +554,16 @@ names the one missing part and a page of the site it means (`site_page`), becaus
 least half of its words, and two if it has more than one, the writer sees those places (`missing_part`) and the website stays closed. If the writer names a part again,
 or no page has such a place, the worker looks for that part only. If nothing new can be read, only the writer runs again. Nothing is
 read again because of a written answer. One request names up to `MAX_LINKS` pages, because several named things can each need
-a page of their own. Otherwise it is one per open part. A list asks the same way, but only for linked pages and only once, and
-only if the list is of given things. For picks (`_open_itemized_shortlist`) the writer chooses from what the pages support.
+a page of their own. Otherwise it is one per open part. A list asks the same way, but for no searches and without `pages_answer`. It asks for linked pages only once, and
+only if the list is of given things. For picks (`_open_itemized_shortlist`) the writer chooses from what the pages support. Any list can ask for the one
+website visit, because some values, such as a price for certain dates, only show once those are entered. What the person asked for decides
+about that visit only, not about the links of given things. A round that only plans searches sees no pages and can't ask for it.
+Both forms take these fields from `_fields_before_writing` and read them with `_asks_for_more`.
 A request for more items than that form holds (`MAX_RESEARCH_ITEMS`) is planned as one answer with a table instead (`apply_scope`).
 A named thing that no page showed anything about is handed in with its name alone, and `subjects_without_items` lists it as not confirmed.
-In any other list, the note below it names what is missing for an item that no page said anything about (`reviewed_gaps`). The link of such an
+In any other list, one note below it names what is missing for every item or for some, also for an item that no page said anything about (`reviewed_gaps`). The link of such an
 item carries the title of the page that its name was found on, so a list or search page never looks like the item's own page.
+After a search for one item, only the first result and those whose title, snippet or address names the item are opened (`_itemized_search_result_read`).
 So every answer is written once, and a question to the user never has to carry a
 draft. A number that only a search summary shows is looked up on its page first. A list that did not ask first can still get its own
 second look (`_one_more_look`). If every item of an open list meets a condition of the user only in part, such as a price for other days, the
@@ -554,7 +572,9 @@ or else the one that most of these items stand on. The same goes for an open lis
 although pages were opened (`_unmet_pages`); there the opened pages decide which website it is. The writer never judges
 whether a fact is for other days or another size: it copies the page's words that name those (`only_for`), and only if they
 stand on the page does the fact count as a part. If the visit brings enough items that fit, these earlier ones give way.
-Otherwise they still go out. `_operate_named_site` starts every such visit. No goal with a saved detail of the person that the
+Otherwise they still go out. `_operate_named_site` starts every such visit, once per request, and it ends after `SITE_WORKER_SECONDS` with what it has found by then.
+If no item has a required detail after a visit that was for it, the note below the list says that the website didn't show it and links to where the visit ended
+(`details_a_visit_did_not_show`). Such a page counts as listed, never as opened, so it proves nothing. No goal with a saved detail of the person that the
 request lacks reaches a website, and after private reads only a website that the user or the plan chose is visited. A job, a file delivery and an account answer have other forms and don't ask this way.
 
 A scheduled run writes with its own tools. An alert job writes no file and only has to decide. In the step that
@@ -1354,6 +1374,12 @@ message directly. Tests change saved preferences through the real preferences
 API, then check chat, scheduler, Doctor and live-tracker delivery, including
 platform upload bytes and numeric choices.
 
+A message that Nullion sends on its own starts with an icon and a bold line that names the sender: `SCHEDULED TASK: ...` for a job
+(`scheduled_task_delivery_text`), `DOCTOR: ...` for a finding (`notice_message`) and `SYSTEM: ...` for news about Nullion
+itself, such as a new phone or a restart (`system_alert`). All three render the one `UserMessage`, so the person's own
+settings for emoji and formatting apply, and no sender of such a message writes its heading by hand. Question cards have
+their own titles (`approval_display.py`), and messages about an update their own words and icons (`update_text`).
+
 Health-alert status updates and repair requests have separate receipts. Manual
 Doctor/Sentinel resolution changes the alert record and explicitly carries
 `repair_verified=false`. A requested restart stays unverified until health
@@ -1405,6 +1431,10 @@ Words from another chat never open an account. If the model quotes them for a re
 (`quoted_other_chat_request`), the existing check of the account source sees both and decides whether the current message
 asks for the same again with another day or person. The read then runs on the current message and its usual permission.
 **Limit:** reports of scheduled jobs are left out. A question about one in another chat needs `chat_history_search`.
+
+A new reminder is never confirmed below an answer that another chat was waiting for. The answer or its receipt confirms it, also after
+pages were read. Only without any answer Nullion adds one sentence, without an ID or a command (`_new_reminder_text_fallbacks`). It looks
+for the reminders of the person's phone app, or of the Slack or Discord channel, as those share one reminder address.
 
 A change to one of several active jobs or reminders is checked before it runs (`agent_turn/saved_items.py`). The model
 states how the user pointed to the item (`identified_by`). Unless the message names it, the user replied to a message or
@@ -1626,7 +1656,9 @@ it up in their own Cloudflare account (`phone_own_server.py`). A shared one for 
 - **Who.** Each phone belongs to one person. `phone_app.py` checks that person with every message, and drops the phone when
   it was removed or the person may no longer use Nullion. A member's phone gets that member's chats and requests only.
 - **Connecting somebody who isn't here.** The admin makes a link for one member. It works once and for a day, a newer one or
-  "Cancel" ends it. When it was used, every app of the admin gets a message (`app_deliveries`), until one surely has it.
+  "Cancel" ends it. Only the home screen app uses it by itself, so a preview or a browser that loads the page leaves it alone.
+  The phone keeps its keys with the link until the computer has confirmed them, so a lost answer doesn't cost the link.
+  When it was used, every app of the admin gets a message (`app_deliveries`), until one surely has it.
 - **Chats.** A person has one present chat, named by `PhoneStore.current_chat`: `phone:<person>`, later
   `phone:<person>:chat:<id>`. `users.parse_messaging_chat` is the one place that reads these names. Reminders, reports and
   results go to the present chat. "New chat" archives it like the web app does, once nothing runs in it.
@@ -1639,8 +1671,11 @@ it up in their own Cloudflare account (`phone_own_server.py`). A shared one for 
 - **Requests for an OK.** `phone_chat._decisions` turns the shared choices of a request into the commands of the chat, so
   only commands that a person could type are ever run. A member sees requests about more work on their own question only.
 - **The end of the chat stays on the phone**, the text of the last 30 messages, so that it shows before there is a connection.
-  The computer's list takes its place at every connection. Files and requests for an OK aren't kept. The phone deletes the
-  copy when it's paired anew or learns that it was removed, and shows it only for the pairing it came from.
+  The computer's list takes its place at every connection. Open requests for an OK are kept with it, so nothing jumps when
+  the computer answers, but their buttons wait for the connection. Files aren't kept. The phone deletes the copy when it's paired
+  anew or learns that it was removed, and shows it only for the pairing it came from.
+- **Old requests** wait behind one line at the end of the chat. A request opens by itself when it's new to this phone, when
+  this chat asked for it, or while nothing was said after it. An alert about a request leads to it.
 - **Files open in the app.** PDF pages are drawn by the computer and come as pictures, one by one, because an iPhone shows only
   the first page of a PDF inside an app. An HTML file goes into `/frame`, a page with headers of its own: scripts of the file,
   its forms and every request to the network are off, and it has no access to the app. The one script there is ours and is
@@ -1658,8 +1693,17 @@ it up in their own Cloudflare account (`phone_own_server.py`). A shared one for 
   reached, new connections are told so and direct ones go on. Attempts that are turned away still are requests at
   Cloudflare, and this limit doesn't cover them. A person's own server has no such total. It serves one room only.
 
+- **Text.** `inline` in `app.js` turns signs such as `_` and `**` into elements, never into HTML. `emphasize` in
+  `web_app.py` follows the same rules for the web app, after the text was escaped.
+  Web addresses, phone numbers (`tel:`) and mail addresses (`mailto:`, without a prepared text) can be links, nothing else.
+- **Times.** Every message shows when it was written or arrived, in the phone's own time zone. The style sheet draws it
+  (`data-time`), so it isn't copied with the words.
 - **Commands.** The computer sends the ones that work for this person, from the one list in `operator_commands.py`. A tap
   only writes a command into the field. Sending it is a second tap, because some change or delete something.
+- **A reply to one message** works the same in the phone app and the web app. The app sends only the ID of the message.
+  `reply_to.py` takes its words, its request and its files from the saved chat, so it can be of any age, and an ID of another
+  chat finds nothing. From there on it is the `reply_context` that Telegram uses too. The page offers it only when the
+  computer says that it knows replies (`can_reply`).
 - **Look and movement.** It follows Apple's Human Interface Guidelines. The values are at the top of `app.css`:
   - Layers differ in brightness, not by lines. The chat lies lowest, cards one step above it, what can be tapped in a card
     one more, and the bars at the top and bottom hold the chat. What opens over something is brighter in dark mode.
@@ -1667,8 +1711,9 @@ it up in their own Cloudflare account (`phone_own_server.py`). A shared one for 
     what holds it.
   - Whatever can be tapped has 44 by 44 pixels, and changes its color while it is pressed. One or two filled blue buttons per view.
   - Text keeps a contrast of at least 4.5 to 1 in both looks.
-  - Movement is short (a quarter of a second) and only for pages and what opens from below. They leave the way they came.
-    Messages and buttons, which people use all the time, don't move. With Reduce Motion nothing does.
+  - Movement is short (a quarter of a second). Pages and what opens from below leave the way they came.
+    Messages glide to their place, and buttons give way a little. `motion.js` does this. It only shows what has already
+    happened, so nothing waits for it. With Reduce Motion nothing moves by itself, a page still follows a finger.
   - The chat stays where the person reads. Notices lie over it, and pictures keep their room.
 
 Browser tools never open the page of the phone app (`own_pages.py`): in a paired browser it speaks for the person.
@@ -1873,7 +1918,8 @@ and preserve descriptive link labels. When one result cites several pages of the
 same site, only one link is named after the site. Each other page keeps its own link,
 beside the fact it supports and named after that detail. Beside a summary or the kind of thing asked
 for, the link has the page's own title, because those labels say nothing about a page. In a list, an item's own page is
-the one link of its site, opened or not, and only an unsure detail keeps another page there. The results page of any search engine that Nullion
+the one link of its site, opened or not, and only an unsure detail keeps another page there. The item's own page always stands first:
+its price can come from the page of another item. Its official website, if nobody opened it, stays behind the page that was read. The results page of any search engine that Nullion
 uses only led to the sources, so neither a list nor a written answer links it as one. In a written answer, sentences link each page once. A missing field that applies to every
 result is reported once. Fields missing from an individual result stay with
 that result. Platform renderers consume the same report.
@@ -2012,7 +2058,8 @@ question twice.
 Within a batch, `execute_page_batch` opens no further result page of an engine that just answered 429, at most three
 links of one engine at once, and none of its links after a check. The other links follow as places get free. Pages lost
 to a check do not count as reads (`research_budget.after_tool`), so the next engine or the plan's own pages take their
-place. A DuckDuckGo link carries its target, so that page opens directly (`carried_result_url`). If every engine rests, the plan's backup pages are read, and one line below the answer
+place. A DuckDuckGo link carries its target, so that page opens directly (`carried_result_url`). A page that likely stands in the batch
+already waits behind the others: another redirect to it, or its address with more or fewer parameters (`_likely_repeats_last`). If every engine rests, the plan's backup pages are read, and one line below the answer
 says so (`web_research_policy.search_rest_note`). Only a plan without backup pages still asks the engine that is free
 first.
 
@@ -2229,6 +2276,8 @@ whose address only leads to it. In a list where an entry cites several pages, th
 Text outside of entries links a page once, and only if no entry does. Above a list with links only words are linked,
 and a sentence whose page nothing else in the answer cites keeps its source. A page that several entries share beside pages of
 their own stands once, at the first of them. A link never stands alone, away from its text.
+If a visit to a website tied an address to an item, the item's name links it once in a written table or list, unless the writer already did
+(`_with_item_links`). An address that several items share is no item's own page and links nothing.
 In Telegram and Discord a small table is shown whole with file formats below it, whose numbers go on after the answer's own menu
 (`project_table_reply`). The rows of all tables count together, and long text in a cell never makes a table large. For a large one the
 chat gets the text above it, a preview and the question how to show it. If a table of the answer already stood in the preview, the whole

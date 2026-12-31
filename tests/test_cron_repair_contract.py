@@ -122,7 +122,7 @@ def test_delete_approval_names_target_and_consequence():
     display = approval_display_from_request(approval)
     assert display.title == "⚠️ Delete this scheduled task?"
     assert "Daily Pre-Market Stock Research" in display.detail
-    assert "cron-1" in display.detail
+    assert "cron-1" not in display.detail             # Only the name, and the ID when there is none.
     assert "stops all future scheduled runs" in display.detail
 
 

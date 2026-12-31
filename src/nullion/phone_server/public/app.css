@@ -3,8 +3,8 @@
    them, not lines. */
 :root {
   color-scheme: light;
-  --bg: #edf0f7; --surface: #ffffff; --surface2: #f1f4fa; --surface3: #e4e9f3; --press: #d6deed; --glass: rgb(255 255 255 / .78); --user-end: #5a48c9; --answer: #dfe3ea; --answer-end: #d2d7e0; --rim: rgb(20 32 74 / .1); --border: #d9dfeb; --text: #111725; --muted: #566074;
-  --accent: #1f4fd8; --accent-text: #1f4fd8; --on-accent: #ffffff; --accent-soft: #e3ebfd; --user-message: #2b57cc; --on-user: #ffffff;
+  --bg: #edf0f7; --surface: #ffffff; --surface2: #f1f4fa; --surface3: #e4e9f3; --press: #d6deed; --glass: rgb(255 255 255 / .78); --user-end: #5a48c9; --rim: rgb(20 32 74 / .1); --border: #d9dfeb; --text: #111725; --muted: #566074;
+  --accent: #1f4fd8; --accent-text: #1f4fd8; --on-accent: #ffffff; --accent-soft: #e3ebfd; --option: #edf2ff; --option-line: #7089d6; --option-number: #d3dffb; --user-message: #2b57cc; --on-user: #ffffff;
   --green: #1a7a45; --yellow: #8a5300; --red: #b3261e; --scrim: rgb(17 23 37 / 0.42); --code-bg: #f3f5f9;
   --bar: #ffffff; --on-bar: #111725; --bar-muted: #566074; --bar-good: #1a7a45; --bar-bad: #8a5300; --bar-press: #e4e9f3;
 }
@@ -15,8 +15,8 @@
 @media (prefers-color-scheme: dark) { :root:not([data-theme]) { --bg: #000000; } }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #000000; --surface: #1b212d; --surface2: #232a38; --surface3: #2c3546; --press: #38435a; --glass: rgb(38 45 60 / .74); --user-end: #54409f; --answer: #262a32; --answer-end: #363b46; --rim: rgb(255 255 255 / .11); --border: #303949; --text: #eceff6; --muted: #9ba5b8;
-  --accent: #8caeff; --accent-text: #8caeff; --on-accent: #0a1638; --accent-soft: #1b2745; --user-message: #2c4da3; --on-user: #ffffff;
+  --bg: #000000; --surface: #1b212d; --surface2: #232a38; --surface3: #2c3546; --press: #38435a; --glass: rgb(38 45 60 / .74); --user-end: #54409f; --rim: rgb(255 255 255 / .11); --border: #303949; --text: #eceff6; --muted: #9ba5b8;
+  --accent: #8caeff; --accent-text: #8caeff; --on-accent: #0a1638; --accent-soft: #1b2745; --option: #253150; --option-line: #6079b5; --option-number: #34477a; --user-message: #2c4da3; --on-user: #ffffff;
   --green: #6dd39a; --yellow: #f0c069; --red: #ff9a92; --scrim: rgb(0 0 0 / 0.6); --code-bg: #12161f;
 }
 /* The person sets the text size in the app. Everything follows it, but bars and buttons only as far as they fit.
@@ -45,8 +45,9 @@ input, textarea { font-size: var(--field-size); outline: none; -webkit-appearanc
 :focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
 input:focus-visible, textarea:focus-visible { outline: none; }       /* The border of the box around them shows it. */
 .ni { width: 22px; height: 22px; flex: none; display: block; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-button { min-height: 44px; padding: 8px 18px; border: 1px solid transparent; border-radius: 12px; background: var(--surface3); font-size: var(--ui-size); font-weight: 600; touch-action: manipulation; }
-button:active { background: var(--press); }
+button { min-height: 44px; padding: 8px 18px; border: 1px solid transparent; border-radius: 12px; background: var(--surface3); font-size: var(--ui-size); font-weight: 600; touch-action: manipulation; transition: transform .2s cubic-bezier(.2, .8, .2, 1), background-color .2s; }
+/* A button gives way the moment a finger touches it, and comes back softly. */
+button:active { background: var(--press); transform: scale(.96); transition-duration: .06s; }
 button:disabled { opacity: .5; }
 button.primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); font-weight: 600; }
 button.primary:active { opacity: .85; }
@@ -64,6 +65,8 @@ button.icon { width: 44px; padding: 0; display: grid; place-items: center; borde
 /* iOS 26 blurs what lies at the top edge, unless a pinned box of one solid color and the full width is there. */
 .bar { position: sticky; top: 0; z-index: 1; flex: none; display: flex; align-items: center; gap: 2px; min-height: 56px; padding: calc(var(--inset-top) + 6px) calc(var(--inset-right) + 6px) 6px calc(var(--inset-left) + 14px);
   background: var(--bar); color: var(--on-bar); }
+.bar { transition: box-shadow .2s; }
+.scrolled > .bar { box-shadow: 0 1px 0 var(--rim), 0 6px 18px rgb(0 0 0 / .14); }       /* The chat goes on below it. */
 .bar .logo { width: 36px; height: 36px; flex: none; margin-right: 10px; border-radius: 50%; }
 .bar h1, .bar h2 { font-size: calc(var(--ui-size) + 3px); font-weight: 700; line-height: 1.2; }
 .bar button { color: var(--on-bar); }
@@ -76,38 +79,71 @@ button.icon { width: 44px; padding: 0; display: grid; place-items: center; borde
 #dot.on { background: var(--bar-good); }
 #state { overflow: hidden; text-overflow: ellipsis; }
 .notice { flex: none; display: flex; align-items: center; gap: 12px; padding: 10px calc(var(--inset-right) + 16px) 10px calc(var(--inset-left) + 16px); background: var(--surface2); color: var(--text); font-size: calc(var(--ui-size) - 1px); line-height: 1.35; }
+.notice { animation: drop .22s cubic-bezier(.2, .8, .2, 1); }
+@keyframes drop { from { transform: translateY(-10px); opacity: 0; } }
 .notice p { flex: 1; }
 .notices { position: relative; z-index: 1; flex: none; height: 0; }      /* They lie over the chat, so nothing jumps. */
 .notice .ni { color: var(--yellow); }
 .notice button { padding: 4px 14px; font-size: inherit; }
 
 /* ── The chat ── */
-.messages { flex: 1; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; overflow-anchor: none; display: flex; flex-direction: column; gap: 16px; padding: 16px calc(var(--inset-right) + 16px) 20px calc(var(--inset-left) + 16px); }
+.messages { flex: 1; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; overflow-anchor: none; display: flex; flex-direction: column; gap: 11px; padding: 14px calc(var(--inset-right) + 12px) 16px calc(var(--inset-left) + 12px); }
+/* Also a short chat gives way under a finger and comes back. */
+.messages { position: relative; }
+.messages::after { content: ""; position: absolute; top: 100%; left: 0; width: 1px; height: 1px; }
 #messages { padding-bottom: calc(var(--composer, 70px) + 12px); }      /* The chat goes on below the row for writing. */
 .day { align-self: center; color: var(--muted); font-size: .8em; font-weight: 600; }
 .more { align-self: center; color: var(--muted); font-size: .85em; }
 .msg { flex: none; max-width: 100%; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
-.msg.user { align-self: flex-end; max-width: 84%; padding: 10px 14px; border-radius: var(--round); white-space: pre-wrap; }
+.msg.user { align-self: flex-end; max-width: 86%; padding: 8px 14px; border-radius: var(--round); white-space: pre-wrap; }
 .msg.user.waiting { opacity: .6; }
 .msg[data-sending]::after { content: attr(data-sending); display: block; margin-top: 4px; opacity: .8; font-size: .85em; }
 /* The robot sits on the corner of an answer, clear of its text, once per run of answers. Only a screen reader hears the name. */
 .msg.bot::before { content: "Nullion"; position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .msg.bot { position: relative; }
-.msg.bot::after { content: ""; position: absolute; top: -10px; left: -8px; width: 22px; height: 22px; border-radius: 50%; background: url("/logo.png") center / contain; box-shadow: 0 0 0 2px var(--bg); }
+.msg.bot::after { content: ""; position: absolute; top: -11px; left: -9px; width: 20px; height: 20px; border-radius: 50%; background: url("/logo.png") center / contain; box-shadow: 0 0 0 2px var(--bg); }
 .msg.bot + .msg.bot::after { display: none; }
-/* The person's messages are blue, the answers gray. What lies in an answer stands out a little from it. */
+/* The person's messages are blue, the answers have the color of the cards. What lies in an answer stands out a little from it. */
 .msg.user { background: linear-gradient(150deg, var(--user-message), var(--user-end)); color: var(--on-user); }
-.msg.bot:not(.approval) { --surface: rgb(255 255 255 / .5); --surface2: rgb(255 255 255 / .35); --surface3: rgb(255 255 255 / .6); --border: rgb(17 23 37 / .14); --muted: #475066; --accent-text: #1a46c6; --red: #a3201a;
-  align-self: flex-start; min-width: 0; padding: 12px 14px; border-radius: var(--round); background: linear-gradient(150deg, var(--answer), var(--answer-end)); }
-:root[data-theme="dark"] .msg.bot:not(.approval) { --surface: rgb(0 0 0 / .24); --surface2: rgb(0 0 0 / .14); --surface3: rgb(255 255 255 / .1); --border: rgb(255 255 255 / .14); --muted: #b4bccb; --accent-text: #a3beff; --red: #ffaaa3; }
+.msg.bot:not(.approval) { --surface3: rgb(17 23 37 / .07); align-self: flex-start; min-width: 0; padding: 10px 14px; border-radius: var(--round); background: var(--surface); }
+:root[data-theme="dark"] .msg.bot:not(.approval) { --surface3: rgb(255 255 255 / .1); }
+.msg.bot:not(.approval) > * { --surface: #f1f4fa; --surface2: #e4e9f3; }
+:root[data-theme="dark"] .msg.bot:not(.approval) > * { --surface: #232a38; --surface2: #2c3546; }
 .msg.error { color: var(--red); }
 .found { animation: found 1.8s ease-out; }
 @keyframes found { 0%, 60% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent-text) 55%, transparent); } }
 .question { display: block; width: 100%; min-height: 0; padding: 6px 10px; border: 0; border-left: 3px solid var(--accent-text); border-radius: 6px; background: var(--surface); color: var(--muted); font-size: .9em; font-weight: 400; line-height: 1.4; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.msg > * + * { margin-top: 10px; }
+.msg.user > .question { background: rgb(255 255 255 / .16); border-left-color: currentColor; color: inherit; }
+.msg { line-height: 1.3; }
+.msg > * + * { margin-top: 6px; }
+/* The time stands in the lower right corner, beside the last words if there is room. */
+[data-time] { display: flow-root; }
+li[data-time] { display: list-item; }
+:is(ul, ol):has(> [data-time]) { display: flow-root; }
+[data-time]::after { content: attr(data-time); float: right; margin: 5px -2px -3px 12px; color: var(--muted); font-size: 11.5px; font-weight: 400; line-height: 16px; white-space: nowrap; }
+.user [data-time]::after { color: inherit; opacity: .8; }
+.msg > .alone { margin-top: 0; }
+
+/* Replying to one message */
+.msg.user { position: relative; }
+.reply-here { position: absolute; top: 50%; width: 34px; min-height: 34px; margin: -17px 0 0 !important; padding: 0; display: none; place-items: center; border: 0; border-radius: 50%; background: var(--surface2); color: var(--accent-text); opacity: 0; pointer-events: none; }
+.replies .reply-here { display: grid; }
+.reply-here .ni { width: 19px; height: 19px; }
+.reply-here { right: -44px; transform: scale(.7); transition: opacity .12s, transform .12s; }
+.pulled > .reply-here { opacity: .55; }
+.far > .reply-here { opacity: 1; transform: scale(1.1); }
+.reply-here:focus-visible { opacity: 1; pointer-events: auto; right: 6px; transform: none; }
+@media (hover: hover) and (pointer: fine) { .msg:hover > .reply-here { opacity: 1; pointer-events: auto; right: 6px; transform: none; } .msg.user:hover > .reply-here { right: auto; left: -42px; } }
+@media (pointer: coarse) { .replies .msg:not(.selectable, .approval) { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; } }
+.reply { display: flex; align-items: center; padding: 8px 4px 0 10px; }
+.reply .question { flex: 1; min-width: 0; min-height: 38px; background: var(--surface); }
+.reply #no-reply { flex: none; width: 44px; min-height: 44px; padding: 0; display: grid; place-items: center; border: 0; background: none; color: var(--muted); }
+.reply #no-reply .ni { width: 20px; height: 20px; }
 .msg ul, .msg ol { padding-left: 1.6em; }
-.msg li + li { margin-top: 4px; }
+.msg li + li { margin-top: 3px; }
+.msg > .entry, .msg li.entry { margin-top: 15px; }
 .msg h3 { font-size: 1.07em; font-weight: 700; }
+.msg a[href^="tel:"] { white-space: nowrap; }
 .msg a { color: var(--accent-text); text-underline-offset: 2px; }
 .msg code { padding: 1px 5px; border-radius: 6px; background: var(--surface3); font: .88em ui-monospace, Menlo, monospace; }
 .msg pre { margin: 0; margin-top: 10px; overflow-x: auto; padding: 12px 14px; border-radius: var(--round); background: var(--surface); }
@@ -117,10 +153,13 @@ table { width: 100%; border-collapse: collapse; font-size: .92em; line-height: 1
 th, td { max-width: 15em; padding: 9px 14px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; overflow-wrap: break-word; word-break: normal; }
 th { background: var(--surface2); font-weight: 600; }
 tr:last-child td { border-bottom: 0; }
-.working .now { display: inline-flex; align-items: center; gap: 10px; color: var(--muted); }
-.working .now::before { content: ""; width: 9px; height: 9px; flex: none; border-radius: 50%; background: var(--accent-text); animation: pulse 1.1s ease-in-out infinite; }
+/* What Nullion is doing is a small quiet line, not a message like the answer that follows. */
+.msg.bot.working:not(.approval) { padding: 0 4px; background: none; }
+.msg.bot.working::after { display: none; }
+.working .now { display: flex; align-items: baseline; gap: 8px; color: var(--muted); font-size: max(.8em, 12px); line-height: 1.4; }
+.working .now::before { content: ""; width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--accent-text); animation: pulse 1.1s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .25; transform: scale(.75); } }
-@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } button:active, .choices li:active { transform: none; } }
 /* Files and pictures */
 .file { width: 100%; max-width: 340px; min-height: 60px; display: flex; align-items: center; gap: 12px; padding: 8px 14px; border-radius: var(--round); background: var(--surface); text-align: left; font-size: 1em; }
 .file .ni { color: var(--accent-text); }
@@ -131,16 +170,20 @@ tr:last-child td { border-bottom: 0; }
 .msg.user .file { max-width: 100%; border-radius: 10px; background: var(--surface); color: var(--text); }
 .msg.user .place { display: flex; align-items: center; gap: 6px; font-size: .93em; }
 .place .ni { width: 18px; height: 18px; }
-/* The numbered options of an answer. The button reaches over its whole row, and a link in the row stays above it. */
-.msg ol.choices { display: grid; gap: 8px; padding: 0; list-style: none; }
-.choices li { position: relative; min-height: 48px; margin: 0; padding: 12px 14px 12px 50px; border-radius: var(--round); background: var(--surface); line-height: 1.45; }
-.choices li:active { background: var(--press); }
-.choices li > button { position: absolute; left: 13px; top: 12px; min-height: 26px; min-width: 26px; padding: 0 4px; border: 0; border-radius: 6px; background: var(--accent-soft); color: var(--accent-text); font-size: 14px; font-weight: 700; line-height: 26px; }
-.choices li > button::after { content: ""; position: absolute; inset: -12px -1000px -1000px -13px; }
-.choices li { overflow: hidden; }
+/* The numbered options of an answer, as small as they can be: short ones side by side. The button reaches over its whole
+   option and half the space around it, and a link in the option stays above it. */
+.msg ol.choices { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 11px; margin-right: -8px; padding: 0; list-style: none; }
+.msg .choices li { position: relative; max-width: 100%; min-height: 32px; margin: 0; padding: 6px 9px 6px 27px; border: 1px solid var(--option-line); border-radius: 16px; background: var(--option); font-size: .84em; line-height: 18px; }
+.msg .choices li:has(p, ul, ol, br, table) { flex-basis: 100%; font-size: .93em; line-height: 1.4; }
+.choices[data-time]::after { margin: 0 6px -3px auto; align-self: end; }
+.choices li { transition: transform .2s cubic-bezier(.2, .8, .2, 1), background-color .2s; }
+.choices li:active { background: var(--press); transform: scale(.985); transition-duration: .06s; }
+.choices li > button:active { transform: none; }
+.choices li > button { float: left; margin: -1px 0 0 -23px; min-height: 20px; min-width: 20px; padding: 0 3px; border: 0; border-radius: 10px; background: var(--option-number); color: var(--accent-text); font-size: 12px; font-weight: 700; line-height: 20px; }
+.choices li > button::after { content: ""; position: absolute; inset: -4px; }
 .choices a { position: relative; z-index: 1; }
 .numbers { display: flex; flex-wrap: wrap; gap: 8px; }
-.numbers button { min-width: 48px; }
+.numbers button { min-width: 44px; min-height: 38px; padding: 4px 12px; }
 /* A request for an OK */
 .approval { align-self: stretch; }
 .approval .card { padding: 16px; border-radius: var(--round); background: var(--surface); }

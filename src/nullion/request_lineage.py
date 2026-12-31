@@ -216,7 +216,7 @@ def _public_search_subject(event):
 def _search_vocabulary(event, scope, *, linked_queries=()):
     """Use observed searches or queries from a directly linked public plan."""
     from nullion.request_outcomes import _reused_observation
-    from nullion.search_coverage import observed_source_urls, public_search_term
+    from nullion.search_coverage import observed_source_urls, web_search_term
     from nullion.research_ranking import passage_analyzer
 
     results = event["tool_results"]
@@ -234,7 +234,7 @@ def _search_vocabulary(event, scope, *, linked_queries=()):
             if not isinstance(page, Mapping) or page.get('reused_from') or page.get('status') != 'completed':
                 continue
             url = page.get('requested_url')
-            if (url and url == page.get('page_url') and url in observed and (query := public_search_term(url))):
+            if (url and url == page.get('page_url') and url in observed and (query := web_search_term(url))):
                 words.update(analyzer.analyze(query))
     if not words:
         # A linked plan may have opened item pages directly. Admit only its

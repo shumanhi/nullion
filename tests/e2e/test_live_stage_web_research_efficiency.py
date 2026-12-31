@@ -136,7 +136,7 @@ def assert_research_reply(proof, record_property):
     assert max(map(len, lines)) < 1500
     from urllib.parse import urlsplit
     import mistune
-    from nullion.search_coverage import search_term
+    from nullion.search_coverage import is_results_page
 
     def walk(nodes):
         for node in nodes:
@@ -148,7 +148,7 @@ def assert_research_reply(proof, record_property):
     assert visible and visible[0]['type'] == 'strong', response['text']
     links = [node['attrs']['url'] for node in visible if node['type'] == 'link']
     destinations = {url for url in links if urlsplit(url).scheme in {'http', 'https'}
-                    and urlsplit(url).hostname and urlsplit(url).path.strip('/') and not search_term(url)}
+                    and urlsplit(url).hostname and urlsplit(url).path.strip('/') and not is_results_page(url)}
     assert destinations, response['text']
     details = [' '.join(line.split()).casefold() for line in lines if len(line) > 60 and not line.startswith('[')]
     assert len(details) == len(set(details)), response['text']

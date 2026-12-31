@@ -87,3 +87,26 @@ def test_a_batch_of_captured_searches_opens_other_pages_first(monkeypatch):
     urls = tuple(map(redirect, 'acbd'))
     call, = _public_destination_batches(urls, registry, budget, max_pages=3, results=(row,))
     assert [page['url'] for page in call['input']['pages']] == [redirect(name) for name in 'abd']
+
+
+@pytest.mark.parametrize('place', ['https://orte.example/nord', 'https://orte.example/北'])
+def test_the_same_page_with_other_tracking_in_its_address_waits(place):
+    pages = [f'{place}?from=x&m=1', f'{place}?from=x&m=1&review=a', f'{place}?from=x&m=1&review=b', f'{place}?from=x']
+    others = ['https://nord.example/termine', 'https://sued.example/']
+    assert chosen([], (*pages, *others)) == (pages[0], *others, *pages[1:])
+
+
+@pytest.mark.parametrize('pages', [
+    [f'https://laden.example/artikel?lang=de&id={number}' for number in range(3)],
+    ['https://laden.example/artikel', *(f'https://laden.example/artikel?id={number}' for number in range(3))],
+    [f'https://laden.example/s?k={word}&ref=x' for word in ('lampe', 'ランプ')],
+    [f'https://laden.example/schuhe?name=groesse&wert={size}' for size in ('5', '6')],
+    ['https://kino.example/karten?film=1&zeit=17', 'https://kino.example/karten?film=1&zeit=19'],
+    ['https://orte.example/suche?ort=x&art=cafe', 'https://orte.example/suche?ort=x&wort=cafe'],
+    [f'https://app.example/#/termin/{number}' for number in range(3)],
+    [f'https://app.example/?lang=de#!/{name}' for name in ('a', '北')],
+    ['https://orte.example/nord?from=x', 'https://orte.example/sued?from=x'],
+    ['https://finder.example/search?q=a', 'https://finder.example/search?q=b']])
+def test_another_value_in_the_address_is_another_page(pages):
+    urls = (*pages, 'https://sued.example/')
+    assert chosen([], urls) == urls

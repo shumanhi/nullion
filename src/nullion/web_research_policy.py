@@ -134,8 +134,7 @@ def search_key_tip(runtime, tool_results, *, settings) -> str | None:
     Only the admin's own chat gets the tip, because nobody else can add a key. Jobs have no such actor.
     """
     from nullion.admin_settings import current_settings_actor, setup_tips_enabled
-    from nullion.plugins.browser_plugin.browser_config import web_search_term
-    from nullion.search_coverage import browser_search_hits
+    from nullion.search_coverage import browser_search_hits, is_results_page
 
     outputs = _page_batches(tool_results)
     database = getattr(runtime, "checkpoint_path", None)
@@ -143,7 +142,7 @@ def search_key_tip(runtime, tool_results, *, settings) -> str | None:
             or not web_access_enabled() or api_backed_search_configured(settings)):
         return None
     searches = [(urlsplit(url).hostname, page) for output in outputs for page in output.get("pages") or ()
-                if web_search_term(url := page.get("requested_url") or "")]
+                if is_results_page(url := page.get("requested_url") or "")]
     # One empty page can be the honest answer. Two engines without a result are more likely showing check pages.
     fruitless = (any(page.get("status_code") == 429 for _, page in searches)
                  or len({engine for engine, page in searches if page.get("status") == "completed"}) > 1)

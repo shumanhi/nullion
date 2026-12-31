@@ -169,6 +169,18 @@ def _site_name(url):
     return (urlsplit(url).hostname or 'Source').removeprefix('www.')
 
 
+def _has_name(url, name):
+    """Whether a website is called like an item, so that a link to it needs no title to tell what it is.
+
+    A short name can be a part of many addresses, such as Park in parking.test, so it has to be the whole name of the site.
+    """
+    from nullion.evidence_alignment import publisher_key
+
+    letters, site = (''.join(filter(str.isalnum, text.casefold())) for text in (name, _site_name(url)))
+    whole = ''.join(filter(str.isalnum, (publisher_key(url) or '').partition('.')[0]))
+    return bool(letters) and (letters == whole or len(letters) >= 8 and letters in site)
+
+
 def render_research_source_link(url, label=None):
     """Render an exact captured destination with a concise, escaped label.
 
@@ -186,6 +198,7 @@ RESEARCH_LABELS = {
     "links": "Links I couldn’t find",
     "without": "missing for",
     "details": "Details not confirmed",
+    "unread": "I couldn’t read this on the website, so please check it there",
     "pending": "Still open",
     "older": "Not new, dated",
     "no_items": "I found no picks from",
@@ -504,7 +517,7 @@ def research_read_limits(checkpoint, results, *, control_review=None):
                 return 'The browser returned no page before the first interactive step. I couldn’t verify live results.'
     # A later result for the same public query supersedes a failed engine,
     # without hiding unrelated failures in either batch.
-    from nullion.search_coverage import browser_search_hits, public_search_term
+    from nullion.search_coverage import browser_search_hits, web_search_term
     from nullion.request_outcomes import _reused_observation
 
     answered = {}
@@ -518,7 +531,7 @@ def research_read_limits(checkpoint, results, *, control_review=None):
         positions[row.invocation_id] = position
         if row.status == "completed" and not row.error and not _reused_observation(row):
             for hit in browser_search_hits(row.output):
-                if query := public_search_term(hit["source_page_url"]):
+                if query := web_search_term(hit["source_page_url"]):
                     answered[query] = position
     limits = {}
     for result in attempts:
@@ -527,7 +540,7 @@ def research_read_limits(checkpoint, results, *, control_review=None):
             if not isinstance(page, dict) or page.get('status') != 'failed':
                 continue
             if (answered and result.invocation_id in positions
-                    and (query := public_search_term(page.get('requested_url')))
+                    and (query := web_search_term(page.get('requested_url')))
                     and answered.get(query, -1) > positions[result.invocation_id]):
                 continue
             code = page.get('status_code')
@@ -561,8 +574,11 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
                           fewer_than_asked: tuple[tuple[int, int], ...] = (),
                           missing_subjects: tuple[tuple[str, tuple[str, ...]], ...] = (),
                           unanswered: tuple[str, ...] = (), captions=None, headline: str | None = None,
-                          page_titles=None) -> str:
-    """Lay out the items. `headline` is None where the message has a title already, and '' for the plain one."""
+                          page_titles=None, unread_details: tuple[str, ...] = (), visited_page='') -> str:
+    """Lay out the items. `headline` is None where the message has a title already, and '' for the plain one.
+
+    `unread_details` are those of the `unavailable_details` that a visit to a website did not show either, and `visited_page` is where it ended.
+    """
     from collections import Counter
 
     copy = RESEARCH_LABELS | {key: _inline(text) for key, text in (captions or {}).items()
@@ -668,6 +684,10 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
                         field.value == item.source_url and (item.source_is_supporting or field.link_authority == 'item_page')):
                     continue
                 labels[_inline(field.label)] = None
+        # An item's own page comes first. A detail such as its price can stand on the page of another item.
+        # Beside an opened page of the item, `listed_url` is its official website.
+        own_page = item.direct_page or (item.listed_url if item.source_is_supporting else None)
+        source_labels = dict(sorted(source_labels.items(), key=lambda entry: entry[0] != own_page))
         # The list that led to the item's own page on that site needs no link of its own, unless all items come from it
         # or a planned link is that list.
         own_beside_list = (item.listed_url and item.direct_page != item.source_url and _site_name(item.listed_url) == _site_name(item.source_url)
@@ -685,7 +705,7 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
         found_nothing = not item.listing_excerpt and not any(field.value or field.statement or field.unclear for field in item.fields)
         for url, labels in source_labels.items():
             name = ' / '.join(labels) or _site_name(url)
-            if found_nothing and title_key(item.title) not in title_key((page_titles or {}).get(url) or ''):
+            if found_nothing and title_key(item.title) not in title_key((page_titles or {}).get(url) or '') and not _has_name(url, item.title):
                 name = with_page_title(url, name)  # Only its name stands there, so the link must not look like its own page.
             if below and url == item.source_url:
                 if frequency[url] == len(items):
@@ -819,7 +839,7 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
             shares = names[site] or site in map(_site_name, supporting) or (
                 below and frequency[item.source_url] == len(items) and site == _site_name(item.source_url))
             item_page_sites.add(site)
-            links.append(source_link(item.listed_url, (numbered(f'{_link_text(_short(heading))} · {site}' if shares else site),))
+            links.insert(0 if item.listed_url == own_page else len(links), source_link(item.listed_url, (numbered(f'{_link_text(_short(heading))} · {site}' if shares else site),))
                          + ('' if item.listed_url_opened else f' ({copy["unchecked"]})'))
             cited.add(item.listed_url)
         links.extend(source_link(url, (numbered(_site_name(url)),)) for url in supporting)
@@ -898,10 +918,6 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
         text, mark = _inline(statement) + citation, '' if confirmed else copy['unsure']
         notes.append(_row(' / '.join(map(_inline, shared_labels[key])), text, mark) if key in shared_labels
                      else text + (f' ({mark})' if mark else ''))
-    missing = [label for label in dict.fromkeys((*unavailable_links, *unavailable_details)) if not said_beside_each_item(label)]
-    if missing:
-        caption = 'missing' if unavailable_links and unavailable_details else 'links' if unavailable_links else 'details'
-        notes.append(_row(copy[caption], ' · '.join(map(_inline, missing))))
     def lacking(label, count, total):
         """Name the items that lack a detail, up to three. Otherwise give their number, as when it applies to only some items."""
         names = [heading for item, heading, *_, named in laid_out if label not in named
@@ -910,10 +926,18 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
         return f'{copy["without"]} ' + (' · '.join(names) if len(names) == count <= 3 else f'{count}/{total}')
 
     link_labels = {field.label for item in items for field in item.fields if field.kind == 'source_link'}
-    for caption, wanted in (('missing', False), ('links', True)):
-        if partly := [f'{_inline(label)} ({lacking(label, count, total)})' for label, count, total in partial_gaps
-                      if not said_beside_each_item(label) and (label in link_labels) is wanted]:
-            notes.append(_row(copy[caption], ' · '.join(partly)))
+    gaps = {caption: partly for caption, wanted in (('missing', False), ('links', True))
+            if (partly := [f'{_inline(label)} ({lacking(label, count, total)})' for label, count, total in partial_gaps
+                           if not said_beside_each_item(label) and (label in link_labels) is wanted])}
+    missing = [label for label in dict.fromkeys((*unavailable_links, *unavailable_details)) if not said_beside_each_item(label)]
+    if unread := [label for label in missing if label in unread_details]:
+        notes.append(_row(copy['unread'], ' · '.join((*map(_inline, unread), source_link(visited_page)))))
+    if missing := [label for label in missing if label not in unread]:
+        # One line names all details that are missing, for every item or for some.
+        joined = gaps.pop('missing', []) if any(label in unavailable_details for label in missing) else []
+        caption = 'missing' if joined or unavailable_links and unavailable_details else 'links' if unavailable_links else 'details'
+        notes.append(_row(copy[caption], ' · '.join((*map(_inline, missing), *joined))))
+    notes.extend(_row(copy[caption], ' · '.join(partly)) for caption, partly in gaps.items())
     if unsure_everywhere:
         notes.append(_row(copy['unsure'], ' · '.join(map(_inline, unsure_everywhere))))
     # One line for the whole list, however many places it is about.

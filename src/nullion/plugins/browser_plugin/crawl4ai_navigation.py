@@ -29,6 +29,9 @@ ACTION_CONTEXT = PRESSABLE_TEXT + """
     const editable = el => (el.matches('textarea') || (el.tagName === 'INPUT' &&
         ['text','search','email','tel','url','number'].includes(el.type))) &&
         el.matches(':read-write') && el.getAttribute('aria-readonly') !== 'true';
+    // Such a field takes no typing itself. Pressing it opens a field, a list or a calendar that sets it.
+    const opensToSet = el => el.matches('input,textarea') && el.readOnly && !el.disabled
+        && (el.matches('textarea') || ['text','search','email','tel','url','number'].includes(el.type));
     const actionName = el => {
         if (!(el.matches(actionSelector) || pressableText(el)) || !actionControl(el)) return '';
         const owner = editable(el) && comboOwner(el);
@@ -57,6 +60,7 @@ ACTION_VIEW = r"""
             row.editable = true;
             row.empty = el.value === '';
         }
+        if (opensToSet(el)) row.read_only = true;
         for (const [key, field] of [['aria-checked','checked'], ['aria-expanded','expanded'],
                                     ['aria-invalid','invalid']])
             if (el.hasAttribute(key)) row[field] = el.getAttribute(key);
@@ -249,6 +253,7 @@ class NavigationPlanner:
             "Choose the next browser action or report the captured outcome. Use an exact target ID from "
             "the current list. When several listed controls are ready, such as the fields of one form and its search "
             "button, put the later steps in then. Fill an editable field directly with the supplied value. No focus click is needed. "
+            "Fill a read_only field the same way: it is pressed, and the value goes into the field it opens. "
             "Stalled methods had no observed effect here. "
             "For native dropdowns use select_captured_option with the captured option value. "
             "Filling a field that offers choices also picks the matching one. The receipt's choice says what was picked, "

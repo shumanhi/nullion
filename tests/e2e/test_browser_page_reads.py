@@ -101,6 +101,28 @@ def test_links_behind_a_window_are_read_like_the_text_there_and_nothing_is_press
 
 
 
+@pytest.mark.parametrize("entries,cut", [(150, False), (230, True)])
+def test_a_long_page_keeps_the_links_of_its_entries_before_menus_and_adverts(entries, cut):
+    from playwright.sync_api import sync_playwright
+    from nullion.plugins.browser_plugin.browser_reads import text_links_script
+    from nullion.plugins.browser_plugin.crawl4ai_records import parse_page_references
+
+    menu = "".join(f"<a href='/menu/{n}'>目次{n}</a> " for n in range(120))
+    shelf = "".join(f"<div><a href='/ware/{n}'><h2>商品 {n}</h2></a><a href='/ware/{n}#sterne'>{n} Sterne</a></div>" for n in range(entries))
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page()
+        page.route("**/*", lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=menu + shelf))
+        page.goto("https://laden.test/")
+        capture = parse_page_references(page.evaluate(text_links_script(capture_text=True, capture_sections=True, listing_candidates=True)))
+        browser.close()
+    paths = [link["url"].removeprefix("https://laden.test") for link in capture["links"]]
+    wanted = [f"/ware/{n}" for n in range(entries)][:200]
+    assert [path for path in paths if path in wanted] == wanted and len(paths) == 200
+    assert paths == wanted or paths[:50] == [f"/menu/{n}" for n in range(50)]
+    assert capture["link_coverage"]["truncated"] is True and capture["link_coverage"]["entries_truncated"] is cut
+
+
 @pytest.mark.parametrize("case,label", [
     ("complete", "開く"), ("missing", "Ver detalhes"),
     ("ambiguous", "مشاهدة العناصر"), ("unavailable", "Показать товары"),

@@ -112,7 +112,8 @@ def test_web_create_then_pronoun_cancel_keeps_target_through_real_approval(tmp_p
         assert crons.get_cron(job.id) is not None
         from nullion.approval_display import approval_display_from_request
         display = approval_display_from_request(pending[0])
-        assert job.name in display.detail and job.id in display.detail
+        # A person sees the name and the schedule. The ID stays with the request, which deletes this job below.
+        assert job.name in display.detail and 'Schedule: ' in display.detail and job.id not in display.detail
         assert f.model.guard_packets[-1]['recent_conversation'][0]['scheduler_object_ids'] == [job.id]
         approved = client.post('/api/approve/' + pending[0].approval_id, json={'mode': 'once'})
         assert approved.status_code == 200, approved.text

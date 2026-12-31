@@ -17,6 +17,7 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from nullion.chat_text import system_alert
 from nullion.config import NullionSettings, _read_env_file, load_settings
 from nullion.users import load_user_registry
 
@@ -255,7 +256,8 @@ def begin_gateway_restart(
         json.dumps({"event_id": event.event_id, "created_at": event.created_at}, indent=2, sort_keys=True),
         encoding="utf-8",
     )
-    notify_telegram_gateway_event(text, settings=settings, async_delivery=async_delivery)
+    notify_telegram_gateway_event(system_alert("Nullion is restarting", "Chat may pause for a moment."),
+                                  settings=settings, async_delivery=async_delivery)
     return event
 
 
@@ -270,5 +272,5 @@ def complete_gateway_restart_if_needed(*, settings: NullionSettings | None = Non
         return None
     text = "🟢 Nulliøn gateway is back online."
     event = record_gateway_lifecycle_event("online", text)
-    notify_telegram_gateway_event(text, settings=settings)
+    notify_telegram_gateway_event(system_alert("Nullion is back online"), settings=settings)
     return event

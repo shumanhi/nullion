@@ -678,3 +678,61 @@ def test_search_providers_share_unopened_destination_selection():
 def test_search_parameters_alone_do_not_make_a_collection(url, title):
     from nullion.search_coverage import search_page_query
     assert search_page_query(url, title) is None
+
+
+OWN_PAGES = [
+    'https://www.amazon.com/lampe/dp/B001/ref=sr_1_1?keywords=lampe', 'https://www.ebay.com/itm/1?_nkw=lampe', 'https://hotel.test/it/x.html?ss=Rom',
+    'https://karten.test/e/jazz-1?q=jazz', 'https://rezepte.test/rezept/1?q=kuchen', 'https://jobs.test/viewjob?jk=1&q=pflege',
+    'https://www.youtube.com/watch?v=abc&q=jazz', 'https://zeitung.test/2026/12/30/a?query=b', 'https://www.google.com/maps/place/Luna?q=luna',
+    'https://github.com/a/b/issues?q=is%3Aopen', 'https://laden.test/商品/1?q=ランプ']
+
+
+@pytest.mark.parametrize('url', OWN_PAGES)
+def test_words_of_a_search_in_its_address_make_no_page_a_search_page_anywhere(url):
+    from types import SimpleNamespace
+    from nullion.agent_turn.destinations import _backup_pages, _named_site_pages
+    from nullion.agent_turn.execution import _opened_a_page
+    from nullion.item_values import is_site_of
+    from nullion.search_coverage import is_results_page, search_page_query
+    from nullion.tools import ToolResult, _spreadsheet_is_aggregate_row_url
+
+    assert not is_results_page(url) and not search_page_query(url, 'lampe jazz kuchen pflege luna') and not _spreadsheet_is_aggregate_row_url(url)
+    assert _backup_pages({'backup_public_pages': [url]}, ()) == _named_site_pages({'named_site_search_pages': [url]}) == (url,)
+    assert is_site_of('Luna', SimpleNamespace(url=url, title='Willkommen | Luna'))
+    assert _opened_a_page([ToolResult('c', 'browser_read_pages', 'completed', {'status': 'completed', 'result_kind': 'browser_page_collection',
+        'documents': [], 'pages': [{'status': 'completed', 'requested_url': url, 'page_url': url}]})])
+
+
+@pytest.mark.parametrize('url', [
+    'https://www.google.com/search?q=lampe', 'https://www.google.de/search?q=lampe', 'https://www.bing.com/search?q=lampe',
+    'https://duckduckgo.com/?q=lampe', 'https://html.duckduckgo.com/html/?q=lampe', 'https://search.yahoo.com/search?p=lampe'])
+@pytest.mark.parametrize('engines', ['', 'https://suche.test/finden?q={searchTerms}'])
+def test_the_results_of_a_search_engine_are_a_search_page_everywhere(url, engines, monkeypatch):
+    monkeypatch.setenv('NULLION_BROWSER_SEARCH_ENGINES', engines)
+    from types import SimpleNamespace
+    from nullion.agent_turn.destinations import _backup_pages, _named_site_pages
+    from nullion.agent_turn.execution import _opened_a_page
+    from nullion.item_values import is_site_of
+    from nullion.search_coverage import is_results_page, search_page_query
+    from nullion.tools import ToolResult, _spreadsheet_is_aggregate_row_url
+
+    assert is_results_page(url) and search_page_query(url, 'lampe') == 'lampe' and _spreadsheet_is_aggregate_row_url(url)
+    assert not _backup_pages({'backup_public_pages': [url]}, ()) and not _named_site_pages({'named_site_search_pages': [url]})
+    assert not is_site_of('Luna', SimpleNamespace(url=url, title='Willkommen | Luna'))
+    assert not _opened_a_page([ToolResult('c', 'browser_read_pages', 'completed', {'status': 'completed', 'result_kind': 'browser_page_collection',
+        'documents': [], 'pages': [{'status': 'completed', 'requested_url': url, 'page_url': url}]})])
+
+
+@pytest.mark.parametrize('url', [None, '', 'keine Adresse', 'https://laden.test/'])
+def test_an_address_without_a_search_is_no_search_page(url):
+    from nullion.search_coverage import is_results_page
+
+    assert is_results_page(url) is False
+
+
+@pytest.mark.parametrize('title, own', [('Zimmer', False), ('Willkommen | Luna', True), ('月', False)])
+def test_an_address_of_one_word_is_no_name_of_a_site(title, own):
+    from types import SimpleNamespace
+    from nullion.item_values import is_site_of
+
+    assert is_site_of('Luna', SimpleNamespace(url='http://localhost:8080/zimmer', title=title)) is own

@@ -400,6 +400,14 @@ def test_only_a_number_right_after_the_question_answers_it(chat):
     wrote(chat, "t2", "alle 5 Minuten")
     assert chat.answers("1", "t3") is None and chat.store.cart_step(ident)["press"] == ""  # Something else was said last.
     assert chat.answers("1", "t4", reply_to_message_id="9", reply_to_text="...", reply_to_turn_id="t2") is None
+    # The person quotes their own words, not the question. The phone and the web app know the request of both.
+    from nullion.reply_to import reply_context
+
+    own = {"id": 7, "role": "user", "text": ASKED, "metadata": {"phone_request": "t1", "runtime_turn_id": "t1"}}
+    for app in ("phone", "web"):
+        for files in (False, True):
+            assert chat.answers("1", "t4", **reply_context(own, app, has_files=files)) is None
+    assert chat.store.cart_step(ident)["press"] == ""
     before = chat.store.get(ident)
     told = chat.answers("1", "t5", reply_to_message_id="8", reply_to_text="...", reply_to_turn_id="t1")
     assert "one button" in told and chat.store.cart_step(ident)["press"] == "yes"

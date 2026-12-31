@@ -15077,7 +15077,7 @@ def test_telegram_basic_helpers_cards_and_doctor_copy(monkeypatch) -> None:
     assert stalled.needs_you and stalled.push
     card = telegram_app._doctor_notice_card(action, stalled)
     assert card.supplemental is True
-    assert card.text.startswith("Doctor: A task stopped making progress")
+    assert card.text.splitlines()[0].endswith("**DOCTOR: A task stopped making progress**")
     assert "It hasn't reported anything for a while and may never finish." in card.text
     assert "1. Stop the task: ends it if it is still running" in card.text
     assert "2. Show details: lists what I know about it" in card.text
@@ -15640,7 +15640,7 @@ def test_operator_command_rendering_approval_and_grant_helpers(monkeypatch) -> N
     assert "No approval requests matched" in operator_commands._render_approvals(runtime, ["status=denied"])
     assert "Approval request" in operator_commands._render_approval(runtime, "ap-pending")
     assert operator_commands._render_approval(runtime, None).startswith("Usage")
-    assert operator_commands._deny_request(runtime, "ap-pending") == "Denied request ap-pending."
+    assert operator_commands._deny_request(runtime, "ap-pending").startswith("Denied: ")
     assert runtime.denied == ["operator:ap-pending"]
     assert "Permission grants" in operator_commands._render_grants(runtime, ["status=all"])
     assert "Permission grant" in operator_commands._render_grant(runtime, "grant-active")
@@ -15900,10 +15900,10 @@ def test_operator_commands_route_and_dense_list_paths(tmp_path, monkeypatch) -> 
     monkeypatch.setattr("nullion.approval_decisions.is_outbound_boundary_approval", lambda approval: False)
     monkeypatch.setattr(
         "nullion.approval_decisions.approve_request_with_mode",
-        lambda runtime, approval_id, **kwargs: SimpleNamespace(approval=runtime.store.get_approval_request(approval_id)),
+        lambda runtime, approval_id, **kwargs: SimpleNamespace(approval=runtime.store.get_approval_request(approval_id), mode="once"),
     )
-    monkeypatch.setattr("nullion.approval_decisions.approval_tool_permissions", lambda approval: ["tool:web_fetch"])
-    assert "Approved request" in operator_commands._approve_request(runtime, "1")
+    allowed = operator_commands._approve_request(runtime, "1")
+    assert allowed.startswith("Allowed once: ") and "ap-0" not in allowed and "Principal" not in allowed
     assert operator_commands._approve_request(runtime, None).startswith("Usage")
     assert "not found" in operator_commands._approve_request(runtime, "missing")
 

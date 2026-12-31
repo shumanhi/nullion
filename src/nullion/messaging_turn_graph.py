@@ -2383,7 +2383,8 @@ def _finalize_reply_node(state: MessagingTurnState) -> dict[str, object]:
         and not _pending_runtime_approval_exists(runtime, marker.approval_id)
     ):
         visible_reply = ORPHAN_APPROVAL_REQUEST_REPLY
-    fallbacks = adapters._new_decision_text_fallbacks(state["service"], before_decision_snapshot, ingress)
+    fallbacks = adapters._new_decision_text_fallbacks(
+        state["service"], before_decision_snapshot, ingress, reply=visible_reply)
     if marker is not None and (
         not marker.approval_id
         or marker.approval_id in before_decision_snapshot.pending_approval_ids

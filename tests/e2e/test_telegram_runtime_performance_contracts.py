@@ -656,7 +656,7 @@ def test_telegram_access_commands_refresh_saved_records_without_loading_history(
     monkeypatch.setattr(telegram_app, "load_runtime_store", original_loader)
 
     asyncio.run(submit(("/deny 1", "/approvals"), start=6))
-    assert approval.approval_id in deliveries[-2]
+    assert "fixture" in deliveries[-2] and approval.approval_id not in deliveries[-2]
     assert "competing" in deliveries[-1]
     current = read_runtime_status_store(runtime.checkpoint_path)
     assert current.get_approval_request(approval.approval_id).status is ApprovalStatus.DENIED

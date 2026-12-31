@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from functools import lru_cache
 import hashlib
 import json
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 
 BROWSER_PAGE_READERS = frozenset({'browser_read_pages', 'browser_run_task'})
 BROWSER_LISTING_TOOLS = BROWSER_PAGE_READERS | {'browser_extract_text', 'browser_extract_items'}
@@ -93,6 +93,20 @@ def sent_to_service_address(requested_url, observed_url):
         return False
     asked, shown = (unquote(urlsplit(url).path).casefold().rsplit('/', 1)[-1] for url in (requested_url, observed_url))
     return not asked or asked != shown
+
+
+def page_of_last_visit(results):
+    """Where the last visit to a website ended, for a person who wants to look there, or nothing.
+
+    A robot check or a sign-in page shows an address of its own, so its site stands for it.
+    """
+    for result in reversed(results or ()):
+        if result.tool_name == "browser_run_task" and isinstance(result.output, Mapping) and result.output.get("result_kind") == "source_observations":
+            url = result.output.get("page_url")
+            if public_source_url(url) is None:
+                return ""
+            return urljoin(url, "/") if site_service_address(url) or source_authentication_url(url) else url
+    return ""
 
 
 def browser_navigation_destinations(results):
@@ -315,28 +329,24 @@ def observed_source_urls(output, *, tool_name=None):
     return tuple(captured_sources)
 
 
-def search_term(url):
-    """Identify query-backed search results by the search provider's URL format."""
-    if not isinstance(url, str) or '?' not in url or not public_source_url(url):
-        return None
+def web_search_term(url):
+    """The query of a web search page, also of an engine that is not configured. Never of another service."""
     from referer_parser import Referer
+    from nullion.plugins.browser_plugin.browser_config import configured_search_term, search_engine_paths
 
+    if (term := configured_search_term(url)) or not isinstance(url, str) or '?' not in url or not public_source_url(url):
+        return term
+    # The list of providers also takes a store's product page for a search if its address holds the words.
+    if urlsplit(url).path.rstrip("/") not in search_engine_paths():
+        return None
     try:
         return Referer(url).search_term
     except (ValueError, RecursionError):
         return None
 
 
-def public_search_term(url):
-    from nullion.plugins.browser_plugin.browser_config import configured_search_term
-
-    return search_term(url) or configured_search_term(url)
-
-
 def is_results_page(url):
     """A search engine only lists the pages of others. A store or map with a query in its address is no such page."""
-    from nullion.plugins.browser_plugin.browser_config import web_search_term
-
     return bool(web_search_term(url))
 
 
@@ -346,7 +356,7 @@ def search_page_query(url, title):
 
     if not title or not public_source_url(url) or '?' not in url:
         return None
-    term = public_search_term(url)
+    term = web_search_term(url)
     return term if term and title_span(term, title) else None
 
 
@@ -451,7 +461,7 @@ def searches_unanswered(outputs):
         ignored |= shown - {hit['source_page_url'] for hit in browser_search_hits(output, include_directories=False)}
         engines = {urlsplit(url).netloc for url in ignored}
         ignored |= {url for page in output.get('pages') or () if (url := page.get('page_url')) not in shown
-                    and public_search_term(url) and urlsplit(url).netloc in engines}
+                    and is_results_page(url) and urlsplit(url).netloc in engines}
     return bool(pages) and all(
         page.get('status') == 'failed' or page.get('page_url') in ignored for page in pages)
 

@@ -115,13 +115,14 @@ def test_gateway_restart_marker_records_and_completes_once(tmp_path, monkeypatch
 
     assert restart.kind == "restarting"
     assert gateway._RESTART_MARKER_PATH.exists()
-    assert "restarting" in delivered[0]
+    assert delivered[0].splitlines()[0].endswith("**SYSTEM: Nullion is restarting**")
+    assert "**" not in restart.text                    # The web page shows its own line as it is.
 
     completed = gateway.complete_gateway_restart_if_needed()
     assert completed is not None
     assert completed.kind == "online"
     assert not gateway._RESTART_MARKER_PATH.exists()
-    assert "back online" in delivered[1]
+    assert delivered[1].endswith("**SYSTEM: Nullion is back online**")
     assert gateway.complete_gateway_restart_if_needed() is None
 
 

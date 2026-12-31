@@ -246,16 +246,18 @@ def _names_exactly(name, label):
 
 def is_site_of(name, page, names=()):
     """Whether a page is on the site of an item that is a place, such as a store, an airline or a booking site."""
-    from nullion.search_coverage import public_search_term
+    from nullion.search_coverage import is_results_page
 
-    if public_search_term(page.url):
+    if is_results_page(page.url):
         return False
     words = re.findall(r'\w+', plain(name))
     whole, parts = ''.join(words), re.split(r'\s[-–—|·]\s|\s?[|:]\s', page.title)
     labels = (urlsplit(page.url).hostname or '').removeprefix('www.').split('.')
     # The site's own label. A shop. or store. in front of it is anybody's, and co.uk is no name.
     site = next((label for label in reversed(labels[:-1]) if len(label) > 3), (labels[-2:-1] or [''])[0])
-    if any(_names_exactly(name, part) for part in parts[-1:] if len(parts) > 1) or whole in (site, site + ''.join(labels[labels.index(site) + 1:])):
+    # An address in the own network can be one word without an ending. It names no site.
+    addresses = (site, site + ''.join(labels[labels.index(site) + 1:])) if site else ()
+    if any(_names_exactly(name, part) for part in parts[-1:] if len(parts) > 1) or whole in addresses:
         return bool(whole)
     # United Airlines is at united.com. A brand with several items, such as two phones, is no place.
     # Nordmarkt.com is not at nordmarkt.de.
@@ -517,6 +519,12 @@ class Values:
             self.owned[name] = {kind: {at for at, _ in values if self._belongs(kind, at, owner[kind, at], own, own_page, header)}
                                 for kind, values in self.kinds.items()}
         return self.owned[name]
+
+    def addresses(self, name, start, end):
+        """The links under this item's name with which its values between two places stand. A number inside the name is no value."""
+        own, (owner, _) = self.of(name), self._owners
+        return {mark.url for kind, values in self.kinds.items() for at, _ in values
+                if start <= at < end and at in own[kind] and not self._inside(at) and (mark := owner[kind, at]) in self._own_marks(plain(name)) and mark.url}
 
     def former(self, name, price, quoted):
         """Whether a quote takes a former price or a saving together with this item's price, right beside which they stand.

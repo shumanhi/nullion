@@ -343,9 +343,66 @@ def test_decision_snapshot_and_fallbacks_are_appended(monkeypatch) -> None:
     assert reply.startswith("Base reply")
     assert "Approval pending" in reply
     assert "Builder suggestion" in reply
-    assert "Reminder set" in reply
+    assert "Reminder set" not in reply  # The reply itself confirms what was asked for here.
     # The admin's private chat names it in plain words, with a way to close it.
-    assert "Doctor: Something went wrong in Nullion" in reply and "/doctor dismiss doc-new" in reply
+    assert "**DOCTOR: Something went wrong in Nullion**" in reply and "/doctor dismiss doc-new" in reply
+
+
+@pytest.mark.parametrize("channel", ["phone", "slack", "discord", "telegram"])
+@pytest.mark.parametrize("private", [True, False])
+@pytest.mark.parametrize("reply", ["Die Schlagzeilen von heute.", "今日のニュース", "", None])
+def test_a_reminder_shows_only_in_its_own_chat_and_in_one_plain_sentence(monkeypatch, channel, private, reply) -> None:
+    from nullion import messaging_adapters as adapters
+
+    ingress = adapters.MessagingIngress(channel, "7", "Nachrichten?", is_private=private)
+    due = datetime(2031, 1, 1, 12, tzinfo=UTC)
+    here = ReminderRecord("task-here", ingress.reminder_chat_id, "Blumen gießen", due)
+    others = [ReminderRecord(f"task-{chat}", chat, "水やり", due) for chat in ("web:other", f"{channel}:8", "9")]
+    store = SimpleNamespace(reminders=[])
+    store.list_reminders = lambda: list(store.reminders)
+
+    def answer(**kwargs):
+        store.reminders = [*others, here]
+        return reply
+
+    service = SimpleNamespace(runtime=SimpleNamespace(store=store), handle_text_message=answer)
+    monkeypatch.setattr(adapters, "save_messaging_chat_history", lambda ingress, reply: None)
+    shown = adapters.handle_messaging_ingress(service, ingress)
+    if reply:
+        assert shown == reply
+    else:
+        assert shown.startswith("Reminder set for ") and shown.endswith(": Blumen gießen")
+        assert not any(part in shown for part in ("\n", "task-", "/reminder", "水やり"))
+
+
+@pytest.mark.parametrize("first", ["pages", "reminder"])
+@pytest.mark.parametrize(("answer", "text"), [("Die Schlagzeile ist erfunden.", "Blumen gießen"), ("見出しは作り物です。", "水やり")])
+def test_an_answer_about_pages_still_confirms_a_reminder_it_leaves_out(first, answer, text) -> None:
+    from nullion.response_sanitizer import sanitize_user_visible_reply
+    from nullion.tools import ToolResult, _action_receipt
+
+    summary = f"Reminder scheduled: {text}"
+    reminder = ToolResult("r", "set_reminder", "completed", {"task_id": "task-1", "text": text, "message": summary, "action_receipt": _action_receipt(
+        action="scheduled", object_type="reminder", object_id="task-1", object_name=text, summary=summary, details=["Due at: 1 Jan at 9:00 AM"])})
+    url = "https://news.example.com/a"
+    pages = ToolResult("b", "browser_read_pages", "completed", {
+        "status": "completed", "result_kind": "browser_page_collection", "documents": [{"url": url, "document_title": "A", "text": "x", "links": []}],
+        "pages": [{"status": "completed", "requested_url": url, "page_url": url, "read_kind": "text"}]})
+    results = [pages, reminder] if first == "pages" else [reminder, pages]
+    shown = sanitize_user_visible_reply(user_message="?", reply=answer, tool_results=results)
+    assert shown.startswith(answer) and shown.count(text) == 1 and "9:00 AM" in shown and "task-1" not in shown
+    assert sanitize_user_visible_reply(user_message="?", reply=shown, tool_results=results) == shown
+    assert sanitize_user_visible_reply(user_message="?", reply=answer, tool_results=[pages]) == answer
+
+
+def test_an_older_telegram_reminder_without_its_app_belongs_to_that_chat() -> None:
+    from nullion import messaging_adapters as adapters
+
+    reminder = ReminderRecord("task-1", "7", "Blumen gießen", datetime(2031, 1, 1, 12, tzinfo=UTC))
+    runtime = SimpleNamespace(store=SimpleNamespace(list_reminders=lambda: [reminder]))
+    assert len(adapters._new_reminder_text_fallbacks(runtime, frozenset(), chat_id="telegram:7")) == 1
+    assert not adapters._new_reminder_text_fallbacks(runtime, frozenset({"task-1"}), chat_id="telegram:7")
+    assert not adapters._new_reminder_text_fallbacks(runtime, frozenset(), chat_id="phone:7")
 
 
 def test_messaging_turn_graph_uses_channel_chat_enablement(monkeypatch) -> None:

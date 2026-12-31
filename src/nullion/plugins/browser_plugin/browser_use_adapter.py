@@ -1719,7 +1719,9 @@ def browser_task_handler(client_getter: Callable[[], object], policy: BrowserPol
                 raise ValueError("No configured model is available for browser navigation")
             from nullion.plugins.browser_plugin.browser_tools import _run
             remaining = tool_execution_remaining_seconds()
-            budget = min(600.0, max(1.0, remaining - 25)) if remaining is not None else 600.0
+            # The runtime limits a visit that an answer waits for.
+            longest = (invocation.flow_context or {}).get("_browser_task_seconds") or 600.0
+            budget = min(longest, max(1.0, remaining - 25)) if remaining is not None else longest
             browser_mode = mode_getter(invocation) if mode_getter is not None else "configured"
             connection = connection_getter(invocation) if connection_getter is not None and browser_mode != "headless" else None
             connection_args = {"browser_connection": connection} if connection is not None else {}

@@ -449,6 +449,11 @@ def _presentation_preferences(preferences=None):
     return presentation_policy(load_preferences())
 
 
+def system_alert(title: str, *paragraphs: str) -> str:
+    """What Nullion says about itself, in the same shape as a Doctor notice or a scheduled job."""
+    return render_user_message(UserMessage(title=f'SYSTEM: {title}', paragraphs=paragraphs, kind='system'))
+
+
 class PresentUserChoices(BaseModel):
     """Present an interactive choice and wait for the user.
 
@@ -633,7 +638,7 @@ def structured_user_message(value: dict, *, diagnostics=None, preferences=None) 
 
 
 _ROLE_ICONS = {'email':'✉️', 'calendar':'📅', 'update':'🔔', 'report':'📊', 'research':'🔎',
-               'success':'✅', 'warning':'⚠️', 'error':'❌', 'scheduled':'⏰', 'doctor':'🩺',
+               'success':'✅', 'warning':'⚠️', 'error':'❌', 'scheduled':'⏰', 'doctor':'🩺', 'system':'⚙️',
                'question':'❓', 'reply':'💬', 'update_available':'🚀', 'update_check':'🔍',
                'update_wait':'⏳', 'update_install':'📦', 'up_to_date':'✨', 'tip':'💡'}
 _IMPORTANT_ROLES = frozenset({'success', 'warning', 'error'})

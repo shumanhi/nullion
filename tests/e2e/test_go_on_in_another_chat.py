@@ -37,7 +37,7 @@ def said(runtime, chat, message, reply, *, minutes=5, **fields):
     runtime.checkpoint(force=True)
 
 
-def ask(world, chat, message, *, relation=None):
+def ask(world, chat, message, *, relation=None, reply_context=None):
     """What the model gets for this message, in a program that did not hold the other chat in memory."""
     from nullion.agent_orchestrator import AgentOrchestrator
     from nullion.chat_operator import handle_chat_operator_message
@@ -62,7 +62,8 @@ def ask(world, chat, message, *, relation=None):
     reply = handle_chat_operator_message(
         # Telegram names its chats without the app.
         runtime, message, chat_id=chat.removeprefix("telegram:"), settings=settings, model_client=model,
-        agent_orchestrator=AgentOrchestrator(model_client=model), append_activity_trace=False, allow_mini_agents=False)
+        agent_orchestrator=AgentOrchestrator(model_client=model), append_activity_trace=False, allow_mini_agents=False,
+        **({"reply_context": reply_context} if reply_context else {}))
     assert reply and seen
     return seen, checks
 
@@ -321,3 +322,15 @@ def test_a_database_that_cannot_be_read_only_leaves_the_other_chats_out(world):
     broken.write_bytes(b"no database")
     for source in (broken, path.with_name("missing.db"), None):
         assert recent_exchanges(SimpleNamespace(checkpoint_path=source), PHONE, is_theirs=lambda chat: True) == ()
+
+
+@pytest.mark.parametrize("quoted,chooses", [("bot", True), ("user", False)])
+@pytest.mark.parametrize("photo", [False, True])
+def test_a_number_chooses_only_when_it_quotes_the_question_and_not_the_persons_own_words(world, quoted, chooses, photo):
+    from nullion.reply_to import reply_context
+
+    words = {"user": "Wohin am Samstag?", "bot": "Wohin?\n\n1. Museum\n2. Hafen"}
+    said(world[0], WEB, words["user"], words["bot"], numbered_choices=["Museum", "Hafen"])
+    row = {"id": 5, "role": quoted, "text": words[quoted], "metadata": {"runtime_turn_id": f"{WEB}-5"}}
+    seen, _ = ask(world, WEB, "1", reply_context=reply_context(row, "web", has_files=photo and quoted == "user"))
+    assert any(sign in seen[-1] for sign in ("Structured numbered-option selection 1", "Selected option 1:")) is chooses

@@ -121,6 +121,7 @@ def _started(step):
     assert (scope['name'], task['name']) == ('request_tool_scope', 'browser_run_task')
     assert step['public_read_batch'] == ('linked', (scope['id'], task['id'])) and scope['id'].startswith(SITE_WORKER)
     assert scope['input'] == {'goal': 'Preis', 'site_values': ['Preis']} and 'Preis' in task['input']['task']
+    assert all(part in task['input']['task'] for part in ('which setting differs', 'Dates are not such a setting'))  # One stuck control must not end the visit without anything.
     assert task['input']['execution_kind'] == 'adaptive_interaction' and task['input']['max_steps'] > 1
     return task['input']['url']
 
@@ -331,7 +332,7 @@ def test_what_no_shown_link_answers_is_searched_once_and_its_find_may_lead_one_l
         assert _asks(budget) == ('link',) and _asks(budget, ('link',) * 3) == ()
 
 
-def _listed(draft, asks=('link',), picks=False, **options):
+def _listed(draft, asks=('link',), picks=False, person='', **options):
     from nullion.page_answer import prepare_items
     from nullion.request_outcomes import research_answer_definition
     from tests.test_page_answer import page, plan, read
@@ -339,7 +340,7 @@ def _listed(draft, asks=('link',), picks=False, **options):
     outcomes = plan({'id': 'preis', 'kind': 'fact', 'label': 'Preis', 'required': True}, allow_alternative_items=picks)
     tool, result = research_answer_definition(Row(outcomes=outcomes)), read(page('Haus Nord', links=[
         (f'https://haus.test/{number}', f'Preise {number}') for number in range(30)]))
-    evidence = PageEvidence([result])
+    evidence = PageEvidence([result], person=person)
     request = prepare_items({'tools': [tool], 'system': '', 'messages': []}, tool, outcomes=outcomes, evidence=evidence,
                             native={result.invocation_id: result}, ask_first=asks, **options)
     reply = request.decode({'stop_reason': 'tool_use', 'content': [{'type': 'tool_use', 'id': 'a', 'name': tool['name'], 'input': draft}]})
@@ -364,10 +365,46 @@ def test_nothing_is_opened_for_a_written_list_or_without_the_field(draft, asks, 
     assert not evidence.asks_first and 'open_first' not in sent and ('open_first' in form['properties']) == (bool(asks) and not options)
 
 
+ASKED = {'asked_words': 'Preis am 3. Mai', 'site_page': 'P1'}
+
+
+@pytest.mark.parametrize('person, asked', [('Hotels mit Preis am 3. Mai', 'Preis am 3. Mai'), ('5月3日のホテルの料金は', '5月3日のホテルの料金')])
+@pytest.mark.parametrize('options', [{}, {'picks': True}, {'review': True}])
+def test_a_list_can_ask_for_one_visit_that_enters_the_dates(person, asked, options):
+    # Picks and a review of the items can ask for it too: no page says the value before the dates are entered.
+    evidence, form, sent = _listed({**ASKED, 'asked_words': asked, 'find_on_site_first': f' {asked}  · Haus Nord ', 'items': []}, ('site',),
+                                   person=person, **options)
+    assert form['properties']['site_page']['enum'] == ['P1', ''] and 'open_first' not in form['properties']
+    assert {'find_on_site_first', 'site_page'} <= set(form['required'])
+    assert evidence.asks_first and evidence.more_wanted and sent == {'items': []}
+    assert evidence.site_first == f'{asked} · Haus Nord' and evidence.site_page == evidence.pages[0].url
+
+
+def test_a_list_visits_no_website_for_what_nobody_asked_or_once_it_is_written():
+    wish = {**ASKED, 'find_on_site_first': 'Preis am 3. Mai'}
+    evidence, *_ = _listed({**wish, 'items': []}, ('site',), person='Hotels in der Nähe')
+    assert not evidence.more_wanted
+    evidence, _, sent = _listed({**wish, 'items': [{'outcome': 'list', 'name': 'Haus Nord'}]}, ('site',), person='Hotels mit Preis am 3. Mai')
+    assert not evidence.asks_first and not {'find_on_site_first', 'site_page', 'pages_answer', 'asked_words'} & set(sent)
+    # Every list carries these fields, so they stay short.
+    fields = _listed({'items': []}, ('site',))[1]['properties']
+    assert sum(len(str(fields[name])) for name in ('find_on_site_first', 'site_page', 'asked_words')) < 1100 and 'pages_answer' not in fields
+    # A round that plans searches sees no pages, so it can't choose a website.
+    assert 'site_page' not in _listed({**wish, 'items': []}, ('site',), person='Hotels mit Preis am 3. Mai', search_only=True)[1]['properties']
+
+
+def test_a_visit_nobody_asked_for_gives_way_to_what_else_the_writer_wants():
+    wish = {**ASKED, 'find_on_site_first': 'Preis am 3. Mai', 'items': []}
+    evidence, *_ = _listed({**wish, 'open_first': ['P1-1']}, ('link', 'site'), person='Hotels in der Nähe')
+    assert evidence.asks_first and evidence.more_wanted and evidence.open_first and not evidence.site_first
+    evidence, *_ = _listed(wish, ('site',), person='Hotels in der Nähe', review=True)
+    assert not evidence.asks_first
+
+
 def test_a_list_asks_once_and_only_before_its_second_round():
     from nullion.research_budget import ROUND_PLANNED
 
-    turn = Row(state={}, results=(), usage={}, max_iterations=None, iterations=1)
+    turn = Row(state={}, results=(), usage={}, max_iterations=None, iterations=1, registry=None, checkpoint=Row(outcomes={}))
     with research_context() as budget:
         budget.activate()
         budget.finish_research('planned_reads_complete')

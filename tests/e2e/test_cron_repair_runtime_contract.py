@@ -133,7 +133,7 @@ def test_intentional_delete_has_named_approval_and_keeps_job_pending(tmp_path, m
     assert result.suspended_for_approval is True, result.tool_results
     approval = runtime.store.get_approval_request(result.approval_id)
     card = _approval_card_text(approval)
-    assert job.name in card and job.id in card
+    assert job.name in card and "Schedule: " in card and job.id not in card
     assert "stops all future scheduled runs" in card
     assert crons.get_cron(job.id) is not None
 

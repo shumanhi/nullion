@@ -23,7 +23,7 @@ from pathlib import Path
 import re
 import unicodedata
 from typing import Annotated, Literal, NamedTuple
-from urllib.parse import unquote, urldefrag, urlsplit
+from urllib.parse import parse_qsl, unquote, urldefrag, urljoin, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
@@ -62,9 +62,10 @@ NEAR_DAYS = 200
 class PageFact(BaseModel):
     model_config = ConfigDict(extra='forbid')
     field: Annotated[str, Field(min_length=1, max_length=80, description=(
-        'ID of the planned detail this answers. Put any other useful fact under the closest one. Several facts can share an ID.'))]
+        'ID of the planned detail this answers. Put any other useful fact under the closest one, but under a price or total only an amount or that it is '
+        'free. A fee that changes it stands in the same text, any other note under another detail. Several facts can share an ID.'))]
     text: Annotated[str, Field(min_length=1, max_length=420, description=(
-        'The fact for the reader, short. Leave out the item name and the detail’s label. For when something takes place give only '
+        'The fact about the item itself for the reader, short, never what a website lets you select or search, unless websites or apps are the items. Leave out the item name and the detail’s label. For when something takes place give only '
         'days and times, such as “5–8 p.m., last entry 7:15 p.m.”, and put advice under the detail that recommends the item. '
         'Whether a price meets a limit of the request always starts with the price that the page shows, then names the limit.'))]
     page: Annotated[str, Field(pattern=r'^P[1-9]\d*$', description=(
@@ -104,7 +105,8 @@ class PageItem(BaseModel):
     model_config = ConfigDict(extra='forbid')
     outcome: str
     name: Annotated[str, Field(min_length=1, max_length=300, description='The item’s own name as the page writes it.')] | None = None
-    retained_item: Annotated[int, Field(ge=1, description='Number of an earlier item, to add or correct its details.')] | None = None
+    retained_item: Annotated[int, Field(ge=1, description=(
+        'Number of an earlier item, to add or correct its details. Earlier items stay in the answer by themselves.'))] | None = None
     is_requested_kind: Literal['yes', 'no', 'unclear'] | None = None
     is_on_requested_days: Literal['yes', 'no', 'unclear'] | None = None
     links: list[PageLink] = Field(default_factory=list, max_length=24, description='The item’s own page or link first.')
@@ -132,8 +134,12 @@ def _asks_for_days(spec):
     return bool(window) and spec.get('event') == 'schedule' and window.get('match') != 'opening_hours' and _itemized_field_qualifies(spec)
 
 
-def items_schema(outcomes):
-    """The form for the planned lists by outcome ID, with only their own detail IDs."""
+def items_schema(outcomes, *, earlier=()):
+    """The form for the planned lists by outcome ID, with only their own detail IDs.
+
+    A number can stand for the name only of one of the `earlier` items, whose numbers these are. If there are none, a writer would number the planned names,
+    and nobody could tell which item it means.
+    """
     item = _inline_schema(TypeAdapter(PageItem))
     properties = item['properties']
     def optional(owner, *names):
@@ -141,7 +147,13 @@ def items_schema(outcomes):
             owner[name] = next(row for row in owner[name]['anyOf'] if row.get('type') != 'null')
 
     optional(properties, 'name', 'retained_item')
-    item['anyOf'] = [{'required': ['name']}, {'required': ['retained_item']}]
+    if earlier:
+        number = properties['retained_item']
+        number.update(maximum=max(earlier), description=f"{number['description']} The numbers: {', '.join(map(str, earlier))}.")
+        item['anyOf'] = [{'required': ['name']}, {'required': ['retained_item']}]
+    else:
+        del properties['retained_item']
+        item['required'] = ['name', *item.get('required', ())]
     if len(outcomes) > 1:
         properties['outcome'] = {'enum': list(outcomes)}
     else:  # Writing takes most of the answer step, and `readable_items` knows the only list.
@@ -216,7 +228,8 @@ def prepare_items(options, definition, *, outcomes, evidence, native, diagnostic
                   headline=True, search_only=False, review=False, ask_first=()):
     """Offer the form and read the submission back. The caller alone talks to the provider.
 
-    With "link" in ``ask_first`` the writer can first name the linked pages that state what is open, instead of writing the list twice.
+    With "link" in ``ask_first`` the writer can first name the linked pages that state what is open, and with "site" one website that has to be
+    operated for it, instead of writing the list twice.
     """
     from nullion.llama_research_writer import (
         PublicationRequest, lookup_instruction, offer_pending_destinations, publication, submitted_draft, valid_publication_fields)
@@ -229,11 +242,9 @@ def prepare_items(options, definition, *, outcomes, evidence, native, diagnostic
     updates = evidence is not None and any(not row.get('itemized') for row in outcomes.values())
 
     # In a list of picks, the writer takes those that the pages support already. Only a list of given things needs a page for each.
-    asks = ('link' in ask_first and not lookup and evidence is not None and any(page.links for page in evidence.pages)
-            and not all(_open_itemized_shortlist(row['itemized']) for row in itemized.values()))
-    if asks:
-        # The first field is written first, so a missing page costs no written list.
-        properties = {'open_first': {'type': 'array', 'maxItems': MAX_LINKS, 'items': {'type': 'string'}, 'description': _OPEN_FOR_LIST}, **properties}
+    given = not lookup and not all(_open_itemized_shortlist(row['itemized']) for row in itemized.values())
+    asks = _fields_before_writing([ask for ask in ask_first if ask == 'site' and not search_only or ask == 'link' and given], evidence, listed=True)
+    properties = {**asks, **properties}
 
     def offered(tool):
         if tool['name'] != definition['name']:
@@ -250,8 +261,8 @@ def prepare_items(options, definition, *, outcomes, evidence, native, diagnostic
         if 'outcome_updates' in fields:
             fields['outcome_updates'] = _updates_schema(fields['outcome_updates'])
         if asks:
-            fields = {'open_first': properties['open_first'], **fields}
-        required = [*(['open_first'] if asks else ()), *schema.get('required', ()), *(['headline'] if 'headline' in fields and not lookup else ())]
+            fields = {**asks, **fields}
+        required = [*asks, *schema.get('required', ()), *(['headline'] if 'headline' in fields and not lookup else ())]
         return {**tool, 'input_schema': {**schema, 'properties': fields, 'required': list(dict.fromkeys(required))}}
 
     tools = [offered(tool) for tool in options['tools']]
@@ -282,13 +293,12 @@ def prepare_items(options, definition, *, outcomes, evidence, native, diagnostic
             diagnostics['writer_submission_state'] = state
         if draft is None:
             return response
-        wanted = draft.pop('open_first', None)
-        if asks:
-            evidence.open_first = [] if draft.get('items') else _named_links(wanted, evidence)
-            if evidence.asks_first:
-                if diagnostics is not None:
-                    diagnostics['writer_submission_state'] = 'asks_first'
-                return publication(response, definition['name'], submission, {'items': []})
+        wanted = {key: draft.pop(key, None) for key in (*_BEFORE_MORE, 'open_first', 'find_on_site_first', 'site_page')}
+        # A written list goes out. In a review its items stand already, and the visit takes the place of the next search.
+        if asks and _asks_for_more(wanted if review or not draft.get('items') else {}, asks, evidence, given=given, standing=review):
+            if diagnostics is not None:
+                diagnostics['writer_submission_state'] = 'asks_first' if evidence.more_wanted else 'asks_for_unasked'
+            return publication(response, definition['name'], submission, {'items': []})
         if diagnostics is not None:
             diagnostics['writer_chars'] = _written_chars(draft, evidence, properties)
         if search_only:
@@ -452,7 +462,7 @@ _SEARCH_FIRST = (
 _SITE_FIRST = (
     _FIRST + 'Only if a requested part is open and the website that the request is about shows it only after someone uses its own search, '
     'form or filter, or its page could not be read: the one thing that is missing, in a few words as that website would say it, with the names and dates '
-    'that it depends on. The pages already read are searched for it first. Then the site is operated in the browser, which takes about a minute. ' + _THEN
+    'that it depends on. The pages already read are searched for it first. Then the site is operated in the browser, which can take a few minutes. ' + _THEN
     + 'Otherwise an empty text, also if the open part is not on that website.')
 _OPEN_FOR_LIST = (
     'Decide this before you write. Only for items that the person named one by one, because each of them needs its answer. For picks of your own '
@@ -461,6 +471,12 @@ _OPEN_FOR_LIST = (
     'one per open item, on the site of the item itself, the page that states the most of what is open for it. This takes several seconds, happens once, and '
     'brings all of them together, so name them all now. Then leave items empty: you get the pages and write the list once, from everything. '
     'Give an empty list if the pages have what was asked for most items, or no shown link would help. Never a form, a search or a page already read.')
+# Every list carries these texts, so they are short. An empty text costs nothing more.
+_SITE_FOR_LIST = (
+    'Only if something the person asked for, such as the price for the dates of a stay, is open for most items because websites show it only after someone '
+    'uses their search, form or filter: that part, with its dates and the items it is for. The site is then operated once, which can take a few minutes, so leave '
+    'items empty and write the list afterwards. Otherwise an empty text.')
+_ASKED_FOR_LIST = 'Only with find_on_site_first: the person’s own words that ask for that part, copied from their message or from the option they picked.'
 # What the writer says before it asks for more. Code decides from it, see `PageEvidence.asked_for`.
 _PAGES_ANSWER, _ASKED_WORDS = 'pages_answer', 'asked_words'
 _BEFORE_MORE = {
@@ -479,6 +495,46 @@ _LINK_BEFORE_SITE = ' Empty too while a shown link that was not opened yet can l
 _HEADING_LINE = re.compile(r'\s*(?:(?P<level>#{1,6})\s+(?P<marked>.*?\S)\s*#*|[^\w*•-]*\*\*(?P<bold>(?:(?!\*\*).)+)\*\*[ :：]*)\s*')
 
 
+def _fields_before_writing(ask_first, evidence, *, listed=False):
+    """The first fields of an answer form, for what the writer can still ask for. They are written first, so a missing page costs no written answer."""
+    from nullion.search_coverage import is_results_page
+
+    asks = {}
+    if evidence is None:
+        return asks
+    if 'link' in ask_first and any(page.links for page in evidence.pages):
+        asks['open_first'] = {'type': 'array', 'maxItems': MAX_LINKS, 'items': {'type': 'string'}, 'description': _OPEN_FOR_LIST if listed else _OPEN_FIRST}
+    if 'search' in ask_first:
+        asks['search_first'] = {'type': 'array', 'maxItems': 3, 'items': {'type': 'string', 'maxLength': 160}, 'description': _SEARCH_FIRST}
+    if 'site' in ask_first:
+        asks['find_on_site_first'] = {'type': 'string', 'maxLength': 400 if listed else 160, 'description': (
+            _SITE_FOR_LIST if listed else _SITE_FIRST) + (_LINK_BEFORE_SITE if 'open_first' in asks else '')}
+        asks['site_page'] = {'enum': [*(page.id for page in evidence.pages if page.opened and not is_results_page(page.url)), ''], 'description': _SITE_PAGE}
+    if listed:
+        # Links are for things the person named one by one. Only the visit needs their words for what is missing.
+        return {**asks, _ASKED_WORDS: {**_BEFORE_MORE[_ASKED_WORDS], 'description': _ASKED_FOR_LIST}} if 'site' in ask_first else asks
+    return {**_BEFORE_MORE, **asks} if asks else asks
+
+
+def _asks_for_more(draft, asks, evidence, *, given=False, standing=False):
+    """Note what the writer still asks for, and say whether it is anything.
+
+    In a list of ``given`` things each one needs its page, so what the person asked for decides about the website only. A visit that nobody
+    asked for then gives way to those pages, and to the rest of the draft if the items are ``standing`` already.
+    """
+    queries = rows[:3] if 'search_first' in asks and isinstance(rows := draft.get('search_first'), list) else ()
+    part = draft.get('find_on_site_first') if 'find_on_site_first' in asks else None
+    evidence.open_first = _named_links(draft.get('open_first'), evidence) if 'open_first' in asks else []
+    evidence.search_first = [query for value in queries if isinstance(value, str) and (query := ' '.join(value[:160].split()))]
+    evidence.site_first = ' '.join(part[:asks['find_on_site_first']['maxLength']].split()) if isinstance(part, str) else ''
+    meant = evidence.by_id.get(page) if evidence.site_first and isinstance(page := draft.get('site_page'), str) else None
+    evidence.site_page = meant.url if meant else ''
+    evidence.more_wanted = _ASKED_WORDS not in asks or evidence.wants_more(draft.get(_PAGES_ANSWER), draft.get(_ASKED_WORDS))
+    if not evidence.more_wanted and (standing or given and evidence.open_first):
+        evidence.more_wanted, evidence.site_first, evidence.site_page = True, '', ''
+    return evidence.asks_first
+
+
 def prepare_prose(options, definition, *, outcomes, evidence, native, diagnostics=None, headline=True, ask_first=(), early=False):
     """Offer a written answer with page marks and read it back. The caller alone talks to the provider.
 
@@ -492,7 +548,6 @@ def prepare_prose(options, definition, *, outcomes, evidence, native, diagnostic
     from nullion.research_presentation import usable_headline
     from nullion.reasoning_guidance import RECENCY_EVIDENCE_GUIDANCE
     from nullion.retained_work_context import INSPECT_TOOL
-    from nullion.search_coverage import is_results_page
 
     row = _inline_schema(TypeAdapter(ProseOutcome))
     row['properties']['id'] = {'enum': list(outcomes)}
@@ -500,17 +555,7 @@ def prepare_prose(options, definition, *, outcomes, evidence, native, diagnostic
         'type': 'object', 'additionalProperties': False, 'required': ['answer', 'outcomes'], 'properties': {
             'answer': {'type': 'string', 'minLength': 1, 'maxLength': 32000, 'description': 'The whole reply in Markdown, with page marks.'},
             'outcomes': {'type': 'array', 'maxItems': 32, 'items': row}}}}
-    # The first fields are written first, so a missing page costs no written answer.
-    asks = {}
-    if 'link' in ask_first and any(page.links for page in evidence.pages):
-        asks['open_first'] = {'type': 'array', 'maxItems': MAX_LINKS, 'items': {'type': 'string'}, 'description': _OPEN_FIRST}
-    if 'search' in ask_first:
-        asks['search_first'] = {'type': 'array', 'maxItems': 3, 'items': {'type': 'string', 'maxLength': 160}, 'description': _SEARCH_FIRST}
-    if 'site' in ask_first:
-        asks['find_on_site_first'] = {'type': 'string', 'maxLength': 160, 'description': _SITE_FIRST + (_LINK_BEFORE_SITE if 'open_first' in asks else '')}
-        asks['site_page'] = {'enum': [*(page.id for page in evidence.pages if page.opened and not is_results_page(page.url)), ''], 'description': _SITE_PAGE}
-    if asks:
-        asks = {**_BEFORE_MORE, **asks}
+    if asks := _fields_before_writing(ask_first, evidence):
         fields = form['input_schema']['properties']
         fields['answer'] = {**fields['answer'], 'minLength': 0}
         form['input_schema'].update(required=[*asks, 'answer', 'outcomes'], properties={**asks, **fields})
@@ -554,15 +599,7 @@ def prepare_prose(options, definition, *, outcomes, evidence, native, diagnostic
         answer = draft.get('answer') if draft is not None else None
         evidence.open_first, evidence.search_first, evidence.site_first, evidence.site_page = [], [], '', ''
         if asks and draft is not None and not (isinstance(answer, str) and answer.strip()):
-            queries = rows[:3] if 'search_first' in asks and isinstance(rows := draft.get('search_first'), list) else ()
-            part = draft.get('find_on_site_first') if 'find_on_site_first' in asks else None
-            evidence.open_first = _named_links(draft.get('open_first'), evidence) if 'open_first' in asks else []
-            evidence.search_first = [query for value in queries if isinstance(value, str) and (query := ' '.join(value[:160].split()))]
-            evidence.site_first = ' '.join(part[:160].split()) if isinstance(part, str) else ''
-            meant = evidence.by_id.get(page) if evidence.site_first and isinstance(page := draft.get('site_page'), str) else None
-            evidence.site_page = meant.url if meant else ''
-            evidence.more_wanted = evidence.wants_more(draft.get(_PAGES_ANSWER), draft.get(_ASKED_WORDS))
-            if evidence.asks_first:
+            if _asks_for_more(draft, asks, evidence):
                 if diagnostics is not None:
                     diagnostics['writer_submission_state'] = 'asks_first' if evidence.more_wanted else 'asks_for_unasked'
                 return publication(response, definition['name'], submission, {'answer': '', 'outcome_updates': []})
@@ -628,7 +665,7 @@ class _AnswerChecks:
         """Values from different places of a table, amounts that no page gives, and lines whose number has only a search as its source."""
         from nullion.wide_tables import split_values
 
-        unproven = _unproven_amounts(answer, self._amounts, self._percents, self.evidence.asked_numbers)
+        unproven = _unproven_amounts(answer, self._amounts, self._percents, self.evidence.asked_numbers, self._raw)
         return (split_values(answer, self._raw),
                 [text for text, missing in unproven if not _written_in_another_scale(missing, self.evidence)],
                 _numbers_from_a_search_only(answer, self.evidence))
@@ -707,7 +744,7 @@ def _unsaid(sentence, answer):
     return literal_attachment_text(said) if len(said) <= 400 and letters(said) not in letters(answer) else ''
 
 
-def _unproven_amounts(answer, shown, percents=(), asked=()):
+def _unproven_amounts(answer, shown, percents=(), asked=(), texts=()):
     """(text, amounts) for what the answer states without a page, apart from a proven amount rounded off or added up.
 
     A sentence may repeat a number that the person asked with, such as a limit. A table row or list entry states a value of its item.
@@ -728,7 +765,7 @@ def _unproven_amounts(answer, shown, percents=(), asked=()):
             # A row of a table states the value of its item. A value close to another item's is not its rounding.
             if (missing := _missing(prices, shown)) and (line.lstrip().startswith('|') or not all(
                     _rounds_off(price, known) or _adds_up(price, beside) or _is_the_total(price, around)
-                    or _with_surcharge(price, around | totals, line, percents) for price in missing)):
+                    or _added_on_a_page(price, texts) or _with_surcharge(price, around | totals, line, percents) for price in missing)):
                 if not (_is_prose(line) and all(value in asked for _, value in missing)):
                     yield text, missing
             else:
@@ -762,6 +799,21 @@ def _is_the_total(price, proven):
     unit, value = price
     parts = sorted(amount for other, amount in proven if other == unit and amount > 0)
     return len(parts) <= 6 and any(sum(some) == value for size in (2, 3) for some in combinations(parts, size))
+
+
+def _added_on_a_page(price, texts):
+    """Whether an amount is the sum of two or three amounts that stand close together on a page, such as a room and its taxes.
+
+    Only an amount with cents counts. A round one can be the sum of unrelated amounts by chance.
+    """
+    unit, value = price
+    if value == value.to_integral_value():
+        return False
+    for text in texts:
+        rows = [{amount for amount in _amounts(plain(line)) if amount[0] == unit and 0 < amount[1] < value} for line in text.splitlines() if re.search(r'\d', line)]
+        if any(_is_the_total(price, set().union(*rows[at:at + 6])) for at, row in enumerate(rows) if row):
+            return True
+    return False
 
 
 def _with_surcharge(price, proven, line, percents):
@@ -849,6 +901,50 @@ def _opening_waits(lines):
     return blocks[0][1] if blocks else 0
 
 
+def _with_item_links(answer, evidence):
+    """Link the name of an entry or a table cell to the item's own page, if a visit to a website tied that address to it.
+
+    It is a page mark like the writer's own. A name links once, at its first place, and not if the writer linked its page.
+    An address of several items, or an item with several addresses, says nothing about which page is its own.
+    """
+    def place(url):
+        # Behind "#/" stands a page of its own.
+        return url if urlsplit(url).fragment.startswith(('/', '!')) else urldefrag(url).url
+
+    visits = [page for page in evidence.pages if page.worker]
+    marks = {place(link.url): link.evidence_ref for page in visits for link in page.links}
+    marks.update({place(page.url): page.id for page in evidence.pages if page.opened})
+    names, addresses = {}, {}
+    # The offered links hold an address only once, also if several items share it.
+    for link in (link for page in visits for link in page.document['links']):
+        name, url = plain(link['text']), place(link['url'])
+        names.setdefault(url, set()).add(name)
+        addresses.setdefault(name, set()).add(url)
+    at_mark = {page.id: page.url for page in evidence.pages} | {link.evidence_ref: link.url for page in evidence.pages for link in page.links}
+    cited = {place(at_mark.get(mark.upper().partition('-U')[0], '')) for match in _PAGE_CITATION.finditer(answer)
+             for mark in _PAGE_MARK.findall(match['target'] or match['marks'])}
+    # Other steps know a page without the part behind "#", so an address with a place there gets no link.
+    own = {name: marks[url] for name, found in addresses.items() if len(found) == 1
+           for url in found if len(names[url]) == 1 and url in marks.keys() - cited and url == urldefrag(url).url}
+    items = {plain(name) for page in visits for name, *_ in page.worker.items.values()}
+    lines, code = answer.split('\n') if own else (), False
+    for index, line in enumerate(lines):
+        code ^= line.lstrip().startswith('```')
+        entry = _LIST_ENTRY.match(line)
+        if code or not entry and not line.lstrip().startswith('|'):
+            continue
+        parts = [line[:entry.end()], line[entry.end():]] if entry else re.split(r'(?<!\\)(\|)', line)
+        for at, part in enumerate(parts):
+            start = len(part) - len(part.lstrip(' *_'))
+            # The name is all of it or stands before a colon, a dash, a bracket or the mark of a page. The longest name of an item counts.
+            ends = sorted({match.start() for match in re.finditer(r'[:(\[【–—]|\s-\s|$', part)}, reverse=True)
+            name = next((name for end in ends if plain(name := part[start:end].rstrip(' *_:')) in items), '')
+            if (mark := own.pop(plain(name), None)) and not set('[]') & set(name):
+                parts[at] = f'{part[:start]}[{name}]({mark}){part[start + len(name):]}'
+        lines[index] = ''.join(parts)
+    return '\n'.join(lines) if lines else answer
+
+
 def _with_sources(answer, evidence, native, *, growing=False):
     """Put evidence IDs in place of page marks. Every list entry has its own links.
 
@@ -867,7 +963,7 @@ def _with_sources(answer, evidence, native, *, growing=False):
     from nullion.research_presentation import RESEARCH_LABELS, explain_mark_once
     from nullion.search_coverage import is_results_page, public_source_url, site_service_address
 
-    lines = answer.split('\n')
+    lines = _with_item_links(answer, evidence).split('\n')
     entry_of, entry = [], None
     for index, text in enumerate(lines):
         # An indented line belongs to the entry above it.
@@ -1097,7 +1193,7 @@ WRITING_RULES = (
     'If the person named an item and no page shows anything about it, give it with its name alone. The answer then lists it as not confirmed. '
     'A detail holds only what its label asks for, such as the street for an address. Anything else worth saying belongs to the item’s description. '
     'Leave out a planned detail that no page gives. The answer lists it as not confirmed by itself, so never write that a price, a time '
-    'or an address isn’t shown. Give details of one kind, such as the address, under the same detail and in the same order for every item.\n'
+    'or an address isn’t shown. The answer adds the links itself, so never write about them or whether one was found or checked. Give details of one kind, such as the address, under the same detail and in the same order for every item.\n'
     'Each outcome’s itemized plan lists the details to give. An item needs a fact for each inclusion condition. '
     'Give a detail marked one_item on exactly one item, the best choice, and say why it wins. '
     'If the plan has named_sources, look for picks from each of them, so that one does not fill the list. '
@@ -1105,7 +1201,6 @@ WRITING_RULES = (
     'An item is the thing asked for. A search page, guide or directory only leads to items. '
     'Link each item’s own page if there is one. Prefer a direct link over a guide, and an opened page over a search result. '
     'If only a search engine’s results page names an item, link the opened page of its venue, organizer or shop instead, if there is one.\n'
-    'Earlier items stay in the answer by themselves. Use retained_item to add or correct their details. '
     'Submit once, with every item you can support, even if some details are missing. '
     'For an outcome without an itemized plan use outcome_updates. Its evidence is a page with a quote, or an evidence_ref '
     'from daily_forecasts or native_account_fields. Never use those two for items.'
@@ -1118,6 +1213,8 @@ class PageLinkTarget(NamedTuple):
     url: str
     label: str
     evidence_ref: str
+    # Whether the page marks it as an entry or as a part of its main text, and not as a menu.
+    content: bool = False
 
 
 @dataclass
@@ -1220,19 +1317,45 @@ class Page:
         return known[pointer, names]
 
     @cached_property
+    def named(self):
+        """{name: addresses} of the page's links, in page order. A menu word or a price is no name.
+
+        An advert can name an item of the page too. Its address carries the one it leads to, and it counts only if the
+        page has no link of its own to that one under the same name.
+        """
+        found = {}
+        for link in self.document.get('links') or ():
+            label, url = (link.get('text'), str(link.get('url') or '')) if isinstance(link, dict) else (None, '')
+            name = plain(_link_title(label, url)) if isinstance(label, str) and label.strip() else ''
+            if len(_words(name)) > 1 and not _amounts(name):
+                found.setdefault(name, {}).setdefault(urldefrag(url).url, url)
+        return {name: tuple(url for url in urls.values() if not any(
+            other != url and _carries(url, other, self.url) and not _carries(other, url, self.url) for other in urls.values()))
+            for name, urls in found.items()}
+
+    def tells_apart(self, name):
+        """Whether the page shows which place of a name belongs to which of its links.
+
+        One link can stand for several places, but not if the link of another one can be missing. The browser knows that
+        only for links that head an entry of the page's own site."""
+        links, places = self.named.get(name, ()), self.texts[0][1].plain.count(name)
+        if len(links) != 1 or places == 1:
+            return len(links) == places
+        coverage = self.document.get('link_coverage') or {}
+        entry = urlsplit(links[0]).hostname == urlsplit(self.url).hostname and any(
+            isinstance(link, dict) and link.get('url') == links[0] and link.get('heading_link') for link in self.document.get('links') or ())
+        return not coverage.get('entries_truncated' if entry and 'entries_truncated' in coverage else 'truncated')
+
+    @cached_property
     def cards(self):
-        """Every place where the page shows a link's name, in page order. A menu word or a price is no name."""
+        """Every place where the page shows a link's name, in page order. Items with the same name keep their own links."""
         if not self.texts:
             return []
-        body, found, seen = self.texts[0][1].plain, {}, set()
-        for link in self.document.get('links') or ():
-            label = link.get('text') if isinstance(link, dict) else None
-            name = plain(_link_title(label, str(link.get('url') or ''))) if isinstance(label, str) and label.strip() else ''
-            if name in seen or len(_words(name)) < 2 or _amounts(name):
-                continue
-            seen.add(name)
-            for match in re.finditer(re.escape(name), body):
-                found[match.start()] = max(found.get(match.start(), ('', '')), (name, str(link.get('url') or '')), key=lambda row: len(row[0]))
+        body, found = self.texts[0][1].plain, {}
+        for name, urls in self.named.items():
+            each = len(urls) > 1 and self.tells_apart(name)
+            for index, match in enumerate(re.finditer(re.escape(name), body)):
+                found[match.start()] = max(found.get(match.start(), ('', '')), (name, urls[index if each else 0]), key=lambda row: len(row[0]))
         cards, end = [], -1
         for at in sorted(found):
             if at >= end:
@@ -1255,6 +1378,44 @@ def _around(text, start, end):
                 names = text.find("\n", names, right) + 1 or right
             return [near] if near[0] <= left else [(left, min(names, left + 1_200)), near]
     return [near]
+
+
+def _carries(url, own, page_url):
+    """Whether an address only leads on to one of the page's own site, which stands in its query or path.
+
+    A site can have several addresses for one page. Then they share the number of what the page is about.
+    """
+    from nullion.request_sources import or_else
+
+    parts, goal = urlsplit(url), urlsplit(own)
+    if goal.hostname != urlsplit(page_url).hostname:
+        return False
+    inside = re.search(r'https?://.+', unquote(parts.path))
+    for value in (*(value for _, value in parse_qsl(parts.query)), *(inside.group().split() if inside else ())):
+        if not value.startswith(('https://', 'http://', '/')):
+            continue
+        there = or_else(lambda: urlsplit(urljoin(page_url, value)), None, what='An address inside a link')
+        if there and there.hostname == goal.hostname and _same_page(there.path, goal.path):
+            return True
+    return False
+
+
+def _same_page(path, other):
+    """Whether two paths of a site lead to the same page. A long form can have the number of the short one in the middle."""
+    steps, others = ([step for step in unquote(each).split('/') if step] for each in (path, other))
+    return bool(steps) and (steps == others or bool(re.search(r'\d', steps[-1])) and steps[-1] in others)
+
+
+def _lists(page, name):
+    """Whether a page with an item's name as its title only lists that item, as a store's search for the full name does.
+
+    Every place of the name links to another page then, and not to a part of this one. An item's own page also shows
+    the name as its heading, without a link.
+    """
+    here, links = urlsplit(page.url), page.named.get(plain(name), ())
+    return bool(links) and bool(page.texts) and len(links) == page.texts[0][1].plain.count(plain(name)) and all(there.hostname == here.hostname and not _same_page(here.path, there.path)
+               and not there.path.startswith(here.path.rstrip('/') + '/')
+               for there in map(urlsplit, links))
 
 
 def _link_title(label, url):
@@ -1450,6 +1611,12 @@ def _worker_pages(result):
                        rows=True, worker=worker)
 
 
+def _most_telling(links, limit):
+    """The links for which there is room, in page order. Menus come first on a page, so what it marks as content goes before them."""
+    kept = set(sorted(range(len(links)), key=lambda index: not links[index].content)[:limit])
+    return tuple(link for index, link in enumerate(links) if index in kept)
+
+
 def _link_names(rows):
     """{address: label} of a page's links, given as (address, label). An empty label says nothing beside the others.
 
@@ -1563,6 +1730,17 @@ class _LinesShown:
         return max(1, size), name
 
 
+def holds_words(text, words):
+    """Whether a text has at least half of these words, and two of them if there are more, in any form and language."""
+    from nullion.research_ranking import character_pairs, word_beginnings
+
+    words = dict.fromkeys(re.findall(r'\w+', character_pairs(plain(words))))
+    words = [word for word in words if len(word) > 3 or not word.isalpha() or word[0] >= '\u3040'] or list(words)
+    there = set(re.findall(r'\w+', word_beginnings(plain(text))))
+    fits = sum(bool({word, *word_beginnings(word).split()} & there) for word in words)
+    return bool(words) and 2 * fits >= max(len(words), 2 * min(2, len(words)))
+
+
 class PageEvidence:
     """The pages one answer attempt can cite, numbered in the order they were read."""
 
@@ -1635,8 +1813,9 @@ class PageEvidence:
         room = links if offered * 130 <= limit // 2 else max(5, limit // 2 // (130 * len(self.pages)))
         for number, page in enumerate(self.pages, 1):
             page.id, page.questions = f'P{number}', questions or (request,)
-            named = or_else(lambda: tuple(self._links(page, links)), (), what='The links of a page')
-            page.links, page.more_links = named[:room], len(named) - len(named[:room])
+            named = or_else(lambda: tuple(self._links(page)), (), what='The links of a page')
+            page.links = _most_telling(named, room)
+            page.more_links = len(named) - len(page.links)
         if addresses:
             self._fit_addresses(limit)
         self.by_id = {page.id: page for page in self.pages}
@@ -1655,28 +1834,23 @@ class PageEvidence:
     def _fit_addresses(self, limit):
         """Links with their whole address cost far more than names, so they share what the texts left of the same room."""
         left = max(0, limit - sum(page.shown for page in self.pages))
-        cost = {page.id: [len(link.url) + len(link.label) + 2 for link in page.links] for page in self.pages}
-        by_need = sorted(self.pages, key=lambda page: sum(cost[page.id]))
+        def cost(link):
+            return len(link.url) + len(link.label) + 2
+        by_need = sorted(self.pages, key=lambda page: sum(map(cost, page.links)))
         for index, page in enumerate(by_need):
             share, kept = left // (len(by_need) - index), 0
-            for size in cost[page.id]:
-                if size > share:
+            for link in sorted(page.links, key=lambda link: not link.content):
+                if (size := cost(link)) > share:
                     break
                 share, left, kept = share - size, left - size, kept + 1
-            page.links, page.more_links = page.links[:kept], page.more_links + len(page.links) - kept
+            page.links, page.more_links = _most_telling(page.links, kept), page.more_links + len(page.links) - kept
 
     def asked_for(self, words):
         """Whether at least half of the words, and two of them, are the person's, in any form and language, as in `places_of`.
 
         What only the plan added never costs another step. Short words such as articles stand in every request, so they count only by themselves.
         """
-        from nullion.research_ranking import character_pairs, word_beginnings
-
-        words = dict.fromkeys(re.findall(r'\w+', character_pairs(plain(words))))
-        words = [word for word in words if len(word) > 3 or not word.isalpha() or word[0] >= '\u3040'] or list(words)
-        there = set(re.findall(r'\w+', word_beginnings(self.person)))
-        fits = sum(bool({word, *word_beginnings(word).split()} & there) for word in words)
-        return bool(words) and 2 * fits >= max(len(words), 2 * min(2, len(words)))
+        return holds_words(self.person, words)
 
     def wants_more(self, held, words):
         """Whether another page, search or visit is worth it, by what the writer said of the shown pages and the missing part.
@@ -1695,7 +1869,7 @@ class PageEvidence:
     def _fit(pages, limit, request=''):
         """Give every page its whole text while there is room. Then the pages that fit the question go first."""
         from nullion.research_ranking import character_pairs, research_text_scores
-        from nullion.search_coverage import public_search_term
+        from nullion.search_coverage import web_search_term
 
         sizes = [min(PAGE_CHARS, sum(len(text) for pointer, text in page.parts if not page.names_itself(pointer))) for page in pages]
         # Link names and page data take room too.
@@ -1706,7 +1880,7 @@ class PageEvidence:
             for page, size in zip(pages, sizes, strict=True):
                 page.shown = size
             return tuple(pages), 0
-        searches = {page.key: term for page in pages if (term := public_search_term(page.url))}
+        searches = {page.key: term for page in pages if (term := web_search_term(page.url))}
         wanted = character_pairs(' '.join(dict.fromkeys((*searches.values(), request))))
         fits = [0.0] * len(pages)
         # A title says best what a page is about. A long text or a menu matches any word.
@@ -1731,27 +1905,31 @@ class PageEvidence:
         return kept, len(pages) - len(kept)
 
     @staticmethod
-    def _links(page, limit):
+    def _links(page):
         from nullion.redaction import redact_text
-        from nullion.search_coverage import public_source_url, public_search_term
+        from nullion.source_context_projection import listing_content_link
+        from nullion.search_coverage import is_results_page, public_source_url
 
         rows = [(link['url'], label) for link in page.document.get('links') or () if isinstance(link, dict) and link.get('url')
                 and len(label := ' '.join(str(link.get('text') or '').split())) > 2]
         names = _link_names(rows)
-        seen, number = set(), 0
-        host = urlsplit(page.url).hostname
+        content = {link['url'] for link in page.document.get('links') or () if listing_content_link(link)}
+        host, seen, number = urlsplit(page.url).hostname, set(), 0
+        # The page has a link of its own for what these name.
+        own = {urldefrag(url).url for urls in page.named.values() for url in urls}
+        adverts = {link['url'] for link in page.document.get('links') or () if isinstance(link, dict) and link.get('url')
+                   and str(link.get('text') or '').strip() and urldefrag(link['url']).url not in own
+                   and plain(_link_title(link['text'], link['url'])) in page.named}
         for url, label in rows:
             label = names[url]
-            if (url in seen or not label  # The number of reviews.
+            if (url in seen or url in adverts or not label  # The number of reviews.
                     or urldefrag(url).url == urldefrag(page.url).url or not public_source_url(url)
                     # A search page's own redirects and further searches lead nowhere useful.
-                    or public_search_term(url) or public_search_term(page.url) and urlsplit(url).hostname == host):
+                    or is_results_page(url) or is_results_page(page.url) and urlsplit(url).hostname == host):
                 continue
             seen.add(url)
             number += 1
-            yield PageLinkTarget(url, (redact_text(label) if len(label) > 120 else label)[:120], f'{page.id}-{number}')
-            if number == limit:
-                return
+            yield PageLinkTarget(url, (redact_text(label) if len(label) > 120 else label)[:120], f'{page.id}-{number}', url in content)
 
     # What other stages ask about these pages.
 
@@ -1915,12 +2093,12 @@ class PageEvidence:
         """
         from nullion.plugins.browser_plugin.browser_research import ranked_passages
         from nullion.research_ranking import word_beginnings
-        from nullion.search_coverage import public_search_term
+        from nullion.search_coverage import is_results_page
 
         words = [set(word_beginnings(word).split()) for word in dict.fromkeys(re.findall(r'\w+', part.casefold()))]
         found = []
         for page in self.pages:
-            if page.rows or public_search_term(page.url):
+            if page.rows or is_results_page(page.url):
                 continue
             for pointer, text in page.parts:
                 if page.names_itself(pointer):
@@ -2070,7 +2248,7 @@ class PageEvidence:
 
     def address(self, cited, native):
         """Register the address of an opened page or of a link on a page and return its evidence ID."""
-        from nullion.request_outcomes import _listing_url_fields, _opened_url_fields, register_field_reference
+        from nullion.request_outcomes import _listing_url_fields, _opened_url_fields, register_field_reference, visit_item_addresses
 
         cited = cited.partition('-U')[0]
         page = self.by_id.get(cited.partition('-')[0])
@@ -2081,7 +2259,7 @@ class PageEvidence:
             url, kind, fields = page.url if page.opened else None, 'source_link', _opened_url_fields(result)
         else:
             url = next((link.url for link in page.links if link.evidence_ref == cited), None)
-            kind, fields = 'listed_link', _listing_url_fields(result)
+            kind, fields = 'listed_link', (*_listing_url_fields(result), *visit_item_addresses(result))
         for pointer, shown in fields if url else ():
             if shown == url and (identity := register_field_reference(result, pointer, url)):
                 self.addresses[identity] = {'kind': kind, 'url': url}
@@ -2516,7 +2694,7 @@ class _Proof:
 
     @property
     def said(self):
-        """The fact for the reader. A doubted one stands beside the page's own words, so that the reader can judge it."""
+        """The fact for the reader. Beside a doubted one stand the page's own words if they name another item, whose value it can be."""
         said = ' '.join(self.fact['text'].split())
         if not self.doubt:
             return said
@@ -2525,14 +2703,23 @@ class _Proof:
         if len(plain(words)) < len(plain(self.fact['quote'])):
             words = self.fact['quote']  # Joined from several places of the page, and each of them was found.
         words = ' '.join(words.split())
-        given = _holds_numbers(words, said)
+        given, others = _holds_numbers(words, said), self._other_items(words)
         words = words if len(words) <= MOST_WORDS else words[:MOST_WORDS].rsplit(' ', 1)[0] + ' …'
         if self.page.worker and (owners := self.page.worker.owners.get(self.reference['json_pointer'])):
             # A row of a website visit knows its item. The reader sees at once if it is another one.
-            words = f"{_named_all([self.page.worker.items[item][0] for item in owners], limit=80)}: {words}"
+            named = [self.page.worker.items[item][0] for item in owners]
+            words, others = f"{_named_all(named, limit=80)}: {words}", others or plain(self.name) not in map(plain, named)
         if not given:
             return f'“{words}”'
-        return said if plain(words) in plain(said) else f'{said} – “{words}”'
+        return f'{said} – “{words}”' if others and plain(words) not in plain(said) else said
+
+    def _other_items(self, words):
+        """Whether words of the page name another submitted item. A link says nothing about that: it can be a button or a city."""
+        shown, own = _Text(words), plain(self.name)
+        mine = shown.finds_name(own)
+        # Hilton Boston is no other item inside Hilton Boston Downtown.
+        return any(not any(start <= first and last <= end for start, end in mine)
+                   for name in self.names if name != own for first, last in shown.finds_name(name))
 
 
 def _written_numbers(text):
@@ -3372,6 +3559,41 @@ def _written_name(name, short, pages):
     return ' '.join(max(own, key=len)), tuple(' '.join(words) for words in found if words not in own)
 
 
+def _opened_page(evidence, url):
+    return next((page for page in evidence.pages if page.opened and page.title_pointer
+                 and urldefrag(page.url).url == urldefrag(url).url), None)
+
+
+def _link_at_its_place(check, proofs):
+    """(url, page) of the item's own link on a list, by the place of its price or rating. None if the page leaves that open.
+
+    Several items of a list can have the very same name. Then only the place tells their links apart.
+    """
+    from nullion.plugins.browser_plugin.browser_config import search_link_engine
+    from nullion.search_coverage import is_results_page, public_source_url
+
+    by_value, by_name = {}, {}
+    for proof in proofs:
+        page, name = proof.page, plain(check.name)
+        if (page.rows or not page.texts or proof.text is not page.texts[0][1] or is_results_page(page.url)
+                or (names_same(name, page.title) or check.at_home(page)) and not _lists(page, name)):
+            continue  # A page about the item itself lists others, and a search engine is no list of a site.
+        values = page.values(page.texts[0][0], proof.text, check.names)
+        for url in values.addresses(name, *proof.span):
+            by_value[url] = page
+        for url in page.named.get(name, ()):
+            by_name[url] = page
+    found = by_value or by_name
+    if len(found) != 1:
+        return None
+    (url, page), = found.items()
+    if search_link_engine(url) and urlsplit(url).netloc != urlsplit(page.url).netloc:
+        return None  # On another site's list, a map or redirect of an engine Nullion asks says nothing about the item.
+    shared = [name for name, urls in page.named.items() if url in urls]
+    return (url, page) if public_source_url(url) and urldefrag(url).url != urldefrag(page.url).url and all(
+        map(page.tells_apart, shared)) else None
+
+
 def _own_link(evidence, link, name, *, assigned=False, subject=None, subjects=()):
     """(url, page it stands on, its opened page, whether it names the item) of a submitted link."""
     from nullion.evidence_alignment import requested_names, title_span
@@ -3387,8 +3609,7 @@ def _own_link(evidence, link, name, *, assigned=False, subject=None, subjects=()
         url, label = target.url, target.label
     else:
         url, label = page.url, page.title
-    destination = next((other for other in evidence.pages if other.opened and other.title_pointer
-                        and urldefrag(other.url).url == urldefrag(url).url), None)
+    destination = _opened_page(evidence, url)
     slug = re.sub(r'[\W_]+', ' ', urlsplit(url).path)
     # Something the user named has a short name in the plan. A title with that name alone means it, too.
     named = assigned or any(names_same(name, text) or title_span(name, text)
@@ -3402,7 +3623,6 @@ def _project_item(row, evidence, native, outcomes, slots, today, zone, landed, s
     from nullion.redaction import redact_text
     from nullion.search_coverage import is_results_page
     from nullion.request_outcomes import _excerpt_id, _present_research_item
-    from nullion.search_coverage import public_search_term
 
     outcome, plan = row['outcome'], outcomes[row['outcome']]['itemized']
     position = row.get('retained_item')
@@ -3461,9 +3681,19 @@ def _project_item(row, evidence, native, outcomes, slots, today, zone, landed, s
     links = [(link, target) for link in row['links'] if (target := _own_link(
                  evidence, link, name, assigned=exact, subject=subject, subjects=subjects))
              and (allowed is None or target[0] in allowed)]
+    by_place = None
+    if allowed is None and not (prior and prior.presentation.listed_url) and (
+            placed := _link_at_its_place(check, [proof for rows in proofs.values() for proof in rows if not proof.doubt])):
+        url, page = placed
+        twins = {other for urls in page.named.values() if url in urls for other in urls} - {url}
+        by_place = url, page, _opened_page(evidence, url), True
+        # The list where the item stands is no page of its own, and a twin's link belongs to another item of the same name.
+        links = [(link, by_place if target[0] in twins else target) for link, target in links]
+        if not any(target[3] and target[0] != page.url and not is_results_page(target[0]) for _, target in links):
+            links = [({}, by_place), *links]
 
     # The item stands on its own page if that was opened, else where its first fact stands.
-    own = next((target[2] for _, target in links if target[2] is not None and target[3] and not public_search_term(target[2].url)), None)
+    own = next((target[2] for _, target in links if target[2] is not None and target[3] and not is_results_page(target[0])), None)
     # A doubted fact can belong to another item, so it neither finds the item nor makes it one that was found.
     sure = {field: [proof for proof in rows if not proof.doubt] for field, rows in proofs.items()}
     cited = [proof.page for rows in sure.values() for proof in rows]
@@ -3512,7 +3742,7 @@ def _project_item(row, evidence, native, outcomes, slots, today, zone, landed, s
     # With one place for a link, the writer need not say which one it means.
     only_link = sum(spec.get('kind') == 'source_link' for spec in plan['fields']) == 1
     chosen = {link.get('field'): target for link, target in reversed(links)}
-    first_own = next((target for _, target in links if target[3] and not public_search_term(target[0])), None)
+    first_own = next((target for _, target in links if target[3] and not is_results_page(target[0])), None)
     timed = [spec for spec in plan['fields'] if (spec.get('date_window') or {}).get('special_day')]
     holiday = timed[0]['date_window'] if timed else None
     hours = {plain(proof.fact['quote']) for spec in timed for proof in proofs.get(spec['id'], ())}
@@ -3531,10 +3761,15 @@ def _project_item(row, evidence, native, outcomes, slots, today, zone, landed, s
             continue
         if field.kind == 'source_link':
             authority = spec.get('link_authority')
-            target = chosen.get(spec['id']) or (
+            target = chosen.get(spec['id'])
+            if by_place and target and target[0] == by_place[1].url and authority in (None, 'item_page'):
+                target = by_place
+            target = target or (
                 # A saved wish for a separate page is not met by the item's own one, unless the writer says so.
                 first_own if authority == 'item_page' or only_link and authority != 'supporting_source'
                 and not (authority == 'publisher' and spec.get('lookup_preference')) else None)
+            if target is by_place and authority not in (None, 'item_page'):
+                target = None  # The list's page about the item is not the website that was asked for, so that one stays open.
             if target and authority != 'supporting_source' and not target[3]:
                 issues.setdefault(spec['id'], 'link_names_another_page')
                 target = None
@@ -3639,7 +3874,7 @@ def _project_item(row, evidence, native, outcomes, slots, today, zone, landed, s
         disqualified=disqualified, update_of=update_of, requested_subject=subject, capture_parent=parent,
         # Its own page that nobody opened yet. A detail that is still open is looked up there first.
         linked_destinations=tuple(dict.fromkeys(target[0] for _, target in links if target[2] is None and target[3]
-                                                and not public_search_term(target[0]))),
+                                                and not is_results_page(target[0]))),
         candidate_destination=own.url if own and allowed is None else prior.candidate_destination if prior else None,
         document_title=bool(own_title), evidence_issues=tuple(
             (spec['id'], issues[spec['id']]) for spec in review.status.missing_fields if spec['id'] in issues))

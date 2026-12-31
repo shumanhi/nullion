@@ -120,6 +120,8 @@ def test_exact_approval_still_requires_a_current_owned_target(jobs):
             assert result is None
         else:
             assert result.output["reason"] == "scheduler_delete_target_unverified"
+            # Deleted elsewhere while the card waited: that isn't a missing permission.
+            assert ("no longer exists" in scheduler_deletion_failure_reply([result])) == (target == "missing")
 
 
 def test_missing_model_and_store_errors_return_named_safe_failure(jobs):
@@ -156,8 +158,9 @@ def test_materialized_backend_approval_keeps_canonical_task_and_typed_metadata(t
         conversation_id='web:202', chat_id='web:202', prompt='Cancel it', request_id='cancel',
         message_id=None, principal_id='web:202', registry=None)
     approval = main.store.get_approval_request(aid)
-    assert approval.context['scheduler_target'] == {'id': job.id, 'name': job.name}
+    assert approval.context['scheduler_target'] == {'id': job.id, 'name': job.name, 'schedule': 'At 12:00 PM'}
     assert approval.context['tool_side_effect_class'] == 'write'
     display = approval_display_from_request(approval)
+    assert 'Schedule: At 12:00 PM' in display.detail and job.id not in display.detail
     assert job.name in display.detail and 'Delete this scheduled task?' in display.title
     assert crons.get_cron(job.id) is not None

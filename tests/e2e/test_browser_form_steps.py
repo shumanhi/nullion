@@ -177,3 +177,227 @@ def test_a_failed_results_page_is_opened_once_more_and_never_after_personal_deta
         "report" if maybe_submitted else "alternative_source"), out
     assert kind != "in_place" or [row[1] for row in visits].count("/") == 1, visits
     assert ("/results" in handoff["failed_source_url"]) == (kind not in {"in_place", "no_decision"}) and "source_url" not in handoff and not handoff.get("pending_controls")
+
+
+LATE_BUTTONS = """<script>
+    function later() {
+        setTimeout(async () => {
+            await fetch(window.from || '/data');
+            box.innerHTML = '<button onclick="out.textContent=\\'18:40 発\\'">大阪駅 日本</button><button>大阪港</button>';
+        }, 300);
+    }</script>"""
+# A narrow layout shows the place or the date in a field that takes no typing and opens what sets it.
+READ_ONLY_FIELDS = {
+    "panel": """<main><input readonly id="to" aria-label="場所" onclick="openPanel()"><p id="out"></p></main><script>
+        function openPanel() {
+            document.body.insertAdjacentHTML('beforeend', '<div role="dialog" id="panel"><input role="combobox" aria-label="どこで" '
+                + 'aria-controls="box" aria-expanded="true" oninput="look(this)"><div id="box" role="listbox"></div></div>');
+            panel.querySelector('input').focus();
+        }
+        function look(field) {
+            box.innerHTML = '<div role="option">大阪港</div>' + (field.value === '大阪駅'
+                ? '<div role="option" onclick="to.value=\\'大阪駅\\';panel.remove();out.textContent=\\'18:40 発\\'">大阪駅</div>' : '');
+        }</script>""",
+    # The panel does not put the cursor into its field.
+    "no_focus": """<main><input readonly aria-label="場所" onclick="more.hidden=false"><div id="more" hidden>
+        <input aria-label="どこで" oninput="if (this.value === '大阪駅') out.textContent='18:40 発'"></div><p id="out"></p></main>""",
+    "own_page": """<main><input readonly aria-label="場所" onclick="location.href='/search'"></main>""",
+    # The field itself takes typing a moment later, as on a page whose scripts are still loading.
+    "late": """<main><input readonly aria-label="場所" onclick="setTimeout(() => this.readOnly = false, 900)" oninput="if (this.value === '大阪駅') out.textContent='18:40 発'"><p id="out"></p></main>""",
+    "calendar": """<main><input readonly aria-label="場所" onclick="days.hidden=false"><div id="days" role="grid" hidden>
+        <div role="gridcell"><button onclick="out.textContent='18:40 発'">16</button></div></div><p id="out"></p></main>""",
+    # Another field appears first. The cursor shows the right one a moment later.
+    "cursor_later": """<main><input readonly aria-label="場所" onclick="setTimeout(() => news.hidden=false, 100);
+        setTimeout(() => { more.hidden=false; more.firstElementChild.focus() }, 500)"><input id="news" hidden aria-label="お知らせ">
+        <div id="more" hidden><input aria-label="どこで" oninput="if (this.value === '大阪駅') out.textContent='18:40 発'"></div><p id="out"></p></main>""",
+    # The opened part has to be confirmed. The search that was planned after the field must not run before that.
+    "confirmed": """<main><input readonly id="f" aria-label="場所" onclick="more.hidden=false;more.firstElementChild.focus()">
+        <div id="more" hidden><input aria-label="どこで"><button onclick="f.value=more.firstElementChild.value;more.hidden=true">完了</button></div>
+        <button onclick="out.textContent = f.value === '大阪駅' ? '18:40 発' : '該当なし'">検索</button><p id="out"></p></main>""",
+    # The page puts the cursor into the first field of the panel, which is for another value.
+    "other_field": """<main><input readonly aria-label="場所" onclick="more.hidden=false;more.firstElementChild.focus()">
+        <div id="more" hidden><input aria-label="出発地"><input aria-label="到着地" oninput="if (this.value === '大阪駅') out.textContent='18:40 発'"></div>
+        <p id="out"></p></main>""",
+    # The same with a list. The place is picked in the wrong field, so the planned search must not run.
+    "other_list": """<main><input readonly id="to" aria-label="場所" onclick="more.hidden=false;more.firstElementChild.focus()">
+        <div id="more" hidden><input role="combobox" aria-label="出発地" aria-controls="box" aria-expanded="true" oninput="look(this)">
+        <input aria-label="到着地" oninput="to.value=this.value"></div><div id="box" role="listbox"></div>
+        <button onclick="out.textContent = to.value === '大阪駅' ? '18:40 発' : '該当なし'">検索</button><p id="out"></p></main><script>
+        function look(field) {
+            box.innerHTML = '<div role="option">大阪港</div><div role="option">大阪駅</div>';
+            box.lastChild.onclick = () => { field.value = '大阪駅'; box.innerHTML = ''; };
+        }</script>""",
+    # Here the field that was pressed shows the pick, so the planned search runs at once.
+    "goes_on": """<main><input readonly id="to" aria-label="場所" onclick="more.hidden=false;more.firstElementChild.focus()">
+        <div id="more" hidden><input role="combobox" aria-label="どこで" aria-controls="box" aria-expanded="true" oninput="look()"></div>
+        <div id="box" role="listbox"></div>
+        <button onclick="out.textContent = to.value === '大阪駅' ? '18:40 発' : '該当なし'">検索</button><p id="out"></p></main><script>
+        function look() {
+            box.innerHTML = '<div role="option">大阪港</div><div role="option">大阪駅</div>';
+            box.lastChild.onclick = () => { to.value = '大阪駅'; box.innerHTML = ''; more.hidden = true; };
+        }</script>""",
+    # Suggestions are plain buttons that come after a pause and an answer from the site. Until then the old ones stay.
+    "buttons": """<main><input readonly aria-label="場所" onclick="more.hidden=false;more.firstElementChild.focus()">
+        <div id="more" hidden><input aria-label="どこで" oninput="later()"><p id="box"><button>東京駅</button></p></div><p id="out"></p></main>""" + LATE_BUTTONS,
+    "own_buttons": """<main><input aria-label="場所" oninput="later()"><p id="box"><button>東京駅</button></p><p id="out"></p></main>""" + LATE_BUTTONS,
+    # The suggestions come from another host, long after a button that appears at once.
+    "other_host": """<main><input aria-label="場所" oninput="box.innerHTML='<button>消去</button>';later()"><p id="box"><button>東京駅</button></p>
+        <p id="out"></p></main><script>window.from = 'http://localhost:' + location.port + '/slow'</script>""" + LATE_BUTTONS,
+    # The search stays off until a place is chosen, and leaving the field closes the suggestions.
+    "closes": """<main><input aria-label="場所" oninput="later()" onblur="box.innerHTML=''"><p id="box" onmousedown="event.preventDefault()">
+        <button>東京駅</button></p><button disabled>検索</button><p id="out"></p></main>""" + LATE_BUTTONS,
+    "nothing": """<main><input readonly aria-label="場所" value="固定"></main>""",
+}
+
+
+@pytest.mark.parametrize("kind", READ_ONLY_FIELDS)
+def test_a_read_only_field_is_pressed_and_the_value_goes_into_what_it_opens(tmp_path, monkeypatch, kind):
+    from nullion.plugins.browser_plugin.adaptive_browser import run_adaptive_browser_task
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
+    from nullion.prompt_injection import UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END, UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START
+    from tests.e2e.sent_request_answers import judged
+
+    choices = []
+
+    class Source(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = READ_ONLY_FIELDS[kind]
+            if self.path == "/search":
+                body = """<main><input autofocus aria-label="どこで" oninput="if (this.value === '大阪駅') out.textContent='18:40 発'">
+                    <p id="out"></p></main>"""
+            time.sleep({"/data": 0.4, "/slow": 1.2}.get(self.path, 0))
+            self.send_response(200)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(("<!doctype html><title>便</title>" + body).encode())
+
+        def log_message(self, *_):
+            pass
+
+    class Provider:
+        model = "read-only-field-fixture"
+
+        def create(self, *, messages, tools, **_):
+            if tools[0]["name"] == "judge_sent_requests":
+                return judged(messages, "looks_up")
+            context = messages[-1]["content"]
+            state, _ = json.JSONDecoder().raw_decode(context[context.index('{"page"'):])
+            text = "\n".join(row["text"] for row in state["page"]["text_lines"])
+            offered = {}
+            for message in messages[1:-1]:
+                if message["content"].startswith(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START):
+                    offered = {row["name"]: row for row in json.loads(
+                        message["content"].removeprefix(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START)
+                        .removesuffix(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END))}
+            if choice := state["prior"].get("choice"):
+                choices.append(choice)
+            if "18:40" in text:
+                name, value = "record_browser_evidence", {"goal_status": "answered", "next_action": "report", "observations": [
+                    {"label": "時刻", "value": "18:40", "quote": "18:40 発"}]}
+            elif not state["prior"].get("method"):
+                assert bool(offered["場所"].get("read_only")) == (kind not in {"own_buttons", "other_host", "closes"}), offered
+                name, value = "browser_control_action", {"target": offered["場所"]["target"], "method": "fill", "arguments": ["大阪駅"],
+                    "then": [{"target": offered["検索"]["target"], "method": "click"}] if "検索" in offered else []}
+            elif kind == "confirmed":
+                assert "該当なし" not in text, text
+                name, value = "browser_control_action", {"target": offered["完了"]["target"], "method": "click",
+                    "then": [{"target": offered["検索"]["target"], "method": "click"}]} if "完了" in offered else {
+                    "target": offered["検索"]["target"], "method": "click"}
+            elif kind in {"buttons", "own_buttons", "other_host", "closes"}:
+                assert "東京駅" not in offered, offered
+                name, value = "browser_control_action", {"target": offered["大阪駅 日本"]["target"], "method": "click"}
+            elif kind == "other_list":
+                assert "該当なし" not in text and choice["field"] == "出発地", (text, choice)
+                name, value = "browser_control_action", {"target": offered["到着地"]["target"], "method": "fill", "arguments": ["大阪駅"],
+                    "then": [{"target": offered["検索"]["target"], "method": "click"}]}
+            elif kind == "other_field":
+                assert choice["field"] == "出発地" and state["your_steps_so_far"]["steps"][-1]["typed_into"] == "出発地", state
+                name, value = "browser_control_action", {"target": offered["到着地"]["target"], "method": "fill", "arguments": ["大阪駅"]}
+            elif "16" in offered:
+                name, value = "browser_control_action", {"target": offered["16"]["target"], "method": "click"}
+            else:
+                name, value = "record_browser_evidence", {"goal_status": "blocked", "next_action": "report", "blocker": "変更できません",
+                    "observations": [{"label": "場所", "source_id": state["page"]["source_id"], "control_index": 0, "control_property": "value"}]}
+            return {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": str(time.time_ns()), "name": name, "input": value}]}
+
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("NULLION_WORKSPACE_STORAGE_ROOT", str(tmp_path / "workspaces"))
+    monkeypatch.delenv("NULLION_BROWSER_NAVIGATION_ENGINE", raising=False)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Source) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            policy = BrowserPolicy()
+            policy.block_private = False
+            out = asyncio.run(run_adaptive_browser_task(
+                BrowserTask(task="便を探す", url=f"http://127.0.0.1:{server.server_port}/", max_steps=6),
+                client=Provider(), principal_id="fixture", policy=policy, browser_mode="headless", timeout=40))
+        finally:
+            server.shutdown()
+    if kind == "nothing":
+        assert choices[0]["status"] == "nothing_typed" and out["report_status"] == "blocked", (choices, out)
+        return
+    assert out["report_status"] == "completed" and [row["value"] for row in out["observations"]] == ["18:40"], (choices, out)
+    assert [row["status"] for row in choices] == {"panel": ["chosen"], "calendar": ["nothing_typed"], "late": [], "other_list": ["chosen_in_opened_field"], "goes_on": [], "own_buttons": [], "other_host": [], "closes": []}.get(
+        kind, ["typed_in_opened_field"]), choices
+    assert all(row["field"] == {"other_field": "出発地", "other_list": "出発地"}.get(kind, "どこで") for row in choices if row["status"] != "nothing_typed"), choices
+
+
+@pytest.mark.parametrize("kind", ["box", "choice", "link_inside", "role_inside", "focus_inside"])
+def test_a_box_without_a_size_is_pressed_on_its_label(kind):
+    """The page draws the box itself. The real one has no size, so only its label can be clicked."""
+    from playwright.async_api import async_playwright
+
+    from nullion.plugins.browser_plugin.adaptive_browser import _LABEL_THAT_SHOWS_IT, _action
+    from nullion.plugins.browser_plugin.browser_observation import CONTROL_DOM
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.plugins.browser_plugin.crawl4ai_navigation import NavigationStep
+
+    async def run():
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch()
+            page = await browser.new_page()
+            inside = {"link_inside": '<a href="#terms">規約</a>', "role_inside": '<span role="link" onclick="document.title=1">規約</span>',
+                      "focus_inside": '<span tabindex="0">規約</span>'}.get(kind, "<span>■</span> イタリア料理")
+            await page.set_content(f"""<style>input {{ appearance: none; width: 0; height: 0; margin: 0; border: 0; padding: 0 }}</style>
+                <label><input type="{'radio' if kind == 'choice' else 'checkbox'}" name="c" onchange="document.title='changed'">{inside}</label>""")
+            target = await page.evaluate("() => {" + CONTROL_DOM + "return markControl(document.querySelector('input')).id}")
+            seen = {"target": target, "name": "■ イタリア料理", "checked": "false"}
+            label = await page.evaluate(_LABEL_THAT_SHOWS_IT, target)
+
+            async def dispatch(done):
+                return await done
+
+            if kind.endswith("_inside"):
+                assert label is None
+                with pytest.raises(ValueError):
+                    await _action(page, NavigationStep(target=target, method="click"), BrowserPolicy(), dispatch, seen)
+            else:
+                assert label and await _action(page, NavigationStep(target=target, method="click"), BrowserPolicy(), dispatch, seen) == "click"
+            now = await page.locator("input").is_checked(), await page.title()
+            await browser.close()
+            return now
+
+    assert asyncio.run(run()) == ((False, "") if kind.endswith("_inside") else (True, "changed"))
+
+
+@pytest.mark.parametrize("bottom,free", [("<p>写真</p>", True), ("<label>選択</label>", False), ('<p role="checkbox">選択</p>', False), ('<p tabindex="0">選択</p>', False)])
+def test_a_covered_card_is_clicked_where_it_is_free_and_not_on_another_control(bottom, free):
+    from playwright.async_api import async_playwright
+
+    from nullion.plugins.browser_plugin.adaptive_browser import _open_spot
+
+    async def run():
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch()
+            page = await browser.new_page()
+            await page.set_content(f"""<style>body {{ margin: 0 }} #card, #picture {{ position: absolute; top: 0; left: 0; width: 200px }}
+                #card {{ height: 200px }} #card > * {{ position: absolute; top: 140px; margin: 0; width: 200px; height: 60px; display: block }}
+                #picture {{ height: 140px }}</style><a id="card" href="#item">{bottom}</a><div id="picture"></div>""")
+            spot = await _open_spot(await page.query_selector("#card"))
+            await browser.close()
+            return spot
+
+    spot = asyncio.run(run())
+    assert (spot is not None and spot["y"] > 140) if free else spot is None, spot

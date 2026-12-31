@@ -97,22 +97,40 @@ export function readCode(value) {
   const match = String(value || "").trim().match(/([0-9a-f]{64})\.([\w-]{80,100})\.([\w-]{20,60})$/);
   return match && { room: match[1], mac: match[2], secret: match[3] };
 }
+// An iPad says that it is a Mac, but no Mac has a touch screen.
+export const isIPad = /iPad/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+// Whether the computer knows this phone. It answers nobody else.
+async function isKnown({ room, mac, privateKey, publicKey }) {
+  const key = await envelopeKey(privateKey, mac, "signal");
+  const own = await crypto.subtle.generateKey(CURVE, false, ["deriveBits"]);
+  const ownKey = b64(await crypto.subtle.exportKey("raw", own.publicKey));
+  try { await ask(room, publicKey, async () => ({ kind: "session", key, body: { id: crypto.randomUUID(), key: ownKey } })); return true; }
+  catch (error) { if (error.code === "refused") return false; throw error; }
+}
 export async function pair(code) {
-  // The private key can be used by this app but not read, not even by the app itself.
-  const keys = await crypto.subtle.generateKey(CURVE, false, ["deriveBits"]);
-  const publicKey = b64(await crypto.subtle.exportKey("raw", keys.publicKey));
-  const key = await envelopeKey(keys.privateKey, code.mac, "pair", unb64(code.secret));
-  const name = /iPad/.test(navigator.userAgent) ? "iPad" : /iPhone/.test(navigator.userAgent) ? "iPhone" : /Android/.test(navigator.userAgent) ? "Android phone" : "Browser";
-  // Kept before asking. If the answer gets lost, the Mac already knows this phone.
-  const pairing = { room: code.room, mac: code.mac, privateKey: keys.privateKey, publicKey };
-  await save("pairing", pairing);
+  // A code works for one phone. The keys are kept with it until the computer has confirmed them, so if its answer gets
+  // lost or the app closes, the next try is still the same phone and doesn't find its own code used up.
+  const written = `${code.room}.${code.mac}.${code.secret}`;
+  let trying = await load("trying");
+  const again = trying?.code === written;
+  if (!again) {
+    // The private key can be used by this app but not read, not even by the app itself.
+    const keys = await crypto.subtle.generateKey(CURVE, false, ["deriveBits"]);
+    trying = { code: written, privateKey: keys.privateKey, publicKey: b64(await crypto.subtle.exportKey("raw", keys.publicKey)) };
+    await save("trying", trying);
+  }
+  const { privateKey, publicKey } = trying, pairing = { room: code.room, mac: code.mac, privateKey, publicKey };
+  const key = await envelopeKey(privateKey, code.mac, "pair", unb64(code.secret));
+  const name = isIPad ? "iPad" : /iPhone/.test(navigator.userAgent) ? "iPhone" : /Android/.test(navigator.userAgent) ? "Android phone" : "Browser";
   try {
     const answer = await ask(code.room, publicKey, async () => ({ kind: "pair", key, body: { id: crypto.randomUUID(), name } }));
     if (!answer.paired) throw new LinkError("refused", "The code was not accepted.");
   } catch (error) {
-    if (error.code !== "away") await forget("pairing");
-    throw error;
+    if (error.code !== "refused") throw error;
+    if (!again || !await isKnown(pairing)) { await forget("trying"); throw error; }
   }
+  await save("pairing", pairing);
+  await forget("trying");
   return pairing;
 }
 

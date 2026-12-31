@@ -307,8 +307,11 @@ def _sanitize_user_visible_reply(
     if (_browser_tools_attempted(results) or has_observed_source) and raw.strip() and not is_raw_tool_payload_reply(
         reply=raw, tool_results=results,
     ):
+        # An answer about pages can leave out a reminder that was saved in the same turn. The receipt of a job
+        # may hold its instructions, so it is not added here.
+        with_receipt = None if defer_receipt_supplements else _action_receipt_reply_over_drift(raw, results, object_type="reminder")
         return _sanitize_reply_style(
-            _sanitize_local_paths(raw),
+            _sanitize_local_paths(with_receipt or raw),
             account_tool_family=_primary_account_tool_family(results),
         )
     browser_results = results
@@ -896,7 +899,7 @@ def _describes_other_scheduler_calls(text: str, results: list[ToolResult]) -> bo
     return any(re.search(rf"\b{name}\b", text) for name in _SCHEDULER_ACTION_TOOLS - ran)
 
 
-def _action_receipt_reply_over_drift(text: str, results: list[ToolResult]) -> str | None:
+def _action_receipt_reply_over_drift(text: str, results: list[ToolResult], *, object_type: str | None = None) -> str | None:
     scheduler_receipts: dict[str, str] = {}
     for result in results:
         if result.status != "completed" or result.tool_name not in _SCHEDULER_ACTION_TOOLS:
@@ -904,6 +907,8 @@ def _action_receipt_reply_over_drift(text: str, results: list[ToolResult]) -> st
         if _result_foreground_reply_suppressed(result) or _result_is_deferred_background_receipt(result):
             continue
         if not isinstance(result.output, dict):
+            continue
+        if object_type and (result.output.get("action_receipt") or {}).get("object_type") != object_type:
             continue
         formatted = _format_action_receipt(result.output)
         if formatted:

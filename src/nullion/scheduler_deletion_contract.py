@@ -26,7 +26,8 @@ def scheduler_deletion_guard_result(
     target = get_cron(target_id, refresh_next_runs=False)
     target_name = str(getattr(target, "name", "") or "")
     if target is None or getattr(target, "workspace_id", "workspace_admin") != workspace_id_for_principal(invocation.principal_id):
-        return _denied(invocation, "scheduler_delete_target_unverified")
+        gone = exact_approval_resume and target is None      # Deleted elsewhere while its request was waiting for an answer.
+        return _denied(invocation, "scheduler_delete_target_unverified", authorization_status="already_gone" if gone else "")
     # The approved continuation already binds the principal and exact action.
     # The executor still enforces the native grant and one-time claim.
     if exact_approval_resume:
@@ -155,6 +156,8 @@ def scheduler_deletion_failure_reply(tool_results) -> str | None:
             "scheduler_delete_authorization_unavailable", "scheduler_delete_not_user_authorized",
         }:
             continue
+        if output.get("authorization_status") == "already_gone":
+            return "This scheduled task no longer exists, so there was nothing left to delete."
         name = " ".join(str(output.get("target_name") or "").split())[:180]
         subject = f'“{name}”' if name else "the scheduled task"
         if output.get("authorization_status") == "ambiguous_target":

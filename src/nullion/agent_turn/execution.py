@@ -1114,6 +1114,11 @@ def _browser_invocation(batch, call, scope, invocation_context, invocation_argum
             if any(target and target.value == pages[0]["url"] for target in targets):
                 invocation_context["_supplied_page_content"] = True
     browser_mode = call.arguments.get("execution_kind") if call.name == "browser_run_task" else None
+    if browser_mode:
+        from nullion.agent_turn.discovery import SITE_WORKER, SITE_WORKER_SECONDS
+
+        if str(call.call_id).startswith(SITE_WORKER):
+            invocation_context["_browser_task_seconds"] = SITE_WORKER_SECONDS
     if call.name == "browser_run_task" and browser_mode in (
         None,
         "read",
@@ -2472,10 +2477,9 @@ def _can_answer_without(batch):
 
 def _opened_a_page(results):
     """Whether this request has read a public page. The results of a search engine alone answer nothing."""
-    from nullion.plugins.browser_plugin.browser_config import configured_search_term
-    from nullion.search_coverage import browser_page_collection
+    from nullion.search_coverage import browser_page_collection, is_results_page
 
-    return any(page.get("status") == "completed" and not configured_search_term(page.get("page_url") or "")
+    return any(page.get("status") == "completed" and not is_results_page(page.get("page_url") or "")
                for row in results if browser_page_collection(row) for page in row.output.get("pages") or ())
 
 

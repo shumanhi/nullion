@@ -9,7 +9,7 @@ import logging
 import re
 from collections import Counter
 from typing import Any, Iterable, Mapping
-from urllib.parse import unquote, urldefrag
+from urllib.parse import parse_qsl, unquote, urldefrag
 from uuid import uuid4
 
 from nullion.agent_turn.artifacts import _turn_has_artifact_delivery_contract
@@ -27,7 +27,7 @@ from nullion.public_reading import only_reads_public_pages, reads_public_pages
 from nullion.search_coverage import (
     BROWSER_LISTING_TOOLS,
     browser_page_collection,
-    public_search_term,
+    is_results_page,
     public_source_url,
 )
 from nullion.skill_library import SKILL_TOOL
@@ -355,13 +355,15 @@ def _unique_destinations(urls, *, redirects=()):
 
 
 def _likely_repeats_last(urls, redirects):
-    """Several searches can show one page, each behind a redirect of its own.
+    """Several searches can show one page, each behind a redirect of its own or with other tracking in its address.
 
-    What a result shows is no identity, so a likely repeat keeps its own read. It only waits for the other pages.
+    Neither is an identity, so a likely repeat keeps its own read. It only waits for the other pages. Addresses that differ
+    only behind the "?" likely repeat a page if one holds all parameters of the other. With another value it is another page.
+    An overview such as `?page=event` before `?page=event&id=1` makes that one wait too, although it is another page.
     """
     from nullion.search_coverage import page_address, shown_address
 
-    first, later, shown, direct, whole = [], [], set(), set(), set()
+    first, later, shown, direct, whole, queries = [], [], set(), set(), set(), {}
     for url in urls:
         if hit := redirects.get(url):
             text = " ".join(hit["title"].split())
@@ -371,8 +373,12 @@ def _likely_repeats_last(urls, redirects):
             whole.update({address} - {None})
         else:
             address = page_address(url)
-            repeated = address in whole
+            route = urldefrag(_destination_key(url)).fragment
+            query, others = set(parse_qsl(address[2], keep_blank_values=True)), queries.setdefault((*address[:2], route), [])
+            repeated = address in whole or any(
+                query == other or query & other in (query, other) and query & other for other in others)
             direct.add(address)
+            others.append(query)
         (later if repeated else first).append(url)
     return (*first, *later)
 
@@ -582,6 +588,7 @@ def _videos_after_the_first(records, destinations):
 def _itemized_search_result_read(state, result, targets, workflow, *, page_limit=None, page_goal=None, subjects=()):
     from more_itertools import roundrobin
     from nullion.evidence_alignment import publisher_key, requested_names
+    from nullion.page_answer import holds_words
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
     from nullion.plugins.browser_plugin.browser_reads import MAX_PAGE_READ_BATCH
     from nullion.research_budget import current_budget
@@ -661,6 +668,11 @@ def _itemized_search_result_read(state, result, targets, workflow, *, page_limit
                          or gap["subject"] in owners}
                 if not group:
                     continue
+            if gap.get("subject") and gap.get("kind") != "source_link":
+                # An engine without a fitting page still fills its list. Its first result stays, because a page can name the item in another way.
+                top = next(iter(group))
+                group = {url: hit for url, hit in group.items() if url == top or holds_words(
+                    " ".join(str(hit.get(key) or "") for key in ("title", "snippet")) + " " + unquote(url), gap["subject"])}
         if targets[query] and per_query > 1:
             first = publisher_key(next(iter(group)))
             if other := next((url for url in group if publisher_key(url) != first and url not in below), None):
@@ -1952,7 +1964,7 @@ def _backup_pages(scope, results):
     """The plan's own starting pages, once each. They open beside the results, or for them when search engines fail."""
     tried = {_destination_key(url) for url in _requested_pages(results) if url}
     return tuple(url for url in scope.get("backup_public_pages") or ()
-                 if public_source_url(url) and not _is_address_pattern(url) and not public_search_term(url)
+                 if public_source_url(url) and not _is_address_pattern(url) and not is_results_page(url)
                  and _destination_key(url) not in tried)
 
 
@@ -1962,7 +1974,7 @@ def _named_site_pages(scope):
 
     urls = scope.get("named_site_search_pages")
     return tuple(dict.fromkeys(url for url in urls if (
-        isinstance(url, str) and not _is_address_pattern(url) and public_source_url(url) and not public_search_term(url)
+        isinstance(url, str) and not _is_address_pattern(url) and public_source_url(url) and not is_results_page(url)
         and BrowserPolicy().is_allowed(url)))) if isinstance(urls, list) else ()
 
 
@@ -1991,7 +2003,7 @@ def _planned_steps(receipt):
 
 def _open_planned_reads(state, receipt, batch=()):
     """The steps of a plan that nothing in this turn has tried yet and that `batch` leaves out."""
-    from nullion.plugins.browser_plugin.browser_config import web_search_term
+    from nullion.search_coverage import web_search_term
     from nullion.request_outcomes import _reused_observation
     from nullion.research_ranking import search_query_key
 
@@ -2043,7 +2055,7 @@ def _note_first_batch(state, new_results, batch):
         queries, pages = _open_planned_reads(state, receipt, batch)
         inputs = [call.get("input") or {} for call in batch]
         searches = sum(len(row.get("queries") or ()) + bool(row.get("query"))
-                       + sum(bool(public_search_term(page["url"])) for page in row.get("pages") or ()) for row in inputs)
+                       + sum(is_results_page(page["url"]) for page in row.get("pages") or ()) for row in inputs)
         # A reworded query is the same step, so only a missing count shows a dropped one.
         planned = _planned_steps(receipt)[0]
         missing = min(len(queries), max(0, len(planned) - searches))

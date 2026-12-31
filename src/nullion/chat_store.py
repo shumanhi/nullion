@@ -796,6 +796,19 @@ class ChatStore:
             cur = conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
             return cur.rowcount > 0
 
+    def _forget_quotes(self, conn: sqlite3.Connection, deleted: Collection[sqlite3.Row]) -> None:
+        """The words of a deleted message don't stay above the replies to it."""
+        ids = {row["id"] for row in deleted}
+        for conv_id in {row["conversation_id"] for row in deleted}:
+            rows = conn.execute("SELECT id, metadata FROM messages WHERE conversation_id = ? AND role = 'user' AND metadata IS NOT NULL", (conv_id,))
+            for row in rows.fetchall():
+                metadata = self._decrypt_row({"metadata": row["metadata"]})["metadata"]
+                quote = metadata.get("reply_to") if isinstance(metadata, dict) else None
+                if isinstance(quote, dict) and quote.get("id") in ids:
+                    del metadata["reply_to"]
+                    conn.execute("UPDATE messages SET metadata = ? WHERE id = ?",
+                                 (self._encrypt_text(json.dumps(metadata, ensure_ascii=False)), row["id"]))
+
     def delete_messages(
         self, belongs: Callable[[datetime], bool], *, channel: str | None = None,
         gone: Collection[tuple[str, str]] = (), kept: Collection[tuple[str, str]] = (),
@@ -821,6 +834,7 @@ class ChatStore:
                 if turn in gone or turn not in kept and moment is not None and belongs(moment):
                     chosen.append(row)
             conn.executemany("DELETE FROM messages WHERE id = ?", [(row["id"],) for row in chosen])
+            self._forget_quotes(conn, chosen)
             empty = []
             for conv_id in dict.fromkeys(row["conversation_id"] for row in chosen):
                 last = conn.execute("SELECT MAX(created_at) FROM messages WHERE conversation_id = ?", (conv_id,)).fetchone()[0]

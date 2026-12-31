@@ -32,3 +32,30 @@ def test_escaped_characters_show_without_a_backslash(tmp_path):
         finally:
             browser.close()
             playwright.stop()
+
+
+def test_italic_bold_and_struck_text_and_names_with_underscores(tmp_path):
+    from tests.e2e.test_web_surface_contracts import _free_port, _open_page, _UvicornThread, _web_app
+
+    reply = (r"_whole words_ and *these* and **bold** and __strong__ and ***both*** and ~~gone~~" "\n\n"
+             r"my_file_name.txt, __init__.py, `_code_`, _see https://example.com/a_b_c_ and [the _late_ show](https://example.com/_x_)" "\n\n"
+             "https://example.com/invite/_q_")
+    app, _runtime, _registry = _web_app(tmp_path)
+    with _UvicornThread(app, _free_port()) as server:
+        playwright, browser, page, _errors = _open_page(server.base_url)
+        try:
+            shown = page.evaluate("""reply => {
+                const box = document.createElement('div');
+                box.innerHTML = renderMessageText(reply);
+                const words = tag => [...box.querySelectorAll(tag)].map(e => e.textContent);
+                return {text: box.textContent, em: words('em'), strong: words('strong'), del: words('del'), code: words('code'),
+                    links: [...box.querySelectorAll('a')].map(e => e.href)};
+            }""", reply)
+            assert shown["em"] == ["whole words", "these", "both", "see https://example.com/a_b_c", "late"]
+            assert shown["strong"] == ["bold", "strong", "both"] and shown["del"] == ["gone"] and shown["code"] == ["_code_"]
+            assert shown["links"] == [
+        "https://example.com/a_b_c", "https://example.com/_x_", "https://example.com/invite/_q_"]
+            assert "my_file_name.txt, __init__.py" in shown["text"]
+        finally:
+            browser.close()
+            playwright.stop()

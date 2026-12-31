@@ -18,11 +18,9 @@
   --accent-text: #1f4fd8;   /* links, icons and labels in the accent color */
   --accent-visited: #6b3fa0;
   --on-accent: #ffffff;
-  --accent-soft: #e8eefd;
+  --accent-soft: #e8eefd; --option: #edf2ff; --option-line: #7089d6; --option-number: #d3dffb;
   --user-message: #dfe8ff;
   --user-message-end: #ebe1fd;
-  --answer: #f0f2f6;        /* Nullion's messages */
-  --answer-end: #e2e6ed;
   --chat-bg: #ffffff;
   --chat-muted: #566074;    /* small text in the bubbles, easy to read on every color */
   --green: #1a7a45;
@@ -78,11 +76,9 @@
   --accent-text: #8caeff;
   --accent-visited: #c4b0f5;
   --on-accent: #0a1638;
-  --accent-soft: #1b2745;
+  --accent-soft: #1b2745; --option: #253150; --option-line: #6079b5; --option-number: #34477a;
   --user-message: #22367a;
   --user-message-end: #45337f;
-  --answer: #23272f;
-  --answer-end: #343944;
   --chat-bg: #000000;
   --chat-muted: #b1bbce;
   --green: #6dd39a;
