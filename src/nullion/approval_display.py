@@ -78,6 +78,9 @@ _TOOL_LABELS = {
     "calendar_update": "update a calendar event",
     "calendar_delete": "delete a calendar event",
     "calendar_respond": "respond to a calendar invite",
+    "delete_live_tracker": "delete this live tracker",
+    "delete_cron": "delete this scheduled task",
+    "memory_forget": "delete saved memories",
 }
 
 _WEB_ACCESS_TOOLS = {"web_fetch", "web_search"}
@@ -401,6 +404,84 @@ def account_permission_words(selector: str) -> str:
         saved = None
     service = _plain_name(saved.display_name) if saved is not None else "a connection that no longer exists"
     return f"Everything from {service}" if tool is None else f"“{_plain_name(tool)}” on {service}"
+
+
+_DONE_AFTER_A_YES = {
+    "delete_live_tracker": ("TRACKER DELETED", "It won’t check or alert you anymore.", "update"),
+    "delete_cron": ("SCHEDULED TASK DELETED", "It won’t run anymore.", "scheduled"),
+    "memory_forget": ("MEMORY DELETED", "Earlier chats still contain what was said there.", "success"),
+    "calendar_create": ("EVENT ADDED", "It’s in your calendar now.", "calendar"),
+    "calendar_update": ("EVENT CHANGED", "Your calendar has the new version.", "calendar"),
+    "calendar_delete": ("EVENT DELETED", "It’s no longer in your calendar.", "calendar"),
+    "calendar_respond": ("EVENT ANSWERED", "Your answer is saved in your calendar.", "calendar"),
+    "email_send": ("EMAIL SENT", "", "email"),
+}
+
+
+def _task_deleted_elsewhere(result: Any, approval: Any) -> str | None:
+    """The name on the card, if its scheduled task was deleted before this yes could do it."""
+    target = (getattr(approval, "context", None) or {}).get("scheduler_target")
+    if result.tool_name != "delete_cron" or not isinstance(target, dict) or not target.get("id"):
+        return None
+    from nullion.crons import get_cron
+
+    return None if get_cron(str(target["id"]), refresh_next_runs=False) else str(target.get("name") or "")
+
+
+def approved_action_message(result: Any, approval: Any = None) -> str | None:
+    """The whole message after a yes: what was done to what, and one short line. None if it didn't work."""
+    from nullion.chat_text import UserMessage, render_user_message
+    from nullion.tools import normalize_tool_status
+
+    known = _DONE_AFTER_A_YES.get(result.tool_name)
+    if known is None:
+        return None
+    title, line, kind = known
+    output = result.output if isinstance(result.output, dict) else {}
+    if normalize_tool_status(result.status) != "completed" or result.error:
+        if (gone := _task_deleted_elsewhere(result, approval)) is None:
+            return None
+        output = {"name": gone, "already_deleted": True}
+    receipt = output.get("action_receipt")
+    receipt = receipt if isinstance(receipt, dict) else {}
+    if result.tool_name == "email_send":
+        to = output.get("to")
+        to = [to] if isinstance(to, str) else to if isinstance(to, (list, tuple)) else ()
+        name, line = output.get("subject"), f"To {', '.join(filter(None, map(plain_line, to))) or 'the requested recipient'}."
+    elif result.tool_name == "memory_forget":
+        name = ", ".join(map(str, receipt.get("objects") or ())) or output.get("name")
+    elif result.tool_name.startswith("calendar_"):
+        name = output.get("summary")
+    else:
+        name = receipt.get("object_name") or output.get("name")
+    if output.get("already_deleted") is True:
+        title, line = title.replace("DELETED", "ALREADY DELETED"), "There was nothing left to do."
+    name = shorten_middle(plain_line(name), 120).replace("*", "")  # A star would end the bold title.
+    return render_user_message(UserMessage(title=f"{title}: {name}" if name else title, summary=line, kind=kind))
+
+
+def approved_action_failure(result: Any) -> str:
+    return f"I couldn’t {approval_label_for_tool(result.tool_name)}: {result.error or 'unknown error'}"
+
+
+def deletion_card_guidance(store: Any, principal_id: str | None) -> str:
+    """Name the deletions that show a card for this person now, so that nobody is asked twice.
+
+    With a standing permission there is no card. Then the assistant's own question stays the only one.
+    """
+    from nullion.policy import PolicyDecision
+    from nullion.tools import deletion_shows_card
+
+    card, no_card = ["a live tracker"], []
+    for tool, name in (("delete_cron", "a scheduled task"), ("calendar_delete", "a calendar event")):
+        asks = deletion_shows_card(store, principal_id, tool) is PolicyDecision.REQUIRE_APPROVAL
+        (card if asks else no_card).append(name)
+    listed = " or ".join(card)
+    return (f"- When the user asks to delete {listed}, find the exact one and call its delete tool. Nullion then shows "
+            "the user a card with the question. That card is the only question: never ask in text whether to delete it. "
+            "Ask in text only when it is unclear which one they mean."
+            + (f"\n- Deleting {' or '.join(no_card)} shows no card. Ask once in text first, with 1 to delete it and 2 to "
+               "keep it, and delete it only after a yes." if no_card else ""))
 
 
 def numbered_approval_message(approval: Any, *, reply_here: bool) -> str:

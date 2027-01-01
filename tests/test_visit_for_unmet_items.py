@@ -181,3 +181,50 @@ def test_only_words_on_the_page_show_that_a_fact_is_for_something_else(text, onl
     item, = answer_items(rows, outcomes, {'r': read}, PageEvidence([read], request='Haus für 2 Personen'), slots=(), today=date(2027, 1, 2), zone='Europe/Berlin')
     assert '40 €' in str(item.presentation)
     assert (fits_only_in_part(item), item.eligible) == (proven, not proven)
+
+
+LISTED = ['https://eins.test/haus/a?von=2027-05-15', 'https://eins.test/haus/b?von=2027-05-15']
+
+
+def _after_visit(*own, source=PLANNED[0], status='partial', visit=SITE_WORKER + 'chosen-1'):
+    """What is read when a visit is back. ``own`` are the addresses of the results that it listed."""
+    from tests.test_linked_page_before_answer import _registry
+
+    from nullion.agent_turn.discovery import _settle_planned_reads
+
+    rows = [{'label': '宿', 'value': url, 'semantic_role': 'entity', 'own_url': url, 'source_url': PLANNED[0]} for url in own]
+    receipt = ToolResult('visit', 'browser_run_task', 'completed', {
+        'result_kind': 'source_observations', 'goal_status': status, 'page_url': source,
+        'observations': [*rows, {'label': 'Preis', 'value': '40 €', 'source_url': source}]})
+    turn = {**_turn(receipt), 'tool_registry': _registry()}
+    turn['invocation_metadata']['visit'] = {'tool_use_id': visit}
+    turn['public_read_batch'] = ('linked', (visit,))
+    updates = {}
+    with research_context() as budget:
+        budget.activate()
+        _settle_planned_reads(turn, [receipt], None, updates, False)
+        assert updates.get('pending_tool_batch') or budget.reason == 'planned_reads_complete'
+    return [page['url'] for call in updates.get('pending_tool_batch') or () for page in call['input']['pages']]
+
+
+def test_the_results_that_a_visit_listed_are_opened_together_with_their_dates():
+    assert _after_visit(*LISTED) == LISTED
+    assert len(_after_visit(*(f'https://eins.test/haus/{number}?von=2027-05-15' for number in range(9)))) == 6
+
+
+@pytest.mark.parametrize('own, more, left', [
+    (LISTED, {'status': 'answered'}, []),  # The list had everything.
+    (LISTED, {'visit': 'model-1'}, []),  # The model's own task goes on by itself.
+    ([], {}, []),
+    (LISTED, {'source': 'https://eins.test/haus/a?von=2027-05-15&nr=1'}, LISTED[1:]),  # The worker opened that one.
+    (['https://eins.test/h?id=1', 'https://eins.test/h?id=2'], {'source': 'https://eins.test/h?id=1'}, ['https://eins.test/h?id=2'])])
+def test_only_what_the_visit_left_open_is_read(own, more, left):
+    assert _after_visit(*own, **more) == left
+
+
+def test_a_visit_for_an_earlier_answer_does_not_take_the_place_of_a_new_one():
+    items, outcomes = _list(*PARTLY)
+    earlier = ToolResult('visit', 'browser_run_task', 'completed', {'result_kind': 'source_observations', 'page_url': PLANNED[0]},
+                         None, response_requirements={'_retained_observation': True})
+    # The picked option names the page of the entry.
+    assert _look(items, outcomes, earlier, request='Preis für A: https://eins.test/a')

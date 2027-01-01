@@ -267,7 +267,7 @@ async def test_each_entry_of_a_list_stands_apart(world):
         found = await bubble.evaluate("""node => [...node.querySelectorAll('.entry')].map(e => [e.innerText.split('\\n')[0].trim(), e.getBoundingClientRect().top - Math.max(...[...node.querySelectorAll('p, li, h3')]
             .filter(o => o.compareDocumentPosition(e) & 4 && !o.contains(e)).map(o => o.getBoundingClientRect().bottom))])""")
         assert [name for name, _ in found] and len(found) == len(names) if names else not found, (words, found)
-        assert all(name in shown and 14 <= gap <= 16 for name, (shown, gap) in zip(names, found)), (words, found)
+        assert all(name in shown and 18 <= gap <= 20 for name, (shown, gap) in zip(names, found)), (words, found)
     await page.context.close()
 
 
@@ -816,6 +816,88 @@ async def test_the_running_message_stays_until_the_answer_takes_its_place(world)
     await page.context.close()
 
 
+async def test_the_beginning_of_an_answer_never_disappears_before_the_answer(world):
+    """Nullion can take a beginning back and write another answer. Until that is there, the beginning stays."""
+    page = await world.phone()
+    world.model.release.clear()
+    await say(page, "slow heron")
+    await expect(page.locator(".msg.working")).to_be_visible(timeout=20000)
+    turn = await page.locator(".msg.working").get_attribute("data-turn")
+    await page.evaluate("""() => { window.gone = 0; window.begun = false; (function look() { const words = document.querySelector('#messages').textContent;
+        begun ||= words.includes('A first beginning'); if (begun && !words.includes('A first beginning') && ![...document.querySelectorAll('.msg.bot[data-id] strong')].some(node => node.textContent.includes('slow heron'))) gone++;
+        requestAnimationFrame(look); })(); }""")
+    await world.app.show("admin", {"t": "draft", "turn": turn, "text": "A first beginning"})
+    await expect(page.locator(".msg.draft")).to_have_text("A first beginning")
+    await world.app.show("admin", {"t": "draft", "turn": turn, "text": ""})
+    await world.app.show("admin", {"t": "status", "turn": turn, "text": "Reading more"})
+    await expect(page.locator(".msg.draft .now")).to_have_text("Reading more")
+    await asyncio.sleep(5)                                                         # The page has asked the computer meanwhile.
+    await expect(page.locator(".msg.draft")).to_contain_text("A first beginning")
+    await expect(page.locator(".msg.working")).to_have_count(0)
+    world.model.release.set()
+    await expect(page.locator(".msg.bot[data-id] strong", has_text="slow heron")).to_have_count(1, timeout=20000)
+    await expect(page.locator(".msg.draft, .msg .now")).to_have_count(0)
+    assert await page.evaluate("gone") == 0
+    # Work that ends without an answer takes its beginning with it.
+    await world.app.show("admin", {"t": "draft", "turn": "phone:nothing", "text": "Only begun"})
+    await expect(page.locator(".msg.draft")).to_be_visible()
+    await world.app.show("admin", {"t": "draft", "turn": "phone:nothing", "text": ""})
+    await expect(page.locator(".msg.draft")).to_have_count(0, timeout=8000)
+    await page.context.close()
+
+
+async def test_the_keyboard_goes_when_a_finger_scrolls_the_chat(world):
+    page = await world.phone(has_touch=True, is_mobile=True)
+    for number in range(6):
+        await say(page, f"plain scroll {number}\n\nmore\n\nmore")
+        await expect(page.locator(".msg.bot[data-id]").last).to_contain_text(f"scroll {number}", timeout=20000)
+    field, fingers = page.locator("#input"), Fingers(page, await page.context.new_cdp_session(page))
+    await field.fill("Not sent yet")
+    await field.focus()
+    await page.evaluate("document.querySelector('#messages').scrollTop -= 200")         # The page by itself.
+    await page.wait_for_timeout(300)
+    await expect(field).to_be_focused()
+    await fingers.go([(200, 400)], [(120, 404)])                                      # Sideways, as for a reply.
+    await expect(field).to_be_focused()
+    await fingers.go([(200, 300)], [(200, 420)])
+    await expect(field).not_to_be_focused()
+    await expect(field).to_have_value("Not sent yet")
+    await page.context.close()
+
+
+async def test_small_files_come_by_themselves_and_large_ones_after_a_tap(world, tmp_path):
+    from nullion.phone_chat import save_phone_message
+
+    page = await world.phone()
+    await new_chat(page)
+    await say(page, "plain files")
+    await expect(page.locator(".msg.bot[data-id]")).to_have_count(1, timeout=20000)
+    kept = []
+    for name, size in (("small.txt", 3_900_000), ("large.txt", 4_100_000)):
+        (tmp_path / name).write_bytes(b"a" * size)
+        kept.append(world.store.keep_file("admin", tmp_path / name))
+    asked, send = [], world.app._send_file
+
+    async def went(files):
+        return asked == [file["id"] for file in files]
+
+    async def counted(phone, user_id, file):
+        asked.append(file)
+        await send(phone, user_id, file)
+    world.app._send_file = counted
+    try:
+        save_phone_message(world.store, "admin", "bot", "Two files", files=kept)
+        await expect(page.locator(".msg.bot .file")).to_have_count(2, timeout=20000)
+        await until(lambda: went(kept[:1]))
+        await asyncio.sleep(1.5)
+        assert asked == [kept[0]["id"]]
+        await page.locator(".file", has_text="large.txt").click()
+        await until(lambda: went(kept))
+    finally:
+        world.app._send_file = send
+        await page.context.close()
+
+
 async def test_a_closed_app_gets_its_answer_later_and_only_once(world):
     page = await world.phone()
     world.model.release.clear()
@@ -1018,6 +1100,31 @@ async def test_a_tap_while_writing_presses_the_button_and_keeps_the_keyboard(wor
     await page.context.close()
 
 
+@pytest.mark.parametrize("focus", ["field", "button"])
+async def test_a_slow_press_near_the_end_hits_what_was_under_it(world, focus):
+    """The chat went to its end as soon as anything got or lost the focus, so the press landed beside the button."""
+    page = await world.phone()
+    for number in range(5):
+        await say(page, f"plain press {number}\n\nmore\n\nmore")
+        await expect(page.locator(".msg.bot[data-id]").last).to_contain_text(f"press {number}", timeout=20000)
+    await page.evaluate("""() => { const last = [...document.querySelectorAll('.msg.bot[data-id]')].at(-1), hit = window.hit = [];
+        last.insertAdjacentHTML('afterbegin', '<p><button id="one">One</button></p><p><a id="two" href="#x">Two</a></p>');
+        addEventListener('click', event => { event.preventDefault(); hit.push(event.target.id); }, true); }""")
+    for name in ("one", "two"):
+        await page.locator("#input" if focus == "field" else "#attach").focus()
+        await page.wait_for_timeout(900)
+        place = await page.evaluate("() => { const list = document.querySelector('#messages'); list.scrollTop = 1e6; list.scrollTop -= 40; return list.scrollTop; }")
+        await page.wait_for_timeout(100)
+        box = await page.locator(f"#{name}").bounding_box()
+        await page.mouse.move(box["x"] + 6, box["y"] + 3)
+        await page.mouse.down()
+        await page.wait_for_timeout(200)
+        assert await page.evaluate("document.querySelector('#messages').scrollTop") == place
+        await page.mouse.up()
+    assert await page.evaluate("hit") == ["one", "two"]
+    await page.context.close()
+
+
 async def test_commands_are_offered_and_only_sent_by_a_second_tap(world):
     page = await world.phone(has_touch=True)
     offered, field = page.locator("#commands button"), page.locator("#input")
@@ -1136,9 +1243,11 @@ async def test_the_end_stays_in_view_with_the_keyboard_and_a_larger_field(world)
     await page.evaluate("slide(500)")
     await asyncio.sleep(0.05)
     fingers = Fingers(page, await page.context.new_cdp_session(page))
-    await fingers.go([(195, 200)], [(195, 420)])
+    for _ in range(2):                   # The keyboard goes with the first, and the chat gets its room.
+        await fingers.go([(195, 200)], [(195, 420)])
+    await page.evaluate("slide(844)")
     await asyncio.sleep(1)
-    assert await page.evaluate(left) > 100
+    assert await page.evaluate(left) > 50
     await page.context.close()
 
 
@@ -1497,10 +1606,17 @@ async def test_an_icon_added_again_says_what_to_do_and_a_new_link_works(world):
     again = await icon(link)
     status = again.locator("#pair-status")
     await expect(status).to_contain_text("another Nullion icon", timeout=20000)
-    await expect(again.locator("#code")).to_have_value(link.split("#")[1])
-    await again.get_by_role("button", name="Connect").click()       # It tries the same code once more.
-    await expect(status).to_have_text("Pairing…")
-    await expect(status).to_contain_text("another Nullion icon", timeout=20000)
+    await expect(status).to_contain_text("still has an old link")
+    await expect(again.locator("#code")).to_have_value("")
+    # The icon keeps its address. Opened again, it doesn't bring the used code back and doesn't try it either.
+    await again.goto("about:blank")
+    await again.goto(link)
+    await expect(status).to_contain_text("still has an old link", timeout=20000)
+    await expect(again.locator("#code")).to_have_value("")
+    # A new link pasted there works.
+    await again.fill("#code", world.store.pairing_address(SERVER, "admin"))
+    await again.get_by_role("button", name="Connect").click()
+    await expect(again.locator("#state")).to_have_text("Connected", timeout=20000)
     await first.reload()
     await expect(first.locator("#state")).to_have_text("Connected", timeout=20000)
     fresh = await icon(world.store.pairing_address(SERVER, "admin"))

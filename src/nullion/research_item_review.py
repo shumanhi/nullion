@@ -376,6 +376,58 @@ def _comparison_details(plan, subject):
     return [spec for spec in details if spec.get('required', True)] or details
 
 
+def _left_open(field):
+    """Whether this detail is shown with a mark, because its page does not settle it."""
+    return field.kind == 'fact' and bool(field.unclear or field.value is None and field.statement and not field.ordering_year)
+
+
+def with_marked_judgment(item, plan):
+    """Mark the writer's own judgment about an item if it speaks of a detail that is marked itself. The judgment can't be surer than that."""
+    from nullion.research_ranking import word_beginnings
+
+    def words(text):
+        return {word for word in re.findall(r'\w+', word_beginnings(text.casefold())) if len(word) > 3 and word.isalpha() or word[0] >= '\u3040'}
+
+    fields = item.presentation.fields
+    proven = set().union(*(words(field.label) for field in fields if field.kind == 'fact' and field.confirmed and not _left_open(field)))
+    unsure = set().union(*(words(field.label) - proven or words(field.label) for field in fields if _left_open(field)))
+    rows = tuple(replace(field, rests_on_open=True) if spec.get('presentation') == 'synthesis' and field.value is not None
+                 and field.statement and unsure & words(field.statement) else field
+                 for spec, field in zip(plan['fields'], fields, strict=True)) if unsure else fields
+    return item if rows == fields else replace(item, presentation=replace(item.presentation, fields=rows))
+
+
+def with_values_before(items, picked):
+    """Keep what the answer before showed with a mark for an entry whose open details were looked up again and are still open.
+
+    A plan can name the same detail in other words. Without any value of its own the entry then gets the earlier one under the earlier name.
+    """
+    from nullion.evidence_alignment import title_key
+
+    if not picked:
+        return items
+    names = [title_key(item.presentation.title) for item in items]
+    marked, pages = ({title_key(title): value for title, value in (picked.get(key) or {}).items()} for key in ('marked', 'open_details'))
+    # Two entries of one name can't be told apart.
+    return [_with_value_before(item, marked[name], pages[name]) if marked.get(name) and pages.get(name) and names.count(name) == 1 else item
+            for item, name in zip(items, names, strict=True)]
+
+
+def _with_value_before(item, before, page):
+    from nullion.evidence_alignment import title_key
+
+    rows, left = [], {title_key(label): (label, text) for label, text in before.items()}
+    for field in item.presentation.fields:
+        known = left.pop(title_key(field.label), None) if field.kind == 'fact' else None
+        empty = field.value is None and not field.statement and not field.unclear
+        rows.append(replace(field, statement=known[1], source_url=page) if known and empty else field)
+    # A name or a judgment is no value.
+    if not any(field.kind == 'fact' and (field.value or field.statement or field.unclear) and not spec.get('presentation')
+               for spec, field in zip(item.review.plan['fields'], rows, strict=True)):
+        rows += [ResearchItemField(label, 'fact', None, statement=text, source_url=page) for label, text in left.values()]
+    return replace(item, presentation=replace(item.presentation, fields=tuple(rows)))
+
+
 def with_open_details(item, plan):
     """Name what a compared item leaves open. Any other list says it below the items instead."""
     if not plan.get('requested_subjects') or item.requested_subject is None:

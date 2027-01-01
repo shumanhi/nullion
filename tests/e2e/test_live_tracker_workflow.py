@@ -1389,7 +1389,7 @@ def test_chat_delete_requires_confirming_the_exact_named_tracker(live_fixture, m
             assert app.state.live_tracker_store.get(tracker["id"])
             composer.fill("1")
             composer.press("Enter")
-            expect(page.locator("#messages")).to_contain_text("Deleted live tracker")
+            expect(page.locator("#messages")).to_contain_text("TRACKER DELETED")
             assert app.state.live_tracker_store.get(tracker["id"]) is None
             assert app.state.live_tracker_store.get(neighbor["id"])
             assert not errors, errors
@@ -1442,7 +1442,7 @@ def test_chat_delete_requires_confirming_the_exact_named_tracker(live_fixture, m
             callback = SimpleNamespace(message=message, from_user=message.from_user,
                 data=buttons[0].callback_data, answer=message.answer)
             asyncio.run(service.on_callback_query(SimpleNamespace(callback_query=callback), context))
-            assert any("Deleted live tracker" in value for value in wire), wire
+            assert any("TRACKER DELETED" in value for value in wire), wire
             assert app.state.live_tracker_store.get(tracker["id"]) is None
             assert app.state.live_tracker_store.get(neighbor["id"])
             return
@@ -1465,7 +1465,7 @@ def test_chat_delete_requires_confirming_the_exact_named_tracker(live_fixture, m
         if decision == "approve":
             from nullion.tools import ToolExecutor, ToolInvocation
 
-            assert "Deleted live tracker" in json.dumps(result.json())
+            assert "TRACKER DELETED" in json.dumps(result.json(), ensure_ascii=False)
             approval = f.runtime.store.get_approval_request(card["approval_id"])
             followup = ToolExecutor(store=f.runtime.store, registry=f.registry).invoke(
                 ToolInvocation("different-invocation", "delete_live_tracker", approval.requested_by, {"id": tracker["id"]}))

@@ -245,3 +245,64 @@ def test_picking_an_option_answers_the_newest_menu_and_confirms_nothing():
     saved = turn_choice_fields(turn.state['response_presentation'], turn.final_text)
     # The first option is a new message. A confirmation only ever comes from the card of the action itself.
     assert recorded_choice_label(saved, 1) == 'Reservarlo' and 'pending_request' not in saved and 'needs_input' not in saved
+
+
+def _listed(*rows):
+    """Entries as (name, page, labels that are still open)."""
+    from types import SimpleNamespace as Row
+
+    return [Row(review=Row(status=Row(unanswered_fields=[{'kind': kind, 'label': label} for kind, label in open_])),
+                presentation=Row(title=name, direct_page=None, listed_url=page, source_url=None, fields=())) for name, page, open_ in rows]
+
+
+PRICE = ('fact', 'Gesamtpreis · 8. Januar')
+WRITTEN = {'question': 'Und nun?', 'options': ['Karte zeigen', 'Andere Häuser']}
+
+
+def test_a_list_with_open_details_offers_to_get_them_first_and_keeps_their_pages():
+    from nullion.next_steps import pages_of_option, with_open_details
+    from nullion.turn_dispatch_choices import turn_choice_fields
+
+    items = _listed(('Haus Süd', 'https://eins.test/a', []), ('北館', 'https://zwei.test/c?von=1', [PRICE]))
+    menu = with_open_details(WRITTEN, items)
+    assert len(menu['options']) == 3 and menu['options'][1:] == WRITTEN['options']
+    assert '北館' in menu['options'][0] and PRICE[1] in menu['options'][0] and 'Haus Süd' not in menu['options'][0]
+    reply = '\n'.join(f'{number}. {text}' for number, text in enumerate(menu['options'], 1))
+    saved = turn_choice_fields({'numbered_choices': menu['options'], 'choice_settings': menu['settings']}, reply)
+    assert pages_of_option(saved, 1).endswith('- 北館: https://zwei.test/c?von=1')
+    assert not any(pages_of_option(saved, number) for number in (0, 2, 3, 4)) and not pages_of_option({}, 1)
+    alone = with_open_details('nothing_next', items)
+    assert len(alone['options']) == len(alone['settings']) == 2
+
+
+@pytest.mark.parametrize('menu, rows', [
+    (WRITTEN, [('A', 'https://eins.test/a', [])]),  # Nothing is open.
+    (WRITTEN, [('A', None, [PRICE])]),  # No page to go on from.
+    # A page that is not public or acts when it opens, and a title that would name a website.
+    (WRITTEN, [('A', 'http://localhost/a', [PRICE]), ('B', 'https://eins.test/cart/add?id=1', [PRICE])]),
+    (WRITTEN, [('Haus https://boese.test/z', 'https://eins.test/a', [PRICE]), ('boese.com', 'https://eins.test/b', [PRICE])]),
+    (WRITTEN, [('A', 'https://eins.test/a', [('source_link', 'Link')])]),
+    ('user_opt_out', [('A', 'https://eins.test/a', [PRICE])]), (None, [('A', 'https://eins.test/a', [PRICE])])])
+def test_no_other_menu_changes(menu, rows):
+    from nullion.next_steps import with_open_details
+
+    assert with_open_details(menu, _listed(*rows)) == menu
+
+
+def test_an_entry_that_was_just_looked_up_is_not_offered_again():
+    from nullion.next_steps import settings_of_option, with_open_details
+
+    rows = _listed(('Haus Süd', 'https://eins.test/a', [PRICE]), ('北館', 'https://zwei.test/c', [PRICE]))
+    first = with_open_details(WRITTEN, rows[:1])
+    tried = settings_of_option({'choice_settings': first['settings']}, 1)
+    assert with_open_details(WRITTEN, rows[:1], tried=tried) == WRITTEN
+    assert list(with_open_details(WRITTEN, rows, tried=tried)['settings'][0]['open_details']) == ['北館']
+
+
+def test_only_a_list_leaves_the_option_for_missing_details_to_the_runtime():
+    from nullion.next_steps import ask_for_next_steps
+
+    for fields, added in (({'items': {}}, True), ({'answer': {}}, False)):
+        asked = ask_for_next_steps({'tools': [{'name': 'form', 'input_schema': {'properties': fields}}]}, 'form')
+        said = asked['tools'][0]['input_schema']['properties']['next_steps']['description']
+        assert ('is added for you' in said) is added and ('the first option gets exactly that' in said) is not added and '{' not in said + asked['system']

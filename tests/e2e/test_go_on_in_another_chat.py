@@ -334,3 +334,19 @@ def test_a_number_chooses_only_when_it_quotes_the_question_and_not_the_persons_o
     row = {"id": 5, "role": quoted, "text": words[quoted], "metadata": {"runtime_turn_id": f"{WEB}-5"}}
     seen, _ = ask(world, WEB, "1", reply_context=reply_context(row, "web", has_files=photo and quoted == "user"))
     assert any(sign in seen[-1] for sign in ("Structured numbered-option selection 1", "Selected option 1:")) is chooses
+
+
+@pytest.mark.parametrize("number,reads_anew", [("1", True), ("2", False)])
+def test_getting_missing_details_reads_their_pages_instead_of_the_saved_ones(world, monkeypatch, number, reads_anew):
+    from nullion import chat_operator
+    from nullion.conversation_runtime import ConversationTurn, ConversationTurnDisposition
+
+    world[0].store.add_conversation_turn(ConversationTurn(
+        f"{WEB}-5", WEB, "b", None, ConversationTurnDisposition.INDEPENDENT, "Häuser am Hafen?", "completed", datetime.now(UTC) - timedelta(minutes=5)))
+    looked = []
+    monkeypatch.setattr(chat_operator, "_nearest_parent_with_reads", lambda *given, **fields: looked.append(given) and None)
+    page = "https://haus.test/a?von=2031-01-08"
+    said(world[0], WEB, "Häuser am Hafen?", "Haus Süd, 100 €\n\nWeiter?\n\n1. Gesamtpreis holen\n2. 地図を見る",
+         numbered_choices=["Gesamtpreis holen", "地図を見る"], choice_settings=[{"open_details": {"Haus Süd": page}, "marked": {}}, {}])
+    seen, _ = ask(world, WEB, number)
+    assert (page in seen[-1]) is reads_anew and bool(looked) is not reads_anew

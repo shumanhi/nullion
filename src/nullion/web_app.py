@@ -970,7 +970,7 @@ _HTML = r"""<!DOCTYPE html>
 <style>
   :root {
     /* The spacing of the chat. The phone app (phone_server/public/app.css) has the same values. */
-    --message-line: 1.3; --message-gap: 6px; --message-entry: 15px; --message-pad: 8px 14px; --answer-pad: 10px 14px;
+    --message-line: 1.3; --message-gap: 11px; --message-entry: 19px; --message-row: 2px; --message-pad: 8px 14px; --answer-pad: 10px 14px;
     --select-chevron: url("data:image/svg+xml,%3Csvg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%237b879d' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
     --accent2: var(--accent-text);
     --inset-highlight: 0 0 transparent;
@@ -2043,14 +2043,14 @@ _HTML = r"""<!DOCTYPE html>
   .msg.bot .bubble { white-space: normal; }
   .bubble ul, .bubble ol {
     margin: var(--message-gap) 0 var(--message-gap) 20px; padding: 0;
-    display: grid; gap: 3px;
+    display: grid; gap: var(--message-row);
   }
   .message-gap { display: block; height: var(--message-gap); }
   .bubble :is(br, .message-gap):has(+ :is(ul, ol, .message-heading, .message-table-wrap, .message-quote)) { display: none; }
   .bubble li { padding-left: 2px; }
   /* The next entry of a list, each with a name of its own, stands clearly apart from the one above it. */
   .bubble .message-entry, .message-gap.message-entry { height: auto; margin-top: var(--message-entry); }
-  .bubble li.message-entry { margin-top: calc(var(--message-entry) - 3px); }  /* The list adds its own 3 px. */
+  .bubble li.message-entry { margin-top: calc(var(--message-entry) - var(--message-row)); }  /* The list adds its own. */
   /* The numbered options below an answer, while they can be picked */
   .bubble .choice-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 11px 0 var(--message-gap); list-style: none; }
   .bubble .choice-list > li {
@@ -3352,8 +3352,9 @@ _HTML = r"""<!DOCTYPE html>
     html[data-window=mac]:not([data-full-screen]) .page:not(.page-settings) .page-top { padding-left: 68px; }
     #window-offline.shown { left: 0; }
   }
-  .bubble .message-heading { font-size: 1em; line-height: inherit; margin: var(--message-entry) 0 3px; font-weight: 600; }
+  .bubble .message-heading { font-size: 1em; line-height: inherit; margin: var(--message-entry) 0 7px; font-weight: 600; }
   .bubble .message-heading:first-child { margin-top: 0; }
+  .bubble .message-heading + :is(ul, ol) { margin-top: 7px; }
 </style>
 </head>
 <body>
@@ -20546,6 +20547,7 @@ def create_app(runtime, orchestrator, registry):
                         health_store_path=tracker_health_path,
                         publish_web_delivery=_publish_cron_web_delivery,
                         load_current_job=load_current_cron_job,
+                        share_result=partial(share_cron_result, app_deliveries),
                     ),
                     origin_conversation_id=(
                         principal_id
@@ -29524,32 +29526,9 @@ def _web_direct_tool_result_resume_payload(
     approval_resume_projection: Mapping[str, object] | None = None,
 ) -> dict[str, Any]:
     tool_results = [*list(prior_tool_results or ()), tool_result]
-    from nullion.approvals import is_calendar_change_approval
-    from nullion.response_sanitizer import native_filesystem_receipt_reply
-    native_receipt = native_filesystem_receipt_reply(tool_result)
-    if native_receipt:
-        final_text = native_receipt
-    elif (
-        str(getattr(tool_result, "tool_name", "") or "") == "email_send"
-        and normalize_tool_status(getattr(tool_result, "status", "")) == "completed"
-        and isinstance(getattr(tool_result, "output", None), dict)
-    ):
-        from nullion.approval_resume import direct_approved_reply
+    from nullion.chat_operator import _approved_pending_tool_resume_reply
 
-        final_text = direct_approved_reply(runtime.store, approval, tool_result,
-                                           _web_completed_email_send_summary(tool_result))
-    elif is_calendar_change_approval(approval):
-        from nullion.chat_operator import _approved_pending_tool_resume_reply
-
-        final_text = _approved_pending_tool_resume_reply(tool_result, store=runtime.store, approval=approval)
-    elif normalize_tool_status(getattr(tool_result, "status", "")) == "completed":
-        output = tool_result.output if isinstance(tool_result.output, dict) else {}
-        final_text = str(output.get("message") or output.get("summary") or output.get("result") or "Done.").strip()
-    else:
-        final_text = (
-            f"I could not complete the approved {tool_result.tool_name} action: "
-            f"{tool_result.error or 'unknown error'}"
-        )
+    final_text = _approved_pending_tool_resume_reply(tool_result, store=runtime.store, approval=approval)
     from nullion.approval_resume import scheduled_email_flow
 
     artifacts = []

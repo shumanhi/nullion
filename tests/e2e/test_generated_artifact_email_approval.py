@@ -183,7 +183,7 @@ def test_generated_invitation_and_complete_draft_reach_native_confirmation_witho
                     approval_id=runtime.store.list_suspended_turns()[0].approval_id
                     approved=client.post('/api/approve/'+approval_id,json={'mode':'once'},headers={'x-nullion-csrf':csrf})
                     assert approved.status_code==200,approved.text
-                    assert 'Email sent' in str(approved.json().get('resume',{}).get('text')),approved.text
+                    assert 'email sent' in str(approved.json().get('resume',{}).get('text')).lower(),approved.text
         else:
             from playwright.sync_api import expect
             from tests.e2e.test_web_surface_contracts import _UvicornThread, _free_port, _open_page

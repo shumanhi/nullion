@@ -946,10 +946,19 @@ def _recover_local_output_scope(batch, context, arguments, *, speculative=False)
 def _scope_invocation(batch, context, arguments):
     from nullion.retained_work_context import INSPECT_TOOL
 
+    from nullion.turn_context_policy import correctable_action_goals
+
     state = batch.state
+    if not (context.get("scheduled_task_run") or state.get("is_request_recovery")):  # Those keep their first choice.
+        context["_correctable_action_goals"] = correctable_action_goals(batch.results, state.get("invocation_metadata") or {})
+        context["_nothing_read_yet"] = all(row.tool_name == "request_tool_scope" for row in batch.results)
     context["_runtime_unavailable_artifact_producers"] = list(dict.fromkeys(_unavailable_producers(batch)))
     if state.get("scheduled_artifact_recovery"):
-        context["scheduled_report_pending_outcome_ids"] = sorted(_scheduled_report_pending_outcomes(state))
+        from nullion.request_outcomes import with_grouped_proofs
+
+        pending_ids = context["scheduled_report_pending_outcome_ids"] = sorted(_scheduled_report_pending_outcomes(state))
+        if pending_ids:
+            arguments = with_grouped_proofs(arguments, pending_ids, state["workflow_checkpoint"].outcomes)
     if state.get("retained_public_scope_repair") == "requested":
         context["_retained_public_scope_repair"] = True
     if state.get("artifact_packaging_selection_required") and (state.get("artifact_packaging_request") or {}).get(
@@ -1211,8 +1220,10 @@ def _prepare_invocation(batch: _ToolBatch, call: _ToolCall, block: dict):
         invocation_context["_active_code_mode_session_id"] = batch.state["code_mode_session_id"]
     scope_inspection_only = False
     if call.name == "request_tool_scope":
+        from nullion.agent_turn.discovery import without_saved_details
+
         invocation_arguments, scope_inspection_only = _scope_invocation(
-            batch, invocation_context, invocation_arguments
+            batch, invocation_context, without_saved_details(batch.state, invocation_arguments)
         )
     elif call.name in BROWSER_PAGE_READERS or call.name in {
         "code_mode",
@@ -1276,7 +1287,8 @@ def _bind_invocation(batch, call, invocation_context, invocation_arguments):
         "tool_use_id": call.call_id,
         "arguments": dict(
             invocation_arguments
-            if call.name == "request_tool_scope" and invocation_context.get("artifact_packaging_request")
+            if call.name == "request_tool_scope" and (invocation_context.get("artifact_packaging_request")
+                or "proofs" in call.arguments)
             else call.arguments
         ),
         "model_iteration": batch.state.get("iterations"),

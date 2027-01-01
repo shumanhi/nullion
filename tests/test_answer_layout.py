@@ -310,6 +310,9 @@ def test_a_sign_or_note_of_the_page_keeps_its_meaning():
     from nullion.research_presentation import explain_mark_once
 
     assert explain_mark_once(f'9 € ‡\na {UNSURE}\nb {UNSURE} [n](u)') == f'9 € ‡\na §\nb § [n](u)\n\n§ {UNSURE[1:-1]}'
+    # Several in one place are one mark, and alone it keeps its words.
+    assert explain_mark_once(f'a {UNSURE} {UNSURE} {UNSURE}\nb') == f'a {UNSURE}\nb'
+    assert explain_mark_once(f'a {UNSURE} {UNSURE}\nb {UNSURE}') == f'a ‡\nb ‡\n\n‡ {UNSURE[1:-1]}'
     own = f'‡ § ¶\na {UNSURE}\nb {UNSURE}'
     assert explain_mark_once(own) == own
     holiday = 'Nord: 9 bis 17 (Not confirmed: 元日)\nOst: 9 bis 18 (Not confirmed: 元日)'

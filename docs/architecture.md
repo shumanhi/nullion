@@ -525,6 +525,10 @@ is its headline and saves nothing: a number after a reply that is only a questio
 together with the answer it was written for (`menu_below`), and it is only shown if at least half of that answer's words are still in the reply. If another
 text took the answer's place, there is no menu. An unfinished answer from the web without a menu of its own gets `GO_ON` here too, and a request
 that its total limit ended gets only `GO_ON`. A choice that Nullion needs, the card at a limit and a question about tracking come first, because a number can mean only one menu.
+If entries of a list still lack a detail that was asked for, or show it only in part, code puts an option that gets it first (`with_open_details`), so the answer never
+waits for another visit. Its `choice_settings` keep the page of each such entry, and the request that picks the option starts from those pages.
+The saved pages of the earlier answer are not offered to that request, because they left exactly this open. The settings also keep what stood there with a mark. If the visit settles nothing, the new answer shows that value with its mark again (`with_values_before`) and doesn't offer
+the same entries once more. The writer's own judgment about an entry gets the mark too if it speaks of a marked detail (`with_marked_judgment`).
 Jobs, planned lookups, exact formats and people who turned suggestions off get none. The writer can say that nothing sensible comes next. An answer without
 a menu is still delivered, and `writer_next_steps` in the timing record says what became of it. Picking an option is a new message and confirms nothing:
 booking, buying and sending still ask on their own card.
@@ -573,6 +577,7 @@ although pages were opened (`_unmet_pages`); there the opened pages decide which
 whether a fact is for other days or another size: it copies the page's words that name those (`only_for`), and only if they
 stand on the page does the fact count as a part. If the visit brings enough items that fit, these earlier ones give way.
 Otherwise they still go out. `_operate_named_site` starts every such visit, once per request, and it ends after `SITE_WORKER_SECONDS` with what it has found by then.
+A visit sets up a search and reports the list. The results on that list are then opened together by code (`_entries_of_visit`), because their addresses carry the dates and other choices. A plan can skip the visit with a results address that already has these values (`backup_public_pages`).
 If no item has a required detail after a visit that was for it, the note below the list says that the website didn't show it and links to where the visit ended
 (`details_a_visit_did_not_show`). Such a page counts as listed, never as opened, so it proves nothing. No goal with a saved detail of the person that the
 request lacks reaches a website, and after private reads only a website that the user or the plan chose is visited. A job, a file delivery and an account answer have other forms and don't ask this way.
@@ -792,6 +797,13 @@ check the result first. If it only read, the reader is asked to send it again.
 Work before the pause that is not known here, such as a helper's, counts as a change. A change that Nullion ran but
 could not record is not seen.
 
+A deletion asks once. Deleting a live tracker always shows a card. Deleting a scheduled task or a calendar event shows
+one unless a lasting permission or the approval settings allow it, and forgetting memories shows one for several at once
+or after other sources were read. `deletion_card_guidance` tells the model which of the first three show a card for this
+person now. It doesn't ask in text before a card, and asks once in text where there is none. `approved_action_message`
+writes the one message after a yes, for every chat: what was done to what, and one line. A yes for a tracker, a task or
+a memory that is already gone says so and deletes nothing.
+
 One-time tool consent binds the native request identity, principal and arguments.
 The decision and its grant are persisted together. A durable execution claim
 consumes the approval before the effect, independently of the continuation claim.
@@ -933,6 +945,11 @@ because it went in circles gets no Continue. Scheduled jobs keep their own choic
 A job at its limit tells the person once. A delivered message ends with the open goals (`_open_parts_note`), and no card follows.
 A report says "Couldn’t confirm", because its text or file can still hold what the goal could not prove.
 An unfinished report without a limit does the same wherever its message would only say that checks remain (`_with_unchecked_parts`).
+Three or more goals that differ only in a name or a number become one row, "A, B, C: what is open" (`_said_once`). It compares the texts and
+knows no language.
+Once a job's file is written, the model only records the proof for the goals that are still open (`final_evidence_update`). One entry can name every fact
+that the same result proves (`grouped_proofs_schema`, the same form as in a chat answer). If an answer settles only some of the goals, the rest is
+asked for again, up to three times in all. An answer that settles none is the last.
 A page that was shown to the model in full can prove that something isn't on it, in a web answer and in a job's report file
 (`reviewed_scope` in `_evidence`). Any other job can't use it, so an alert never rests on it.
 Doctor's card is only for a run whose message did not arrive. `scheduled_budget.ContinuationCard` keeps it to one open card per job:
@@ -1007,6 +1024,8 @@ just to issue a redundant `done` action.
   Its text proves no fact of a web answer, a report or a job.
 - **Where its text goes:** to the model, and to the writer of a web answer, which doesn't see the conversation (`skill_guidance`).
   Long numbers from an own skill, such as a phone or an account, are kept out of search words like those from memory (`_saved_details`).
+  A page address in a plan is dropped before it can be opened if it carries such a number, or a name, street or email address of the person that the request does not have
+  (`without_saved_details`). The plan then goes on with its searches.
 - **Limit:** this guidance isn't counted in the writer's size limit. It can be up to 20,000 characters for each file that was read.
 
 ### History that stays in the database
@@ -1410,6 +1429,11 @@ clarification rather than a guessed deletion.
 A request can change a job and start it. The start waits until the change is done, and it runs only when the plan opened
 both actions and holds more required actions than changes and starts have completed (`_planned_start_after_change` in
 `agent_turn/policy.py`). So a new job never runs just because it was created, and a start never happens twice.
+A plan says once whether it reads, starts or changes saved jobs (`scheduler_effect_actions`). If that first choice doesn't fit the plan's own goal, the same
+request corrects it (`correctable_action_goals`). Most of these tools ask for no approval by default, so the limits are strict: the action goal was planned
+before anything was read, after it only the person's own jobs were read, and nothing was done yet. Otherwise only the person can add an action, and the
+model asks with numbered choices. A plan that looks up the job first and names the one action that follows keeps it. Jobs and recoveries never
+correct their first choice. Every permission, approval and block is still checked on the call itself.
 
 A message that this relationship check finds separate starts fresh: it gets none of Nullion's earlier answers and no
 picks by number (`_starts_a_new_request`). Every message without a linked request also gets a short list of the
@@ -1616,6 +1640,9 @@ as always, with all its checks, and then calls `AppDeliveries.share` with what i
 
 - **One stored result, one state per app.** Text and files are prepared once. Every app gets exactly these. No app has its
   own version, and no sender keeps its own list of apps.
+  This also holds for a job somebody starts by hand. The chat it was started in gets its result first, also if the job
+  normally reports to another app. A private Discord chat gets it with the other apps, because it only names the person
+  and not where to send. Only its status while it runs stays in that chat.
 - **Only the person's own apps.** `apps_of_person` decides. A group, a channel and another person never get a copy. Members
   have no web chat. An app that was disconnected meanwhile gets nothing.
 - **Once.** The state changes to `sending` before a send. After a restart or an unclear answer it is `unconfirmed` and is
@@ -1676,6 +1703,10 @@ it up in their own Cloudflare account (`phone_own_server.py`). A shared one for 
   anew or learns that it was removed, and shows it only for the pairing it came from.
 - **Old requests** wait behind one line at the end of the chat. A request opens by itself when it's new to this phone, when
   this chat asked for it, or while nothing was said after it. An alert about a request leads to it.
+- **The beginning of an answer stays** while the computer works on the request, also when Nullion takes it back and writes
+  another one (`take_back_reply`). It goes when the saved answer comes, or when the computer's list shows that the work is over.
+- **Files up to 4 MB come by themselves** when they get near the screen, larger ones after a tap. The page keeps at most 40
+  files or 80 MB, only while it's open.
 - **Files open in the app.** PDF pages are drawn by the computer and come as pictures, one by one, because an iPhone shows only
   the first page of a PDF inside an app. An HTML file goes into `/frame`, a page with headers of its own: scripts of the file,
   its forms and every request to the network are off, and it has no access to the app. The one script there is ours and is
@@ -2306,7 +2337,7 @@ back to captured text when line breaks or spaces differ. The citation carries th
 offset. An independently opened page can establish item identity through a
 captured name in the exact fact sentence. LlamaIndex locates the sentence and
 the alignment helper maps the name to its original character span. User-assigned publisher
-pages provide evidence for their assigned subjects. Discovery listings can
+pages provide evidence for their assigned subjects. So does a website visit whose row for the subject leads to one of these pages (`seen_on_visit`). Discovery listings can
 still provide item identity and context.
 
 The first searches of a plain web question start while its plan is still being written (`agent_turn/early_search.py`). The

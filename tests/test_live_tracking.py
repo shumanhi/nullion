@@ -274,6 +274,48 @@ def test_chat_tracker_delete_always_requires_exact_consent_and_replays_receipt(f
     assert stale.status == "failed" and stale.output["reason"] == "live_tracker_not_found"
 
 
+def test_a_yes_to_a_tracker_that_is_already_gone_says_so(fixture):
+    from nullion.approval_decisions import approve_request_with_mode
+    from nullion.approval_display import approved_action_message
+    from nullion.live_tracking_tools import register_live_tracker_tools
+    from nullion.tools import ToolExecutor, ToolInvocation
+
+    job = create(fixture)
+    fixture.registry.live_tracker_store_path = fixture.store.path
+    register_live_tracker_tools(fixture.registry)
+    executor = ToolExecutor(store=fixture.runtime.store, registry=fixture.registry)
+    calls = [ToolInvocation(key, "delete_live_tracker", job["principal_id"], {"id": job["id"]}) for key in ("a", "b")]
+    cards = [executor.invoke(call).output["approval_id"] for call in calls]
+    for card in cards:
+        approve_request_with_mode(fixture.runtime, card, mode="once", source="test")
+    first, second = map(executor.invoke, calls)
+    assert "TRACKER DELETED: " + job["name"] in approved_action_message(first)
+    assert second.status == "completed" and second.output["already_deleted"] is True
+    assert "action_receipt" not in second.output or second.output["action_receipt"].get("action") != "deleted"
+    assert "TRACKER ALREADY DELETED: " + job["name"] in approved_action_message(second)
+
+
+def test_the_first_delete_card_pauses_its_request(fixture):
+    """A card made by the tool names no chat. The request went on without waiting and asked a second time."""
+    from nullion.agent_turn.approvals import _ensure_runtime_approval_for_required_result
+    from nullion.live_tracking_tools import register_live_tracker_tools
+    from nullion.tools import ToolExecutor, ToolInvocation
+
+    job, store = create(fixture), fixture.runtime.store
+    fixture.registry.live_tracker_store_path = fixture.store.path
+    register_live_tracker_tools(fixture.registry)
+    flow = {"conversation_id": "telegram:1", "conversation_turn_id": "turn-1"}
+    call = ToolInvocation("call-1", "delete_live_tracker", job["principal_id"], {"id": job["id"]}, flow_context=flow)
+    refused = ToolExecutor(store=store, registry=fixture.registry).invoke(call)
+    waits = lambda asked: _ensure_runtime_approval_for_required_result(
+        store, invocation=asked, result=refused, tool_registry=fixture.registry)
+    other = ToolInvocation("call-2", call.tool_name, call.principal_id, call.arguments, flow_context=flow)
+    stranger = ToolInvocation("call-1", call.tool_name, "telegram:999", call.arguments, flow_context=flow)
+    assert waits(other) is None and waits(stranger) is None
+    assert waits(call) == refused.output["approval_id"]
+    assert len(store.list_approval_requests()) == 1
+
+
 def test_capacity_leases_survive_worker_restart_and_only_one_result_can_finish(fixture):
     a = create(fixture)
     create(fixture, request_key="b")

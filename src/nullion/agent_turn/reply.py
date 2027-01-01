@@ -760,6 +760,7 @@ class _ResearchReply:
                 verified_items=self.items if self.itemized else None,
                 item_diagnostics=self.item_diagnostics if self.itemized else None,
                 ranking_reviews=self.ranking_reviews if self.itemized else None,
+                picked_details=(turn.state.get("tool_flow_context") or {}).get("picked_open_details"),
                 request_day=((turn.state.get("tool_flow_context") or {}).get("request_time_context") or {}).get(
                     "accepted_local_date"
                 ),

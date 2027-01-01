@@ -2345,18 +2345,18 @@ def recover_approved_scheduled_email(runtime, suspended_turn, turn_result, *, to
 
 
 def _approved_pending_tool_resume_reply(result: ToolResult, *, store=None, approval=None) -> str:
+    from nullion.approval_display import approved_action_failure, approved_action_message
     from nullion.approvals import is_calendar_change_approval
     if is_calendar_change_approval(approval):
-        from nullion.approval_resume import calendar_change_receipt, direct_approved_reply
-
-        completed = normalize_tool_status(result.status) == "completed" and not result.error
-        return direct_approved_reply(store, approval, result, calendar_change_receipt(result) if completed
-                                     else _approved_pending_tool_resume_reply(result))
-    summaries = _completed_email_send_summaries([result])
-    if summaries:
         from nullion.approval_resume import direct_approved_reply
 
-        return direct_approved_reply(store, approval, result, "\n\n".join(summaries))
+        completed = normalize_tool_status(result.status) == "completed" and not result.error
+        return direct_approved_reply(store, approval, result, approved_action_message(result) if completed
+                                     else _approved_pending_tool_resume_reply(result))
+    if done := approved_action_message(result, approval):
+        from nullion.approval_resume import direct_approved_reply
+
+        return direct_approved_reply(store, approval, result, done) if result.tool_name == "email_send" else done
     output = result.output if isinstance(result.output, Mapping) else {}
     from nullion.response_sanitizer import _format_action_receipt, native_filesystem_receipt_reply
     native_receipt = (native_filesystem_receipt_reply(result) if result.tool_name=='terminal_exec'
@@ -2369,7 +2369,7 @@ def _approved_pending_tool_resume_reply(result: ToolResult, *, store=None, appro
             return value.strip()
     if normalize_tool_status(getattr(result, "status", None)) == "completed":
         return "Done."
-    return f"I could not complete the approved {result.tool_name} action: {result.error or 'unknown error'}"
+    return approved_action_failure(result)
 
 
 def _numbered_choice_command(runtime, message: str, *, chat_id, reply_context=None) -> str | None:
@@ -2507,6 +2507,7 @@ def _resume_turn_from_snapshot(
 ) -> _ApprovalResumeOutcome:
     """Word the continued request for a messaging chat."""
     from nullion.approval_continuation import continue_approved_request
+    from nullion.approval_display import approved_action_message
 
     done = continue_approved_request(
         runtime, suspended_turn, approval, orchestrator=agent_orchestrator,
@@ -2533,7 +2534,7 @@ def _resume_turn_from_snapshot(
         reply, is_suspended = _approval_marker_reply_if_actionable(runtime, done.next_approval_id)
         return _ApprovalResumeOutcome(reply, TurnOutcome.SUSPENDED if is_suspended else TurnOutcome.SUCCESS)
     if done.sent is not None:
-        return outcome(_completed_email_send_summaries([done.sent])[0], TurnOutcome.SUCCESS)
+        return outcome(approved_action_message(done.sent), TurnOutcome.SUCCESS)
 
     fulfilled = getattr(result, "response_fulfilled", None)
     reply, state = result.final_text or "Done.", TurnOutcome.SUCCESS
@@ -15381,9 +15382,11 @@ def _render_chat_turn(
         else ""
     )
     from nullion.intent_router import _matching_numbered_options
+    from nullion.next_steps import pages_of_option, settings_of_option
     from nullion.turn_dispatch_choices import accepted_words, conversation_choice_event, last_answer, recorded_choice_label
 
     choice_event, choice_number = conversation_choice_event(runtime.store, conversation_id, prompt)
+    picked_details = None
     previous_assistant_message = (reply_context_text
         or (choice_event["assistant_reply"] if choice_event is not None and choice_event.get("shown_instead") else None)
         or _previous_assistant_message(thread))
@@ -15403,7 +15406,9 @@ def _render_chat_turn(
         numbered_option_context = None
         if selected_label is not None:
             recorded_choice_turn_id = choice_event["turn_id"]
-            numbered_option_context = f"Structured numbered-option selection {choice_number}:\n{selected_label}"
+            numbered_option_context = (f"Structured numbered-option selection {choice_number}:\n{selected_label}"
+                                       + pages_of_option(choice_event, choice_number))
+            picked_details = settings_of_option(choice_event, choice_number) if pages_of_option(choice_event, choice_number) else None
     else:
         numbered_option_context = selected_numbered_option_context(prompt, previous_assistant_message)
     if recorded_choice_turn_id is not None:
@@ -15870,7 +15875,8 @@ def _render_chat_turn(
     saved_history_available = _saved_conversation_history_available(runtime, conversation_id)
     prior_tool_scopes = _recent_tool_scopes_for_context(
         runtime, conversation_id, anchor_turn_id=conversation_result.turn.parent_turn_id)
-    retained_read_available = bool(
+    # Details that the saved pages left open need their own pages read now, so the saved ones are not offered.
+    retained_read_available = picked_details is None and bool(
         _nearest_parent_with_reads(runtime, conversation_id, conversation_result.turn, runtime.active_tool_registry))
     turn_tool_evidence = build_turn_tool_evidence(
         user_message=effective_prompt,
@@ -16322,6 +16328,8 @@ def _render_chat_turn(
     if recorded_choice_turn_id is not None and conversation_result.turn.parent_turn_id == recorded_choice_turn_id:
         turn_tool_flow_context["answered_choice"] = {
             "question": str(choice_event.get("assistant_reply") or "").strip(), "selected": selected_label}
+    if picked_details is not None:
+        turn_tool_flow_context["picked_open_details"] = picked_details
     active_turn_tool_registry = _registry_with_inflight_revision_evidence(
         active_turn_tool_registry, runtime=runtime, conversation_id=conversation_id,
         principal_id=principal_id, decision=turn_dispatch_decision, base_registry=base_tool_registry,
@@ -16479,6 +16487,8 @@ def _render_chat_turn(
             # NOT as text in the system prompt — otherwise the model treats it as
             # background instructions and loses continuity entirely.
             phase_tracker.emit(PHASE_BUILD_CONTEXT, "running")
+            from nullion.approval_display import deletion_card_guidance
+
             orchestrator_conversation_history: list[dict[str, object]] = []
             orchestrator_conversation_history.append({
                 "role": "system",
@@ -16492,7 +16502,7 @@ def _render_chat_turn(
                             compact_message_only=_turn_tool_scope_uses_compact_delivery_contract(
                                 active_turn_tool_registry
                             ),
-                        ),
+                        ) + "\n" + deletion_card_guidance(runtime.store, principal_id),
                     }
                 ],
             })
@@ -18656,7 +18666,7 @@ def handle_chat_operator_message(
                     )
                     if resumed_reply is not None:
                         from nullion.chat_text import render_report_reply
-                        reply = f"{reply}\n\nContinuing the approved request...\n\n{render_report_reply(resumed_reply)}"
+                        reply = reply.with_result(render_report_reply(resumed_reply))
                 logger.info(
                     "Handled Telegram approval shorthand (chat_id=%s, text=%s, command=%s, result=%s)",
                     chat_id,
@@ -18864,7 +18874,7 @@ def handle_chat_operator_message(
             )
             if resumed_reply is not None:
                 from nullion.chat_text import render_report_reply
-                reply = f"{reply}\n\nContinuing the approved request...\n\n{render_report_reply(resumed_reply)}"
+                reply = reply.with_result(render_report_reply(resumed_reply))
     result = _classify_command_result(message, reply)
     logger.info(
         "Handled Chat operator command (chat_id=%s, command=%s, result=%s)",

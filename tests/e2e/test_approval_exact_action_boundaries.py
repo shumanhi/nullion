@@ -948,7 +948,7 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
         asyncio.run(service.on_callback_query(SimpleNamespace(callback_query=query), None))
         reply = "\n".join(deliveries) if with_files else deliveries[-1] if deliveries else ""
         if receipt_only:
-            assert sum("Email sent to" in text for text in deliveries) == 1, deliveries
+            assert sum("EMAIL SENT" in text for text in deliveries) == 1, deliveries
     else:
         reply = resume_approved_telegram_request(restarted, approval_id=approval_id, chat_id="123",
             agent_orchestrator=runner)
@@ -1000,14 +1000,13 @@ def test_scheduled_email_approval_sends_the_original_draft_once(tmp_path, monkey
         assert emitted_reports
     if with_files:
         assert uploaded == ({} if replaced else {path.name: data for path, data in chat_files.items()}), (reply, uploaded)
-        assert reply.count("比較結果と運賃の内訳") == 1 and reply.count("Email sent") == 1, reply
+        assert reply.count("比較結果と運賃の内訳") == 1 and reply.upper().count("EMAIL SENT") == 1, reply
     if receipt_only:
         assert resume_model_calls == []
         from html import unescape
 
-        assert unescape(reply).strip().removeprefix("✉️ ") == (
-            'Email sent to reader@example.test with subject "日次レポート".'
-        )
+        said = unescape(reply)
+        assert "EMAIL SENT: 日次レポート" in said and "To reader@example.test." in said, said
     if rejected_report:
         assert not any("比較結果と運賃の内訳" in part for part in deliveries)
     elif mixed_delivery:

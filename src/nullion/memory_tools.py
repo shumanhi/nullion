@@ -137,6 +137,18 @@ class MemoryToolRegistry(ToolRegistryOverlay):
         store.add_approval_request(approval)
         return waiting(approval)
 
+    def _names_of_answered_card(self, invocation: ToolInvocation) -> list[str]:
+        """What the card of this call named, if the user said yes to it."""
+        from nullion.approvals import ApprovalStatus
+
+        for approval in self._runtime.store.list_approval_requests():
+            context = approval.context or {}
+            if (approval.resource == invocation.tool_name and approval.requested_by == invocation.principal_id
+                    and approval.status is ApprovalStatus.APPROVED
+                    and context.get('approval_invocation_id') == invocation.invocation_id):
+                return [str(name) for name in context.get('memory_names') or ()]
+        return []
+
     def _forget(self, invocation: ToolInvocation, entries, failure):
         """Delete all the named memories, or none of them. An earlier text kept with one goes with it."""
         ids = invocation.arguments.get('memory_ids')
@@ -145,6 +157,10 @@ class MemoryToolRegistry(ToolRegistryOverlay):
         if not self._said_by_the_user(invocation.arguments.get('source_quote')):
             return failure('unverified_memory_source')
         saved = {entry.entry_id: entry for entry in entries}
+        if not saved.keys() & set(ids) and (names := self._names_of_answered_card(invocation)):
+            message = f"Already deleted from memory: {', '.join(names)}."
+            return ToolResult(invocation.invocation_id, invocation.tool_name, 'completed',
+                {'deleted': False, 'already_deleted': True, 'message': message, 'name': ', '.join(names), 'suppress_activity': True})
         if any(identity not in saved for identity in ids):
             return failure('memory_not_found')
         gone, store = tuple(saved[identity] for identity in dict.fromkeys(ids)), self._runtime.store

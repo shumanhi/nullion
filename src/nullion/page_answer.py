@@ -90,7 +90,7 @@ class PageFact(BaseModel):
         'asked or does not say what it holds for.'))] | None = None
     status: Annotated[Literal['supported', 'partial', 'contradicted'], Field(description=(
         'Omit when the text is what the quote says, also for a bad or negative fact, and for your own verdict on quoted facts. '
-        'partial: the quote leaves the text open. The reader sees that marked, so the text does not say it again. contradicted: the item fails this inclusion condition.'
+        'partial: the quote leaves the text open. The reader sees that marked, so the text does not say it again. No text calls a value verified or confirmed: that is decided after you. contradicted: the item fails this inclusion condition.'
         ))] = 'supported'
 
 
@@ -2754,6 +2754,18 @@ class _ItemCheck:
         self.names = tuple(dict.fromkeys(map(plain, (name, *names))))
         self.homes, self.named = {}, set()
 
+    def seen_on_visit(self, page, assigned):
+        """Whether a visit to a website saw this item there, and its row leads to one of the pages that the plan gave the item.
+
+        Such a row is about the same item, and a price for given days often stands only there. What a site adds behind the ? changes with each look.
+        """
+        def place(url):
+            parts = urlsplit(url)
+            return parts.hostname, parts.path.rstrip('/')
+
+        return page.worker is not None and bool({place(link['url']) for link in page.document['links'] if plain(link['text']) == plain(self.name)}
+                                                & set(map(place, assigned)))
+
     def at_home(self, page):
         """Whether the item is a place, such as a store, and the page is on its site."""
         if page.id not in self.homes:
@@ -2793,7 +2805,7 @@ class _ItemCheck:
         page = self.evidence.by_id.get(fact['page'])
         if page is None or page.invocation_id not in self.native:
             return 'unknown_page'
-        if allowed is not None and page.url not in allowed:
+        if allowed is not None and page.url not in allowed and not self.seen_on_visit(page, allowed):
             return 'not_an_assigned_page'
         if not (places := self.evidence.places(page, fact['quote'])):
             return 'quote_not_on_page'

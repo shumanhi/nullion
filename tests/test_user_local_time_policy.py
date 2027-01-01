@@ -60,9 +60,10 @@ def test_related_notices_share_user_clock_even_when_job_uses_utc(saved):
     instant = '2026-11-04T21:05:00+00:00'
     assert local_time(instant) == _time(instant, SimpleNamespace(schedule_timezone='UTC'))
     assert '4:05 PM EST' in _operator_timestamp_label(instant).replace(':00 PM', ' PM')
-    year = datetime.now().year
-    assert format_reminder_due_at(datetime.fromisoformat(f'{year}-11-04T21:05:00+00:00')) == '4 Nov at 4:05 PM'
-    assert format_reminder_due_at(datetime.fromisoformat(f'{year + 5}-11-04T21:05:00+00:00')) == f'4 Nov {year + 5} at 4:05 PM'
+    # The person's own year, which starts after the one in UTC. In December the clocks are always on standard time.
+    year = datetime.now(ZoneInfo('America/New_York')).year
+    assert format_reminder_due_at(datetime.fromisoformat(f'{year}-12-04T21:05:00+00:00')) == '4 Dec at 4:05 PM'
+    assert format_reminder_due_at(datetime.fromisoformat(f'{year + 5}-12-04T21:05:00+00:00')) == f'4 Dec {year + 5} at 4:05 PM'
     assert _format_calendar_datetime(instant) == 'Nov 4, 2026, 4:05 PM EST'
     assert _format_calendar_datetime('2026-11-05') == 'Nov 5, 2026'
     assert _format_calendar_datetime('2026-11-04T13:05:00', source_timezone='America/Los_Angeles') == 'Nov 4, 2026, 4:05 PM EST'

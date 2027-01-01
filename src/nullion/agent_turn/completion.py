@@ -205,6 +205,7 @@ def _finish_itemized_research(state, source_completed, *, reply=None, submitted=
             read_attempts=receipts,
             reached_call_limit=reached_call_limit,
             request_text=_public_read_request(state),
+            picked_details=(state.get("tool_flow_context") or {}).get("picked_open_details"),
             headline=answer_headline(state, state.get("itemized_layout")),
         )
     fulfilled = (
@@ -220,11 +221,16 @@ def _finish_itemized_research(state, source_completed, *, reply=None, submitted=
                 and (fulfilled or any(item.supports_follow_up for item in reviewed))
                 and not any(row.get("itemized", {}).get("exact_format_excerpt")
                             for row in checkpoint.outcomes.values())):
-            from nullion.next_steps import menu_below
+            from nullion.agent_turn.discovery import _only_public_results
+            from nullion.next_steps import menu_below, with_open_details
 
+            # A list from mails, files or accounts has nothing to get from a website.
+            picked = (state.get("tool_flow_context") or {}).get("picked_open_details")
+            public = _only_public_results([row for row in results if row.tool_name != "browser_run_task"])
+            menu = with_open_details(layout["next_steps"], reviewed, tried=picked) if public else layout["next_steps"]
             state = {
                 **state,
-                "response_presentation": {**(state.get("response_presentation") or {}), "next_steps": menu_below(layout["next_steps"], reply)},
+                "response_presentation": {**(state.get("response_presentation") or {}), "next_steps": menu_below(menu, reply)},
             }
     return _complete_agent_turn(
         state,
@@ -1691,6 +1697,8 @@ class _TurnCompletion:
                 options = written_options(self.final_text)
                 if not options:
                     self.final_text, options = offer_next_steps(self.final_text, menu, results)
+                    if options and menu.get("settings"):
+                        presentation["choice_settings"] = menu["settings"]
             if not options and offers_to_go_on:
                 self.final_text, options = offer_next_steps(self.final_text, menu_below(GO_ON, self.final_text), results)
                 if options:

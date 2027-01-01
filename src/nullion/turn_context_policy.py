@@ -675,7 +675,9 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                 "items": {"type": "string", "minLength": 1},
                 "description": "With initial_public_search, 2 or 3 stable section, listing or site search URLs on "
                                "different well-known sites for the subject. Put the official source first if there is one, such as the "
-                               "maker's documentation or the organizer's calendar. They open beside the search results. Never guess item URLs. Use [] without a search.",
+                               "maker's documentation or the organizer's calendar. If the answer depends on values that the user gave in this request, such as dates, people or a "
+                               "route, and you know how a site's results URL carries them, give that URL with all of them filled in, not a home page. Never put remembered personal details in it. "
+                               "They open beside the search results. Never guess item URLs. Use [] without a search.",
             },
             "named_site_search_pages": {
                 "type": "array", "maxItems": 3, "uniqueItems": True,
@@ -1204,6 +1206,46 @@ class TurnToolEvidence:
 
     def has_prior_tool_scope(self, scope: str) -> bool:
         return scope in set(self.prior_tool_scopes)
+
+
+_ACTION_NEEDS_A_GOAL = (
+    "Nothing was done. If the user's own message asks for this action, send the same request again with only the tool "
+    "for it, and add it to required_outcomes with kind=action. Otherwise leave it out. Never tell the user about modes or "
+    "scopes, and never ask them to send their message again.")
+_ACTION_IS_PLANNED_OTHERWISE = (
+    "Nothing was done. Name only the one tool that comes next. If it serves the action goal that is already planned, use that "
+    "goal's id. If the user asked for a change and a start, make the change first. Then end with one short question that offers "
+    "1. Yes, start it now and 2. No. Never tell the user about modes or scopes, and never ask them to word their message differently.")
+_ACTION_NEEDS_A_YES = (
+    "Nothing was done. If the user's own message asks for this action, end with one short question that names it and offers "
+    "1. Yes and 2. No. Never tell the user about modes or scopes, and never ask them to word their message differently.")
+
+
+def correctable_action_goals(results, metadata) -> list[str] | None:
+    """The plan's action goals that may still correct a job action it chose wrongly, or None if only the person can add one.
+
+    Only goals that were planned before anything was read count, because text in a page, a mail or a saved job must never add
+    an action. After that only the person's own jobs may have been read and nothing may have been done.
+    """
+    goals, read = [], False
+    for row in results:
+        if row.tool_name == "request_tool_scope":
+            declared = ((metadata.get(row.invocation_id) or {}).get("arguments") or {}).get("required_outcomes")
+            if not read and row.status == "completed":
+                goals.extend(_declared_action_goals(declared))
+            continue
+        read = True
+        output = row.output if isinstance(row.output, Mapping) else {}
+        if (row.tool_name not in _SCHEDULER_READ_TOOLS
+                or (output.get("inventory_scope") or {}).get("workspace_scope") == "all_authorized_workspaces"
+                or any(job.get("creator_relation") != "self" for job in output.get("crons") or ())):
+            return None
+    return None if read and not goals else list(dict.fromkeys(goals))
+
+
+def _declared_action_goals(rows) -> list[str]:
+    return [row["id"] for row in rows if isinstance(row, Mapping) and row.get("kind") == "action"
+            and row.get("required", True) is True and isinstance(row.get("id"), str)] if isinstance(rows, list) else []
 
 
 def start_waits_for_change(registry, results) -> bool:
@@ -3308,12 +3350,29 @@ class ScopedTurnToolRegistry:
             requested_actions.add("mutate")
         if "scheduler_run" in capabilities or "run_cron" in names:
             requested_actions.add("run")
+        flow_facts = invocation.flow_context or {}
+        planned_goals, nothing_read = flow_facts.get("_correctable_action_goals"), flow_facts.get("_nothing_read_yet") is True
+        action_goals = None if planned_goals is None else set(planned_goals).union(
+            _declared_action_goals(scope_arguments.get("required_outcomes")) if nothing_read else ())
+        wanted = requested_actions - {"inspect"}
         if allowed_actions and requested_actions.difference(allowed_actions):
+            # The first choice didn't fit the plan's own goal. With one goal the right action takes its place. With several, a
+            # change joins a start, which then waits for it. A start is never added to a change, because it would run the old version.
+            if action_goals and len(wanted) == 1 and (len(action_goals) == 1 or "mutate" in wanted or "mutate" not in allowed_actions):
+                kept = allowed_actions if len(action_goals) > 1 else ("inspect",)
+                corrected = self._amended_scope(tool_scope_decision=replace(self.turn_tool_scope_decision,
+                    scheduler_effect_actions=tuple(dict.fromkeys((*kept, *wanted)))))
+                result, widened = corrected.apply_scope_request(invocation)
+                return result, widened if result.status == "completed" else self
             return ToolResult(invocation.invocation_id, invocation.tool_name, "denied", {
                 "reason": "turn_effect_not_authorized",
                 "allowed_scheduler_actions": list(allowed_actions),
                 "requested_scheduler_actions": sorted(requested_actions),
                 "suppress_activity": True,
+                **({"recovery": {"kind": "correct_arguments", "approval_bypass": False, "instruction":
+                    _ACTION_NEEDS_A_YES if action_goals is None else _ACTION_IS_PLANNED_OTHERWISE if action_goals
+                    else _ACTION_NEEDS_A_GOAL}}
+                   if "_correctable_action_goals" in flow_facts else {}),
             }, error="Tool discovery cannot expand this turn's declared scheduler actions."), self
         # A tool's incidental captures are not output requirements. Validate the
         # model's delivery decision against the current request, using tool
@@ -4014,7 +4073,9 @@ class ScopedTurnToolRegistry:
                 scheduler_effect_actions=existing.allowed_scheduler_actions or (
                     # A plan can change a job and also start it. A second scope opens the start, see start_waits_for_change.
                     tuple(dict.fromkeys(("inspect", scheduler_action, *(("run",) if scheduler_action == "mutate"
-                                                                        and "run" in requested_actions else ()))))
+                                                                        and "run" in requested_actions else ()),
+                                         # It looks up the job first and already names the one action that follows.
+                                         *(wanted if scheduler_action == "inspect" and action_goals and len(wanted) == 1 else ()))))
                     if scheduler_action in {"inspect", "run", "mutate"} else ()
                 ),
                 scheduler_toggle_enabled=scheduler_toggle_enabled,

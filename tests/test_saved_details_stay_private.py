@@ -71,3 +71,23 @@ def test_a_piece_of_a_saved_number_or_another_spacing_never_leaves(text):
 def test_ordinary_dates_and_counts_beside_such_numbers_still_go_out(text):
     profile = "Address: 7 Fixture Lane, Apt 10\nPhone: 03 12 45 67 89"
     assert not _repeats_saved_details(text, "my question", profile=profile, memory="booking AB445566778899")
+
+
+@pytest.mark.parametrize(("address", "held"), [
+    ("https://a.test/s?ort=New+York&von=2031-01-08&bis=2031-01-09&personen=2", False), ("https://a.test/hotels/new-york?q=10+best", False),
+    ("https://a.test/form?who=Mira%20Fixture", True), ("https://a.test/in/mirafixture", True), ("https://a.test/?next=%2Fx%3Fmail%3Dmira%2540b.test", True),
+    ("https://a.test/?mail=mira@b.test", True), ("https://a.test/route?from=Fixture+Lane", True), ("https://a.test/route?from=77+Fixture", True),
+    ("https://a.test/call/212-555-0142", True), ("https://a.test/k?konto=445566778899", True), ("https://fixture.test/mira", False),
+    ("https://a.test?who=Mira+Fixture", True), ("https://a.test/?n=Fixture", True), ("https://a.test/fixture-park?q=fixture+park", False),
+    ("https://a.test/?ort=New+York&von=2031-01-07&bis=01/07/2031", False), ("https://a.test/?ort=New+York&geboren=1988-01-07", True)])
+def test_a_planned_address_carries_no_saved_detail(address, held):
+    from nullion.agent_turn.discovery import without_saved_details
+
+    context = {"user_profile_context": "User profile:\nName: Mira Fixture\nEmail: mira@b.test\nPhone: +12125550142\nAddress: 77 Fixture Lane, Apt 7, New York",
+               "known_user_context": MEMORY}
+    plan = {"initial_public_search": ["x"], "backup_public_pages": [address, "https://c.test/"], "named_site_search_pages": [address]}
+    found = without_saved_details({"user_message": "Hotels am 8. Januar", "tool_flow_context": context}, plan)
+    assert found == ({"initial_public_search": ["x"], "backup_public_pages": ["https://c.test/"]} if held else plan)
+    # What the person wrote may go out.
+    asked = {"user_message": f"Mira Fixture, mira@b.test, 77 Fixture Lane, 212-555-0142, 445566778899, {address}", "tool_flow_context": context}
+    assert without_saved_details(asked, plan) == plan

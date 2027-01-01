@@ -805,6 +805,31 @@ def _second_look(turn, items, outcomes, unopened, budget):
 _SETTING_LEFT = ("If one setting of a search can't be changed, such as the number of people, read the results it shows anyway "
                  "and say exactly which setting differs from what is asked. "
                  "Dates are not such a setting: if they can't be set, report no price or availability.\n\n")
+# Opening one page is a few model calls for the worker and a part of one read for the code, which opens all of them at once.
+_LIST_ONLY = ("If the website answers with a list of several results, finish at that list: report each fitting result with its name and the "
+              "details that the list shows. Don't open the results one by one, because their pages are read after your visit. "
+              "Only if the results have no links of their own, or the list shows none of the details asked for, open the best one or two.\n\n")
+ENTRIES_OF_VISIT = 6
+
+
+def _entries_of_visit(turn, completed, budget):
+    """Open the results that a website visit listed, all at once, if the list left something open.
+
+    Setting up a search takes a worker. Its results need none: their addresses already carry the dates and other choices.
+    """
+    metadata = turn.get("invocation_metadata") or {}
+    visit = next((row.output for row in completed if row.tool_name == "browser_run_task" and isinstance(row.output, Mapping)
+                  and str(metadata.get(row.invocation_id, {}).get("tool_use_id") or "").startswith(SITE_WORKER)), None)
+    if budget is None or visit is None or visit.get("goal_status") == "answered":
+        return None
+    rows = [row for row in visit.get("observations") or () if isinstance(row, Mapping)]
+    own = list(dict.fromkeys(row["own_url"] for row in rows if isinstance(row.get("own_url"), str)))
+    place = lambda url: urlparse(url)[1:3]
+    # The worker may have opened one of them. Entries that differ only behind the "?" are told apart by their whole address.
+    seen, alike = {row.get("source_url") for row in rows}, Counter(map(place, own))
+    opened = {place(url) for url in seen if isinstance(url, str)}
+    fresh = [url for url in own if url not in seen and not (alike[place(url)] == 1 and place(url) in opened)]
+    return _public_destination_batch(fresh, turn["tool_registry"], budget, max_pages=ENTRIES_OF_VISIT, results=turn["tool_results"])
 
 
 def _operate_named_site(turn, outcomes, *, wanted=False, part="", page="", unmet=()):
@@ -820,6 +845,7 @@ def _operate_named_site(turn, outcomes, *, wanted=False, part="", page="", unmet
     also after a failure, goes to the writer beside the pages, and no model plans it a second time.
     """
     from nullion.evidence_alignment import one_publisher, publisher_key
+    from nullion.request_outcomes import _reused_observation
 
     results = turn["tool_results"]
     named = set(_named_site_pages(_publication_scope(results) or {}))
@@ -828,8 +854,10 @@ def _operate_named_site(turn, outcomes, *, wanted=False, part="", page="", unmet
     names = getattr(turn["tool_registry"], "_delegate_tool_names", set)()
     metadata = turn.get("invocation_metadata") or {}
     # A receipt can have an id of its own. The id of its call stands in the metadata.
-    calls = {str(metadata.get(row.invocation_id, {}).get("tool_use_id") or row.invocation_id) for row in results}
-    if ("browser_run_task" not in names or any(row.tool_name == "browser_run_task" for row in results)
+    # A visit for an earlier answer, brought along from there, is not the one of this request.
+    own = [row for row in results if not _reused_observation(row)]
+    calls = {str(metadata.get(row.invocation_id, {}).get("tool_use_id") or row.invocation_id) for row in own}
+    if ("browser_run_task" not in names or any(row.tool_name == "browser_run_task" for row in own)
             or any(call.startswith(SITE_WORKER) for call in calls)):
         return None
     plan = next((arguments for row in reversed(results) if row.tool_name == "request_tool_scope" and row.status == "completed"
@@ -866,7 +894,7 @@ def _operate_named_site(turn, outcomes, *, wanted=False, part="", page="", unmet
     calls = [("request_tool_scope", {**plan, "site_values": values})]
     if start := site and _worker_start(turn, site):  # Otherwise the model chooses where the worker starts.
         calls.append(("browser_run_task", {
-            "task": _SETTING_LEFT + "Find on this website:\n- " + "\n- ".join(values), "url": start,
+            "task": _SETTING_LEFT + _LIST_ONLY + "Find on this website:\n- " + "\n- ".join(values), "url": start,
             "execution_kind": "adaptive_interaction", "max_steps": SITE_WORKER_STEPS,
             "interaction_reason": "The pages that were read on this website leave this open."}))
     batch = [{"type": "tool_use", "id": f"{SITE_WORKER}{why}-{uuid4().hex}", "name": name, "input": given} for name, given in calls]
@@ -2016,6 +2044,55 @@ def _repeats_saved_details(text, request, *, profile, memory):
     return bool(reason)
 
 
+def _address_has_saved_details(url, request, *, profile, memory):
+    """Whether a page address carries something saved about the person that the request does not have.
+
+    Beside the numbers these are their name, their street and any email address. A city or a date is none. The log gets the reason, never the address.
+    """
+    import re
+    from datetime import date
+    from unicodedata import normalize
+    from urllib.parse import parse_qsl, unquote_plus, urlsplit
+
+    def plain(value):
+        return normalize("NFKC", value).casefold() if isinstance(value, str) else ""
+
+    def words(value):
+        return set(re.findall(r"[^\W\d_]+", value))
+
+    # A value can be encoded once more inside another address.
+    parts = urlsplit(url)
+    text, said = plain(unquote_plus(unquote_plus(" ".join((parts.path, parts.query, parts.fragment))))), plain(request)
+    values = [words(plain(unquote_plus(value))) for _, value in parse_qsl(parts.query)]
+    added = words(text) - words(said)
+    lines = dict(line.split(":", 1) for line in plain(profile).splitlines() if ":" in line)
+    name, street = lines.get("name", ""), lines.get("address", "").split(",")
+    # The first part is the street only if more follows and it has a house number. Otherwise it can be a city.
+    held = [words(name), *([words(street[0])] if len(street) > 1 and re.search(r"\d", street[0]) else [])]
+    reason = ("email" if set(re.findall(r"[\w.+-]+@[\w-]+\.[\w.-]+", text)) - set(re.findall(r"[\w.+-]+@[\w-]+\.[\w.-]+", said))
+              else "name_or_street" if any(part and part <= words(text) and part & added for part in held)
+              or any(value and value <= words(name) and value & added for value in values)  # One part of the name can also be a street or a park.
+              or len(words(name)) > 1 and "".join(re.findall(r"[^\W\d_]+", name)) in added else "")
+    if reason:
+        logging.getLogger(__name__).warning("address with a saved detail held back reason=%s", reason)
+    # The days of a stay are no house number. An earlier day can be a birthday.
+    undated = re.sub(r"(?<!\d)(?:(\d{4})-\d\d?-\d\d?|\d\d?[/.-]\d\d?[/.-](\d{4}))(?!\d)",
+                     lambda day: " " if int(day[1] or day[2]) >= date.today().year else day[0], text)
+    return bool(reason) or _repeats_saved_details(undated, request, profile=profile, memory=memory)
+
+
+PLANNED_PAGES = ("initial_public_pages", "backup_public_pages", "named_site_search_pages")
+
+
+def without_saved_details(turn, plan):
+    """The plan without page addresses that carry saved details of the person. What is left of it goes its normal way."""
+    request, saved = _public_read_request(turn), _saved_details(turn)
+    kept = {key: [url for url in plan[key] if not isinstance(url, str) or not _address_has_saved_details(url, request, **saved)]
+            for key in PLANNED_PAGES if isinstance(plan.get(key), list)}
+    dropped = {key for key, urls in kept.items() if len(urls) < len(plan[key])}
+    return {**{key: value for key, value in plan.items() if key not in dropped}, **{key: kept[key] for key in dropped if kept[key]}} if dropped else plan
+
+
 def _goal_queries(turn, outcomes, goals):
     """What the plan calls these open questions, as searches. Contact and saved details never leave with them."""
     from nullion.agent_turn.destinations import _initial_public_discovery_queries
@@ -2124,6 +2201,9 @@ def _settle_planned_reads(turn, receipts, workflow, updates, denied):
         found.update(_captured_candidates(completed))
         updates["public_candidates"] = found
     needed = _shortlist_shortfalls(workflow.outcomes, turn.get("retained_itemized_results", ())).total() if workflow else 0
+    if phase == "linked" and not denied and not updates.get("pending_tool_batch") and (read := _entries_of_visit(turn, completed, budget)):
+        updates.update(pending_tool_batch=[read], public_read_batch=("linked", (read["id"],)), public_search_pages=())
+        return
     if not denied and not updates.get("pending_tool_batch"):
         observed = any(observed_source_urls(row.output) for row in completed)
         scope = _publication_scope(turn.get("tool_results", ())) or {}

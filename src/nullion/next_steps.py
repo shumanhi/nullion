@@ -17,24 +17,32 @@ OPTED_OUT = 'user_opt_out'
 # Nullion's own menu below an answer that is not complete. Its second option ends the request.
 GO_ON = {'question': 'Continue or stop?', 'options': ['Continue with the same requirements', 'Stop here']}
 STOP_OPTION = 2
+OPEN_ENTRIES = 4
 
 _WHAT = ('one short question and two to four distinct options in the answer language, for what you can do next with this very result, '
-         'such as acting on it, showing other choices or a reminder. If something that was asked for is still missing and can still be got, the first option gets exactly that. State no findings or counts in them. '
+         'such as acting on it, showing other choices or a reminder. {missing}State no findings or counts in them. '
          'Give them also for a short or partial answer')
-_FORM_RULE = f'Always fill in {FIELD}: {_WHAT}. The answer itself offers nothing further.'
+_MISSING = 'If something that was asked for is still missing and can still be got, the first option gets exactly that. '
+# Code knows which details of a list are open, also those that its review found, and puts that option first (`with_open_details`).
+_OPEN_DETAILS = 'An option for details of the items that are still missing is added for you, so give none for that. '
+_FORM_RULE = f'Always fill in {FIELD}: {{what}}. The answer itself offers nothing further.'
 _TEXT_RULE = (
-    f'If your final reply gives a result with a clear next step, end it with {_WHAT}. Number these options and nothing else in the reply. '
+    f'If your final reply gives a result with a clear next step, end it with {_WHAT.format(missing=_MISSING)}. Number these options and nothing else in the reply. '
     'They are plain text, not a tool call. Leave them out of small talk, and if the reply asks for something you need, '
     'only reports a finished action, or has to keep an exact format that the user asked for.')
 
 
-def _field():
+def _what(form):
+    return _WHAT.format(missing=_OPEN_DETAILS if 'items' in form.get('properties', {}) else _MISSING)
+
+
+def _field(what=''):
     from nullion.chat_text import present_user_choices_definition
 
     menu = present_user_choices_definition()['input_schema']
     menu = {**menu, 'properties': {**menu['properties'], 'options': {**menu['properties']['options'], 'maxItems': 4}}}
     return {'anyOf': [menu, {'enum': [NOTHING_NEXT, OPTED_OUT]}], 'description': (
-        f'The menu below the answer: {_WHAT}. Use {NOTHING_NEXT} only if no sensible next step exists, '
+        f'The menu below the answer: {what}. Use {NOTHING_NEXT} only if no sensible next step exists, '
         f'and {OPTED_OUT} only if the user declined suggestions.')}
 
 
@@ -43,14 +51,16 @@ def ask_for_next_steps(payload, form=None):
     if form is None:
         return {**payload, 'system': str(payload.get('system') or '') + '\n' + _TEXT_RULE}
 
+    what = next((_what(tool['input_schema']) for tool in payload['tools'] if tool['name'] == form), _what({}))
+
     def asked(tool):
         if tool['name'] != form:
             return tool
         schema = tool['input_schema']
-        return {**tool, 'input_schema': {**schema, 'properties': {**schema.get('properties', {}), FIELD: _field()},
+        return {**tool, 'input_schema': {**schema, 'properties': {**schema.get('properties', {}), FIELD: _field(what)},
                                          'required': [*schema.get('required', ()), FIELD]}}
 
-    return {**payload, 'tools': [asked(tool) for tool in payload['tools']], 'system': str(payload.get('system') or '') + '\n' + _FORM_RULE}
+    return {**payload, 'tools': [asked(tool) for tool in payload['tools']], 'system': str(payload.get('system') or '') + '\n' + _FORM_RULE.format(what=what)}
 
 
 def take_next_steps(response, form, diagnostics=None):
@@ -72,6 +82,68 @@ def take_next_steps(response, form, diagnostics=None):
     if diagnostics is not None:
         diagnostics['writer_next_steps'] = state
     return {**response, 'content': content}, menu
+
+
+def _opens_for_all(url):
+    """Whether this is a public page that only shows something when it is opened."""
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.plugins.browser_plugin.press_guard import acting_address
+    from nullion.redaction import redact_value
+    from nullion.search_coverage import public_source_url
+
+    return bool(public_source_url(url)) and BrowserPolicy().is_allowed(url) and not acting_address(url) and redact_value(url) == url
+
+
+def with_open_details(menu, items, tried=None):
+    """The menu with one more option in front if entries of a list still lack a detail that was asked for, or show it only in part.
+
+    Getting such a detail can take a visit to a website. The answer doesn't wait for that, and the person decides whether it is worth it.
+    ``settings`` belong to the options one by one. Those of this option hold the page of each such entry, and what the answer shows
+    with a mark for its details, for the request that picks it. ``tried`` are those settings if this answer comes from such a request:
+    its entries are not offered again.
+    """
+    from nullion.evidence_alignment import title_key
+    from nullion.task_frames import extract_url_target
+
+    if not isinstance(menu, dict) and menu != NOTHING_NEXT:
+        return menu
+    labels, pages, marked = [], {}, {}
+    before = {title_key(title) for title in (tried or {}).get('open_details') or ()}
+    for item in items:
+        missing = [field['label'] for field in item.review.status.unanswered_fields
+                   if field['kind'] == 'fact' and field.get('presentation') not in {'item_identity', 'synthesis'}]
+        if not missing:
+            continue
+        shown = item.presentation
+        if title_key(shown.title) in before:
+            continue
+        page = next(filter(_opens_for_all, filter(None, (shown.direct_page, shown.listed_url, shown.source_url))), None)
+        # The option becomes the person's request, and only they can name a website there. A title is the page's own text.
+        if page and not any(map(extract_url_target, shown.title.split())) and len(pages) < OPEN_ENTRIES:
+            if shown.title not in pages:
+                pages[shown.title] = page
+                marked[shown.title] = {field.label: text for field in shown.fields if field.kind == 'fact' and field.label in missing
+                                       and (text := field.unclear[0][0] if field.unclear else field.statement if field.value is None else None)}
+            labels += missing
+    if not pages:
+        return menu
+    option = f"Get the exact details still missing: {', '.join(dict.fromkeys(labels))[:120]} ({', '.join(pages)[:150]})"
+    menu = menu if isinstance(menu, dict) else {'question': 'What next?', 'options': ['Leave it as it is']}
+    options = [option, *(given for given in menu['options'] if given != option)][:4]
+    return {**menu, 'options': options, 'settings': [{'open_details': pages, 'marked': marked}, *({} for _ in options[1:])]}
+
+
+def settings_of_option(question, number):
+    """What the runtime keeps with a picked option, or nothing."""
+    settings = question.get('choice_settings')
+    picked = settings[number - 1] if isinstance(settings, list) and 0 < number <= len(settings) else None
+    return picked if isinstance(picked, dict) else {}
+
+
+def pages_of_option(question, number):
+    """The pages behind a picked option, as lines for the request, or nothing."""
+    pages = settings_of_option(question, number).get('open_details')
+    return '\nPages of these entries:\n' + '\n'.join(f'- {name}: {url}' for name, url in pages.items()) if isinstance(pages, dict) and pages else ''
 
 
 def menu_below(menu, answer):

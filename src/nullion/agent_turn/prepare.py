@@ -1440,7 +1440,9 @@ def _prepare_read_tools(turn: _ModelRequest, source: _SourceContext, prompt: _Mo
         pass
     elif turn.pending_report_outcomes:
         from nullion.request_outcomes import (
+            GROUPED_PROOF_KINDS,
             RESEARCH_EVIDENCE_GUIDANCE,
+            grouped_proofs_schema,
             research_update_schema,
             scope_properties,
         )
@@ -1464,6 +1466,9 @@ def _prepare_read_tools(turn: _ModelRequest, source: _SourceContext, prompt: _Mo
                 outcome_updates.pop("description", None)
             else:
                 outcome_updates = files
+        # Several outcomes often rest on the same result, so one entry can prove them all.
+        shared_ids = [key for key in research_ids if outcomes[key]["kind"] in GROUPED_PROOF_KINDS]
+        proofs = {"proofs": grouped_proofs_schema(shared_ids)} if shared_ids else {}
         prompt.options["tools"].append(
             {
                 "name": "request_tool_scope",
@@ -1473,8 +1478,8 @@ def _prepare_read_tools(turn: _ModelRequest, source: _SourceContext, prompt: _Mo
                 "input_schema": {
                     "type": "object",
                     "additionalProperties": False,
-                    "required": ["capabilities", "outcome_updates"],
-                    "properties": {"capabilities": {"const": []}, "outcome_updates": outcome_updates},
+                    "required": ["capabilities", *([] if proofs else ["outcome_updates"])],
+                    "properties": {"capabilities": {"const": []}, **proofs, "outcome_updates": outcome_updates},
                 },
             }
         )
@@ -1501,6 +1506,13 @@ def _prepare_read_tools(turn: _ModelRequest, source: _SourceContext, prompt: _Mo
                             "The files are ready. Use retained evidence to resolve the listed outcomes in this response. "
                             if final_evidence_update
                             else "You can submit this control and the file write in the same response. "
+                        )
+                        + (
+                            "Go through every remaining outcome. Use proofs to name all facts that the same evidence supports in one entry. "
+                            "A part that is only wanted if it exists does not keep a fact open when a completed search for exactly this "
+                            "found nothing and the report says so. A search that failed or did not run leaves the fact open. "
+                            if proofs
+                            else ""
                         )
                         + "Use the native file receipt for any remaining artifact outcome. Leave unsupported outcomes pending. "
                         + RESEARCH_EVIDENCE_GUIDANCE

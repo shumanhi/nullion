@@ -104,6 +104,9 @@ function render(source) {
     const rows = /^[OU]L$/.test(block.tagName) ? [...block.children] : [block];
     rows.forEach((row, n) => { if ((i || n) && beginsEntry(row, rows.length === 1 && out[i + 1])) (n ? row : block).classList.add("entry"); });
   });
+  // A last line that is slanted as a whole tells something about the answer, such as what it used.
+  const end = out.at(-1);
+  if (out.length > 1 && end.tagName === "P" && end.childNodes.length === 1 && end.firstChild.tagName === "EM") end.classList.add("about");
   return out;
 }
 // A heading, or bold words at the start: alone in their line, or with more lines or a list that belong to them.
@@ -157,6 +160,16 @@ list.addEventListener("scroll", () => {
   $("chat").classList.toggle("scrolled", list.scrollTop > 4);
 }, { passive: true });
 ["touchmove", "wheel"].forEach(name => list.addEventListener(name, () => { moved = Date.now(); }, { passive: true }));
+// Who scrolls wants to read, so the keyboard goes. What was written stays in the field. A finger that moves sideways replies.
+let from = null;
+list.addEventListener("touchstart", event => { from = event.touches.length === 1 && document.activeElement === $("input") ? event.touches[0] : null; }, { passive: true });
+list.addEventListener("touchmove", event => {
+  if (!from) return;
+  const x = Math.abs(event.touches[0].clientX - from.clientX), y = Math.abs(event.touches[0].clientY - from.clientY);
+  if (Math.max(x, y) < 16) return;
+  if (y > x) $("input").blur();
+  from = null;
+}, { passive: true });
 new ResizeObserver(() => { if (following) toBottom(); }).observe(list);
 // The row for writing lies over the chat, so the chat gets as much room below as the row is high. Its edge
 // changes too: without the keyboard it also has the room for the line at the bottom of an iPhone.
@@ -263,6 +276,11 @@ function showUser(turn, message, waiting) {
 function showBot(turn, words, { working = false, draft = false } = {}) {
   const stay = atBottom(), bubble = (turn && bubbleOf(turn, "bot:not([data-id])")) || el("div");
   const change = () => {
+    if (working && bubble.matches(".draft")) {         // More work after a beginning: that stays, and the status stands below it.
+      bubble.querySelector(".now")?.remove();
+      bubble.append(el("p", { className: "now", textContent: words }));
+      return place(bubble, stay);
+    }
     bubble.className = `msg bot${working ? " working" : ""}${draft ? " draft" : ""}`;
     if (turn) bubble.dataset.turn = turn;
     bubble.dataset.day = today();
@@ -272,12 +290,19 @@ function showBot(turn, words, { working = false, draft = false } = {}) {
   return stay ? glide(list, $("input"), change) : change();          // What somebody reads further up stays still.
 }
 // The saved answer comes a moment after the work on it ends, and takes the place of this message. Until then it stays, so
-// that nothing disappears in between. Whatever writes into it takes the mark away.
+// that nothing disappears in between. Whatever writes into it takes the mark away. The beginning of an answer stays as
+// long as the computer works on the request, also if it writes a new one. Only the computer knows how long that is.
 function goesSoon(bubble) {
   if (!bubble || bubble.classList.contains("ending")) return;
   bubble.classList.add("ending");
   clearTimeout(bubble.goes);             // From an earlier end, before it was written into again.
-  bubble.goes = setTimeout(() => { if (bubble.classList.contains("ending")) bubble.remove(); }, 3000);
+  const look = wait => { bubble.goes = setTimeout(() => {
+    if (!bubble.isConnected || !bubble.classList.contains("ending")) return;
+    if (!bubble.matches(".draft")) return bubble.remove();
+    link?.send({ t: "hello" });          // Its list of messages takes the beginning away once the work is over.
+    look(Math.min(4 * wait, 60000));
+  }, wait); };
+  look(3000);
 }
 // A message as the computer keeps it. In the chat it takes the place of what was shown for it before.
 function savedBubble(m, live) {
@@ -323,8 +348,9 @@ function detailView(card) {
 }
 
 // ── Files and pictures from the computer ─────────────────────────────────────
-const KEEP_FILES = 40;
-const fetched = new Map(), coming = new Map();       // By ID. Pictures come when they get on the screen, files after a tap.
+const KEEP_FILES = 40, KEEP_BYTES = 80e6, BY_ITSELF = 4e6;
+const comesByItself = file => (file.size || 0) <= BY_ITSELF;
+const fetched = new Map(), coming = new Map();       // By ID. They come when they get on the screen, large ones after a tap.
 const seen = new IntersectionObserver(entries => {
   for (const entry of entries) if (entry.isIntersecting && entry.target.isConnected) { seen.unobserve(entry.target); fetchFile(entry.target.file); }
 }, { rootMargin: "200px" });
@@ -346,7 +372,7 @@ function fileView(file) {
   view.dataset.file = file.id;
   if (file.waiting) { view.dataset.sent = file.id; return view; }     // It isn't on the computer yet.
   view.onclick = () => openViewer(file);
-  if (!done && kind(file) === "picture" && (file.size || 0) < 4e6) seen.observe(view);
+  if (!done && comesByItself(file)) seen.observe(view);
   return view;
 }
 function picture(blob, file) {
@@ -537,7 +563,12 @@ function filePart(data) {
   coming.delete(data.file);
   const { name = "file", media_type = "application/octet-stream" } = entry.file, blob = new File(entry.parts, name, { type: media_type });
   fetched.set(data.file, blob);
-  if (fetched.size > KEEP_FILES) fetched.delete(fetched.keys().next().value);
+  let bytes = [...fetched.values()].reduce((sum, { size }) => sum + size, 0);
+  for (const [id, { size }] of fetched) {
+    if (id === data.file || fetched.size <= KEEP_FILES && bytes <= KEEP_BYTES) break;
+    fetched.delete(id);
+    bytes -= size;
+  }
   const views = document.querySelectorAll(`[data-file="${CSS.escape(data.file)}"]`);
   tellFile(data.file);
   if (viewing?.file.id === data.file) hasCome(blob);
@@ -554,7 +585,7 @@ function lostFiles() {
   coming.clear();
   for (const id of ids) {
     tellFile(id);
-    document.querySelectorAll(`[data-file="${CSS.escape(id)}"]`).forEach(view => { if (kind(view.file) === "picture") seen.observe(view); });
+    document.querySelectorAll(`[data-file="${CSS.escape(id)}"]`).forEach(view => { if (comesByItself(view.file)) seen.observe(view); });
   }
 }
 
@@ -582,6 +613,7 @@ function showHistory(data) {
   const goesOn = !copied && data.chat === chat && first !== undefined && known.some(id => id >= first);
   const stay = atBottom() || !known.length || data.chat !== chat;
   const reads = [...list.querySelectorAll("[data-id]")].find(node => node.getBoundingClientRect().bottom > list.getBoundingClientRect().top);
+  const begun = data.chat === chat ? [...list.querySelectorAll(".draft")].filter(node => data.running.includes(node.dataset.turn)) : [];
   const at = reads?.getBoundingClientRect().top, cards = new Set(openCards), last = Math.max(...known);
   if (!stay) fresh += data.messages.filter(m => m.role !== "user" && m.id > last).length;      // Came during a break.
   const same = new Map([...list.querySelectorAll("[data-id]")].filter(node => node.saved).map(node => [node.saved, node]));      // These stay as they are.
@@ -593,7 +625,11 @@ function showHistory(data) {
   if ("can_reply" in data) list.classList.toggle("replies", canReply = data.can_reply);
   newestDraft.clear();
   list.append(...data.messages.map(m => same.get(JSON.stringify(m)) || savedBubble(m, false)));
-  for (const turn of data.running) showBot(turn, "Working on it…", { working: true });
+  for (const turn of data.running) {
+    const beginning = begun.find(node => node.dataset.turn === turn);
+    if (!beginning) showBot(turn, "Working on it…", { working: true });
+    else { place(beginning); goesSoon(beginning); }        // Whether it was taken back during a break isn't known.
+  }
   showOpen(data);
   const have = new Set(data.messages.map(m => m.turn));
   outbox.filter(m => !have.has(m.id)).forEach(m => showUser(m.id, waitingView(m), true));
@@ -617,8 +653,8 @@ function showHistory(data) {
   } else showJump();
   copied = false;
   showWanted();
-  // A picture that was on the screen without a connection comes now.
-  list.querySelectorAll("button.file:not([data-sent])").forEach(view => { if (kind(view.file) === "picture" && (view.file.size || 0) < 4e6) seen.observe(view); });
+  // What was on the screen without a connection comes now.
+  list.querySelectorAll("button.file:not([data-sent])").forEach(view => { if (!fetched.has(view.file.id) && comesByItself(view.file)) seen.observe(view); });
 }
 
 // What still waits: requests for an OK, and the numbered options of the newest answer.
@@ -703,7 +739,7 @@ function addNews(data) {
     place(savedBubble(m, true), stay);
   }
   const running = new Set(data.running);
-  list.querySelectorAll(".working:not([data-turn^='task:'])").forEach(node => { if (!running.has(node.dataset.turn)) goesSoon(node); });
+  list.querySelectorAll(".working:not([data-turn^='task:']), .draft").forEach(node => { if (!running.has(node.dataset.turn)) goesSoon(node); });
   showOpen(data);
   markDays(list);
   if (stay) toBottom(); else { reads(); showJump(); }
@@ -785,7 +821,10 @@ const handlers = {
   status(data) {
     if (newestDraft.has(data.turn)) return;
     if (data.text) showBot(data.turn, data.text, { working: true });
-    else goesSoon(list.querySelector(`.working[data-turn="${CSS.escape(data.turn)}"]`));
+    else {
+      list.querySelector(`.draft[data-turn="${CSS.escape(data.turn)}"] > .now`)?.remove();
+      goesSoon(list.querySelector(`.working[data-turn="${CSS.escape(data.turn)}"]`));
+    }
   },
   draft(data) {
     if (data.text) { newestDraft.set(data.turn, true); showBot(data.turn, data.text, { draft: true }); }
@@ -1136,9 +1175,13 @@ function rememberKeyboard() {
 const fitSoon = () => { fit(); [100, 350, 700].forEach(wait => setTimeout(fit, wait)); };  // The keyboard slides.
 window.visualViewport?.addEventListener("resize", fit);
 window.visualViewport?.addEventListener("scroll", fit);
-["resize", "orientationchange", "pageshow", "focusin"].forEach(name => addEventListener(name, fitSoon));
+["resize", "orientationchange", "pageshow"].forEach(name => addEventListener(name, fitSoon));
+// Only a field brings the keyboard. A pressed button gets the focus too, and the chat must not move under the finger then.
+const isField = node => node.matches?.("input, textarea");
+addEventListener("focusin", event => { if (isField(event.target)) fitSoon(); });
 // Not at once: when a tap takes the focus from the field, the page would move away under the finger and the tap would be lost.
-addEventListener("focusout", () => {
+addEventListener("focusout", event => {
+  if (!isField(event.target)) return;
   const root = document.documentElement;
   root.classList.add("closing");        // The field glides down with the keyboard. When it opens, the field has to be up first.
   [60, 350, 700].forEach(wait => setTimeout(fit, wait));
@@ -1170,6 +1213,10 @@ addEventListener("touchend", event => {
   event.preventDefault();               // So the phone makes no second press of it.
   pressed.button.click();
 }, { passive: false });
+// The same for a mouse, and for a link: the field keeps the focus, so nothing moves before the press is complete.
+addEventListener("mousedown", event => {
+  if (document.activeElement === $("input") && event.target.closest?.("button, a")) event.preventDefault();
+});
 
 // ── Settings of this phone ───────────────────────────────────────────────────
 const SIZES = [["Very small", 12], ["Small", 13.5], ["Normal", 15], ["Large", 17], ["Very large", 19], ["Largest", 22]];
@@ -1314,7 +1361,10 @@ async function scan() {
   look();
 }
 const waitingFiles = () => outbox.flatMap(m => (m.files || []).map(f => f.file));
-async function usePairing(code, before = "") {
+const OLD_LINK = "This icon still has an old link that was already used or is too old. Ask for a new one, copy it and paste it below. If there is another Nullion icon on this phone, open that one.";
+// The icon keeps the address it was made with, so a used link comes back each time the app opens. Its end is enough to know it.
+const isOld = code => localStorage.getItem("old-link") === code?.secret.slice(-8);
+async function usePairing(code, before = "", ofIcon = false) {
   if (!code) { $("pair-status").textContent = "That is not a pairing code."; return; }
   $("pair-status").textContent = "Pairing…";
   document.querySelectorAll("#pair button").forEach(b => { b.disabled = true; });
@@ -1329,8 +1379,9 @@ async function usePairing(code, before = "") {
     if (unsent) note(unsent === 1 ? "1 unsent message was removed." : `${unsent} unsent messages were removed.`);
   } catch (error) {
     $("pair-status").textContent = ["today", "everyone"].includes(error.code) ? problemText(error.code).replace(WAITS, "") : error.code === "away" ? "Your computer doesn't answer. Is Nullion running there?"
-      : error.code === "refused" ? before ? before : standalone ? "This link or code was already used, or is too old. If there is another Nullion icon on this phone, open that one. Otherwise ask for a new link, or make a new code on your computer."
+      : error.code === "refused" ? before ? before : ofIcon ? OLD_LINK : standalone ? "This link or code was already used, or is too old. If there is another Nullion icon on this phone, open that one. Otherwise ask for a new link, or make a new code on your computer."
         : "This code was already used or is too old. Make a new one on your computer." : "That didn't work. Check your internet connection and try again.";
+    if (error.code === "refused") { localStorage.setItem("old-link", code.secret.slice(-8)); $("code").value = ""; }
   } finally { unfinished = null; document.querySelectorAll("#pair button").forEach(b => { b.disabled = false; }); }
 }
 // Only the Mac itself, over the direct channel, may make this phone forget its key. A refusal that came
@@ -1355,7 +1406,7 @@ async function unpaired(words, really = false) {
 function askToPair(words = "", mayTry = true) {
   $("chat").hidden = true;
   $("pair").hidden = false;
-  const code = readCode(location.hash) || readCode(unfinished?.code);
+  const given = readCode(location.hash) || readCode(unfinished?.code), old = standalone && given && isOld(given), code = old ? null : given;
   // The home screen app keeps its own data, so pairing in Safari would not help it.
   const install = !standalone && (isIPad || /iPhone/.test(navigator.userAgent));
   $("install-steps").hidden = !install;
@@ -1363,9 +1414,9 @@ function askToPair(words = "", mayTry = true) {
   $("scan").hidden = $("paste-row").hidden = $("use-code").hidden = install;
   $("copy").hidden = !(install && code);
   $("pair-text").textContent = install ? "Four short steps and you’re in." : "Open Settings > Connections > Phone on your computer and scan the code.";
-  $("pair-status").textContent = words;
+  $("pair-status").textContent = words || (old ? OLD_LINK : "");
   $("code").value = code ? `${code.room}.${code.mac}.${code.secret}` : "";          // If it doesn't work at once, "Connect" tries it again.
-  if (code && standalone && mayTry) usePairing(code, words);          // A link made after an earlier connection ended.
+  if (code && standalone && mayTry) usePairing(code, words, true);    // A link made after an earlier connection ended.
 }
 function openChat() {
   $("pair").hidden = true;
@@ -1416,3 +1467,5 @@ const kept = await load("outbox");         // An earlier version kept only the l
 outbox = Array.isArray(kept) ? kept : kept && (!pairing || kept.of === pairing.publicKey) ? kept.messages : [];
 navigator.storage?.persist?.();
 pairing ? openChat() : askToPair();
+// Another link opened in the same Safari tab changes only the end of the address. An icon made then has to get the new one.
+addEventListener("hashchange", () => { if (!pairing && readCode(location.hash)) location.reload(); });
