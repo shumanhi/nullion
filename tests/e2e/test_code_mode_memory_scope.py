@@ -187,7 +187,7 @@ def test_a_request_to_forget_deletes_the_memory_in_a_chat(tmp_path, monkeypatch,
             response = client.post(f"/api/{several}/{card['approval_id']}", json={'mode': 'once'})
             assert response.status_code == 200 and response.json()['ok'], response.text
         if several != 'reject':
-            assert 'gone from memory' in response.text or 'Deleted from memory' in response.text
+            assert 'gone from memory' in response.text or 'MEMORY DELETED' in response.text
     # Nothing can be deleted before the model has asked for it.
     assert 'memory_forget' not in model.offered[0] and 'memory_forget' in model.offered[1]
     assert locker in model.results

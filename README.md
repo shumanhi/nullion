@@ -98,7 +98,8 @@ reach every app you use.
 With v0.14.3, you can reply to one message, and links lead to the item itself more often.
 
 Everything else is in the release notes for [v0.14.0](docs/releases/v0.14.0.md),
-[v0.14.1](docs/releases/v0.14.1.md), [v0.14.2](docs/releases/v0.14.2.md) and [v0.14.3](docs/releases/v0.14.3.md).
+[v0.14.1](docs/releases/v0.14.1.md), [v0.14.2](docs/releases/v0.14.2.md), [v0.14.3](docs/releases/v0.14.3.md) and
+[v0.14.4](docs/releases/v0.14.4.md).
 
 ## Watch it work, in a browser you share
 
@@ -301,7 +302,7 @@ that's private. Found a security problem? Please don't post it there. The
 
 ## Updates and help
 
-See the [release notes](docs/releases/v0.14.3.md) for what's new and what to
+See the [release notes](docs/releases/v0.14.4.md) for what's new and what to
 check after an update.
 
 Update an installed copy to the latest release:

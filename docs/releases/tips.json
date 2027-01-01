@@ -1,5 +1,9 @@
 [
   {
+    "version": "v0.14.4",
+    "text": "New: If a price or another detail is still missing in a list, **pick the first option** below the answer and Nullion looks it up again."
+  },
+  {
     "version": "v0.14.3",
     "text": "New: You can **reply to one message** in the web app and on the phone, however old it is."
   },

@@ -751,7 +751,8 @@ def test_several_memories_go_only_after_a_yes_to_exactly_those(facts, answer):
     else:
         assert result.output["reason"] == ("memory_changed" if answer == "changed" else "memory_delete_not_approved")
         assert saved(facts.runtime) == before
-    assert forget(facts, said, *ids).output["deleted"] is False
+    again = forget(facts, said, *ids).output
+    assert again["deleted"] is False and again.get("already_deleted", False) is (answer == "allow")
 
 
 @pytest.mark.parametrize("first", ["file_read", "chat_history_search", "memory_forget", "after a pause"])
@@ -818,7 +819,7 @@ def test_a_member_confirms_deleting_their_own_memories(world, chat, answer):  # 
     assert asked.left() >= {"shoe", "allergy", "bike"}
     reply = asked.send(answer)
     assert "bike" in asked.left() and asked.left().isdisjoint({"shoe", "allergy"}) == (answer == "1"), reply
-    assert "eleted" in reply or "gone" in reply
+    assert ("MEMORY DELETED" if answer == "1" else "Nothing was deleted") in reply
 
 
 @pytest.mark.parametrize("presser,action,gone", [

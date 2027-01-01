@@ -1034,7 +1034,7 @@ def test_web_direct_email_resume_delivers_actual_email_attachments(tmp_path, mon
     ]
     assert "stage_multi_tool_qa_culture_itinerary_benchmark_resend.xlsx" not in names
     assert "stage_multi_tool_qa_culture_itinerary_benchmark_resend.xlsx" not in payload["text"]
-    assert "Email sent to recipient@example.com" in payload["text"]
+    assert "EMAIL SENT" in payload["text"] and "To recipient@example.com" in payload["text"]
     events = runtime.store.list_recent_conversation_events(
         "web:live-stage-contract:email-artifact-package",
         event_type="conversation.chat_turn",

@@ -830,6 +830,24 @@ def _build_runtime_service_from_settings(
         _ = (job, conv_id, text, artifacts, result)
         return False
 
+    def _chat_it_was_started_in(job, invocation) -> tuple[str, str]:
+        """The owner is the same person in every chat app, so only the conversation says where the answer belongs.
+
+        It has to be an app that results are sent to. A private Discord chat only names the person, not where to send.
+        """
+        from nullion.app_deliveries import app_of_chat, apps_of_person
+        from nullion.users import is_same_persons_private_chat, messaging_target
+
+        conversation = str((getattr(invocation, "flow_context", None) or {}).get("conversation_id") or "")
+        settings = _current_service_settings()
+        if conversation.startswith("web:") or not is_same_persons_private_chat(
+                conversation, settings, principal_id=str(getattr(invocation, "principal_id", "") or "")):
+            return "", ""
+        app, workspace = app_of_chat(conversation), str(getattr(job, "workspace_id", "") or "workspace_admin")
+        if app not in apps_of_person(workspace, settings, came_from=app):
+            return "", ""
+        return messaging_target(conversation)
+
     def _manual_telegram_delivery_target(invocation) -> str:
         principal_id = str(getattr(invocation, "principal_id", "") or "").strip()
         if principal_id.startswith("telegram:"):
@@ -893,8 +911,7 @@ def _build_runtime_service_from_settings(
                 record_chat_turn=_record_cron_delivery_chat_turn,
                 performance_enabled=lambda conversation_id: performance_display_enabled_for_chat(
                     runtime, chat_id=conversation_id),
-                share_result=(None if budget_resume is None
-                              else partial(share_cron_result, app_deliveries_for(runtime))),
+                share_result=partial(share_cron_result, app_deliveries_for(runtime)),
                 health_store_path=stored_jobs,
                 load_current_job=partial(load_job, stored_jobs) if stored_jobs is not None else None,
             )
@@ -925,13 +942,18 @@ def _build_runtime_service_from_settings(
             start_manual_cron_background_delivery,
         )
 
+        own_channel, own_target = _chat_it_was_started_in(job, invocation)
         manual_target = _manual_telegram_delivery_target(invocation)
 
         def _manual_effective_channel(cron_job) -> str:
+            if own_target:
+                return own_channel
             principal_id = str(getattr(invocation, "principal_id", "") or "").strip()
             return "telegram" if manual_target and principal_id.startswith(("telegram:", "user:")) else _effective_cron_delivery_channel(cron_job)
 
         def _manual_delivery_target(cron_job, channel: str) -> str:
+            if own_target and channel == own_channel:
+                return own_target
             if channel == "telegram" and manual_target:
                 return manual_target
             return _cron_delivery_target(cron_job, channel)

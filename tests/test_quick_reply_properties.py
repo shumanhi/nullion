@@ -1178,9 +1178,10 @@ def test_reviewed_matches_own_the_follow_up_menu(recovery, eligible, question):
     import nullion.agent_turn.completion as completion
     from nullion.tools import ToolRegistry
 
-    items = [SimpleNamespace(supports_follow_up=eligible)]
+    complete = SimpleNamespace(status=SimpleNamespace(unanswered_fields=()))
+    items = [SimpleNamespace(supports_follow_up=eligible, review=complete, presentation=None)]
     state = dict(tool_results=[], tool_registry=ToolRegistry(), workflow_checkpoint=SimpleNamespace(outcomes={}),
-                 retained_itemized_results=items if recovery else [SimpleNamespace(supports_follow_up=not eligible)],
+                 retained_itemized_results=items if recovery else [SimpleNamespace(supports_follow_up=not eligible, review=complete, presentation=None)],
                  itemized_layout={'next_steps': {'question': question, 'options': ['甲', '乙']}})
     with patch.object(completion, 'research_answer_complete', return_value=False), \
          patch.object(completion, '_complete_agent_turn', side_effect=lambda state, **values: {**state, **values}):

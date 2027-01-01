@@ -63,6 +63,13 @@ def share(runtime, ident, path=None):
                              conversation_id="telegram:4242", outcome="delivered", files=(str(path),) if path else ())
 
 
+def send_in_slack(sent):
+    async def send(*, channel, text, **_):
+        sent.append((channel, text))
+        return True
+    return send
+
+
 def test_the_open_page_shows_the_report_with_its_file_and_a_notice_for_another_chat(tmp_path, telegram_server, nullion_app):
     from playwright.sync_api import expect
     from nullion.artifacts import artifact_root_for_principal
@@ -138,3 +145,132 @@ def test_a_card_answered_on_the_web_closes_in_telegram(tmp_path, telegram_server
         assert eventually(lambda: telegram_server["edited"])
     [(chat, message, text)] = telegram_server["edited"]
     assert (chat, message) == ("4242", "501") and text.endswith("Denied.")
+
+
+@pytest.mark.parametrize("started_in, channel", [("web", "telegram"), ("telegram", "telegram"), ("phone", "telegram"), ("telegram", "web"),
+                                                 ("slack", "telegram"), ("discord", "telegram")])
+def test_a_job_started_by_hand_in_one_app_reports_to_all(tmp_path, monkeypatch, telegram_server, nullion_app, started_in, channel):
+    from dataclasses import replace
+
+    from nullion import cron_delivery, crons, messaging_runtime, slack_app
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.chat_store import get_chat_store
+    from nullion.config import load_settings
+    from nullion.messaging_adapters import principal_id_for_messaging_identity
+    from nullion.phone_store import PhoneStore
+    from nullion.tools import ToolInvocation
+    from tests.e2e.test_web_surface_contracts import _UvicornThread, _free_port
+
+    monkeypatch.setenv("NULLION_PHONE_ENABLED", "true")
+    in_slack = []
+    if started_in in {"slack", "discord"}:
+        for name, value in {"ENABLED": "true", "BOT_TOKEN": "made-up", "APP_TOKEN": "made-up", "OPERATOR_USER_ID": "77"}.items():
+            monkeypatch.setenv(f"NULLION_{started_in.upper()}_{name}", value)
+        monkeypatch.setattr(slack_app, "send_slack_platform_delivery", send_in_slack(in_slack))
+    app, runtime, registry = nullion_app
+    phone = PhoneStore()
+    assert phone.pair(phone.pairing_address("https://phone.example", "admin").rsplit(".", 1)[1], "made-up-key", "iPhone")
+    get_chat_store().save_message("web:used", "user", "Hello")
+    root = artifact_root_for_principal("telegram:4242")
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "prices.csv").write_text("item,price\nlamp,20\n")
+    crons.save_crons([crons.CronJob(id="job-1", name="Preise", schedule="0 9 * * *", task="Preise prüfen",
+                                    workspace_id="workspace_admin", delivery_channel=channel,
+                                    delivery_target="4242" if channel == "telegram" else "web:used")])
+    started = []
+    monkeypatch.setattr(cron_delivery, "start_manual_cron_background_delivery",
+                        lambda job, **options: started.append((job, options)) or {"cron_delivery_status": "deferred"})
+    conversation = {"web": "web:used", "telegram": "telegram:4242", "phone": phone.current_chat("admin"),
+                    "slack": "slack:77", "discord": "discord:77"}[started_in]
+    if started_in == "web":
+        principal = conversation
+    else:
+        # Both chat programs build their own service. Only the web app saves in web chats.
+        service = messaging_runtime.build_messaging_runtime_service_from_settings(checkpoint_path=tmp_path / "runtime.db")
+        registry = service.runtime.active_tool_registry
+        principal = principal_id_for_messaging_identity(started_in, {"phone": "admin", "telegram": "4242"}.get(started_in, "77"), load_settings())
+    with _UvicornThread(app, _free_port()):
+        assert eventually(lambda: app_is_running(runtime))
+        outcome = registry.invoke(ToolInvocation(
+            "made-up", "run_cron", principal, {"id": "job-1"}, flow_context={"conversation_id": conversation}))
+        [(job, options)] = started or pytest.fail(str(outcome))
+        assert options["callbacks"].effective_channel(job) == (
+            "telegram" if started_in == "discord" else started_in), "The app it was started in comes first, if it can be"
+        answer = {"text": "Two prices fell.", "final_text": "Two prices fell.", "tool_results": [],
+                  "artifacts": [str(root / "prices.csv")], "cron_finalized_attachment_paths": [str(root / "prices.csv")]}
+        result = cron_delivery.run_cron_delivery_workflow(
+            job, label=options["label"], callbacks=replace(options["callbacks"], run_agent_turn=lambda *_, **__: dict(answer)))
+        assert not result.get("cron_delivery_failed"), result
+
+        def saved(chat):
+            return [m for m in get_chat_store().load_messages(chat) if "Two prices fell." in m["text"]]
+
+        assert eventually(lambda: saved("web:used") and saved(phone.current_chat("admin")) and telegram_server["messages"])
+        time.sleep(3)
+    [web], [mobile], [(chat, text, files)] = saved("web:used"), saved(phone.current_chat("admin")), telegram_server["messages"]
+    assert chat == "4242" and "Two prices fell." in text and [os.path.basename(file) for file in files] == ["prices.csv"]
+    assert [file["name"] for file in web["metadata"]["artifacts"]] == ["prices.csv"]
+    [file] = mobile["metadata"]["phone_files"]
+    assert phone.file("admin", file["id"]).read_text() == "item,price\nlamp,20\n"
+    assert [target for target, text in in_slack if "Two prices fell." in text] == ["77"] * (started_in == "slack")
+
+
+def app_is_running(runtime):
+    from nullion.app_deliveries import AppDeliveries
+    from types import SimpleNamespace
+
+    other = AppDeliveries(SimpleNamespace(checkpoint_path=runtime.checkpoint_path), load_settings=lambda: None)
+    return other.web_is_there()
+
+
+def test_the_phone_that_starts_a_job_shows_first_that_it_runs_and_then_the_result(tmp_path, monkeypatch, telegram_server, nullion_app):
+    import asyncio
+
+    from nullion import crons, messaging_runtime, phone_chat
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.chat_store import get_chat_store
+    from nullion.config import load_settings
+    from nullion.phone_store import PhoneStore
+    from tests.e2e.test_web_surface_contracts import _UvicornThread, _free_port
+    from tests.workflow_provider_protocol import workflow_provider_reply
+
+    class Model:
+        def create(self, **kwargs):
+            if reply := workflow_provider_reply(kwargs, completion=True, action=True):
+                return reply
+            said = str(kwargs.get("messages"))
+            if "Preise prüfen" in said and "Starte" not in said:
+                return {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Two prices fell."}]}
+            step, name, given = ("t1", "request_tool_scope", {"capabilities": ["scheduler_run"], "scheduler_action": "run",
+                                                              "tool_names": ["run_cron"]})
+            if "'t2'" in said:
+                return {"stop_reason": "end_turn", "content": [{"type": "text", "text": "It runs."}]}
+            if "'t1'" in said:
+                step, name, given = "t2", "run_cron", {"id": "job-1"}
+            return {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": step, "name": name, "input": given}]}
+
+    monkeypatch.setenv("NULLION_PHONE_ENABLED", "true")
+    monkeypatch.setenv("NULLION_MEMORY_ENABLED", "false")
+    app, _, _ = nullion_app
+    phone = PhoneStore()
+    assert phone.pair(phone.pairing_address("https://phone.example", "admin").rsplit(".", 1)[1], "made-up-key", "iPhone")
+    phone.use_chat("admin", "phone:admin:chat:made-up")
+    crons.save_crons([crons.CronJob(id="job-1", name="Preise", schedule="0 9 * * *", task="Preise prüfen",
+                                    workspace_id="workspace_admin", delivery_channel="telegram", delivery_target="4242")])
+    service = messaging_runtime.build_messaging_runtime_service_from_settings(checkpoint_path=tmp_path / "runtime.db")
+    service.model_client, service.agent_orchestrator = Model(), AgentOrchestrator(model_client=Model())
+    seen = []
+
+    def in_the_chat():
+        return [m["text"] for m in get_chat_store().load_messages("phone:admin:chat:made-up") if m["role"] != "user"]
+
+    with _UvicornThread(app, _free_port()):
+        asyncio.run(phone_chat.handle_phone_message(
+            service, load_settings(), phone, user_id="admin", request="phone:made-up", text="Starte den Job job-1",
+            accepted=lambda: None, show=seen.append))
+        assert eventually(lambda: telegram_server["messages"] and len(in_the_chat()) == 2, seconds=40), (in_the_chat(), seen)
+        time.sleep(3)
+    started, result = in_the_chat()
+    assert "Preise" in started and "Two prices fell." not in started and "Two prices fell." in result
+    [(chat, text, _)] = telegram_server["messages"]
+    assert chat == "4242" and "Two prices fell." in text, "Telegram gets only the result"

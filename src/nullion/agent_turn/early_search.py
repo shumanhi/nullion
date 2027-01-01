@@ -176,11 +176,12 @@ def plan_reader(turn, attempt):
             or _explicit_read_targets(_public_read_request(turn.state)) or not _public_batch_reader(turn.registry)):
         return None
 
+    from nullion.agent_turn.discovery import without_saved_details
     from nullion.agent_turn.execution import read_ahead
 
     def begin(fields):
         try:
-            if (invocation := _planned_read(turn, fields)) is not None:
+            if (invocation := _planned_read(turn, without_saved_details(turn.state, fields))) is not None:
                 budget.early_read = EarlyRead(invocation, lambda call, stopped: read_ahead(turn, call, stopped))
         except Exception:
             logger.debug("The early search could not start", exc_info=True)

@@ -4830,6 +4830,55 @@ def _first_five(items):
     return (*items[:5], *([f"and {len(items) - 5} more"] if len(items) > 5 else ()))
 
 
+def _words(text):
+    """The words of a text. Without spaces, a word ends where the script changes, so no name or number is ever cut."""
+    if " " in text:
+        return text.split()
+    words, last = [], None
+    for char in text:
+        script = last if unicodedata.category(char)[0] == "M" else unicodedata.name(char, "").split(" ")[0].split("-")[0]
+        if words and script == last:
+            words[-1] += char
+        else:
+            words.append(char)
+        last = script
+    return words
+
+
+def _same_but_for_the_name(items):
+    """What several goals share, and what tells each one apart, or None. Compares the texts and knows no language."""
+    spaced = {" " in item for item in items}
+    if len(spaced) > 1:
+        return None
+    rows, glue = [_words(item) for item in items], " " if True in spaced else ""
+    shortest = min(map(len, rows))
+    start = next((at for at in range(shortest) if len({row[at] for row in rows}) > 1), shortest)
+    end = next((at for at in range(shortest - start) if len({row[-1 - at] for row in rows}) > 1), shortest - start)
+    names = [glue.join(row[start:len(row) - end]).strip() for row in rows]
+    before, after = glue.join(rows[0][:start]).strip(), glue.join(rows[0][len(rows[0]) - end:]).strip()
+    # Short shared words save nothing, and then each goal is clearer in full.
+    if not all(names) or len(set(names)) < len(names) or len(before) + len(after) < max(8, *map(len, names)):
+        return None
+    return names, " … ".join(part for part in (before, after) if part)
+
+
+def _said_once(items):
+    """Three or more goals that ask the same of different things become one row, so that no sentence comes five times."""
+    rows, left = [], list(dict.fromkeys(items))
+    while left:
+        first, *others = left
+        alike = [first, *(item for item in others if _same_but_for_the_name([first, item]))]
+        shared = _same_but_for_the_name(alike) if len(alike) > 2 else None
+        if shared is None:
+            alike = [first]
+            rows.append(first[:240])
+        else:
+            names, text = shared
+            rows.append(f"{', '.join(_first_five(names))}: {text[:240]}")
+        left = [item for item in left if item not in alike]
+    return rows
+
+
 def _open_parts_note(gaps, *, seen_in_search=(), heading="Couldn’t check"):
     """How a job's message names what it left open."""
     from nullion.chat_text import ReplySection, UserMessage, render_user_message
@@ -4837,7 +4886,7 @@ def _open_parts_note(gaps, *, seen_in_search=(), heading="Couldn’t check"):
 
     return render_user_message(UserMessage(kind="research", sections=tuple(
         ReplySection(heading=title, items=_first_five(
-            [" ".join(redact_text(item).split())[:240] for item in items]))
+            _said_once([" ".join(redact_text(item).split()) for item in items])))
         for title, items in (("Found only in a search result", seen_in_search), (heading, gaps)) if items)))
 
 

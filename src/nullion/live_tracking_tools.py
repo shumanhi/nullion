@@ -195,11 +195,14 @@ def _delete_tracker(invocation, store, workspace, registry):
         except LiveTrackerDeletionBusy as exc:
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
                               {"reason": "live_tracker_delivery_busy", "executed": False, "message": str(exc)}, str(exc))
-        if deleted is None:
-            return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
-                              {"reason": "live_tracker_not_found"}, missing)
         target = context.get("live_tracker_target")
-        name = deleted.get("name") or (target.get("name") if isinstance(target, dict) else None)
+        name = target.get("name") if isinstance(target, dict) else None
+        if deleted is None:
+            # The card named a saved tracker, so it was deleted after the card came.
+            return ToolResult(invocation.invocation_id, invocation.tool_name, "completed", {
+                "id": ident, "name": name or "", "already_deleted": True,
+                "message": f"Live tracker “{name}” was already deleted." if name else "That live tracker was already deleted."})
+        name = deleted.get("name") or name
         summary = f"Deleted live tracker “{name}”." if name else "Deleted live tracker."
         wake = getattr(registry, "live_tracker_wake", None)
         if callable(wake):
@@ -945,7 +948,7 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
             "made in any chat or in the app, and paused, ended or stopped after a match by Nullion itself. query does not filter it. "
             "Set changes_since and changes_until for a certain period.",
         "stop_live_tracker": "Stop one temporary live tracker by id, from current conversation context or list_live_trackers. When only one tracker is active, stop that one without asking which. Say which one was stopped. Does not delete recurring crons.",
-        "delete_live_tracker": "Permanently remove one exact live tracker and cancel its future checks and alerts. Use list_live_trackers to resolve the target in the current workspace. Only use this when the user asks to remove the tracker permanently. Use stop_live_tracker for a tracker they may want to resume.",
+        "delete_live_tracker": "Permanently remove one exact live tracker and cancel its future checks and alerts. Nullion then shows the user a card with Delete and Cancel, so don't ask in text first. Use list_live_trackers to resolve the target in the current workspace. Only use this when the user asks to remove the tracker permanently. Use stop_live_tracker for a tracker they may want to resume.",
         "update_live_tracker": "Amend an active or paused live tracker's alert condition (matcher), end time, cadence, stop_after_match policy, or what it puts in the cart after a match and whether it then offers the order (cart_step) in its original chat. Read the saved matcher with list_live_trackers, then pass the complete revised matcher to change which updates qualify. Reuses its id, source and observation history; does not restart or extend the window for a condition-only update. A paused tracker stays paused. Set stop_after_match=false to keep alerting on new changes until the deadline, without per-alert continuation choices. Use duration_seconds for the full requested new window from acceptance, or expires_at for an exact future deadline; never both. Omitted fields keep their saved values. For finished trackers use resume_live_tracker.",
         "resume_live_tracker": "Continue a matched tracker for new results, or resume a blocked or stopped tracker after its source/access issue was resolved. Reuse the saved tracker rather than creating a duplicate. Previously found results are skipped. Without duration_seconds, preserves an unexpired deadline. For an expired tracker, reuse the saved setup with an explicit user-selected duration_seconds. If no duration is known, call this tool without it to offer numbered continuation choices; do not repeat the identical failed call.",
     }

@@ -3041,6 +3041,53 @@ def research_update_schema():
     return updates
 
 
+GROUPED_PROOF_KINDS = frozenset({'fact', 'computation'})
+
+
+def grouped_proofs_schema(outcome_ids=None):
+    """One entry names every outcome that the same evidence proves."""
+    updates = research_update_schema()['items']['properties']
+    return {'type': 'array', 'maxItems': 32, 'items': {
+        'type': 'object', 'additionalProperties': False, 'required': ['outcomes', 'refs'],
+        'properties': {
+            'outcomes': {'type': 'array', 'minItems': 1, 'maxItems': 32, 'uniqueItems': True,
+                         'items': {**updates['id'], **({'enum': list(outcome_ids)} if outcome_ids else {})}},
+            'refs': {'type': 'array', 'minItems': 1, 'maxItems': 16, 'uniqueItems': True,
+                     'items': updates['evidence']['items']['properties']['evidence_ref']}}}}
+
+
+def with_grouped_proofs(arguments, outcome_ids, outcomes):
+    """Turn a report's grouped proofs into ordinary updates. An entry that can't be read leaves the others alone.
+
+    Only facts can share a proof. A link or a file needs its own reference.
+    """
+    if 'proofs' not in arguments:
+        return arguments
+    from jsonschema import validate, ValidationError
+
+    arguments = dict(arguments)
+    groups, readable = arguments.pop('proofs'), []
+    updates = arguments.get('outcome_updates') or []
+    if not isinstance(updates, list):
+        return arguments
+    explicit = {row['id'] for row in updates if isinstance(row, Mapping) and isinstance(row.get('id'), str)}
+    shared = {key for key in outcome_ids if outcomes[key]['kind'] in GROUPED_PROOF_KINDS}
+    room = 32 - len(updates)
+    schema = grouped_proofs_schema()['items']
+    named = {}
+    for group in groups if isinstance(groups, list) else ():
+        try:
+            validate(group, schema)
+        except ValidationError:
+            continue
+        ids = [key for key in group['outcomes'] if key in shared and key not in explicit
+               and (key in named or len(named) < room)]
+        if ids:
+            named.update(dict.fromkeys(ids))
+            readable.append({**group, 'outcomes': ids})
+    return {**arguments, 'outcome_updates': [*updates, *_research_answer_updates({'proofs': readable}, outcomes=outcomes)]}
+
+
 def research_answer_definition(checkpoint, *, account_reads=False, max_findings=None, job_report=None, nothing_new=False, earlier_items=()):
     """A local final reply and outcome update in the same provider response.
 
@@ -3127,13 +3174,7 @@ def research_answer_definition(checkpoint, *, account_reads=False, max_findings=
                 'answer': {'type': 'string', 'minLength': 1, 'maxLength': 32000},
                 **({'destination_checks': destination_checks} if 'source_link' in kinds else {}),
                 'outcome_updates': updates,
-                'proofs': {'type': 'array', 'maxItems': 32, 'items': {
-                    'type': 'object', 'additionalProperties': False, 'required': ['outcomes', 'refs'],
-                    'properties': {
-                        'outcomes': {'type': 'array', 'minItems': 1, 'maxItems': 32, 'uniqueItems': True,
-                                     'items': updates['items']['properties']['id']},
-                        'refs': {'type': 'array', 'minItems': 1, 'maxItems': 16, 'uniqueItems': True,
-                                 'items': evidence_item['properties']['evidence_ref']}}}},
+                'proofs': grouped_proofs_schema(),
                 **({} if account_reads else {'source_groups': {'type': 'array', 'maxItems': 12, 'items': {
                     'type': 'object', 'additionalProperties': False, 'required': ['subject', 'fields'],
                     'properties': {
@@ -3742,7 +3783,7 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
                           fallback_source_groups=None, retained_items=(), verified_items=None, item_diagnostics=None,
                           request_text='', pages=None, request_day=None, request_zone=None, ranking_reviews=None, read_attempts=None,
                           reached_call_limit=False, control_review=None, preferred_links=None, headline=None,
-                          unproven_findings=None, cite_findings=False):
+                          unproven_findings=None, cite_findings=False, picked_details=None):
     from jsonschema import Draft202012Validator
     from nullion.redaction import redact_text
 
@@ -3794,12 +3835,15 @@ def apply_research_answer(arguments, checkpoint, results, registry, source_compl
             verified_items.extend(items)
         visible_items = _record_itemized_outcomes(checkpoint, itemized, items, diagnostics=item_diagnostics,
                                                   ranking_reviews=ranking_reviews)
-        from nullion.research_item_review import with_listed_provider_link, with_older_date, with_open_details
+        from nullion.research_item_review import (
+            with_listed_provider_link, with_marked_judgment, with_older_date, with_open_details, with_values_before)
 
         today = date.fromisoformat(str(request_day)[:10]) if request_day else date.today()
         # Later rounds keep the stored items, so this link never settles anything.
-        visible_items = [with_open_details(with_older_date(with_listed_provider_link(item, plan), plan, today), plan)
+        visible_items = [with_marked_judgment(with_older_date(with_listed_provider_link(item, plan), plan, today), plan)
                          for item in visible_items for plan in (itemized[item.outcome_id]['itemized'],)]
+        visible_items = [with_open_details(item, itemized[item.outcome_id]['itemized'])
+                         for item in with_values_before(visible_items, picked_details)]
         displayed_subjects = _research_presentations_by_subject(_items_in_order(visible_items, itemized))
         presentations = tuple(displayed_subjects.values())
         if exact_source_urls:
@@ -5379,7 +5423,8 @@ def name_unopened_pages_once(answer, menu=(), *, visited=''):
     """Say below the finished answer which linked pages nobody opened, instead of behind every link.
 
     Until here the status stays beside its link, because later steps check links again. An optional menu stays last.
-    The page where a visit for a list ended (``visited``) was open in the browser, so it isn't named.
+    The page where a visit for a list ended (``visited``) was open in the browser, so it isn't named. A link inside a sentence
+    is only offered to the reader when the answer has opened sources, so it isn't named either.
     """
     from nullion.research_presentation import _site_name
 
@@ -5400,10 +5445,13 @@ def name_unopened_pages_once(answer, menu=(), *, visited=''):
             offset = end + len(_LISTED_LINK_STATUS)
         else:
             others.setdefault(url, label)
+    offered = {url for url in unopened if others.keys() - unopened.keys() and all(
+        _in_a_sentence(body, start, end) for start, end, found, _ in _research_links(body) if found == url)}
     body = ''.join([*parts, body[offset:]])
     paragraphs = body.split('\n\n')
     kept = [row for row in paragraphs if row.strip() != _LISTED_ROWS_STATUS]
     rows = len(kept) < len(paragraphs)
+    others.update((url, unopened.pop(url)) for url in offered)
     if not (rows or unopened):
         return body + rest
     opened_names = {label for url, label in others.items() if url not in unopened}
@@ -5416,6 +5464,27 @@ def name_unopened_pages_once(answer, menu=(), *, visited=''):
     else:
         note = f'I haven’t opened {"this page" if len(unopened) == 1 else "these pages"}: ' + ', '.join(names) + '.'
     return '\n\n'.join([*kept, note]) + rest
+
+
+def _in_a_sentence(text, start, end):
+    """Whether a link stands between the words of a sentence, so that it is offered there and is not the source of it.
+
+    A source stands behind the sentence, opens it, or shows only the name of its site.
+    """
+    from nullion.page_answer import _LIST_ENTRY
+    from nullion.research_presentation import _site_name
+
+    first = text.rfind('\n', 0, start) + 1
+    line = text[first:].partition('\n')[0]
+    label = re.match(r'[*_]*\[(.+?)\]\(<?(https?://[^)>\s]+)', text[start:end], re.IGNORECASE)
+    if not label or label[1] == _site_name(label[2]) or _LIST_ENTRY.match(line) or line.lstrip().startswith(('|', '#')):
+        return False
+    # Other links beside it are no words of a sentence.
+    before, after = (re.sub(r'\[[^\]]*\]\([^)\s]*\)', '', part).replace(_LISTED_LINK_STATUS, '')
+                     for part in (text[first:start], text[end:first + len(line)]))
+    before = re.split(r'[.!?](?=\s|$)|[。！？]', before)[-1]
+    after = re.split(r'[.!?](?=\s|$)|[。！？]', after)[0]
+    return all(len(re.findall(r'[^\W\d_]', part)) > 2 for part in (before, after))
 
 
 def _render_listed_link(url, *, already_qualified=False):

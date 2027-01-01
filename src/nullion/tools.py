@@ -6756,6 +6756,20 @@ def _build_archive_create_handler(
     return handler
 
 
+def deletion_shows_card(store, principal_id: str | None, tool_name: str) -> PolicyDecision:
+    """Whether this deletion asks on a card now, by the same settings and permissions that the executor uses."""
+    risk = {"delete_cron": ToolRiskLevel.MEDIUM, "calendar_delete": ToolRiskLevel.HIGH}[tool_name]
+    decision = _load_sentinel_policy().decision_for_risk(
+        _TOOL_RISK_SCORES[risk], baseline=PolicyDecision.REQUIRE_APPROVAL)
+    if not callable(getattr(store, "list_permission_grants", None)):
+        return decision
+    if decision is PolicyDecision.REQUIRE_APPROVAL and ToolExecutor(
+            store=store, registry=ToolRegistry())._has_active_grant(
+                principal_id=principal_id, permissions=(f"tool:{tool_name}", f"tool.{tool_name}", tool_name)):
+        return PolicyDecision.ALLOW
+    return decision
+
+
 def pending_approval_owned_by(approval, invocation: ToolInvocation, *, store=None) -> bool:
     """Pending decisions are request-owned. A granted policy can be shared separately."""
     if getattr(approval, "requested_by", None) != invocation.principal_id:
@@ -6770,7 +6784,10 @@ def pending_approval_owned_by(approval, invocation: ToolInvocation, *, store=Non
     current = invocation.flow_context or {}
     if not isinstance(previous, Mapping) or not isinstance(current, Mapping):
         return False
-    if any(previous.get(k) != current.get(k) for k in (
+    # A tool that makes its own card names only the call it belongs to, and no two calls share an ID.
+    own_card = FLOW_TRIGGER_CONTEXT_KEY not in context and (
+        context.get("approval_invocation_id") == invocation.invocation_id)
+    if not own_card and any(previous.get(k) != current.get(k) for k in (
             "conversation_id", "conversation_turn_id", "mission_id", "mission_step_id",
             "delegated_task_id", "delegated_group_id", "scheduled_task_run", "cron_id", "scheduled_job_binding",
             "scheduled_check_id", "scheduled_delivery_conversation_id")):

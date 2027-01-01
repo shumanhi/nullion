@@ -10,7 +10,8 @@ import pytest
 pytestmark=pytest.mark.skipif(os.environ.get('NULLION_RUN_E2E')!='1',reason='Container E2E only')
 
 @pytest.mark.parametrize('prompt',['既存のタスクを実行して、.htmlをここに届けてください。','Ejecuta la tarea existente y entrega el informe .html aquí.'])
-def test_real_http_cron_dispatch_ack_is_not_a_missing_attachment_and_final_file_arrives(tmp_path,monkeypatch,prompt):
+@pytest.mark.parametrize('first,granted',[('run',True),('inspect',True),('inspect',False)])
+def test_real_http_cron_dispatch_ack_is_not_a_missing_attachment_and_final_file_arrives(tmp_path,monkeypatch,prompt,first,granted):
     from fastapi.testclient import TestClient
     from nullion import crons,web_app
     from nullion.agent_orchestrator import AgentOrchestrator
@@ -27,8 +28,12 @@ def test_real_http_cron_dispatch_ack_is_not_a_missing_attachment_and_final_file_
     from datetime import UTC,datetime
     from nullion.approvals import create_permission_grant
     from nullion.policy import OPERATOR_PERMISSION_PRINCIPAL
-    runtime.store.add_permission_grant(create_permission_grant(approval_id='fixture-consent',principal_id=OPERATOR_PERMISSION_PRINCIPAL,
-        permission='tool:run_cron',granted_by='fixture-user',granted_at=datetime.now(UTC)))
+    if not granted:
+        from nullion.preferences import save_preferences
+        save_preferences({'sentinel_mode':'ask_all'})
+    if granted:
+        runtime.store.add_permission_grant(create_permission_grant(approval_id='fixture-consent',principal_id=OPERATOR_PERMISSION_PRINCIPAL,
+            permission='tool:run_cron',granted_by='fixture-user',granted_at=datetime.now(UTC)))
     from nullion.policy import BoundaryPolicyRule,BoundaryKind,PolicyMode
     runtime.store.add_boundary_policy_rule(BoundaryPolicyRule('fixture-files',OPERATOR_PERMISSION_PRINCIPAL,
         BoundaryKind.FILESYSTEM_ACCESS,PolicyMode.ALLOW,str(tmp_path)+'/*','fixture-user',datetime.now(UTC)))
@@ -48,7 +53,7 @@ def test_real_http_cron_dispatch_ack_is_not_a_missing_attachment_and_final_file_
         'requires_attachment_delivery':True,'required_artifact_extensions':['.html'],
         'required_artifact_content_tokens':['AAA','BBB'],'deliver_required_extensions_only':True})
     class Provider:
-        scope=False;foreground=False;background=0;calls=[]
+        scope=False;corrected=first=='run';foreground=False;background=0;calls=[]
         def create(self,**kwargs):
             protocol_reply = workflow_provider_reply(kwargs, completion=True)
             if protocol_reply is not None: return protocol_reply
@@ -67,14 +72,23 @@ def test_real_http_cron_dispatch_ack_is_not_a_missing_attachment_and_final_file_
             if not self.scope:
                 self.scope=True
                 return {'stop_reason':'tool_use','content':[{'type':'tool_use','id':'scope','name':'request_tool_scope',
-                    'input':{'capabilities':['scheduler_run'],'scheduler_action':'run','tool_names':['run_cron'],
-                             'required_tool_names':['run_cron'],'scheduler_selection_policy':'user_selected',
+                    'input':{**({'capabilities':['scheduler_run'],'scheduler_action':'run','tool_names':['run_cron'],
+                             'required_tool_names':['run_cron'],'scheduler_selection_policy':'user_selected'} if first=='run' else
+                             {'capabilities':['scheduler_read'],'scheduler_action':'inspect','tool_names':['list_crons'],
+                              'required_tool_names':[]}),
                              'research_effort':'standard',
                              'required_outcomes':[
                                  {'id':'start','kind':'action','description':'開始'},
                                  {'id':'delivery','kind':'scheduled_delivery','description':'配信'},
                                  {'id':'pause','kind':'schedule_disabled','description':'Estado desactivado'},
                              ]}}]}
+            if not self.corrected:
+                # The first plan only reads jobs although its goal is to start one. The same request corrects that.
+                assert 'run_cron' not in names
+                self.corrected=True
+                return {'stop_reason':'tool_use','content':[{'type':'tool_use','id':'correct','name':'request_tool_scope',
+                    'input':{'capabilities':['scheduler_run'],'scheduler_action':'run','tool_names':['run_cron'],
+                             'required_tool_names':['run_cron'],'scheduler_selection_policy':'user_selected'}}]}
             if 'run_cron' in names:
                 assert not self.foreground,'The dispatch should return its real receipt immediately'
                 self.foreground=True
@@ -96,6 +110,13 @@ def test_real_http_cron_dispatch_ack_is_not_a_missing_attachment_and_final_file_
         assert time.monotonic()-started<3
         assert response.status_code==200,response.text
         result=response.json()
+        if not granted:
+            # A person who wants to be asked about everything is still asked.
+            assert provider.foreground and not result.get('mini_agent_dispatch'),result
+            assert 'run_cron' in {row.resource for row in runtime.store.list_approval_requests()},result
+            assert provider.background==0 and crons.get_cron(job.id).last_run is None
+            release_source.set()
+            return
         if not result.get('mini_agent_dispatch'):
             print('PROVIDER_CALLS',provider.calls)
         assert result['mini_agent_dispatch'] is True,result

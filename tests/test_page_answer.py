@@ -2738,3 +2738,17 @@ def test_a_page_that_the_writer_cites_under_another_mark_links_once():
 def test_a_table_shown_as_code_stays_as_written():
     text = '```\n| Aurora | 19:00 |\n```'
     assert with_item_links(text, (('Aurora', 'a'),)) == text
+
+
+@pytest.mark.parametrize('first, second', [('Haus Süd', 'Haus Nord'), ('北館', '南館')])
+@pytest.mark.parametrize('leads_to, counts', [('a?t=2', True), ('c', False), (None, False)])
+def test_a_visit_proves_details_of_an_item_with_a_page_of_its_own_if_its_row_leads_there(first, second, leads_to, counts):
+    work = worker_rows((0, first, None), (1, '111 €', 0), (2, second, None), (3, '147 €', 2))
+    for row, address in zip(work.output['observations'][::2], (leads_to, 'b?t=2')):
+        row.update({'own_url': SITE + address} if address else {})
+    fixed = plan(PRICE, item_sources=[{'title': first, 'urls': [SITE + 'a?t=1']}, {'title': second, 'urls': [SITE + 'b?t=1']}])
+    found = {row.presentation.title: row for row in answer(fixed, [item(first, ('price', '111 €', 'P1', '111 €')), item(second, ('price', '147 €', 'P1', '147 €'))], work)}
+    assert shown(found[second], 'Preis') == '147 €' and (first in found and shown(found[first], 'Preis') == '111 €') is counts
+    # The other item's price never counts.
+    swapped = answer(fixed, [item(second, ('price', '111 €', 'P1', '111 €'))], work)
+    assert not any(field.confirmed for row in swapped for field in row.presentation.fields if field.kind == 'fact')

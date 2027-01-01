@@ -420,7 +420,7 @@ def test_the_time_stands_beside_short_words_and_short_options_share_a_row(tmp_pa
             box = lambda selector, at=0: page.locator("#messages " + selector).nth(at).bounding_box()
             short, time = box(".msg.user .bubble"), box(".msg.user .message-time")
             assert short["height"] < 40 and short["y"] < time["y"] < short["y"] + short["height"] - 10
-            assert box(".message-gap")["height"] == 6
+            assert box(".message-gap")["height"] == 11
             rows = [box(".choice-list > li", at) for at in range(3)]
             # The edge of an option can be seen on the answer, light and dark.
             for theme in ("light", "dark"):
@@ -466,7 +466,7 @@ def test_an_old_chat_keeps_the_space_between_its_paragraphs(tmp_path) -> None:
             page.evaluate("chat => _loadAhMessages(chat, null)", chat)
             gap = page.locator("#allhist-messages .message-gap")
             expect(gap).to_have_count(1)
-            assert gap.evaluate("gap => gap.offsetHeight") == 6
+            assert gap.evaluate("gap => gap.offsetHeight") == 11
             assert errors == []
         finally:
             browser.close()
@@ -518,9 +518,9 @@ def test_each_entry_of_a_list_stands_apart(tmp_path) -> None:
                     bubble.closest('.msg').remove();
                     return rows.map((row, at) => [row.text, at ? row.top - rows[at - 1].bottom : 0]);
                 }""", words)
-                apart = [text for text, space in found if space >= 14]
+                apart = [text for text, space in found if space >= 18]
                 assert len(apart) == len(names) and all(name in text for name, text in zip(names, apart)), (words, found)
-                assert all(space <= 19 for _, space in found), (words, found)
+                assert all(space <= 22 for _, space in found), (words, found)
             assert errors == []
         finally:
             browser.close()

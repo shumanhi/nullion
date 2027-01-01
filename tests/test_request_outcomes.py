@@ -4041,6 +4041,22 @@ def test_unopened_pages_are_named_once_below_the_answer(body, told, note, menu):
     assert name_unopened_pages_once('Nichts verlinkt.' + tail, menu) == 'Nichts verlinkt.' + tail
 
 
+@pytest.mark.parametrize(('body', 'noted'), [
+    ('Schau vorher auf die [Meldungen](https://bahn.test/a) (not opened), dann los. [bahn.test](https://bahn.test/b)', False),
+    ('出発前に[運行情報](https://bahn.test/a) (not opened)を必ず確認してください。[bahn.test](https://bahn.test/b)', False),
+    # The source of a sentence stands behind it, opens it, or has only the name of its site.
+    ('Das Bad ist bis zehn offen. [Bad](https://bad.test/a) (not opened) [bahn.test](https://bahn.test/b)', True),
+    ('[Bad Nord](https://bad.test/a) (not opened) ist bis zehn offen. [bahn.test](https://bahn.test/b)', True),
+    ('Laut [bad.test](https://bad.test/a) (not opened) ist es offen. [bahn.test](https://bahn.test/b)', True),
+    # Nothing was opened, or the link stands for an entry of a list.
+    ('Schau vorher auf die [Meldungen](https://bahn.test/a) (not opened), dann los.', True),
+    ('- Die beste Wahl ist [Perle](https://tee.test/a) (not opened)\n- Danach kommt [Kugel](https://tee.test/b)', True)])
+def test_a_page_that_a_sentence_only_offers_is_not_named_as_unopened(body, noted):
+    from nullion.request_outcomes import name_unopened_pages_once
+    shown = name_unopened_pages_once(body)
+    assert '(not opened)' not in shown and ('I haven’t opened' in shown) is noted
+
+
 def test_many_unopened_pages_are_not_listed_by_name():
     from nullion.request_outcomes import name_unopened_pages_once
     links = ' '.join(f'[N{n}](https://tee.test/{n}) (not opened)' for n in range(5))

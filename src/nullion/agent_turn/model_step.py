@@ -266,18 +266,20 @@ def _model_preflight(state: _AgentTurnGraphState):
             from nullion.completion_pipeline import remaining_execution_calls
 
             checkpoint = state.get("workflow_checkpoint")
+            still_open = sum(checkpoint.outcomes[key]["required"] is True for key in pending_report_outcomes)
+            rounds, open_before = scheduled_recovery.get("final_evidence_update") or (0, still_open + 1)
             if (
-                not scheduled_recovery.get("final_evidence_update")
-                and any(checkpoint.outcomes[key]["required"] for key in pending_report_outcomes)
+                0 < still_open < open_before
+                and rounds < 3
                 and not _agent_turn_was_cancelled(state)
                 and remaining_execution_calls(state) != 0
             ):
-                # The file is ready. Leave one bounded opportunity to bind
-                # its remaining evidence without reopening reads or rewriting it.
+                # The file is ready. Bind its remaining evidence without reopening reads or rewriting it.
+                # An answer that settled only some of the goals is asked for the rest, one that settled none is the last.
                 update = {
                     "scheduled_artifact_recovery": {
                         **scheduled_recovery,
-                        "final_evidence_update": True,
+                        "final_evidence_update": (rounds + 1, still_open),
                         "iteration_limit": int(state["iterations"]) + 1,
                     },
                     "tool_registry": _FocusedRecoveryToolRegistry(

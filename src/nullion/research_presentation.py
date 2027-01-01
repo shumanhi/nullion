@@ -60,6 +60,8 @@ class ResearchItemField:
     special_day: str | None = None
     # The kind of item that was asked for. The reader knows it, so only what goes beyond it is shown.
     requested_kind: bool = False
+    # The writer's own judgment speaks of a detail that is shown with a mark.
+    rests_on_open: bool = False
 
     @property
     def confirmed(self) -> bool:
@@ -235,6 +237,8 @@ def explain_mark_once(text, words=RESEARCH_LABELS['unsure']):
 
     This only changes how the mark looks. A note with its own content, such as the holiday that hours are not confirmed for, stays beside them.
     """
+    # Several unconfirmed facts of one passage get one mark, not a row of the same.
+    text = re.sub(rf'(?: \({re.escape(words)}\)){{2,}}', f' ({words})', text)
     # A page can use such a sign itself, and behind a name † would say that the person has died.
     sign = next((sign for sign in '‡§¶' if sign not in text), None)
     if sign is None or text.count(f' ({words})') < 2:
@@ -757,7 +761,7 @@ def render_research_items(items: tuple[ResearchItem, ...], *,
                         partial_excerpts.add(excerpt)
                         excerpts[excerpt] = [field]
                     else:
-                        paragraph = _inline(field.statement)
+                        paragraph = _inline(field.statement) + (f' ({copy["unsure"]})' if field.rests_on_open else '')
                         if paragraph not in paragraphs:
                             paragraphs.append(paragraph)
                 else:

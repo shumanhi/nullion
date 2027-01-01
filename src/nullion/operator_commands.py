@@ -1418,10 +1418,15 @@ def _render_approval(runtime: PersistentRuntime, token: str | None, *, access_st
 class ApprovalCommandSuccess(str):
     """Keep the ID that was actually approved, including numbered choices."""
 
-    def __new__(cls, text, approval_id):
+    def __new__(cls, text, approval_id, *, once=False):
         reply = super().__new__(cls, text)
         reply.approval_id = approval_id
+        reply.once = once
         return reply
+
+    def with_result(self, result: str) -> str:
+        """One message. The result says enough, but a yes that stays valid is named below it."""
+        return result if self.once else f"{result}\n\n{self}"
 
 
 class ApprovalCommandFailure(str):
@@ -1487,14 +1492,15 @@ def _approve_request(runtime: PersistentRuntime, token: str | None, choice: str 
         from nullion.approval_display import approval_label_for_tool, mcp_decision_text
 
         if is_mcp_tool_approval(updated):
-            return ApprovalCommandSuccess(mcp_decision_text(updated, mode), updated.approval_id)
+            return ApprovalCommandSuccess(mcp_decision_text(updated, mode), updated.approval_id, once=mode == "once")
 
         label = approval_label_for_tool(updated.resource)
         return ApprovalCommandSuccess(
             f"Always allowed: {label}. This lasts until you revoke it." if mode == "always" else f"Allowed once: {label}.",
-            updated.approval_id,
+            updated.approval_id, once=mode == "once",
         )
-    return ApprovalCommandSuccess(f"Allowed{' once' if decision.mode == 'once' else ''}: {_what_was_asked(updated)}.", updated.approval_id)
+    return ApprovalCommandSuccess(f"Allowed{' once' if decision.mode == 'once' else ''}: {_what_was_asked(updated)}.", updated.approval_id,
+                                  once=decision.mode == "once")
 
 
 def _what_was_asked(approval) -> str:

@@ -95,12 +95,13 @@ button.icon { width: 44px; padding: 0; display: grid; place-items: center; borde
 .day { align-self: center; color: var(--muted); font-size: .8em; font-weight: 600; }
 .more { align-self: center; color: var(--muted); font-size: .85em; }
 .msg { flex: none; max-width: 100%; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
-.msg.user { align-self: flex-end; max-width: 86%; padding: 8px 14px; border-radius: var(--round); white-space: pre-wrap; }
+.msg.user { align-self: flex-end; max-width: calc(100% - var(--beside)); padding: 8px 14px; border-radius: var(--round); white-space: pre-wrap; }
 .msg.user.waiting { opacity: .6; }
 .msg[data-sending]::after { content: attr(data-sending); display: block; margin-top: 4px; opacity: .8; font-size: .85em; }
 /* The robot sits on the corner of an answer, clear of its text, once per run of answers. Only a screen reader hears the name. */
 .msg.bot::before { content: "Nullion"; position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .msg.bot { position: relative; }
+.msg.bot:not(.approval, .working) { max-width: calc(100% - var(--beside)); }
 .msg.bot::after { content: ""; position: absolute; top: -11px; left: -9px; width: 20px; height: 20px; border-radius: 50%; background: url("/logo.png") center / contain; box-shadow: 0 0 0 2px var(--bg); }
 .msg.bot + .msg.bot::after { display: none; }
 /* The person's messages are blue, the answers have the color of the cards. What lies in an answer stands out a little from it. */
@@ -114,8 +115,9 @@ button.icon { width: 44px; padding: 0; display: grid; place-items: center; borde
 @keyframes found { 0%, 60% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent-text) 55%, transparent); } }
 .question { display: block; width: 100%; min-height: 0; padding: 6px 10px; border: 0; border-left: 3px solid var(--accent-text); border-radius: 6px; background: var(--surface); color: var(--muted); font-size: .9em; font-weight: 400; line-height: 1.4; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .msg.user > .question { background: rgb(255 255 255 / .16); border-left-color: currentColor; color: inherit; }
-.msg { line-height: 1.3; }
-.msg > * + * { margin-top: 6px; }
+.msg { --beside: 36px; line-height: 1.3; }
+.msg > * + * { margin-top: 11px; }
+.msg > .question + *, .msg > h3 + *, .msg > p.entry + * { margin-top: 7px; }
 /* The time stands in the lower right corner, beside the last words if there is room. */
 [data-time] { display: flow-root; }
 li[data-time] { display: list-item; }
@@ -140,8 +142,9 @@ li[data-time] { display: list-item; }
 .reply #no-reply { flex: none; width: 44px; min-height: 44px; padding: 0; display: grid; place-items: center; border: 0; background: none; color: var(--muted); }
 .reply #no-reply .ni { width: 20px; height: 20px; }
 .msg ul, .msg ol { padding-left: 1.6em; }
-.msg li + li { margin-top: 3px; }
-.msg > .entry, .msg li.entry { margin-top: 15px; }
+.msg li + li { margin-top: 2px; }
+.msg > .entry, .msg li.entry { margin-top: 19px; }
+.msg > .about { margin-top: 17px; }
 .msg h3 { font-size: 1.07em; font-weight: 700; }
 .msg a[href^="tel:"] { white-space: nowrap; }
 .msg a { color: var(--accent-text); text-underline-offset: 2px; }
@@ -156,8 +159,8 @@ tr:last-child td { border-bottom: 0; }
 /* What Nullion is doing is a small quiet line, not a message like the answer that follows. */
 .msg.bot.working:not(.approval) { padding: 0 4px; background: none; }
 .msg.bot.working::after { display: none; }
-.working .now { display: flex; align-items: baseline; gap: 8px; color: var(--muted); font-size: max(.8em, 12px); line-height: 1.4; }
-.working .now::before { content: ""; width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--accent-text); animation: pulse 1.1s ease-in-out infinite; }
+.msg .now { display: flex; align-items: baseline; gap: 8px; color: var(--muted); font-size: max(.8em, 12px); line-height: 1.4; }
+.msg .now::before { content: ""; width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--accent-text); animation: pulse 1.1s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .25; transform: scale(.75); } }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } button:active, .choices li:active { transform: none; } }
 /* Files and pictures */
