@@ -33,6 +33,8 @@ def test_a_passage_that_settles_nothing_stands_once_with_its_label_and_a_mark():
 
 @pytest.mark.parametrize('label, value, line', [
     ('Open tonight', 'Open tonight until 10:00 PM', '**Open tonight** until 10:00 PM'),
+    ('Table for 2 at 7:30 PM', 'table for 2 at 7:30 PM', '**table for 2 at 7:30 PM**'),
+    ('予約できる', '予約できる', '**予約できる**'),
     ('Open', 'Opening at 9', '**Open:** Opening at 9'),
     ('営業', '営業 9:00', '**営業** 9:00'),
     ('Ort:', 'Hafen', '**Ort:** Hafen'),

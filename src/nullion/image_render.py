@@ -131,7 +131,7 @@ def _render(html, path, width, ratio):
 def build_handler(workspace_root=None, allowed_roots=None, *, include_principal_workspace=True):
     from nullion.html_source_reads import html_image_sources
     from nullion.tools import (ToolResult, _effective_filesystem_roots, _explicit_output_path_or_generated_artifact_path,
-        _path_within_any_root, _is_approved_filesystem_path, _inline_html_local_images,
+        _path_within_any_root, _is_approved_filesystem_path, _inline_html_local_images, ask_before_change,
         _resolve_local_workspace_file_input)
     root = Path(workspace_root).resolve() if workspace_root is not None else None
     roots = tuple(Path(p).resolve() for p in allowed_roots) if allowed_roots is not None else None
@@ -183,6 +183,8 @@ def build_handler(workspace_root=None, allowed_roots=None, *, include_principal_
             return fail("invalid_tool_arguments", "Use a .png output path", repair=True)
         if not _path_within_any_root(path, effective) and not _is_approved_filesystem_path(path, invocation.trusted_filesystem_selectors):
             return fail("output_path_not_allowed", "Output path is outside the authorized workspace")
+        if refusal := ask_before_change(path):
+            return refusal
         html, embedded = _inline_html_local_images(pages[0], principal_id=invocation.principal_id,
             output_path=path, effective_roots=effective, trusted_filesystem_selectors=invocation.trusted_filesystem_selectors)
         if any(not source.lower().startswith('data:image/') for source in html_image_sources(html)):

@@ -196,7 +196,7 @@ def test_progress_is_visible_without_verbose_and_final_is_delivered_once(tmp_pat
                 assert not errors
             finally:release_final.set();browser.close();pw.stop()
     else:
-        from tests.e2e.test_delivery_acknowledgement_boundary import TOKEN,TelegramWire,install_wire
+        from tests.e2e.test_delivery_acknowledgement_boundary import TOKEN,TelegramWire,install_wire,status_line_words
         wire=TelegramWire();original=wire.handle
         async def handle(request):
             method=request.url.path.rsplit('/',1)[-1]
@@ -206,12 +206,16 @@ def test_progress_is_visible_without_verbose_and_final_is_delivered_once(tmp_pat
                 if len(typing)==1:return httpx.Response(500,json={'ok':False,'error_code':500,'description':'Temporary failure'})
                 return httpx.Response(200,json={'ok':True,'result':True})
             if method=='editMessageText' and tool_family=='calendar_then_search' and not edited:
-                edited.append(fields.get('text',[''])[0])
+                edited.append(status_line_words(fields))
                 return httpx.Response(500,json={'ok':False,'error_code':500,'description':'Temporary edit failure'})
-            if method in {'editMessageText','deleteMessage'}:
-                (edited if method=='editMessageText' else removed).append(fields.get('text',[''])[0])
-                return httpx.Response(200,json={'ok':True,'result':True} if method=='deleteMessage' else
-                    {'ok':True,'result':{'message_id':201,'date':1,'chat':{'id':77,'type':'private'},'text':fields['text'][0]}})
+            if method=='deleteMessage':
+                removed.append(fields['message_id'][0])
+                return httpx.Response(200,json={'ok':True,'result':True})
+            if method=='editMessageText':
+                edited.append(status_line_words(fields))
+                return httpx.Response(200,json={'ok':True,'result':{'message_id':201,'date':1,'chat':{'id':77,'type':'private'}}})
+            if method=='sendRichMessage':
+                sent.append(status_line_words(fields))
             if method=='sendMessage':
                 sent.append(fields.get('text',[''])[0])
                 if '確認結果: Alpha' in sent[-1]:delivered.set()
@@ -234,8 +238,14 @@ def test_progress_is_visible_without_verbose_and_final_is_delivered_once(tmp_pat
             id='C1'
             async def send(self,value):sent.append(value);return Sent()
         channel=Channel()
-        async def slack_send(**kwargs):sent.append(kwargs['text']);return {'ok':True,'ts':'receipt'}
+        def small_in_slack(kwargs):
+            [block]=kwargs['blocks']
+            assert block['type']=='context' and block['elements'][0]['text']==kwargs['text']
+        async def slack_send(**kwargs):
+            if not sent:small_in_slack(kwargs)
+            sent.append(kwargs['text']);return {'ok':True,'ts':'receipt'}
         async def slack_edit(**kwargs):
+            small_in_slack(kwargs)
             first=not edited
             edited.append(kwargs['text'])
             if tool_family=='calendar_then_search' and first:raise OSError('Temporary edit failure')
@@ -264,6 +274,8 @@ def test_progress_is_visible_without_verbose_and_final_is_delivered_once(tmp_pat
             from nullion.runtime_checkpoints import wait_runtime_checkpoints
             assert wait_runtime_checkpoints(runtime, timeout=5)
         assert len(sent)==2 and expected_progress in sent[0] and '確認結果: Alpha' in sent[1],(sent,edited)
+        if surface=='discord':
+            assert all(line.startswith('-# ') for line in (sent[0],*edited)), (sent,edited)
         assert removed and not any('Working on your request' in s for s in sent), (sent,removed)
         if slow_research_reply:
             assert any('Waiting for the model to respond' in value and '2 searches' in value

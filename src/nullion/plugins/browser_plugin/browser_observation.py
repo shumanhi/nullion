@@ -466,6 +466,10 @@ DEFAULT_ACTION_OBSERVATION_SECONDS = 18
 MAX_ACTION_OBSERVATION_SECONDS = 25
 # Empty plans can observe a request, but have no page condition to wait for.
 REQUEST_START_GRACE_SECONDS = 0.75
+# How soon a page asks for its next part after an answer.
+NEXT_REQUEST_SECONDS = 0.4
+# All the parts after the first answer together. Some pages keep a request open or ask again all the time.
+MORE_PARTS_SECONDS = 3
 _RESOURCE_TYPES = {"document", "fetch", "xhr"}
 ACTION_LANDMARK_KEYS = ("ready_selector", "ready_text", "ready_contains", "ready_value", "ready_url")
 _PAGE_LANDMARK_STATE = """conditions => {
@@ -619,7 +623,14 @@ class ActionNetworkObservation:
         deadline = loop.time() + timeout
         try:
             await asyncio.wait_for(self._started.wait(), min(timeout, REQUEST_START_GRACE_SECONDS))
-            await asyncio.wait_for(self._settled.wait(), max(0, deadline - loop.time()))
+            seen, first = None, True
+            while seen != self._count:
+                # A page often asks for the next part only once it has the first, such as a list and then its prices.
+                seen = self._count
+                await asyncio.wait_for(self._settled.wait(), max(0, deadline - loop.time()))
+                if first:
+                    first, deadline = False, min(deadline, loop.time() + MORE_PARTS_SECONDS)
+                await asyncio.sleep(max(0, min(NEXT_REQUEST_SECONDS, deadline - loop.time())))
         except TimeoutError:
             pass
 

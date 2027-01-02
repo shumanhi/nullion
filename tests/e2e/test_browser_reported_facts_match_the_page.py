@@ -10,7 +10,7 @@ import pytest
 pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason="Docker Chromium E2E")
 
 
-def run(tmp_path, monkeypatch, page, script, *, max_steps=12, refused=()):
+def run(tmp_path, monkeypatch, page, script, *, max_steps=12, refused=(), connection=None):
     """Run the real browser task. ``script`` gets the page view, the listed controls and the offered tools."""
     from nullion.plugins.browser_plugin.adaptive_browser import run_adaptive_browser_task
     from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
@@ -61,7 +61,8 @@ def run(tmp_path, monkeypatch, page, script, *, max_steps=12, refused=()):
             policy.block_private = False
             out = asyncio.run(run_adaptive_browser_task(
                 BrowserTask(task="探して", url=f"http://127.0.0.1:{server.server_port}/", max_steps=max_steps),
-                client=Provider(), principal_id="fixture", policy=policy, browser_mode="headless", timeout=40))
+                client=Provider(), principal_id="fixture", policy=policy, timeout=40,
+                browser_mode="configured" if connection else "headless", browser_connection=connection))
         finally:
             server.shutdown()
     return out, calls
@@ -155,6 +156,57 @@ go(1);
 
 
 
+def page_strip(before, numbers, after, marked=None, arrow="‹"):
+    """A page navigation. `before` and `after` say which of their arrows can be pressed."""
+    def arrows(on):
+        return "".join(f'<li><a role="button" href="#" aria-disabled="{str(not value).lower()}">{arrow}</a></li>' for value in on)
+    return '<div role="navigation"><ul>' + arrows(before) + "".join(
+        f'<li class="{"here" if number == marked else "page"}"><a href="#">{number}</a></li>' for number in numbers) + arrows(after) + "</ul></div>"
+
+
+@pytest.mark.parametrize("before,numbers,after,marked,number,more", [
+    # Two pages, as a train site shows them: every number is a link, and only the arrows say where the list ends.
+    ([False], [1, 2], [True], 1, 1, True), ([True], [1, 2], [False], 2, 2, False),
+    ([False, False], [1, 2], [True, True], None, 1, True), ([True, True], [1, 2], [False, False], None, 2, False),
+    # Both sides the same, such as while the page loads, arrows that disagree, or none.
+    ([False], [1, 2], [False], 2, None, True), ([True], [1, 2], [True], 2, None, True), ([True], [1, 2], [False, True], 2, None, True),
+    ([True], [1, 2], [], 2, None, True), ([], [1, 2], [False], 2, None, True),
+    # Three numbers: the marked one has to agree. In the last group of pages it can be another one.
+    ([True], [1, 2, 3], [False], 3, 3, False), ([True], [1, 2, 3], [False], 2, 2, True), ([True], [11, 12, 13], [False], 12, 12, True),
+    ([True], [11, 12, 13], [False], None, None, True), ([True], [11, 12], [False], 11, None, True), ([False], [1, 2, 3], [True], None, None, True),
+    ([True], [1, 2, 3], [False], None, 3, False), ([True], [25, 26, 27], [False], 25, 25, True),
+])
+def test_the_arrows_of_a_page_navigation_say_where_the_list_ends(before, numbers, after, marked, number, more):
+    [pager] = pagers(page_strip(before, numbers, after, marked))
+    assert (pager["number"], pager["more"]) == (number, more), pager
+
+
+@pytest.mark.parametrize("dots", ["…", "...", "⋯"])
+def test_dots_that_are_a_control_say_that_there_are_more_pages(dots):
+    [pager] = pagers(page_strip([True], [1, 2, 3], [False], 3, dots))
+    assert (pager["number"], pager["more"]) == (3, True), pager
+
+
+def pagers(html):
+    import asyncio
+
+    from playwright.async_api import async_playwright
+
+    from nullion.plugins.browser_plugin.adaptive_browser import _PAGE_NUMBERS
+    from nullion.plugins.browser_plugin.browser_observation import CONTROL_DOM
+
+    async def read():
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch()
+            page = await browser.new_page()
+            await page.set_content(html)
+            try:
+                return await page.evaluate("() => {" + CONTROL_DOM + _PAGE_NUMBERS + "return pageNumbers([...document.querySelectorAll('a')], new Map()); }")
+            finally:
+                await browser.close()
+    return asyncio.run(read())
+
+
 def test_what_was_reported_from_a_view_is_known_after_it_was_closed(tmp_path, monkeypatch):
     page = """<!doctype html><title>蔵書</title><main><h1>雪の町</h1><button onclick="toggle()">所蔵館</button><div id="here"></div></main>
 <script>function toggle() { const here = document.querySelector('#here');
@@ -217,7 +269,7 @@ def test_a_link_belongs_to_the_one_item_that_it_names(shown, names, index, ours)
 
     page = {"attributes": [{"attribute": "href", "value": "https://example.org/5", "of": shown}]}
     place = Citation(page, "", "", ("captured_dom_attribute", index, None, None), kind="captured_dom_attribute")
-    assert _is_link_of(place, names[0], names) is ours
+    assert _is_link_of(place, "not_cited", names[0], names) is ours
 
 
 def test_the_links_of_the_results_are_read_and_empty_reads_end(tmp_path, monkeypatch):
@@ -238,6 +290,46 @@ def test_the_links_of_the_results_are_read_and_empty_reads_end(tmp_path, monkeyp
     assert links == ["laden/5", "laden/6", "laden/7", "laden/8"], seen
     assert "href" in seen[3]["allowed"] and len(calls) == 4, seen
     assert out["observations"][1]["value"].endswith("/laden/5") and out["report_status"] == "completed", out
+
+
+def _numbers(*parts, after="", tag="ul", part="li"):
+    """A box with these numbers. One in brackets is plain text, one with a minus is switched off."""
+    def inside(text):
+        if text[0] == "[" or text == "…":
+            return text.strip("[]")
+        return f"<button disabled>{text[1:]}</button>" if text[0] == "-" else f"<a href=#{text}>{text}</a>"
+    return f"<div><{tag}>{''.join(f'<{part}>{inside(text)}</{part}>' for text in parts)}</{tag}>{after}</div>"
+
+
+@pytest.mark.parametrize("above,in_card,below,offered", [
+    ("", "", _numbers("[1]", "2", "3", "…", "9", after="<a href='#n' aria-label='weiter'></a>"), True),
+    ("", "", _numbers("1", "[2]", "3", tag="div", part="span"), True),
+    (_numbers("[1]", "2", "3"), "", _numbers("[1]", "2", "3"), True),
+    # Guests above the list, in a form, sizes in every card, rooms, an own rating and the steps of a booking.
+    (_numbers("1", "-2", "3", "4"), "", "", False), ("", "", f"<form>{_numbers('1', '[2]', '3', '4')}</form>", False),
+    ("", _numbers("1", "2", "-3", "4"), "", False), ("", _numbers("1", "2", "[3]", "4"), "", False),
+    (_numbers("1", "[2]", "3"), "", "", False), ("", "", _numbers("1", "2", "3", "-4", "5"), False),
+    (_numbers("1", "[2]", "3", tag="ol"), "", "", False),
+    # Guests above and page numbers below. And two different boxes below, where nothing tells which one turns the page.
+    (_numbers("1", "[2]", "3", "4"), "", _numbers("[1]", "2", "3"), True),
+    ("", "", _numbers("1", "[2]", "3", "4") + "<p>Zimmer</p>" + _numbers("[1]", "2", "3"), False),
+    ("", "", _numbers("1", "2", "3"), False), ("", "", _numbers("1", "[2]", "[3]"), False), ("", "", _numbers("38", "[39]", "40"), False),
+    ("", "", f"<section>{_numbers('[1]', '2', '3')}{_numbers('4', '5', '6')}</section>", False),
+    ("", "", f"<table><tr><td>{_numbers('[1]', '2', '3')}</td></tr></table>", False),
+    (_numbers("1", "[2]", "3"), "", "<nav><a href='#1'>1</a> <b aria-current=page>2</b> <a href='#3'>3</a></nav>", True),
+])
+def test_page_numbers_outside_a_navigation_element_are_offered(tmp_path, monkeypatch, above, in_card, below, offered):
+    seen = []
+
+    def script(call, view, controls, tools):
+        seen.append(view.get("prior") or {})
+        return report({"label": "店", "semantic_role": "entity", "value": "Laden 5", "text_selection": at(view, "Laden 5")},
+                      status="partial", unknowns=["もう一軒"]) if call == 1 else report(status="partial", unknowns=["もう一軒"])
+
+    rows = "".join(f"<li><a href='/laden/{n}'>Laden {n}</a><p>{n}0 €</p>{in_card}</li>" for n in range(5, 9))
+    page = f"<!doctype html><title>Läden</title><main><h1>Liste</h1>{above}<ul>{rows}</ul>{below}</main>"
+    run(tmp_path, monkeypatch, page, script)
+    assert any("list_has_another_page" in prior for prior in seen) is offered, seen
 
 
 def test_a_form_with_a_field_called_children_is_still_read(tmp_path, monkeypatch):

@@ -54,11 +54,14 @@ _CHROME_CANDIDATES: dict[str, list[str]] = {
         "chromium-browser",
         "chromium",
         "brave-browser",
+        "brave",
     ],
     "Windows": [
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+        # Installed for one person, as setup does it.
+        os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe"),
     ],
 }
 

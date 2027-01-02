@@ -23,6 +23,7 @@ docker run --rm \
   -e HOME=/tmp/nullion-home \
   -e NULLION_HOME=/tmp/nullion-home/.nullion \
   -e NULLION_VERSION="${NULLION_VERSION:-main}" \
+  -e NULLION_INSTALLER_SMOKE=true \
   -e NULLION_INSTALLER_SMOKE_TIMEOUT="${NULLION_INSTALLER_SMOKE_TIMEOUT:-20m}" \
   "${IMAGE_NAME}" \
   bash -lc '

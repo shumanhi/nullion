@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from uuid import uuid4
 
-from nullion.policy import BoundaryKind
+from nullion.policy import BoundaryKind, BoundaryPolicyRule, PolicyMode
 
 
 TERMINAL_DESTRUCTIVE_ACTION_REQUEST_KIND = "terminal_destructive_action"
@@ -62,9 +62,22 @@ def is_mcp_tool_approval(approval: ApprovalRequest | None) -> bool:
             and str(context.get("target") or "").startswith(MCP_TOOL_PREFIX))
 
 
+def boundary_operation(approval: ApprovalRequest | None) -> str | None:
+    """What a card asked to do with its target, such as "read" or "write"."""
+    value = (getattr(approval, "context", None) or {}).get("operation")
+    return value if isinstance(value, str) else None
+
+
+def is_strict_approval(approval: ApprovalRequest | None) -> bool:
+    """A card that only Strict asks for. Its lasting yes covers one exact command or one file."""
+    context = getattr(approval, "context", None)
+    return (isinstance(context, dict) and context.get("security_level") == "strict"
+            and context.get("asks_each_time") is not True)
+
+
 def has_numbered_choices(approval: ApprovalRequest | None) -> bool:
     """These cards name what each lasting answer covers, so every chat shows the choices and takes their number."""
-    return is_calendar_change_approval(approval) or is_mcp_tool_approval(approval)
+    return is_calendar_change_approval(approval) or is_mcp_tool_approval(approval) or is_strict_approval(approval)
 
 
 def requires_exact_tool_review(approval: ApprovalRequest | None) -> bool:
@@ -192,6 +205,15 @@ def create_boundary_permit(
         revoked_at=revoked_at,
         revoked_reason=revoked_reason,
     )
+
+
+def permit_as_rule(store, permit: BoundaryPermit, principal_id: str) -> BoundaryPolicyRule:
+    """A yes for one time, in the form in which saved rules are compared. Its card says what it was for."""
+    return BoundaryPolicyRule(
+        rule_id=f"permit:{permit.permit_id}", principal_id=principal_id, kind=permit.boundary_kind, mode=PolicyMode.ALLOW,
+        selector=permit.selector, created_by=permit.granted_by, created_at=permit.granted_at, expires_at=permit.expires_at,
+        revoked_at=permit.revoked_at, reason="boundary_permit",
+        operation=boundary_operation(store.get_approval_request(permit.approval_id)))
 
 
 def _require_pending(request: ApprovalRequest) -> None:

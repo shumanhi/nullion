@@ -22,7 +22,9 @@ YES_SECONDS = 300
 TERMS = {"place": "Where", "person": "For", "time": "When", "total": "Total", "cancellation": "Cancellation", "other": "Also"}
 _ORDERS = {"says_so", "dialog_says_so"}
 _CLOCK = re.compile(r"\d{1,2}:\d{2}(?::\d{2})?")
+_LINE = 160  # Letters in a line that holds several short texts.
 _MOST_LINES = 40
+_MOST_LETTERS = 3000  # A longer message can be split, and the button would stand below a part without the total.
 
 REASONS = {
     "time_over": "The confirmation is too old.",
@@ -170,9 +172,11 @@ def agree(session, page, url, held, terms, clocks=None, days=None):
     on_page = [*(row["text"] for row in page["choices"] if row["selected"]), *(
         row["text"] for row in rows if row["place"] in places and row.get("chosen") is not False and not row.get("struck")
         and not f"{row['place']}/".startswith(offered))]
-    about_days, address_days = _about_days(days, on_page, str(url or ""))
-    lines = [*about_days, *_lines(page, cited, details, priced, beside, clocks, button["control"])]
-    if len(lines) > _MOST_LINES:
+    # Only if the guard and the model both see no order, one line stands for the day, the total and the cancellation rule.
+    only_sends = bool((held or {}).get("only_sends")) and not days and not priced and not names_order_terms(kind for kind, _ in cited)
+    about_days, address_days = ([], []) if only_sends else _about_days(days, on_page, str(url or ""))
+    lines = [*about_days, *_lines(page, cited, details, priced, beside, clocks, button["control"], only_sends=only_sends)]
+    if len(lines) > _MOST_LINES or sum(map(len, lines)) > _MOST_LETTERS:
         return None, []  # Nobody reads that on a card.
     return Agreed(
         session=session, press={**{key: button[key] for key in ("why", "control", "amounts", "place")}, "url": url},
@@ -183,13 +187,29 @@ def agree(session, page, url, held, terms, clocks=None, days=None):
         address_days=address_days), []
 
 
-def _lines(page, cited, details, priced, beside, clocks, control):
+def _joined(name, texts):
+    """Short texts of the page side by side in as few lines as possible, each text whole."""
+    lines = []
+    for text in dict.fromkeys(texts):
+        if lines and len(lines[-1]) + len(text) + 3 <= _LINE:
+            lines[-1] += f" · {text}"
+        else:
+            lines.append(f"{name}: {text}")
+    return lines
+
+
+def names_order_terms(kinds):
+    """Whether the model named something that only an order has. A place is none: every page has a heading to name."""
+    return any(kind not in {"other", "place"} for kind in kinds)
+
+
+def _lines(page, cited, details, priced, beside, clocks, control, *, only_sends=False):
     """What the card shows, in the words of the page and without any formatting."""
     filled = [row for row in details if row["text"] != row["label"]]
 
     named, kinds = {row["place"] for _, row in cited}, {kind for kind, _ in cited}
     chosen = {row["place"] for row in page["choices"]}
-    lines = list(dict.fromkeys(f"{TERMS.get(kind, 'Also')}: {on_card(row['text'])}" for kind, row in cited))
+    lines = list(dict.fromkeys(f"{TERMS.get(kind, 'Also')}: {on_card(row['text'])}" for kind, row in cited if row["text"] != control))
     lines += [f"Filled in: {on_card(row['label']) or 'a field'}: {on_card(row['text'])}" for row in filled if row["place"] not in chosen | named]
     for box in page["boxes"]:
         if box["checked"]:
@@ -200,17 +220,20 @@ def _lines(page, cited, details, priced, beside, clocks, control):
             lines.append(("Chosen: " if row["selected"] else "I can't tell whether this is chosen: ") + what + ("" if row["seen"] else " (not visible on the page)"))
     # Each place with all its words, also if a part of it stands on a line of its own. Cutting parts out could change an amount.
     names = {row["label"] for row in [*details, *page["empty"]]}
+    near, other = [], []
     for row in page["places"]:
         if row["place"] in named | chosen or "label" in row or row["place"] not in beside | priced or row["text"] == control:
             continue
         if row["text"] in names and row["place"] not in priced:
             continue
-        if row["place"] in priced or row["place"] not in clocks:
-            lines.append(("Beside the button: " if row["place"] in beside else "Another amount on the page: ") + on_card(row["text"]))
-    lines = list(dict.fromkeys(lines))
+        if row["place"] in priced or row["place"] not in clocks and re.search(r"\w", row["text"]):  # An arrow says nothing.
+            (near if row["place"] in beside else other).append(on_card(row["text"]))
+    lines = list(dict.fromkeys([*lines, *_joined("Beside the button", near), *_joined("Other amounts on the page", other)]))
     for kind, name in (("total", "total"), ("cancellation", "cancellation rule")):
-        if kind not in kinds:
+        if kind not in kinds and not only_sends:
             lines.append(f"No {name} was named here. Check the page.")
+    if only_sends:
+        lines.append("No date was named, and I found no price or cancellation rule here. Check the page.")
     lines.append(f"Your yes counts up to “{on_card(control)}”. I ask again if something changes.")
     return lines
 

@@ -413,6 +413,11 @@ def _names_item(shown, name, items):
     return bool(name) and list(map(words, items)).count(words(name)) == 1 and words(name) in map(words, shown.splitlines())
 
 
+def _place_address(url):
+    """The address without the part after "#", unless an application names its place there."""
+    return url if urlsplit(url).fragment.startswith(("/", "!")) else urldefrag(url).url
+
+
 def _own_address(cite, name, items):
     """The address of the item's own link on its page, or None if several addresses or none go by its name.
 
@@ -425,11 +430,8 @@ def _own_address(cite, name, items):
     from nullion.redaction import redact_value
     from .press_guard import acting_address
 
-    def place(url):  # An application can name its place behind the "#". Otherwise that is a part of the same page.
-        return url if urlsplit(url).fragment.startswith(("/", "!")) else urldefrag(url).url
-
     page = cite.page
-    links = [(place(url), span) for shown, url, span in page.get("addresses") or () if _names_item(shown, name, items)]
+    links = [(_place_address(url), span) for shown, url, span in page.get("addresses") or () if _names_item(shown, name, items)]
     if len({url for url, _ in links}) > 1:
         cited = (cite.control_place,) if cite.control_place else cite.spans
         links = [(url, span) for url, span in links if span and any(start < span[1] and span[0] < end for start, end in cited)]
@@ -443,22 +445,25 @@ def _own_address(cite, name, items):
             # An address that also stands outside this card, such as that of the whole list, is not about the item.
             inside, outside = [], set()
             for _, url, span in page.get("addresses") or ():
-                inside.append((place(url), span)) if span and row[0] <= span[0] and span[1] <= row[1] else outside.add(place(url))
+                inside.append((_place_address(url), span)) if span and row[0] <= span[0] and span[1] <= row[1] else outside.add(_place_address(url))
             links = [link for link in inside if link[0] not in outside] if len({url for url, _ in inside}) == 1 else []
     found = {url for url, _ in links}
     url = found.pop() if len(found) == 1 else None
-    if not url or url == place(page.get("url") or "") or _is_private_address(url) or acting_address(url) or redact_value(url) != url:
+    if not url or url == _place_address(page.get("url") or "") or _is_private_address(url) or acting_address(url) or redact_value(url) != url:
         return None
     others = [item for item in items if item != name]
-    shared = any(place(address) == url and _names_item(shown, other, items) for shown, address, _ in page["addresses"] for other in others)
+    shared = any(_place_address(address) == url and _names_item(shown, other, items) for shown, address, _ in page["addresses"] for other in others)
     return None if shared else url
 
 
-def _is_link_of(place, name, items):
-    """Whether this is the address of the item's own link."""
+def _is_link_of(place, item, name, items):
+    """Whether this is the address of the item's own link: it shows the item's name, or it is the address that the
+    page gives this item. Such a link can have other words, such as "See details of" before the name."""
     if isinstance(place, str) or place.kind != "captured_dom_attribute":
         return False
-    return _names_item(place.page["attributes"][place.location[1]].get("of", ""), name, items)
+    read = place.page["attributes"][place.location[1]]
+    return _names_item(read.get("of", ""), name, items) or read["attribute"] == "href" and not isinstance(item, str) \
+        and _own_address(item, name, items) == _place_address(read["value"])
 
 
 def _browser_decision_page_view(state):
@@ -501,6 +506,8 @@ class PageEvidence:
         self._list_from = 0
         # How often the task chose or typed something. A sort order, filter or date makes the same address another list.
         self._choices_made = 0
+        # The page and the start of its list before a press on numbers that may be page numbers.
+        self._maybe_turned = None
         self.retained_evidence_paths: list[str] = []
         self.rejected = 0
         self.evidence_value_repairs = 0
@@ -542,6 +549,8 @@ class PageEvidence:
         controls = []
         frames = []
         viewport = None
+        from .browser_repeats import page_navigation, turned_the_page
+
         marks, control_places, control_around, alternatives, pager, addresses = {}, [], [], (), (), ()
         if self.text_capture is not None:
             try:
@@ -558,7 +567,7 @@ class PageEvidence:
                     alternatives = places.get("alternatives") or ()
                     control_places = text_spans(visible_text, places.get("controls") or ())
                     control_around = text_spans(visible_text, places.get("around") or ())
-                    pager = places.get("pager") or ()
+                    pager = page_navigation({"visible_text": visible_text, **marks}, places.get("pager") or ())
                     links = places.get("addresses") or ()
                     addresses = [(shown, url, span) for (shown, url, _), span in zip(links, text_spans(visible_text, [row[2] for row in links]))]
             except Exception:
@@ -579,6 +588,8 @@ class PageEvidence:
             artifact.write_bytes(png)
             path = str(artifact)
         previous = self.pages[-1] if self.pages else None
+        if self._maybe_turned and turned_the_page(self._maybe_turned[0], {"visible_text": visible_text, "pager": pager, **marks}):
+            self._list_from, self._maybe_turned = self._maybe_turned[1], None
         self.pages.append({"source_id": len(self.pages), "url": state.url, "title": state.title,
             "text": dom, "visible_text": visible_text,
             "text_lines": (text_lines := (visible_text or dom).splitlines()), "menu_lines": _menu_lines(text_lines, controls), "controls": controls, "frames": frames,
@@ -638,6 +649,18 @@ class PageEvidence:
                   and in_list({**_NO_MARKS, **cite.page}, [cite.control_place] if cite.control_place else cite.spans)}
         return next((page for page in reversed(self.pages) if id(page) in listed or page.get("pager") and listed), None)
 
+    def reported_from_a_list(self):
+        """Whether a kept item stands in a list on the page that is open now."""
+        def own_page(cite, name):
+            # An item's own page can name it in a small list too, such as the path at the top.
+            subject = cite.page.get("subject")
+            return subject and " ".join(cite.page["visible_text"][slice(*subject[0])].split()).casefold() == " ".join(str(name).split()).casefold()
+        return bool(self.pages) and any(
+            cite.page is self.pages[-1] and not cite.control_place and in_list({**_NO_MARKS, **cite.page}, cite.spans)
+            and not own_page(cite, self.observations[index].get("value"))
+            for index, cite in self._item_places.items() if self.observations[index].get("semantic_role") == "entity"
+            and self.observations[index].get("evidence_kind") != "source_blocker")
+
     def later_pages(self):
         """The page navigation that shows more pages of the reported list, or None. The page marks all of it."""
         last = self._list_page()
@@ -645,8 +668,12 @@ class PageEvidence:
 
     def note_action(self, target, method=None, *, chooses=False):
         """The task is about to act. Anything but the page numbers of the list can change what the list is for."""
-        pagers = self.pages[-1].get("pager") or () if self.pages else ()
-        if method not in {"scroll", "hover"} and not any(target in pager.get("controls", ()) for pager in pagers):
+        if method in {"scroll", "hover"}:
+            return
+        pressed = [pager for pager in (self.pages[-1].get("pager") or () if self.pages else ()) if target in pager.get("controls", ())]
+        # Numbers outside a navigation element only look like page numbers. The next capture shows whether they turned the page.
+        self._maybe_turned = (self.pages[-1], self._list_from) if any(pager.get("bare") for pager in pressed) else None
+        if not pressed or self._maybe_turned:
             self._list_from = len(self.pages)
             self._choices_made += chooses
 
@@ -946,6 +973,11 @@ class PageEvidence:
             return bool(quote and any(quote in ' '.join(text.split()) for text in texts))
         return bool(page and latest and page['url'] == latest['url'] and captured(page) and captured(latest))
 
+    def withdraw_question(self):
+        """The question of the last report no longer waits for the person."""
+        self.user_choice = self._user_input_request = None
+        self.next_action = "report"
+
     @staticmethod
     def _counted(report):
         """Whether every index in the report names an item."""
@@ -1182,7 +1214,7 @@ class PageEvidence:
         items = [name for row, name in zip(report.observations, names) if row.semantic_role == "entity"]
         answers, open_owner = {}, set()
         for position, targets in self._owners(report):
-            found = {target: THIS if _is_link_of(cites[position], names[target], items)
+            found = {target: THIS if _is_link_of(cites[position], cites[target], names[target], items)
                      else self._answer(report, cites, position, target) for target in targets}
             owned = [target for target, answer in found.items() if answer == THIS]
             if len(targets) == 1 or len(owned) == 1:
@@ -1734,15 +1766,20 @@ def browser_task_handler(client_getter: Callable[[], object], policy: BrowserPol
                         'findings_found': 0})
                 except Exception:
                     pass  # Opening and using the browser are independent of chat delivery.
-            if worker_python := browser_use_python():
-                from nullion.plugins.browser_plugin.browser_use_worker import run_isolated_browser_task
-                output = run_isolated_browser_task(task, client=client, principal_id=invocation.principal_id, policy=invocation_policy, timeout=budget, python=worker_python, progress_callback=invocation.progress_callback, browser_mode=browser_mode,
-                    **connection_args)
-            else:
-                from nullion.plugins.browser_plugin.adaptive_browser import run_adaptive_browser_task
-                output = _run(run_adaptive_browser_task(task, client=client, principal_id=invocation.principal_id,
-                    policy=invocation_policy, timeout=budget, progress_callback=invocation.progress_callback,
-                    browser_mode=browser_mode, **connection_args), timeout_seconds=budget + 25)
+            from nullion.connections import workspace_id_for_principal
+            from nullion.model_clients import model_prompt_context
+
+            # The provider finds what it can reuse by this owner, as in the chat. Without it, every browser step is read anew.
+            with model_prompt_context(invocation.principal_id, workspace=workspace_id_for_principal(invocation.principal_id)):
+                if worker_python := browser_use_python():
+                    from nullion.plugins.browser_plugin.browser_use_worker import run_isolated_browser_task
+                    output = run_isolated_browser_task(task, client=client, principal_id=invocation.principal_id, policy=invocation_policy, timeout=budget, python=worker_python, progress_callback=invocation.progress_callback, browser_mode=browser_mode,
+                        **connection_args)
+                else:
+                    from nullion.plugins.browser_plugin.adaptive_browser import run_adaptive_browser_task
+                    output = _run(run_adaptive_browser_task(task, client=client, principal_id=invocation.principal_id,
+                        policy=invocation_policy, timeout=budget, progress_callback=invocation.progress_callback,
+                        browser_mode=browser_mode, **connection_args), timeout_seconds=budget + 25)
             if output.get("failure_reason") == "browser_page_capture_stalled" and read_policy is not None:
                 read_policy.remember_worker_stall(invocation, task.url)
             if native_preflight is not None:

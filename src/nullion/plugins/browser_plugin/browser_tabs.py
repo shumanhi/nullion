@@ -8,6 +8,7 @@ from nullion.evidence_alignment import same_publisher
 
 from .browser_policy import _is_private_host
 from .own_pages import find_own_page_refusal
+from .page_size import give_page_room
 
 
 async def _guard_request(route, policy):
@@ -135,6 +136,7 @@ class TaskTabs:
         if self.sent.cart_press:
             await self.sent.cart_press.watch(self.context, page)
         await page.route("**/*", self._route_request)
+        await give_page_room(self.context, page)
 
     async def _record(self, page):
         session = await self.context.new_cdp_session(page)

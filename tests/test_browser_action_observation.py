@@ -152,3 +152,72 @@ def test_cancellation_during_listener_setup_prevents_click():
         ))
     assert result.status == "failed" and result.output["reason"] == "request_cancelled"
     assert result.output["executed"] is False and not clicks
+
+
+def _observed(steps):
+    """An observation whose page sends these requests: (start, end) in seconds after the press."""
+    from types import SimpleNamespace
+
+    watch = ActionNetworkObservation(SimpleNamespace(evaluate=None), "https://source.invalid/list")
+    watch.attach(None)
+    watch.arm()
+
+    async def send():
+        async def one(number, start, end):
+            await asyncio.sleep(start)
+            watch.request(number, "https://source.invalid/data", "fetch")
+            await asyncio.sleep(end - start)
+            watch.finished(number)
+        await asyncio.gather(*(one(number, *times) for number, times in enumerate(steps)))
+
+    return watch, send
+
+
+def _waited(steps, timeout):
+    async def exercise():
+        watch, send = _observed(steps)
+        sending = asyncio.create_task(send())
+        started = asyncio.get_running_loop().time()
+        await watch.wait(timeout)
+        waited, status = asyncio.get_running_loop().time() - started, watch.receipt()
+        sending.cancel()
+        return waited, status["status"], status.get("request_count")
+
+    return asyncio.run(exercise())
+
+
+def test_a_list_that_asks_for_its_rows_after_the_first_answer_is_waited_for():
+    waited, status, count = _waited([(0, .1), (.25, .6), (.8, 1.1)], 6)
+    assert (status, count) == ("response_completed", 3) and waited < 2
+
+
+def test_waiting_ends_soon_after_the_last_answer_and_always_at_its_limit():
+    assert _waited([(0, .1)], 6)[0] < 1
+    assert _waited([(0, 5)], .5)[0] < .8
+    assert _waited([(n * .2, n * .2 + .1) for n in range(20)], 1)[0] < 1.3
+
+
+def test_a_page_that_never_stops_asking_is_left_soon_after_its_first_answer(monkeypatch):
+    from nullion.plugins.browser_plugin import browser_observation
+
+    monkeypatch.setattr(browser_observation, "MORE_PARTS_SECONDS", .6)
+    assert _waited([(0, .1), (.2, 30)], 18)[0] < 1.2
+    assert _waited([(n * .3, n * .3 + .1) for n in range(40)], 18)[0] < 1.2
+    assert _waited([(0, 1.5)], 18)[0] > 1.5  # The first answer keeps the whole time.
+
+
+def test_a_request_held_for_a_check_does_not_use_up_the_time_of_the_page():
+    from types import SimpleNamespace
+
+    from nullion.plugins.browser_plugin.adaptive_browser import _Visit
+
+    waits, open_checks = [], [True, True, False]
+
+    async def wait(timeout): waits.append(timeout)
+
+    async def judged(): return open_checks.pop(0)
+
+    visit = _Visit.__new__(_Visit)
+    visit.tabs = SimpleNamespace(sent=SimpleNamespace(judged=judged))
+    asyncio.run(visit._page_answered(SimpleNamespace(wait=wait)))
+    assert waits == [6, 6, 6]

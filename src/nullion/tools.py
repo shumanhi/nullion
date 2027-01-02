@@ -14,7 +14,7 @@ import bz2
 import csv
 import copy
 from functools import lru_cache, partial
-from cachetools import TLRUCache, TTLCache, cached
+from cachetools import LRUCache, TLRUCache, TTLCache, cached
 from nullion.execution_outcome import normalize_tool_status
 from nullion.workflow_recovery import fingerprint as _receipt_fingerprint
 from dataclasses import dataclass, field, replace
@@ -86,6 +86,7 @@ from nullion.approvals import (
     create_approval_request,
     is_boundary_permit_active,
     is_permission_grant_active,
+    permit_as_rule,
     ApprovalStatus,
     CALENDAR_CHANGE_TOOLS,
     requires_exact_tool_review,
@@ -108,6 +109,9 @@ from nullion.policy import (
     boundary_permission_principal,
     boundary_rules_for_principal,
     evaluate_boundary_request,
+    FILE_CONTENT_OPERATIONS,
+    file_access,
+    rules_for_request,
     normalize_outbound_network_selector,
     recorded_site,
     permission_owner_candidates,
@@ -1333,6 +1337,7 @@ def _boundary_approval_context_from_fact(fact) -> dict[str, object] | None:
             "operation": fact.operation,
             "path": fact.attributes.get("path") or fact.target,
             "target": fact.target,
+            **({"security_level": "strict"} if fact.operation == "change" else {}),
             "selector_candidates": {
                 "allow_once": fact.target,
                 "always_allow": fact.target,
@@ -1376,7 +1381,7 @@ def _selector_matches_target(*, selector: str, target: str) -> bool:
     return False
 
 
-def _boundary_approval_match_key(*, context: dict[str, object], fallback_target: str) -> tuple[str, str] | None:
+def _boundary_approval_match_key(*, context: dict[str, object], fallback_target: str) -> tuple[str, ...] | None:
     boundary_kind = context.get("boundary_kind")
     if not isinstance(boundary_kind, str) or not boundary_kind:
         return None
@@ -1395,6 +1400,10 @@ def _boundary_approval_match_key(*, context: dict[str, object], fallback_target:
             continue
         if boundary_kind == BoundaryKind.OUTBOUND_NETWORK.value:
             return (boundary_kind, normalize_outbound_network_selector(candidate))
+        if boundary_kind == BoundaryKind.FILESYSTEM_ACCESS.value:
+            # A waiting card never turns into one that asks something else about the file.
+            operation = context.get("operation")
+            return (boundary_kind, candidate, "change" if operation in FILE_CONTENT_OPERATIONS else str(operation))
         return (boundary_kind, candidate)
     return None
 
@@ -1991,6 +2000,20 @@ def tool_execution_owner() -> dict[str, str]:
     values = {"conversation_id": context.get("conversation_id"),
               "invocation_id": invocation.invocation_id, "scope_id": invocation.capsule_id}
     return {key: value for key, value in values.items() if isinstance(value, str) and value}
+
+
+# Files that a request made itself. Changing them again in the same request takes nothing away from anyone.
+_FILES_OF_REQUESTS: LRUCache = LRUCache(4096)
+_FILES_OF_REQUESTS_LOCK = threading.Lock()
+
+
+def ask_before_change(*paths: Path | str) -> ToolResult | None:
+    """The card for an existing file that Security says to ask about, or None to go on.
+
+    A file tool calls this once, when it knows every file it will write and before it writes the first one.
+    """
+    authority = _TOOL_EXECUTION_AUTHORITY.get()
+    return authority[0].file_change_refusal(authority[1], paths) if authority is not None else None
 
 
 def tool_execution_store():
@@ -5408,6 +5431,7 @@ def _load_sentinel_policy() -> SentinelPolicy:
         return SentinelPolicy.from_values(
             mode=prefs.sentinel_mode,
             risk_threshold=risk_threshold,
+            strict=prefs.approval_strictness == "strict",
         )
     except Exception:
         return SentinelPolicy()
@@ -5709,20 +5733,9 @@ def _matching_active_boundary_permits_for_invocation(store: RuntimeStore, invoca
                 continue
             policy_principal = _boundary_policy_principal_for_fact(invocation.principal_id, fact)
             request = BoundaryPolicyRequest(principal_id=policy_principal, boundary=fact)
-            permit_rule = BoundaryPolicyRule(
-                rule_id=f"permit:{permit.permit_id}",
-                principal_id=policy_principal,
-                kind=permit.boundary_kind,
-                mode=PolicyMode.ALLOW,
-                selector=permit.selector,
-                created_by=permit.granted_by,
-                created_at=permit.granted_at,
-                expires_at=permit.expires_at,
-                revoked_at=permit.revoked_at,
-                reason="boundary_permit",
-            )
+            permit_rule = permit_as_rule(store, permit, policy_principal)
             if evaluate_boundary_request(request, rules=[permit_rule]) is PolicyDecision.ALLOW:
-                key = (permit.principal_id, permit.boundary_kind, permit.selector)
+                key = (permit.principal_id, permit.boundary_kind, permit.selector, file_access(permit_rule.operation))
                 current = matched.get(key)
                 if current is None or permit.granted_at >= current.granted_at:
                     matched[key] = permit
@@ -6325,6 +6338,11 @@ def _build_archive_extract_handler(
         skipped_unsafe = 0
         archive_format, archive_kind, _archive_suffix_text = archive_details
         requested_output_dir = output_dir
+        # If the folder exists, the files get a new folder, and a list without a name of its own gets a new name too.
+        if (manifest_output_path is not None or not output_dir.exists()) and (refusal := ask_before_change(
+                *_archive_manifest_paths(archive_path, output_dir, manifest_output_path=manifest_output_path,
+                                         workspace_root=resolved_root))):
+            return refusal
         try:
             try:
                 # Reserve one destination atomically. Reusing a directory merges
@@ -6688,6 +6706,8 @@ def _build_archive_create_handler(
                 reason="no_archiveable_files",
             )
         archive_format, archive_kind, suffix_text = output_archive_details
+        if refusal := ask_before_change(output_path):
+            return refusal
         try:
             output_path.parent.mkdir(parents=True, exist_ok=True)
             if archive_format == "zip":
@@ -7176,9 +7196,16 @@ class ToolExecutor:
         return review(invocation)
 
     def _ensure_tool_approval_request(self, invocation: ToolInvocation, *, reviewed_email_files=None, reviewed_html=None,
-                                      approval_target=None, asks_each_time=False):
+                                      approval_target=None, asks_each_time=False, strict_command=False):
+        # On Strict, a lasting yes covers the command on the card and no other one.
+        strict_scope = {"tool_permission_scope": "exact_invocation", "security_level": "strict"} if strict_command else {}
         existing = self._find_pending_tool_approval(invocation, reviewed_email_files=reviewed_email_files)
         if existing is not None:
+            if strict_scope.items() <= (existing.context or {}).items():
+                return existing
+            # The card is from before the change to Strict.
+            existing = replace(existing, context={**existing.context, **strict_scope})
+            self._store.add_approval_request(existing)
             return existing
         spec = self._registry.get_spec(invocation.tool_name)
         workspace_id = "workspace_admin"
@@ -7206,6 +7233,7 @@ class ToolExecutor:
             "tool_permission_scope": spec.permission_scope,
             **reviewed_arguments_context(invocation.tool_name, invocation.arguments, salt=invocation.invocation_id),
             "approval_invocation_id": invocation.invocation_id,
+            **strict_scope,
         }
         if approval_target:
             approval_context["approval_target"] = redact_value(approval_target)
@@ -7293,20 +7321,7 @@ class ToolExecutor:
                 continue
             if not is_boundary_permit_active(permit, now=now):
                 continue
-            rules.append(
-                BoundaryPolicyRule(
-                    rule_id=f"permit:{permit.permit_id}",
-                    principal_id=policy_principal,
-                    kind=permit.boundary_kind,
-                    mode=PolicyMode.ALLOW,
-                    selector=permit.selector,
-                    created_by=permit.granted_by,
-                    created_at=permit.granted_at,
-                    expires_at=permit.expires_at,
-                    revoked_at=permit.revoked_at,
-                    reason="boundary_permit",
-                )
-            )
+            rules.append(permit_as_rule(self._store, permit, policy_principal))
         return rules
 
     def saved_browser_destination_allowed(self, invocation: ToolInvocation, target: str) -> bool:
@@ -7625,16 +7640,10 @@ class ToolExecutor:
                     # File is within trusted roots — fast-path allow without rule lookup.
                     decision = media_decision
                 else:
-                    matching_rules = [
-                        rule
-                        for rule in rules
-                        if rule.selector == fact.target
-                        or fnmatch(fact.target, rule.selector)
-                        or (rule.selector.endswith("/*") and fact.target == rule.selector[:-2])
-                    ]
+                    request = BoundaryPolicyRequest(principal_id=policy_principal, boundary=fact)
+                    matching_rules = rules_for_request(rules, request)
                     if matching_rules:
                         # Explicit user-granted rules take precedence even for media tools.
-                        request = BoundaryPolicyRequest(principal_id=policy_principal, boundary=fact)
                         decision = evaluate_boundary_request(request, rules=matching_rules)
                     elif media_decision == PolicyDecision.DENY:
                         # Media tool with trusted-roots-only policy, file outside trusted roots,
@@ -7716,6 +7725,39 @@ class ToolExecutor:
             output={"reason": "boundary_denied", "target": fact.target, "boundary_kind": fact.kind.value},
         )
 
+    def file_change_refusal(self, invocation: ToolInvocation, paths: Iterable[Path | str]) -> ToolResult | None:
+        """Strict asks before a file that already exists is changed. Called by the file tools through `ask_before_change`."""
+        if not self._sentinel_policy.strict:
+            return None
+        now, used, new = datetime.now(UTC), [], []
+        for target in dict.fromkeys(str(Path(path).expanduser().resolve()) for path in paths):
+            own = (invocation.principal_id, invocation.capsule_id, target)
+            if not Path(target).exists():
+                new.append(own)
+                continue
+            with _FILES_OF_REQUESTS_LOCK:
+                if own in _FILES_OF_REQUESTS:
+                    continue
+            fact = BoundaryFact(kind=BoundaryKind.FILESYSTEM_ACCESS, tool_name=invocation.tool_name,
+                                operation="change", target=target, attributes={"path": target})
+            # Any no counts, also for a whole folder. A yes counts only for this very file, see `_selector_specificity`.
+            rules = rules_for_request(self._boundary_rules_for_fact(invocation, fact=fact), BoundaryPolicyRequest(
+                principal_id=_boundary_policy_principal_for_fact(invocation.principal_id, fact), boundary=fact))
+            decision = (PolicyDecision.REQUIRE_APPROVAL if not any(rule.mode is PolicyMode.ALLOW for rule in rules)
+                        else PolicyDecision.ALLOW)
+            if any(rule.mode is PolicyMode.DENY for rule in rules):
+                decision = PolicyDecision.DENY
+            if decision is not PolicyDecision.ALLOW:
+                return self._boundary_refusal(invocation, fact, decision)
+            used.extend(rule.rule_id for rule in rules)
+        for permit in self._store.list_boundary_permits() if used else ():
+            if f"permit:{permit.permit_id}" in used and is_boundary_permit_active(permit, now=now):
+                self._store.add_boundary_permit(consume_boundary_permit_record(permit))
+        if invocation.capsule_id:
+            with _FILES_OF_REQUESTS_LOCK:
+                _FILES_OF_REQUESTS.update(dict.fromkeys(new, True))
+        return None
+
     def _with_trusted_filesystem_selectors(self, invocation: ToolInvocation) -> ToolInvocation:
         selectors = list(invocation.trusted_filesystem_selectors)
         policy_principal = permission_scope_principal(invocation.principal_id)
@@ -7732,16 +7774,10 @@ class ToolExecutor:
             if self._filesystem_boundary_allowed(fact.target, principal_id=invocation.principal_id):
                 continue
             rules = self._boundary_rules_for_fact(invocation, fact=fact)
-            matching_rules = [
-                rule
-                for rule in rules
-                if rule.selector == fact.target
-                or fnmatch(fact.target, rule.selector)
-                or (rule.selector.endswith("/*") and fact.target == rule.selector[:-2])
-            ]
+            request = BoundaryPolicyRequest(principal_id=policy_principal, boundary=fact)
+            matching_rules = rules_for_request(rules, request)
             if not matching_rules:
                 continue
-            request = BoundaryPolicyRequest(principal_id=policy_principal, boundary=fact)
             if evaluate_boundary_request(request, rules=matching_rules) is PolicyDecision.ALLOW:
                 selectors.extend(rule.selector for rule in matching_rules if rule.mode is PolicyMode.ALLOW)
         trusted = tuple(dict.fromkeys(selectors))
@@ -7869,7 +7905,9 @@ class ToolExecutor:
         )
         # Neither an allow-all setting nor an earlier "always" answers for a command without the limits.
         asks_each_time = invocation.tool_name == "terminal_exec" and invocation.arguments.get("without_limits") is True
-        if asks_each_time:
+        # On Strict, an earlier yes to every command doesn't count. It stays saved for the other levels.
+        strict_command = self._sentinel_policy.strict and invocation.tool_name == "terminal_exec"
+        if asks_each_time or strict_command:
             tool_decision = PolicyDecision.REQUIRE_APPROVAL
         exact_delete_approval_id = None
         if invocation.tool_name == "delete_cron":
@@ -7888,7 +7926,8 @@ class ToolExecutor:
                     error="The delete approval is no longer active. Review the request again.",
                     output={"reason": "approval_no_longer_active"})
         if (tool_decision is PolicyDecision.REQUIRE_APPROVAL or invocation.tool_name == "email_send") and not (
-            exact_grants or not asks_each_time and (destructive_grants or self._has_required_tool_grant(invocation))
+            exact_grants or not asks_each_time and (
+                destructive_grants or not strict_command and self._has_required_tool_grant(invocation))
         ):
             if (invocation.flow_context or {}).get("_scheduled_alert_read_existing_permissions_only") is True:
                 return self._scheduled_alert_read_permission_required(invocation)
@@ -7916,7 +7955,8 @@ class ToolExecutor:
             if isinstance(approval_target, ToolResult):
                 return approval_target
             approval = self._ensure_tool_approval_request(invocation, reviewed_email_files=review_files,
-                reviewed_html=review_html, approval_target=approval_target, asks_each_time=asks_each_time)
+                reviewed_html=review_html, approval_target=approval_target, asks_each_time=asks_each_time,
+                strict_command=strict_command)
             approval_context = approval.context if isinstance(approval.context, dict) else {}
             return self._deny_invocation(
                 invocation,
@@ -8759,6 +8799,9 @@ def _build_file_write_handler(
                 ),
             )
 
+        # A run that may only use a new name never changes an existing file, and refuses below.
+        if flow_context.get("_require_new_artifact_path") is not True and (refusal := ask_before_change(path)):
+            return refusal
         path.parent.mkdir(parents=True, exist_ok=True)
         binary_image_bytes = None
         image_suffix = path.suffix.lower()
@@ -9907,6 +9950,8 @@ def _build_document_create_handler(
             invocation.trusted_filesystem_selectors,
         ):
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {}, f"Path is outside workspace root: {output_path}")
+        if refusal := ask_before_change(output_path):
+            return refusal
         if output_path.suffix.lower() in {".html", ".htm"}:
             return _write_document_html_artifact(
                 invocation=invocation,
@@ -11436,6 +11481,8 @@ def _build_spreadsheet_create_handler(
         )
         if conditional_format_error is not None:
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {}, conditional_format_error)
+        if refusal := ask_before_change(output_path):
+            return refusal
         if output_path.suffix.lower() in {".csv", ".tsv"}:
             output = _write_delimited_spreadsheet_rows(
                 output_path=output_path,
@@ -12204,6 +12251,8 @@ def _build_presentation_create_handler(
         ):
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {}, f"Path is outside workspace root: {output_path}")
 
+        if refusal := ask_before_change(output_path):
+            return refusal
         deck = Presentation()
         blank_layout = deck.slide_layouts[6]
         embedded_images: list[str] = []
@@ -13450,6 +13499,8 @@ def _build_pdf_create_handler(
                 error=f"Output path is outside workspace root: {output_path}",
             )
 
+        if refusal := ask_before_change(output_path):
+            return refusal
         output_path = stage_destination(output_path)
 
         if html_pages:
@@ -13906,6 +13957,8 @@ def _build_pdf_edit_handler(
         if not isinstance(rotate_degrees, int) or rotate_degrees not in {0, 90, 180, 270}:
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {}, "rotate_degrees must be one of 0, 90, 180, 270")
 
+        if refusal := ask_before_change(output_path):
+            return refusal
         output_path = stage_destination(output_path)
 
         temp_paths: list[Path] = []
@@ -14153,6 +14206,8 @@ def _build_file_patch_handler(
                 error=f"Old string must match exactly once in file: {path}",
             )
 
+        if refusal := ask_before_change(path):
+            return refusal
         new_content = content.replace(raw_old_string, raw_new_string) if replace_all else content.replace(raw_old_string, raw_new_string, 1)
         path.write_text(new_content, encoding="utf-8")
         return ToolResult(
@@ -15553,6 +15608,8 @@ def _build_file_download_handler(
                         suffix=suffix,
                         stem=Path(safe_name).stem or "download",
                     )
+                if refusal := ask_before_change(output_path):
+                    return refusal
                 output_path.parent.mkdir(parents=True, exist_ok=True)
                 bytes_written = 0
                 with output_path.open("wb") as target:
@@ -20405,6 +20462,9 @@ def _build_image_generate_handler(
             return ToolResult(invocation_id=invocation.invocation_id, tool_name=invocation.tool_name,
                 status="completed", output=output, error=None)
 
+        # Without a working image model the picture is saved as .svg under the same name.
+        if refusal := ask_before_change(requested_path, requested_path.with_suffix(".svg")):
+            return refusal
         if image_generator is None:
             try:
                 from nullion.providers import _fallback_svg_image_generate

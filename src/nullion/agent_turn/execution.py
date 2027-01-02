@@ -1394,7 +1394,8 @@ def _apply_proposed_scope(batch: _ToolBatch, call: _ToolCall, apply_scope_reques
             call.invocation,
             flow_context={
                 **(call.invocation.flow_context or {}),
-                **{key: flow[key] for key in ("browser_session_id", "resumed_browser_page", "browser_action_confirmed")
+                **{key: flow[key] for key in ("browser_session_id", "resumed_browser_page", "browser_action_confirmed",
+                                          "browser_action_repeats")
                    if key in flow},
             },
         )

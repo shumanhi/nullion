@@ -84,7 +84,7 @@ def test_elapsed_window_uses_restart_admission_even_before_worker_marks_expired(
     now=utcnow();job=create(fixture,now=now,expires_at=now+timedelta(seconds=1))
     later=now+timedelta(seconds=2)
     assert fixture.store.get(job['id'])['state']=='active'
-    with pytest.raises(ValueError,match='Resume'):
+    with pytest.raises(ValueError,match='resume_live_tracker'):
         fixture.store.update_window(job['id'],job['workspace_id'],job['conversation_id'],
             request_key='late-update',duration_seconds=10800,now=later)
     resumed=fixture.store.restart(job['id'],job['workspace_id'],job['conversation_id'],
@@ -170,3 +170,51 @@ def test_condition_tool_receipt_exposes_persisted_config_without_source_replay(f
     failed=invoke('update_live_tracker',{'id':job['id'],'matcher':{'kind':'structured','conditions':[{'step':9,'pointer':'/reading','op':'equals','value':23}],'summary':'Bad'}})
     assert failed.status=='failed' and failed.output['executed'] is False
     assert fixture.store.get(job['id'])==before
+
+
+@pytest.mark.parametrize('state', ['stopped', 'matched', 'expired'])
+def test_a_tracker_that_does_not_run_takes_a_new_condition_and_stays_as_it_is(fixture, state):
+    register_live_tracker_tools(fixture.registry)
+    store = fixture.store
+    fixture.registry.live_tracker_store_path = store.path
+    now = utcnow()
+    old = {'kind': 'semantic', 'history_mode': 'current', 'instruction': 'Prijs onder 100.'}
+    new = {**old, 'instruction': 'Prijs onder 80.'}
+    created = now - timedelta(seconds=120 if state == 'expired' else 0)
+    job = create(fixture, now=created, matcher=old)
+    if state == 'stopped':
+        store.stop(job['id'], job['workspace_id'])
+    elif state == 'matched':
+        _, token = store.claim(1, now=now)
+        store.finish(job['id'], token, Observation('matched', 'Gevonden'), now=now)
+    else:
+        store.expire(now)
+    before = store.get(job['id'])
+    assert before['state'] == state
+
+    def invoke(name, call, **args):
+        return fixture.registry.invoke(ToolInvocation(invocation_id=call, tool_name=name, arguments={'id': job['id'], **args},
+            capsule_id=call, principal_id='web:alpha', flow_context={'conversation_id': 'web:alpha', 'prepared_observations': {}}))
+
+    # A new end time belongs to a resume, so nothing of that call is saved.
+    refused = invoke('update_live_tracker', 'with-end', matcher=new, duration_seconds=3600)
+    assert refused.status == 'failed' and refused.output['tracker_state']['state'] == state
+    assert store.get(job['id']) == before
+
+    result = invoke('update_live_tracker', 'edit', matcher=new, interval_seconds=60)
+    assert result.status == 'completed', result
+    assert 'deferred_execution' not in result.output and 'resume' in result.output['message']
+    saved = store.get(job['id'])
+    assert saved['matcher'] == new and saved['interval_seconds'] == 60 and saved['condition_revision'] == 1
+    assert {key: saved[key] for key in ('state', 'expires_at', 'next_check_at', 'require_start_receipt')} == {
+        key: before[key] for key in ('state', 'expires_at', 'next_check_at', 'require_start_receipt')}
+    assert store.claim(1, now=now + timedelta(seconds=30)) is None
+
+    # The first match of the new condition counts after the resume, and isn't taken as known.
+    resumed = invoke('resume_live_tracker', 'resume', duration_seconds=3600)
+    assert resumed.status == 'completed' and resumed.output['state'] == 'active'
+    later = utcnow() + timedelta(seconds=1)
+    running, token = store.claim(1, now=later)
+    assert running['matcher'] == new
+    assert store.finish(job['id'], token, Observation('matched', 'Nu onder 80'), now=later)
+    assert store.get(job['id'])['state'] == 'matched'

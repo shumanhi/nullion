@@ -53,6 +53,8 @@ _ADDITION = .5
 MOST_ALLOWANCE = 2
 _MODEL_STAGES = frozenset({'planning', 'review', 'writing'})
 BROWSER_MODEL = 'browser_model'
+# Reading a long document from beginning to end has its own limit too (`document_portions.MOST_QUESTIONS`).
+DOCUMENT_READING = 'document_reading'
 _ANSWERS_PAST_LIMIT = 2
 # Once an alert has used up its model calls, this many more steps may work on what was
 # read. The rest is kept for the answer and its corrections.

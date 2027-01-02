@@ -425,6 +425,154 @@ def test_one_yes_covers_a_whole_booking_until_something_changes(shop, monkeypatc
             assert "1." in reply, reply
 
 
+QUIZ = """<main><h1>Ronda 3</h1><p>Escribe el texto</p><input id="answer" placeholder="Respuesta"><button id="x">Submit</button>
+<button>›</button><button>Reset</button><p id="result"></p></main><script>
+document.querySelector('#x').onclick = () => fetch('/book', {method: 'POST', body: '["answer"]'}).then(() => {
+  document.querySelector('#result').textContent = 'Ronda 4'; });</script>"""
+
+
+def test_the_number_on_the_card_counts_however_the_model_describes_its_goal(shop, monkeypatch):
+    """The plan after the yes names only a question to answer. The yes still reaches the tab that the card was about."""
+    from fastapi.testclient import TestClient
+    from tests.e2e import test_booking_goes_on_after_a_question as site
+
+    monkeypatch.setattr(site, "PAGE", QUIZ.encode())
+    goal = ("request_tool_scope", {**SCOPE[1], "tool_names": [*TOOLS, "browser_type_field"], "required_outcomes": [
+        {"id": "round", "description": "¿Qué ronda?", "kind": "fact"}]})
+    press = ("browser_click_element", {"role": "button", "name": "Submit", "observe_after": {"ready_text": "Ronda 4"}})
+    asks = ("request_tool_scope", {**CARD[1], "browser_action_confirmation": {
+        "question": "¿Envío la respuesta?", "continue_label": "Enviar", "terms": [{"kind": "other", "text": "Ronda 3"}, {"kind": "other", "text": "Submit"}]}})
+    with TestClient(shop.app) as client:
+        card = shop.say(client, "Juega.", [goal, ("browser_snapshot", {"url": shop.url}),
+            ("browser_type_field", {"placeholder": "Respuesta", "text": "WWUS"}), press, asks])
+        assert all(text in card for text in ("Ronda 3", "WWUS", "Escribe el texto", "1.")) and shop.bookings == [], card
+        # Nothing on the page is for sale, so the card names nothing that belongs to an order.
+        assert not any(text in card for text in ("No total", "No cancellation", "No date was named here", "Also: Submit", "›")) and "I found no price or cancellation rule" in card, card
+        shop.say(client, "1", [goal, press, "Ronda 4."])
+        assert shop.bookings == [["answer"]], shop.results("browser_click_element")
+
+
+def say_in(shop, channel, monkeypatch):
+    """Write to Nullion in this app. Returns what the app shows, and the buttons of the phone."""
+    if channel == "web":
+        from fastapi.testclient import TestClient
+
+        client = TestClient(shop.app)
+        return lambda message, steps: (shop.say(client, message, steps), None)
+    from nullion import messaging_turn_graph as graph, phone_chat
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.chat_operator import handle_chat_operator_message
+    from nullion.config import load_settings
+    from nullion.messaging_adapters import MessagingIngress
+    from nullion.telegram_app import ChatOperatorService
+
+    user, chat = ("admin", "phone:admin:chat:made-up") if channel == "phone" else ("4242", "telegram:4242")
+    if channel == "phone":
+        from nullion.phone_store import PhoneStore
+
+        phone = PhoneStore()
+        phone.pair(phone.pairing_address("https://phone.example", user).rsplit(".", 1)[1], "made-up-key", "iPhone")
+        phone.use_chat(user, chat)
+        settings = load_settings(env={"NULLION_PHONE_ENABLED": "true"})
+    else:
+        settings = load_settings(env={"NULLION_TELEGRAM_BOT_TOKEN": "123456:synthetic", "NULLION_TELEGRAM_OPERATOR_CHAT_ID": user,
+                                      "NULLION_TELEGRAM_CHAT_ENABLED": "true"})
+    shop.runtime.active_tool_registry = shop.registry
+    service = ChatOperatorService(shop.runtime, "", None, settings, chat_channels=(channel,), model_client=shop,
+                                  agent_orchestrator=AgentOrchestrator(model_client=shop))
+    sent = []
+
+    def say(message, steps):
+        shop.steps[:], shop.seen[:], shop.offered[:] = steps, [], []
+        sent.append(f"{channel}-{len(sent)}")
+        if channel == "phone":
+            reply = graph.run_messaging_turn_graph(service, MessagingIngress(
+                channel=channel, user_id=user, delivery_target_id=user, text=message, request_id=sent[-1], message_id=sent[-1],
+                is_private=True, conversation_id=chat)).reply
+        else:
+            reply = handle_chat_operator_message(shop.runtime, message, chat_id=user, settings=settings, turn_id=sent[-1],
+                model_client=shop, agent_orchestrator=service.agent_orchestrator, service=service)
+        assert not shop.steps, (shop.steps, reply)
+        shop.turn = shop.runtime.store.list_recent_conversation_events(chat, event_type="conversation.chat_turn")[-1]
+        return str(reply), phone_chat._numbered_choices(shop.runtime, chat, sent[-1]) if channel == "phone" else None
+    return say
+
+
+@pytest.mark.parametrize("channel", ["web", "telegram", "phone"])
+def test_the_second_number_presses_a_quiz_button_as_often_as_it_is_needed(shop, monkeypatch, channel):
+    from tests.e2e import test_booking_goes_on_after_a_question as site
+
+    # "Respuesta" also means a reply to a person, and such a field gets no such offer.
+    monkeypatch.setattr(site, "PAGE", QUIZ.replace("Respuesta", "Texto").encode())
+    goal = ("request_tool_scope", {**SCOPE[1], "tool_names": [*TOOLS, "browser_type_field"], "required_outcomes": [
+        {"id": "round", "description": "¿Qué ronda?", "kind": "fact"}]})
+    def answer(text):
+        return ("browser_type_field", {"placeholder": "Texto", "text": text})
+    press = ("browser_click_element", {"role": "button", "name": "Submit", "observe_after": {"ready_text": "Ronda 4"}})
+    asks = ("request_tool_scope", {**CARD[1], "browser_action_confirmation": {
+        "question": "¿Envío la respuesta?", "continue_label": "Enviar", "terms": [{"kind": "place", "text": "Ronda 3"}]}})
+    first = [goal, ("browser_snapshot", {"url": shop.url}), answer("WWUS"), press, asks]
+    say = say_in(shop, channel, monkeypatch)
+    card, buttons = say("Juega.", first)
+    assert "2. Press “Submit” on localhost whenever it is needed" in card and "3. Stop" in card and shop.bookings == [], card
+    assert buttons is None or len(buttons) == 3 and buttons[2] == "Stop", buttons
+    say("2", [goal, press, answer("XK"), press, "Ronda 4."])
+    assert shop.bookings == [["answer"]] * 2, shop.results("browser_click_element")
+    # The yes ended with that request, and the last number of the next card stops.
+    card, _ = say("Otra vez.", first)
+    assert "3. Stop" in card and len(shop.bookings) == 2, card
+    assert "stop here" in say("3", [])[0] and len(shop.bookings) == 2
+
+
+@pytest.mark.parametrize("html,again", [
+    ('<h1>Quiz</h1><input><button id="x">Submit</button>', True), ('<button id="x">提交</button>', True), ('<button id="x">Submit answer</button>', True),
+    ('<label>Your guess <input name="guess"></label><button id="x">Submit</button>', True),
+    # "Send", and any field for a message, a review or contact details, asks each time.
+    ('<button id="x">Send</button>', False), ('<button id="x">Enviar</button>', False), ('<button id="x" aria-label="Send">Submit</button>', False),
+    ('<textarea></textarea><button id="x">Submit</button>', False), ('<div contenteditable="true"></div><button id="x">Submit</button>', False),
+    ('<input placeholder="Comment"><button id="x">Submit</button>', False), ('<label>Your review <input></label><button id="x">Submit</button>', False),
+    ('<input type="email"><button id="x">Submit</button>', False), ('<input name="firstName"><button id="x">Submit</button>', False),
+    ('<label>Telefon <input></label><button id="x">Submit</button>', False), ('<span id="n">Nombre</span><input aria-labelledby="n"><button id="x">Submit</button>', False),
+    ('<input name="zip"><button id="x">Submit</button>', False), ('<input name="birthDate"><button id="x">Submit</button>', False),
+    ('<label>City <input></label><button id="x">Submit</button>', False), ('<label>Capacity <input></label><button id="x">Submit</button>', True),
+    ('<input placeholder="Your answer"><button id="x">Submit</button>', True), ('<input placeholder="Respuesta"><button id="x">Submit</button>', False),
+    ('<input autocomplete="username"><button id="x">Submit</button>', False), ('<label>電話番号<input></label><button id="x">提交</button>', False),
+    ('<div id="h"></div><button id="x">Submit</button><script>document.querySelector("#h").attachShadow({mode: "open"}).innerHTML = "<textarea></textarea>"</script>', False),
+])
+def test_only_a_quiz_like_button_can_get_a_yes_for_more_presses(html, again):
+    held = pressed(html, path="/item")[0]["held"]
+    assert held["why"] and bool(held.get("repeats")) == again, held
+
+
+@pytest.mark.parametrize("html,path,only", [
+    ('<h1>Quiz</h1><input><button id="x">Submit</button>', "/item", True), ('<button id="x">送信</button>', "/item", True),
+    ('<form action="/answer"><textarea></textarea><button id="x">Senden</button></form>', "/item", True),
+    # Any sign of an order, a payment, an account or a booking keeps the whole card.
+    ('<p>$20.00</p><button id="x">Submit</button>', "/item", False), ('<button id="x">Submit order</button>', "/item", False),
+    ('<button id="x">Submit</button>', "/checkout", False), ('<button id="x">Cancel</button>', "/item", False),
+    ('<form action="/place-order"><input><button id="x">Submit</button></form>', "/item", False),
+    ('<button id="x" data-testid="confirm-booking">Submit</button>', "/item", False),
+    ('<input type="email" value="a@b.test"><button id="x">Submit</button>', "/item", False),
+    ('<div role="dialog" aria-label="Cancel booking"><button id="x">Submit</button></div>', "/item", False),
+    ('<button id="x" aria-label="Book the table">Submit</button>', "/item", False),
+    # What the page is about often stands far from the button, or only in its address.
+    ('<h1>Cancel your reservation</h1><form><input><button id="x">Submit</button></form>', "/item", False), ('<button id="x">Submit</button>', "/reservations/cancel", False),
+    ('<h1>Book a table</h1><form><label>Name <input></label><label>Guests <input></label><button id="x">Submit</button></form>', "/item", False),
+    ('<h1>Request an appointment</h1><form><input type="date"><button id="x">Send</button></form>', "/item", False),
+    ('<h1>Your visit</h1><form><input type="date"><button id="x">Send</button></form>', "/item", False),
+    ('<form><fieldset><legend>Delete my account</legend><button id="x">Submit</button></fieldset></form>', "/item", False),
+    ('<h1>Kündigung</h1><p>Vertrag kündigen</p><button id="x">Absenden</button>', "/item", False),
+    ('<label>Amount ($) <input value="500"></label><button id="x">Send</button>', "/item", False), ('<span>$</span><input value="500"><button id="x">Send</button>', "/item", False),
+    ('<input placeholder="€"><button id="x">Send</button>', "/item", False), ('<title>Cancel booking</title><button id="x">Submit</button>', "/item", False),
+    ('<h1>Cancellation form</h1><button id="x">Submit</button>', "/item", False), ('<h1>Your appointments</h1><button id="x">Send</button>', "/item", False),
+    ('<h1>Abonnement beenden</h1><button id="x">Absenden</button>', "/item", False), ('<p>Close your account</p><button id="x">Submit</button>', "/item", False),
+    ('<div id="h"></div><button id="x">Submit</button><script>document.querySelector("#h").attachShadow({mode: "open"}).innerHTML = "<p>Total $20.00</p>"</script>', "/item", False),
+])
+def test_only_a_button_that_just_sends_gets_the_short_card(html, path, only):
+    held = pressed(html, path=path)[0]["held"]
+    assert held["why"] and bool(held.get("only_sends")) == only, held
+
+
 @pytest.mark.parametrize("before,after,press,done", [
     # The held button is the first one. Another time is never covered, also if its row moved up to the same place.
     (["19:00", "20:00"], ["19:00", "20:00"], 1, False), (["19:00", "20:00"], ["19:00", "20:00"], 0, True),

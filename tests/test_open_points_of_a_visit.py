@@ -24,7 +24,7 @@ def _visit(*unknowns, status='partial'):
 
 def _packet(result, *, itemized):
     budget = Row(source_completed=lambda row: True)
-    turn = Row(checkpoint=Row(outcomes={'o': {'description': 'Zweigstellen mit dem Buch'}}), budget=budget, state={}, results=[result])
+    turn = Row(checkpoint=Row(outcomes={'o': {'description': 'Zweigstellen mit dem Buch'}}, portions={}), budget=budget, state={}, results=[result])
     attempt = Row(evidence=Row(metrics={}, pages=None, skip=None), options={'messages': []}, phase='publication')
     rows = _page_message(Row(turn=turn, writer=Row(itemized=itemized)), attempt, [result], 'Wo steht das Buch?', {}, '{}',
                          allow_parent_observations=False)

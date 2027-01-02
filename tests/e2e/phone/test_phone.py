@@ -234,6 +234,24 @@ async def test_formatting_is_shown_and_names_keep_their_signs(world):
     assert "_as written_" in words and "my_file_name.txt, __init__.py" in words
 
 
+async def test_a_quote_is_one_block_without_its_signs(world):
+    page = await world.phone()
+    ANSWERS["plain quote"] = ("**Antwort**\n\n> Erstens **fett** und [hier](https://a.example/).\n>\n> Zweitens 5 > 3.\n>> Tiefer\n\n"
+                              "Dazwischen\n> - eins\n> - zwei\n\n>\n\n`> kein Zitat`\n\n```\n> Code\n```\n\n" + ">" * 20000 + " tief\n\n" + ">\t" * 20000 + "weit\n\nEnde")
+    await say(page, "plain quote")
+    answer = page.locator(".msg.bot[data-id]").last
+    quotes = answer.locator("blockquote")
+    await expect(quotes).to_have_count(4, timeout=20000)
+    assert await quotes.evaluate_all("all => all.map(quote => [...quote.children].map(part => part.innerText))") == [
+        ["Erstens fett und hier.", "Zweitens 5 > 3.\nTiefer"], ["eins\nzwei"], ["tief"], ["weit"]]
+    assert await quotes.first.locator("strong, a").all_text_contents() == ["fett", "hier"]
+    assert await answer.locator("code").all_text_contents() == ["> kein Zitat", "> Code"]
+    edges = await quotes.evaluate_all("""all => all.map(quote => { const box = quote.getBoundingClientRect(), bubble = quote.closest('.msg').getBoundingClientRect();
+        return box.left - bubble.left >= 17 && bubble.right - box.right >= 17 && quote.previousElementSibling.getBoundingClientRect().bottom <= box.top - 10; })""")
+    assert edges == [True] * 4
+    await page.context.close()
+
+
 CONTACTS = ("Call [(212) 665-0009](tel:+12126650009) or [_write_ us](mailto:front_desk@example.com). "
             "[a](javascript:alert(1)) [b](data:text/html,x) [c](mailto:x@example.com?bcc=y@example.com) [d](sms:+12126650009) "
             "[e](tel:*21*5551234#) [f](mailto:x\"onclick=alert`1`@example.com)")

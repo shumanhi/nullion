@@ -146,6 +146,46 @@ def test_admin_private_host_permission_is_scoped_to_worker_without_mutating_poli
     assert policy.block_private is True
 
 
+@pytest.mark.parametrize("isolated", [False, True])
+def test_every_step_of_a_browser_task_names_its_owner_to_the_provider(monkeypatch, isolated):
+    """Without it a provider reuses nothing of the steps before, however alike they are."""
+    from uuid import UUID
+
+    from nullion import model_clients
+    from nullion.connections import workspace_id_for_principal
+    from nullion.plugins.browser_plugin import browser_use_adapter as adapter, browser_use_worker as worker
+
+    monkeypatch.setattr(adapter, "browser_use_python", lambda: "/test/python" if isolated else None)
+    keys = []
+
+    class Client:
+        def create(self, **request):
+            keys.append(model_clients._prompt_profile("codex", "m", "", [], account=["account-a"]))
+            return {"content": []}
+
+    def external(task, *, client, **_):
+        with worker.browser_model_bridge(client) as job:
+            for _ in range(2):
+                worker.BridgeModelClient(job).create(messages=[], tools=[], system="", max_tokens=9, timeout=20)
+        return {"artifact_paths": [], "report_status": "partial"}
+
+    async def inline(task, *, client, **_):
+        for _ in range(2):
+            await asyncio.to_thread(client.create)
+        return {"artifact_paths": [], "report_status": "partial"}
+
+    monkeypatch.setattr("nullion.plugins.browser_plugin.adaptive_browser.run_adaptive_browser_task", inline)
+    monkeypatch.setattr(worker, "run_isolated_browser_task", external)
+    handle = browser_task_handler(Client, BrowserPolicy())
+    for person in ("person-a", "person-b"):
+        handle(ToolInvocation(person, "browser_run_task", person, {"task": "比較", "url": "https://example.com/"}))
+    assert all(keys) and keys[0] == keys[1] != keys[2] == keys[3], keys
+    # The chat sends the same value for this person. It is a hash and holds no name.
+    with model_clients.model_prompt_context("person-a", workspace=workspace_id_for_principal("person-a")):
+        assert keys[0] == model_clients._prompt_profile("codex", "m", "", [], account=["account-a"])
+    assert UUID(keys[0]) and not any(word in keys[0] for word in ("person", "account"))
+
+
 def test_missing_dependency_keeps_existing_browser_tools(monkeypatch):
     from nullion.plugins.browser_plugin import register_browser_tools
     monkeypatch.setattr('nullion.plugins.browser_plugin.browser_use_adapter.browser_use_available', lambda: False)
@@ -917,6 +957,26 @@ def _decide(contents, *, image=None, fail_images=False, task="予約"):
     name, value = asyncio.run(model.choose([{"role": "user", "content": task}], "予約",
                                            actions=NavigationControls({"a1": "n1", "a2": "n2"})))
     return model, calls, name, value
+
+
+def test_what_a_step_offers_starts_the_same_on_every_page():
+    from nullion.plugins.browser_plugin.adaptive_browser import BrowserDecisionModel
+    from nullion.plugins.browser_plugin.browser_use_adapter import BrowserControlSelection, BrowserPageRead
+    from nullion.plugins.browser_plugin.crawl4ai_navigation import NavigationControls
+
+    calls = []
+
+    def provider(**options):
+        calls.append(json.dumps(options["tools"]))
+        return {"content": [_call(next(iter(offered)))]}
+
+    model = BrowserDecisionModel(SimpleNamespace(create=provider), BrowserReport, BrowserPageRead,
+                                 BrowserControlSelection, lambda *a, **kw: None)
+    for offered, model.earlier_pages, model.scoped in [({"a1": "n1"}, [], False), ({"a7": "n7", "a8": "n8"}, [], False),
+                                                       ({"a9": "n9"}, [0], False), ({"a9": "n9"}, [0, 3], True)]:
+        asyncio.run(model.choose([{"role": "user", "content": "予約"}], "予約", actions=NavigationControls(offered)))
+    assert calls[0] == calls[1] and all(call.startswith(calls[0][:-1]) for call in calls), calls
+    assert calls[3].startswith(calls[2][:calls[2].index('"enum": [0')])
 
 
 def _call(target, method="click", **fields):

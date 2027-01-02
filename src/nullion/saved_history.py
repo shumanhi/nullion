@@ -19,10 +19,17 @@ from nullion.sqlite_connections import sqlite_connection
 TIMING_EVENTS = ("conversation.model_timing", "conversation.tool_timing", "conversation.latency_timing")
 
 
-def loaded_rows(collection: str) -> tuple[str, tuple[str, ...]]:
-    """The condition, with its values, for the rows of a collection that a start loads."""
+def loaded_rows(collection: str, table: str | None = None) -> tuple[str, tuple[str, ...]]:
+    """The condition, with its values, for the rows of a collection that a start loads.
+
+    With the table that holds them, its index names the many large timing rows, so that none of them is read. Older SQLite
+    versions read every row for a condition on anything but the indexed value itself.
+    """
     if collection in {"events", "audit_records"}:
         return "0", ()
+    if collection == "conversation_events" and table:
+        return (f"rowid NOT IN (SELECT rowid FROM {table} INDEXED BY idx_conversation_events_type_created "
+                f"WHERE json_extract(payload, '$.event_type') IN ({','.join('?' * len(TIMING_EVENTS))}))"), TIMING_EVENTS
     if collection == "conversation_events":
         return f"coalesce(json_extract(payload, '$.event_type'), '') NOT IN ({','.join('?' * len(TIMING_EVENTS))})", TIMING_EVENTS
     return "1", ()

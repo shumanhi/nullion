@@ -10,8 +10,10 @@ import io
 import zipfile
 from pathlib import Path
 
-# Protects memory only.
-KEPT_TEXT_CHARS = 400_000
+# Protects memory only. About four long books.
+KEPT_TEXT_CHARS = 2_000_000
+# Empty paragraphs hold no text but take time to go through.
+_MAX_LINES = 400_000
 # How much a file may grow when it is unpacked, because a small one can hide gigabytes. Word and PowerPoint keep their text
 # in memory as a tree, which is many times larger. Pictures are packed already, so they hardly count.
 _MAX_GROWTH_BYTES = 10 * 1024 * 1024
@@ -40,7 +42,7 @@ class _Blocks(list):
     def add(self, text):
         self.append(text)
         self.size += len(text) + 1
-        return self.size <= KEPT_TEXT_CHARS
+        return self.size <= KEPT_TEXT_CHARS and len(self) <= _MAX_LINES
 
 
 def _word_table(table, blocks):

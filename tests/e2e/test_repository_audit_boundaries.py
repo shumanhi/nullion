@@ -143,6 +143,14 @@ def test_telegram_update_shows_progress_until_the_terminal_reply(environment, tm
             text = "/update@nullion_fixture_bot"
             from_user = SimpleNamespace(id=123, is_bot=False)
             reply_to_message = None
+            is_topic_message = False
+
+            def get_bot(self):
+                return SimpleNamespace(do_api_request=self.refuse)
+
+            async def refuse(self, *args, **kwargs):
+                from telegram.error import BadRequest
+                raise BadRequest("This server has no rich messages")  # So the line is an ordinary message.
 
             async def reply_text(self, text, **kwargs):
                 operations.append(("send", text))

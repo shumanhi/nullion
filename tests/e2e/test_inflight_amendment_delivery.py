@@ -1,4 +1,5 @@
 """Exercise real ingress, routing, tool evidence, persistence and transport edits."""
+from tests.telegram_status_line import edited_words, status_line_bot
 from tests.workflow_provider_protocol import workflow_provider_reply
 import asyncio
 import json
@@ -118,7 +119,7 @@ def test_accepted_revision_never_publishes_obsolete_answer_and_reuses_source(tmp
             self.owner, self.text = owner, text
             self.message_id = 1000 + len(wire)
         async def edit_text(self, text, **kwargs):
-            self.text = text
+            self.text = text = edited_words(text, kwargs)
             wire.append((self.owner, "edit", text))
             if self.owner == 1 and amendment in text:
                 acknowledged.set()
@@ -133,6 +134,9 @@ def test_accepted_revision_never_publishes_obsolete_answer_and_reuses_source(tmp
         def __init__(self, text, mid):
             self.text, self.message_id = text, mid
             self.chat = SimpleNamespace(id=123, send_action=self.send_action)
+        is_topic_message = False
+        def get_bot(self):
+            return status_line_bot(self.reply_text)
         async def send_action(self, action):
             pass
         async def reply_text(self, text, **kwargs):

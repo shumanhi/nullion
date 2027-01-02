@@ -3610,18 +3610,20 @@ def _run_single_agent_cron_turn(
         return result_payload
 
     def with_due_dates(text):
-        """The report with every due date that the run confirmed. The saved answer holds the same words."""
+        """The report with every due date that the run confirmed, and how many mails it set aside. The saved answer holds the same words."""
         from nullion.execution_outcome import ExecutionStatus, owned_prepared_answer, prepare_answer
+        from nullion.notebook import only_listed
 
         if mail_memory is None or result_payload.get('raw_tool_payload_blocked') or result_payload.get('artifact_delivery_required'):
             return text
-        missing = mail_memory.left_out(result_payload.get('tool_results') or (), getattr(result, 'workflow_checkpoint', None), text)
-        if not missing:
+        checkpoint = getattr(result, 'workflow_checkpoint', None)
+        missing = mail_memory.left_out(result_payload.get('tool_results') or (), checkpoint, text)
+        aside = only_listed((checkpoint or {}).get('portions')) if text.strip() else 0
+        if not missing and not aside:
             return text
         request = str(getattr(job, 'task', '') or '')
         owned = owned_prepared_answer(result_payload, request)
-        listed = re.match(r'\s*[-*•] ', text.rstrip().splitlines()[-1])
-        text = text.rstrip() + ('\n' if listed else '\n\n') + '\n'.join(missing)
+        text = _with_mail_lines(text, missing, aside)
         result_payload.update(text=text, final_text=text)
         if owned is not None:
             result_payload['prepared_answer'] = prepare_answer(request, text, result_payload.get('tool_results') or (), (),
@@ -4877,6 +4879,16 @@ def _said_once(items):
             rows.append(f"{', '.join(_first_five(names))}: {text[:240]}")
         left = [item for item in left if item not in alike]
     return rows
+
+
+def _with_mail_lines(text, missing, aside):
+    """A report with the due dates it left out, and the number of mails it set aside."""
+    if missing:
+        listed = re.match(r'\s*[-*•] ', text.rstrip().splitlines()[-1])
+        text = text.rstrip() + ('\n' if listed else '\n\n') + '\n'.join(missing)
+    if aside:
+        text = f"{text.rstrip()}\n\n{aside} email{'s' if aside > 1 else ''} looked unimportant, so the details are left out."
+    return text
 
 
 def _open_parts_note(gaps, *, seen_in_search=(), heading="Couldn’t check"):

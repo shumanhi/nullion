@@ -388,11 +388,19 @@ class WorkflowCheckpoint:
     outcomes: dict = field(default_factory=dict)
     # Checked sentences that name no goal, each with its evidence. `notebook` writes and reads them.
     findings: dict = field(default_factory=dict)
+    # What each mail of a job and each piece of a long document says, from the reading in portions. `notebook` writes and reads it.
+    portions: dict = field(default_factory=dict)
     # Process-local only. Restoring a checkpoint must always observe the live receipts.
     _discovery_snapshot: tuple | None = field(default=None, init=False, repr=False, compare=False)
     _fact_snapshot: tuple | None = field(default=None, init=False, repr=False, compare=False)
     # Days that a narrowed list took over from the earlier one, by goal. The planner does not know about them.
     _kept_days: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+    # The reading in portions failed twice in a row, so this run doesn't ask again. A paused job that goes on later does.
+    _portions_ended: bool = field(default=False, init=False, repr=False, compare=False)
+    # What the last answer form saw of the opened pages (`page_answer.PagesInAnswer`), for the line on how much was read.
+    _pages_in_answer: object = field(default=None, init=False, repr=False, compare=False)
+    # What reading long documents has used in this run.
+    _document_reading: dict = field(default_factory=lambda: {'questions': 0, 'seconds': 0.}, init=False, repr=False, compare=False)
 
     def _refresh_evidence(self, results, registry, *, allow_retained, sourced_report):
         from nullion.request_outcomes import refresh
@@ -941,7 +949,8 @@ class WorkflowCheckpoint:
                 **({'browser_provider_snapshots': self.browser_provider_snapshots}
                    if self.browser_provider_snapshots else {}),
                 **({'outcomes': self.outcomes} if self.outcomes else {}),
-                **({'findings': self.findings} if self.findings else {})}
+                **({'findings': self.findings} if self.findings else {}),
+                **({'portions': self.portions} if self.portions else {})}
 
     @classmethod
     def restore(cls, value, *, workflow_id, conversation_id, goal_digest):
@@ -963,7 +972,7 @@ class WorkflowCheckpoint:
             # Persisted obligations survive a malformed/stale evidence entry.
             # Discard its authority, rather than dropping the required work.
             from jsonschema import validate, ValidationError
-            from nullion.notebook import readable
+            from nullion.notebook import readable, readable_portions
             from nullion.request_outcomes import scope_properties, valid_selected_artifact_binding
             schema = scope_properties()
             evidence_schema = schema['outcome_updates']['items']['properties']['evidence']
@@ -1008,6 +1017,7 @@ class WorkflowCheckpoint:
             return cls(workflow_id, conversation_id, goal_digest, phase=str(value.get('phase', 'executing')),
                        outcomes={key: dict(row) for key, row in outcomes.items()},
                        browser_provider_snapshots=browser_snapshots, findings=readable(value.get('findings')),
+                       portions=readable_portions(value.get('portions')),
                        observations=dict(observations), issues={k: dict(v) for k, v in issues.items()},
                        recovery_rounds=min(MAX_RECOVERY_ROUNDS, max(0, int(value.get('recovery_rounds') or 0))),
                        last_recovery_digest=str(value.get('last_recovery_digest') or ''),

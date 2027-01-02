@@ -59,6 +59,10 @@ automatic UI mutations; the normal browser executor and permissions still apply.
 A browser step may instead return `next_action=user_input` with a typed missing,
 ambiguous or conflicting prerequisite. Its source id and exact quotation must
 match the current captured document/control, including the final page capture.
+The first such question of a task goes back to the browser model once (`_check_the_question`),
+beside the person's request: what a page shows before anything is set is only its default, and an
+answer that the request already gives is set on the page. The same question again is asked.
+It is also asked if the model does not answer that second look, and at once if something may already have been sent.
 The adapter then ends the SDK step and returns the existing shared numbered
 user-choice contract, preserving partial findings without starting another source
 search. Primary and browser agents share input-resolution guidance: use saved

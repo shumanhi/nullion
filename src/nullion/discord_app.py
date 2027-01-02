@@ -13,6 +13,7 @@ import sys
 import time
 
 from nullion.approval_resume import ScheduledReportPublication
+from nullion.chat_text import without_role_icon
 from nullion.messaging_turn_graph import publish_approval_review
 from nullion.chat_attachments import FILES_WITHOUT_WORDS, is_supported_chat_file
 from nullion.run_activity import task_planner_feed_enabled
@@ -193,6 +194,11 @@ async def _edit_discord_message(message, text: str) -> bool:
     except Exception:
         logger.debug("Discord task card edit failed", exc_info=True)
         return False
+
+
+def _discord_status_line(text: str) -> str:
+    """What a running request does, in Discord's small gray style, which holds for one line."""
+    return "\n".join(f"-# {line}" if line.strip() else line for line in without_role_icon(text).splitlines())
 
 
 _DISCORD_TEXT_LIMIT = 1900
@@ -578,11 +584,13 @@ async def handle_discord_message(service, settings: NullionSettings, message, *,
 
     from nullion.request_progress import RequestProgressDelivery
     async def send_progress(text):
-        return await delivery_channel.send(sanitize_external_inline_markup(text))
+        return await delivery_channel.send(sanitize_external_inline_markup(_discord_status_line(text)))
+    async def edit_progress(sent, text):
+        return await _edit_discord_message(sent, _discord_status_line(text))
     async def remove_progress(sent):
         await sent.delete()
     progress_delivery = RequestProgressDelivery(loop=asyncio.get_running_loop(),
-        send=send_progress, edit=_edit_discord_message, remove=remove_progress,
+        send=send_progress, edit=edit_progress, remove=remove_progress,
         publication_gate=turn_registration.publication_gate,
         on_published=lambda fact: _mark_timing('progress_'+fact['operation']+'_'+fact['phase_id']))
 

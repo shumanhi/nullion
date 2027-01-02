@@ -24,6 +24,7 @@ from .browser_reads import LISTING_EXTRACTION_TIMEOUT_SECONDS, browser_read_expr
 from .crawl4ai_records import RenderedDetailSchema, RenderedItemSchema
 from .embedded_pages import embedded_text
 from .own_pages import find_own_page_refusal, own_page_refusal
+from .page_size import give_page_room
 
 logger = logging.getLogger(__name__)
 
@@ -414,6 +415,7 @@ class PublicReadBackend:
         cdp = await self.context.new_cdp_session(native)
         target = await cdp.send('Target.getTargetInfo')
         self.lease.record(target['targetInfo']['targetId'])
+        await give_page_room(self.context, native, cdp)
         main_frame = (await cdp.send('Page.getFrameTree'))['frameTree']['frame']['id']
         await cdp.send('Network.setBypassServiceWorker', {'bypass': True})
         await cdp.send('Network.setCacheDisabled', {'cacheDisabled': True})

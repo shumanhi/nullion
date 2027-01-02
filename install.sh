@@ -74,6 +74,89 @@ print_err()    { echo -e "  ${RED}✗${RESET}  $*" >&2; }
 print_bold()   { echo -e "\n  ${BOLD}${CYAN}◆${RESET} ${BOLD}$*${RESET}"; }
 print_chip()   { echo -e "  ${DIM}[$1]${RESET} $2"; }
 
+# Somebody at the keyboard sees plain sentences, and the details go into a file. A run without a person shows everything,
+# asks the same questions in the same order as always and takes the same answers.
+GUIDED=false
+SETUP_LOG="$NULLION_LOG_DIR/setup.log"
+print_detail() {
+    if [[ "$GUIDED" == "true" ]]; then
+        echo "$*" >> "$SETUP_LOG"
+    else
+        print_info "$*"
+    fi
+}
+# A plain sentence for a person. The second text says what exactly went wrong.
+print_trouble() {
+    if [[ "$GUIDED" == "true" ]]; then
+        print_err "$1"
+        echo "$2" >> "$SETUP_LOG"
+    else
+        print_err "$2"
+    fi
+}
+# Something worked that only matters to somebody who looks into the details.
+print_done() {
+    if [[ "$GUIDED" == "true" ]]; then
+        echo "done: $*" >> "$SETUP_LOG"
+    else
+        print_ok "$*"
+    fi
+}
+print_guided() {
+    [[ "$GUIDED" != "true" ]] || echo -e "  $*"
+}
+# Nobody sees a question in there, so a program gets no answer and takes its default.
+quietly() {
+    if [[ "$GUIDED" == "true" ]]; then
+        echo "\$ $*" >> "$SETUP_LOG"
+        "$@" >> "$SETUP_LOG" 2>&1 </dev/null
+    else
+        "$@"
+    fi
+}
+# The system's own package program. sudo asks for the password on the terminal itself.
+as_admin() {
+    if [[ "$GUIDED" == "true" ]]; then
+        quietly sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a "$@"
+    else
+        sudo "$@"
+    fi
+}
+# Setup goes on, but somebody should know. The second text says what exactly went wrong.
+print_notice() {
+    if [[ "$GUIDED" == "true" ]]; then
+        print_info "$1"
+        echo "$2" >> "$SETUP_LOG"
+    else
+        print_info "$2"
+    fi
+}
+# Every way out of setup passes here, also Ctrl+C and a command that fails.
+SETUP_FINISHED=false
+FINALIZING=false
+setup_ended() {
+    [[ "$FINALIZING" != "true" ]] || rm -f "$NULLION_INSTALL_DIR/installing"
+    return_env_secrets
+    if [[ "$GUIDED" == "true" && "$SETUP_FINISHED" != "true" ]]; then
+        echo
+        print_err "Setup stopped before it was finished."
+        print_info "Run the same command again. Answers you already gave are kept."
+        print_info "If it stops again, the details are in $SETUP_LOG"
+    fi
+}
+setup_stopped() {
+    print_trouble "$1" "$1"
+    exit 1
+}
+start_guided_setup() {
+    person_can_answer || return 0
+    mkdir -p "$NULLION_LOG_DIR"
+    touch "$SETUP_LOG"
+    chmod 600 "$SETUP_LOG"
+    echo "=== Setup started $(date) ===" >> "$SETUP_LOG"
+    GUIDED=true
+}
+
 prompt_read() {
     if [[ "${NULLION_INSTALLER_SMOKE:-false}" == "true" ]]; then
         read "$@"
@@ -90,7 +173,13 @@ prompt_model_name() {
     local var_name="$1"
     local current="${!var_name}"
     local model_input
-    print_info "Press Enter to use the default (${current}), or type a different model name."
+    if [[ "$GUIDED" == "true" ]]; then
+        # Without a key there is no model to choose yet.
+        [[ -n "$OPENAI_KEY$ANTHROPIC_KEY" ]] || return 0
+        print_info "Nullion suggests the model ${current}. Press Enter to take it. You can change it later in Settings."
+    else
+        print_info "Press Enter to use the default (${current}), or type a different model name."
+    fi
     prompt_read -rp "  Model [${current}]: " model_input
     printf -v "$var_name" '%s' "${model_input:-$current}"
 }
@@ -161,7 +250,8 @@ print_setup_overview() {
 command_exists() { command -v "$1" &>/dev/null; }
 
 brew_install() {
-    if [[ "${NULLION_INSTALLER_SMOKE:-false}" == "true" ]]; then
+    # Nobody sees a question of Homebrew while its output goes into the details.
+    if [[ "${NULLION_INSTALLER_SMOKE:-false}" == "true" || "${GUIDED:-false}" == "true" ]]; then
         HOMEBREW_NO_ASK=1 brew install "$@"
     else
         brew install "$@"
@@ -194,8 +284,8 @@ launchd_register_agent() {
 
     if command_exists plutil; then
         if ! output="$(plutil -lint "$plist" 2>&1)"; then
-            print_err "${display} LaunchAgent plist is invalid: ${output}"
-            print_info "Plist: ${plist}"
+            print_trouble "${display} can't start by itself at login yet." "${display} LaunchAgent plist is invalid: ${output}"
+            print_detail "Plist: ${plist}"
             return 1
         fi
     fi
@@ -215,27 +305,27 @@ launchd_register_agent() {
         sleep "$attempt"
         if launchctl print "$target" >/dev/null 2>&1; then
             bootstrapped=true
-            print_info "${display} launchd bootstrap reported a warning, but the service is registered."
+            print_detail "${display} launchd bootstrap reported a warning, but the service is registered."
             break
         fi
         launchctl bootout "$target" >/dev/null 2>&1 || true
     done
 
     if [[ "$bootstrapped" != "true" ]]; then
-        print_err "${display} launchd bootstrap failed: ${bootstrap_output:-unknown launchctl error}"
-        print_info "Plist: ${plist}"
-        print_info "For deeper macOS diagnostics, run: launchctl print ${target}"
+        print_trouble "${display} can't start by itself at login yet." "${display} launchd bootstrap failed: ${bootstrap_output:-unknown launchctl error}"
+        print_detail "Plist: ${plist}"
+        print_detail "For deeper macOS diagnostics, run: launchctl print ${target}"
         return 1
     fi
 
     if ! output="$(launchctl kickstart -k "$target" 2>&1)"; then
         if launchd_agent_is_running "$target"; then
-            print_info "${display} launchd kickstart reported a warning, but the service is running."
+            print_detail "${display} launchd kickstart reported a warning, but the service is running."
             return 0
         fi
-        print_err "${display} launchd kickstart failed: ${output:-unknown launchctl error}"
-        print_info "Plist: ${plist}"
-        print_info "For deeper macOS diagnostics, run: launchctl print ${target}"
+        print_trouble "${display} can't start by itself at login yet." "${display} launchd kickstart failed: ${output:-unknown launchctl error}"
+        print_detail "Plist: ${plist}"
+        print_detail "For deeper macOS diagnostics, run: launchctl print ${target}"
         return 1
     fi
 
@@ -336,17 +426,21 @@ wait_for_web_ui() {
 }
 
 open_native_webview_now() {
-    print_info "Opening Nullion in the desktop app..."
-    wait_for_web_ui || print_info "Nullion is still warming up; the window will finish loading shortly."
+    print_detail "Opening Nullion in the desktop app..."
+    wait_for_web_ui || print_detail "Nullion is still warming up; the window will finish loading shortly."
     if [[ -x "$VENV_DIR/bin/nullion-webview" ]]; then
-        nohup "$VENV_DIR/bin/python" -c 'import sys; from pathlib import Path; from nullion.desktop_entrypoint import open_window; open_window(port=int(sys.argv[1]), env_file=Path(sys.argv[2]))' \
-            "${NULLION_WEB_PORT}" "${NULLION_ENV_FILE}" \
+        nohup "$VENV_DIR/bin/python" -c 'import sys; from pathlib import Path; from nullion.desktop_entrypoint import open_window; open_window(port=int(sys.argv[1]), env_file=Path(sys.argv[2]), path=sys.argv[3])' \
+            "${NULLION_WEB_PORT}" "${NULLION_ENV_FILE}" "${OPEN_AT:-}" \
             >> "$NULLION_LOG_DIR/webview.log" \
             2>> "$NULLION_LOG_DIR/webview-error.log" &
-        print_ok "Opened Nullion desktop app."
+        print_done "Opened Nullion desktop app."
     else
-        print_info "Desktop app launcher is missing; opening the browser instead."
-        open "http://localhost:${NULLION_WEB_PORT}" 2>/dev/null || true
+        print_detail "Desktop app launcher is missing; opening the browser instead."
+        if [[ "$PLATFORM" == "macos" ]]; then
+            open "http://localhost:${NULLION_WEB_PORT}/${OPEN_AT:-}" 2>/dev/null || true
+        else
+            xdg-open "http://localhost:${NULLION_WEB_PORT}/${OPEN_AT:-}" 2>/dev/null || true
+        fi
     fi
 }
 
@@ -364,17 +458,69 @@ confirm_yes() {
     [[ -z "$yn" || "$(echo "$yn" | tr '[:upper:]' '[:lower:]')" =~ ^(y|yes)$ ]]
 }
 
+# One question keeps everything that is already set up. Without it, each part asks for itself.
+KEEP_ALL=false
+keep_existing() {
+    if [[ "$KEEP_ALL" == "true" || "${EXTRAS:-true}" == "false" ]]; then
+        return 0
+    fi
+    [[ -z "$1" ]] || print_info "$1"
+    confirm_yes "$2"
+}
+
+# A number from 1 to $2. Somebody at the keyboard gets another try, and Enter takes $3.
+prompt_choice() {
+    local var_name="$1" highest="$2" suggested="$3" prompt="$4" answer
+    if [[ "$GUIDED" != "true" ]]; then
+        prompt_read -rp "$prompt" answer
+        printf -v "$var_name" '%s' "$answer"
+        return 0
+    fi
+    while true; do
+        prompt_read -rp "  Enter a number from 1 to ${highest} [${suggested}]: " answer
+        answer="${answer//[[:space:]]/}"
+        answer="${answer:-$suggested}"
+        if [[ "$answer" =~ ^[1-9][0-9]?$ ]] && (( answer <= highest )); then
+            break
+        fi
+        print_err "Please enter a number from 1 to ${highest}."
+    done
+    printf -v "$var_name" '%s' "$answer"
+}
+
 choose_key_storage() {
     local existing="${1:-}"
     NULLION_KEY_STORAGE="${existing:-}"
     if [[ -n "$NULLION_KEY_STORAGE" ]]; then
-        print_info "Found existing local data key storage: ${NULLION_KEY_STORAGE}"
-        if confirm_yes "Keep existing encryption key storage setting?"; then
+        if keep_existing "Found existing local data key storage: ${NULLION_KEY_STORAGE}" "Keep existing encryption key storage setting?"; then
             return 0
         fi
     fi
 
     echo
+    if [[ "$GUIDED" == "true" ]]; then
+        print_bold "Protect your chats"
+        echo "  Nullion stores your chats and keys encrypted on this computer."
+        if [[ "$PLATFORM" == "macos" ]]; then
+            echo "  Your Mac's Keychain can keep the key to them. That's the safest place."
+            echo
+            if confirm_yes "Keep the key in the Keychain?"; then
+                NULLION_KEY_STORAGE="keychain"
+            else
+                NULLION_KEY_STORAGE="local"
+            fi
+        else
+            echo "  The keyring of your system can keep the key to them, if you use one, such as GNOME Keyring or KWallet."
+            echo "  If you're not sure, press Enter. The key then stays in Nullion's own folder."
+            echo
+            if confirm "Keep the key in the system's keyring?"; then
+                NULLION_KEY_STORAGE="system"
+            else
+                NULLION_KEY_STORAGE="local"
+            fi
+        fi
+        return 0
+    fi
     print_bold "  Local data encryption"
     if [[ "$PLATFORM" == "macos" ]]; then
         echo "  Nullion encrypts local chat history. You can protect the encryption key"
@@ -412,11 +558,11 @@ initialize_key_storage() {
     local requested="${NULLION_KEY_STORAGE:-local}"
     if NULLION_KEY_STORAGE="$requested" "$VENV_DIR/bin/python" -m nullion.secure_storage --init --storage "$requested" >/tmp/nullion_key_storage.out 2>/tmp/nullion_key_storage.err; then
         if [[ "$requested" == "keychain" ]]; then
-            print_ok "Local data key protected with macOS Keychain."
+            print_done "Local data key protected with macOS Keychain."
         elif [[ "$requested" == "system" ]]; then
-            print_ok "Local data key protected with the operating system secret store."
+            print_done "Local data key protected with the operating system secret store."
         else
-            print_ok "Local data key stored at $NULLION_INSTALL_DIR/chat_history.key."
+            print_done "Local data key stored at $NULLION_INSTALL_DIR/chat_history.key."
         fi
         return 0
     fi
@@ -424,26 +570,26 @@ initialize_key_storage() {
     local err
     err="$(cat /tmp/nullion_key_storage.err 2>/dev/null || true)"
     if [[ "$requested" == "keychain" ]]; then
-        print_err "Could not initialize macOS Keychain storage: ${err:-unknown error}"
-        print_info "Falling back to local key storage for this install."
+        print_trouble "The Keychain couldn't be used. The key stays in Nullion's own folder instead." "Could not initialize macOS Keychain storage: ${err:-unknown error}"
+        print_detail "Falling back to local key storage for this install."
         NULLION_KEY_STORAGE="local"
         NULLION_KEY_STORAGE="local" "$VENV_DIR/bin/python" -m nullion.secure_storage --init --storage local >/dev/null
-        print_ok "Local data key stored at $NULLION_INSTALL_DIR/chat_history.key."
+        print_done "Local data key stored at $NULLION_INSTALL_DIR/chat_history.key."
         return 0
     fi
 
     if [[ "$requested" == "system" ]]; then
-        print_err "Could not initialize operating system key storage: ${err:-unknown error}"
-        print_info "Choose local key storage or configure a supported OS keyring, then rerun setup."
+        print_trouble "The system's keyring couldn't be used. Run setup again and press Enter at this question." "Could not initialize operating system key storage: ${err:-unknown error}"
+        print_detail "Choose local key storage or configure a supported OS keyring, then rerun setup."
         exit 1
     fi
 
-    print_err "Could not initialize local key storage: ${err:-unknown error}"
+    print_trouble "The key for your chats couldn't be created." "Could not initialize local key storage: ${err:-unknown error}"
     exit 1
 }
 
 finalize_runtime_database() {
-    print_info "Finalizing local runtime database..."
+    print_detail "Finalizing local runtime database..."
     if NULLION_ENV_FILE="$NULLION_ENV_FILE" \
        NULLION_INSTALL_DIR="$NULLION_INSTALL_DIR" \
        NULLION_CHECKPOINT_PATH="${NULLION_INSTALL_DIR}/runtime.db" \
@@ -468,13 +614,13 @@ warnings = details.get("warnings") or []
 print(json.dumps({"ok": True, "warnings": warnings}, sort_keys=True))
 PY
     then
-        print_ok "Local runtime database is ready."
+        print_done "Local runtime database is ready."
     else
         local err
         err="$(cat /tmp/nullion_runtime_finalize.err 2>/dev/null || true)"
-        print_err "Could not finalize the local runtime database. Setup can continue; run Nullion once to retry migrations."
+        print_trouble "One step didn't work. Nullion tries it again when it starts." "Could not finalize the local runtime database. Setup can continue; run Nullion once to retry migrations."
         if [[ -n "$err" ]]; then
-            print_info "Migration details were saved to /tmp/nullion_runtime_finalize.err"
+            print_detail "Migration details were saved to /tmp/nullion_runtime_finalize.err"
         fi
     fi
 }
@@ -501,12 +647,24 @@ return_env_secrets() {
 lend_env_secrets() {
     if [[ -f "${NULLION_ENV_FILE}.encrypted" ]]; then
         ENV_SECRETS_LENT=true
-        trap return_env_secrets EXIT
         # Setup would ask for everything again and then save without the keys it could not read.
         env_secrets --undo --keep >/dev/null || exit 1
     elif [[ -f "$NULLION_ENV_FILE" && "$(env_secrets)" != "0 "* ]]; then
         ENV_SECRETS_READABLE_BEFORE=true
     fi
+}
+# Apple puts stand-ins for some programs into /usr/bin. They only work with its developer tools.
+apple_tools_missing() {
+    [[ "$PLATFORM" == "macos" && "$(command -v "$1")" == "/usr/bin/$1" ]] && ! xcode-select -p >/dev/null 2>&1
+}
+# A server, a container or WSL can have systemctl without the part that starts programs for one person.
+user_services_work() {
+    command_exists systemctl || return 1
+    # Enable lingering so service starts at boot even without interactive login
+    if command_exists loginctl; then
+        loginctl enable-linger "${USER:-$(id -un)}" >/dev/null 2>&1 || true
+    fi
+    systemctl --user show-environment >/dev/null 2>&1
 }
 person_can_answer() {
     [[ "${NULLION_INSTALLER_SMOKE:-false}" != "true" && -r /dev/tty ]] && { : </dev/tty; } 2>/dev/null
@@ -521,8 +679,10 @@ encrypt_env_secrets() {
             return
         fi
     fi
-    if env_secrets --move --installed; then
+    if quietly env_secrets --move --installed; then
         ENV_SECRETS_LENT=false
+    elif [[ "${GUIDED:-false}" == "true" ]]; then
+        print_err "Your saved keys couldn't be encrypted, so they can still be read in $NULLION_ENV_FILE. Run the same command again to try it once more."
     fi
 }
 
@@ -969,21 +1129,86 @@ browser_status_label() {
     fi
 }
 
+BRAVE_APP="/Applications/Brave Browser.app"
+BRAVE_DOWNLOAD_PAGE="https://brave.com/download/"
+
+# Brave's own download, kept only if Brave signed it and macOS accepts it. macOS checks no curl download by itself. Nothing that is already there is replaced.
+install_brave_macos() {
+    local work="$1"
+    local signed_by_brave='=identifier "com.brave.Browser" and anchor apple generic'
+    signed_by_brave+=' and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]'
+    signed_by_brave+=' and certificate leaf[subject.OU] = "KL8N8XSYF4"'
+    local copied=1
+    [[ ! -e "$BRAVE_APP" ]] || return 1
+    curl -fL --proto '=https' --progress-bar "https://laptop-updates.brave.com/latest/osx" -o "$work/brave.dmg" || return 1
+    hdiutil attach -quiet -nobrowse -readonly -mountpoint "$work/mount" "$work/brave.dmg" </dev/null || return 1
+    if codesign --verify --deep -R "$signed_by_brave" "$work/mount/Brave Browser.app" \
+        && spctl --assess --type execute "$work/mount/Brave Browser.app" \
+        && rm -rf "${BRAVE_APP}.partial" \
+        && ditto "$work/mount/Brave Browser.app" "${BRAVE_APP}.partial" \
+        && mv "${BRAVE_APP}.partial" "$BRAVE_APP"; then
+        copied=0
+    fi
+    rm -rf "${BRAVE_APP}.partial"
+    hdiutil detach -quiet "$work/mount" || true
+    return "$copied"
+}
+
+# Brave's own script picks the package manager. It must not read the rest of this setup as its input.
+install_brave_linux() {
+    local work="$1"
+    curl -fsS --proto '=https' "https://dl.brave.com/install.sh" -o "$work/brave-install.sh" || return 1
+    print_guided "Installing Brave. This can take a few minutes."
+    quietly sh "$work/brave-install.sh" </dev/null || return 1
+    browser_installed brave
+}
+
+offer_brave() {
+    local work=""
+    local installed=false
+    print_info "Brave isn't installed yet."
+    if person_can_answer; then
+        if [[ "$PLATFORM" == "macos" ]]; then
+            print_info "Setup can download it from brave.com (about 370 MB) and put it in your Applications folder."
+        else
+            print_info "Setup can run Brave's own installer from brave.com. It adds Brave's package source, so Brave gets updates."
+            print_info "It runs with administrator rights, so you may be asked for the password of your computer."
+        fi
+        print_info "Your default browser stays the same. Brave's own terms apply."
+        if confirm "Install Brave now?"; then
+            if work="$(mktemp -d)" && "install_brave_$PLATFORM" "$work"; then
+                installed=true
+            fi
+            [[ -z "$work" ]] || rm -rf "$work" 2>/dev/null || true
+            if [[ "$installed" == "true" ]]; then
+                print_ok "Brave is installed."
+                return 0
+            fi
+            print_err "Brave couldn't be installed. Setup goes on without it."
+        fi
+    fi
+    print_info "You can get Brave here at any time: $BRAVE_DOWNLOAD_PAGE"
+    print_info "Nullion uses it as soon as it's installed."
+}
+
 install_playwright_runtime() {
     if [[ "${PLAYWRIGHT_RUNTIME_READY:-false}" == "true" ]]; then
         return 0
     fi
     if [[ -z "${VENV_DIR:-}" || ! -x "$VENV_DIR/bin/pip" ]]; then
-        print_info "Playwright runtime will be installed after the virtual environment is ready."
+        print_detail "Playwright runtime will be installed after the virtual environment is ready."
         return 1
     fi
-    print_info "Installing Playwright Chromium runtime so browser automation is ready when enabled..."
-    if "$VENV_DIR/bin/playwright" install chromium --with-deps 2>/dev/null || "$VENV_DIR/bin/playwright" install chromium; then
+    if [[ "$PLATFORM" == "linux" ]]; then
+        print_guided "${YELLOW}→${RESET}  Your computer may ask for your password now. It's for parts that Nullion's own browser needs."
+    fi
+    print_detail "Installing Playwright Chromium runtime so browser automation is ready when enabled..."
+    if quietly "$VENV_DIR/bin/playwright" install chromium --with-deps 2>/dev/null || quietly "$VENV_DIR/bin/playwright" install chromium; then
         PLAYWRIGHT_RUNTIME_READY=true
-        print_ok "Playwright Chromium runtime ready."
+        print_done "Playwright Chromium runtime ready."
         return 0
     fi
-    print_err "Could not install Playwright Chromium. Re-run 'playwright install chromium' later if browser automation fails."
+    print_trouble "Nullion's own browser couldn't be installed. Is this computer online?" "Could not install Playwright Chromium. Re-run 'playwright install chromium' later if browser automation fails."
     return 1
 }
 
@@ -1029,12 +1254,13 @@ install_default_local_media_runtime() {
     local brew_packages=()
     local apt_packages=()
     local installed_any=false
+    local failed=false
 
     if ! command_exists whisper-cli; then
         if [[ "$PLATFORM" == "macos" ]] && command_exists brew; then
             brew_packages+=("whisper-cpp")
         else
-            print_info "whisper.cpp is not installed; install whisper-cli later to switch audio transcription to local."
+            print_detail "whisper.cpp is not installed; install whisper-cli later to switch audio transcription to local."
         fi
     fi
     if ! command_exists ffmpeg; then
@@ -1043,7 +1269,7 @@ install_default_local_media_runtime() {
         elif command_exists apt-get; then
             apt_packages+=("ffmpeg")
         else
-            print_info "ffmpeg is not installed; install it later for audio conversion."
+            print_detail "ffmpeg is not installed; install it later for audio conversion."
         fi
     fi
     if ! command_exists tesseract; then
@@ -1052,67 +1278,100 @@ install_default_local_media_runtime() {
         elif command_exists apt-get; then
             apt_packages+=("tesseract-ocr")
         else
-            print_info "Tesseract is not installed; install it later to switch image OCR to local."
+            print_detail "Tesseract is not installed; install it later to switch image OCR to local."
         fi
     fi
 
     if ((${#brew_packages[@]} > 0)); then
-        print_info "Installing local media packages via Homebrew: ${brew_packages[*]}"
-        if brew_install "${brew_packages[@]}"; then
+        print_detail "Installing local media packages via Homebrew: ${brew_packages[*]}"
+        if quietly brew_install "${brew_packages[@]}"; then
             installed_any=true
+        else
+            failed=true
         fi
     fi
     if ((${#apt_packages[@]} > 0)); then
-        print_info "Installing local media packages via apt: ${apt_packages[*]}"
-        if sudo apt-get update -qq && sudo apt-get install -y "${apt_packages[@]}"; then
+        print_guided "${YELLOW}→${RESET}  Your computer may ask for your password now. It's for two free tools: ffmpeg and Tesseract."
+        print_detail "Installing local media packages via apt: ${apt_packages[*]}"
+        if as_admin apt-get update -qq && as_admin apt-get install -y "${apt_packages[@]}"; then
             installed_any=true
+        else
+            failed=true
         fi
     fi
     if command_exists whisper-cli; then
-        download_whisper_cpp_model || true
+        quietly download_whisper_cpp_model || failed=true
+    fi
+    if [[ "$failed" == "true" ]]; then
+        print_guided "${YELLOW}→${RESET}  Some free tools for voice messages and text in pictures couldn't be installed. Everything else works."
     fi
     if [[ "$installed_any" == "true" || "$(command_exists whisper-cli && echo yes)$(command_exists ffmpeg && echo yes)$(command_exists tesseract && echo yes)" == *yes* ]]; then
-        print_ok "Local media runtime checked. You can switch audio/OCR to local later in Settings."
+        print_done "Local media runtime checked. You can switch audio/OCR to local later in Settings."
     fi
 }
 
 ensure_git() {
+    # A new Mac has only a stand-in for git. It opens Apple's window and then fails.
+    if apple_tools_missing git; then
+        print_trouble "Nullion needs Apple's free developer tools, and they aren't on this Mac yet." "git is required to clone Nullion, and Apple's command line developer tools are missing."
+        if [[ "$GUIDED" == "true" ]]; then
+            quietly xcode-select --install || true
+            print_info "Apple's window asks to install them. Click Install, wait until it's done, then run the same command again."
+        else
+            print_info "Run xcode-select --install, then re-run this script."
+        fi
+        exit 1
+    fi
     if command_exists git; then
-        print_ok "Found git."
+        print_done "Found git."
         return 0
     fi
 
-    print_info "git not found. Attempting to install..."
+    print_detail "git not found. Attempting to install..."
+    if [[ "$PLATFORM" == "linux" ]]; then
+        print_guided "${YELLOW}→${RESET}  Your computer may ask for your password now. It's to install git, which downloads Nullion."
+    fi
     if [[ "$PLATFORM" == "macos" ]]; then
         if command_exists brew; then
-            brew_install git
+            quietly brew_install git
         else
-            print_err "git is required to clone Nullion."
+            print_trouble "Nullion needs the free program git, and setup couldn't install it." "git is required to clone Nullion."
             print_info "Install Git or Homebrew, then re-run this script."
             exit 1
         fi
     elif [[ "$PLATFORM" == "linux" ]]; then
         if command_exists apt-get; then
-            sudo apt-get update -qq
-            sudo apt-get install -y git
+            as_admin apt-get update -qq
+            as_admin apt-get install -y git
         elif command_exists dnf; then
-            sudo dnf install -y git
+            as_admin dnf install -y git
         elif command_exists pacman; then
-            sudo pacman -Sy --noconfirm git
+            as_admin pacman -Sy --noconfirm git
         elif command_exists zypper; then
-            sudo zypper install -y git
+            as_admin zypper install -y git
         else
-            print_err "git is required to clone Nullion."
+            print_trouble "Nullion needs the free program git, and setup couldn't install it." "git is required to clone Nullion."
             print_info "Install Git with your package manager, then re-run this script."
             exit 1
         fi
     fi
 
     if ! command_exists git; then
-        print_err "git installation did not finish successfully."
+        print_trouble "The free program git couldn't be installed." "git installation did not finish successfully."
         exit 1
     fi
-    print_ok "git installed."
+    print_done "git installed."
+}
+
+# The part of Nullion that only holds the program can be downloaded again. Chats and settings are never in there.
+repair_source() {
+    local source_dir="$1"
+    [[ "$GUIDED" == "true" && -e "$source_dir" ]] || return 0
+    if [[ -d "$source_dir/.git" ]] && git --git-dir="$source_dir/.git" rev-parse --quiet --verify "HEAD^{tree}" >/dev/null 2>&1; then
+        return 0
+    fi
+    print_detail "The downloaded program in $source_dir is damaged. Downloading it again."
+    rm -rf "$source_dir" "$NULLION_INSTALL_DIR/venv"
 }
 
 backup_runtime_before_install() {
@@ -1124,14 +1383,14 @@ backup_runtime_before_install() {
     if [[ -n "$target_ref" ]]; then
         local script
         script="$(git -C "$source_dir" show "$target_ref:$helper" 2>/dev/null)" || return 0
-        print_info "Backing up the runtime database before updating..."
-        if ! "$PYTHON" - "$database" <<< "$script"; then
-            print_info "Runtime database backup could not be saved. Continuing the installer."
+        print_detail "Backing up the runtime database before updating..."
+        if ! quietly "$PYTHON" -c "$script" "$database"; then
+            print_notice "No safety copy of your chats could be saved before this update. Setup goes on, and your chats stay where they are." "Runtime database backup could not be saved. Continuing the installer."
         fi
     elif [[ -f "$source_dir/$helper" ]]; then
-        print_info "Backing up the runtime database before updating..."
-        if ! "$PYTHON" "$source_dir/$helper" "$database"; then
-            print_info "Runtime database backup could not be saved. Continuing the installer."
+        print_detail "Backing up the runtime database before updating..."
+        if ! quietly "$PYTHON" "$source_dir/$helper" "$database"; then
+            print_notice "No safety copy of your chats could be saved before this update. Setup goes on, and your chats stay where they are." "Runtime database backup could not be saved. Continuing the installer."
         fi
     fi
 }
@@ -1150,7 +1409,7 @@ checkout_latest_release() {
         backup_runtime_before_install "$source_dir" origin/main
         git -C "$source_dir" reset --quiet --hard origin/main
         git -C "$source_dir" clean --quiet -ffd
-        print_ok "Checked out main."
+        print_done "Checked out main."
         return
     fi
     latest_tag="$(git -C "$source_dir" describe --tags --abbrev=0 --match "v[0-9]*" origin/main)"
@@ -1162,7 +1421,7 @@ checkout_latest_release() {
     git -C "$source_dir" reset --quiet --hard "$latest_tag"
     git -C "$source_dir" clean --quiet -ffd
     NULLION_VERSION="${latest_tag#v}"
-    print_ok "Checked out latest release $latest_tag."
+    print_done "Checked out latest release $latest_tag."
 }
 
 python_version_supported() {
@@ -1180,94 +1439,123 @@ python_version_supported() {
 # ── banner ────────────────────────────────────────────────────────────────────
 clear 2>/dev/null || true
 echo
-print_logo
-echo
-print_chip "platform" "$OS"
-print_setup_overview
+if person_can_answer; then
+    print_header "Welcome to Nullion"
+    echo
+    echo "  Setup first installs what Nullion needs and asks a few questions."
+    echo "  If you're not sure, press Enter to take the suggested answer."
+    echo
+    echo "  After that, you continue in the Nullion UI. It opens in its own window,"
+    echo "  and you set up the rest there with a few clicks, without the Terminal."
+else
+    print_logo
+    echo
+    print_chip "platform" "$OS"
+    print_setup_overview
+fi
 echo
 
 if ! confirm_yes "Ready to start?"; then
     echo "  Cancelled."
     exit 0
 fi
+start_guided_setup
+trap setup_ended EXIT
 
 # ── Step 1: Python ─────────────────────────────────────────────────────────
-print_header "Step 1 of 4 — Python"
+if [[ "$GUIDED" == "true" ]]; then
+    print_header "Step 1 of 3 · Installing Nullion"
+    echo "  This can take several minutes. You don't need to do anything."
+    echo
+else
+    print_header "Step 1 of 4 — Python"
+fi
 
 PYTHON=""
 for candidate in python3.11 python3.12 python3.13 python3; do
-    if command_exists "$candidate"; then
+    if command_exists "$candidate" && ! apple_tools_missing "$candidate"; then
         version=$("$candidate" --version 2>&1 | awk '{print $2}')
         if python_version_supported "Python $version"; then
             PYTHON="$candidate"
-            print_ok "Found $candidate ($version)"
+            print_done "Found $candidate ($version)"
             break
         fi
     fi
 done
 
 if [[ -z "$PYTHON" ]]; then
-    print_info "Python 3.11-3.13 not found. Attempting to install..."
+    print_detail "Python 3.11-3.13 not found. Attempting to install..."
+    if [[ "$PLATFORM" == "linux" ]]; then
+        print_guided "${YELLOW}→${RESET}  Your computer may ask for your password now. It's to install Python, which Nullion runs on."
+    fi
 
     if [[ "$PLATFORM" == "macos" ]]; then
         if command_exists brew; then
-            print_info "Installing Python 3.12 via Homebrew..."
-            brew_install python@3.12
+            print_detail "Installing Python 3.12 via Homebrew..."
+            quietly brew_install python@3.12
             PYTHON="python3.12"
-            print_ok "Python 3.12 installed."
+            print_done "Python 3.12 installed."
         else
-            print_err "Homebrew not found."
-            print_info "Install Homebrew from https://brew.sh, then re-run this script."
-            print_info "Or download Python 3.12 directly from https://python.org"
+            print_trouble "Nullion runs on Python, and it isn't on this Mac yet." "Homebrew not found."
+            if [[ "$GUIDED" == "true" ]]; then
+                print_info "Get Python 3.12 from https://www.python.org/downloads/macos/ and install it. Then run the same command again."
+            else
+                print_info "Install Homebrew from https://brew.sh, then re-run this script."
+                print_info "Or download Python 3.12 directly from https://python.org"
+            fi
             exit 1
         fi
 
     elif [[ "$PLATFORM" == "linux" ]]; then
         # Detect package manager and install Python
         if command_exists apt-get; then
-            print_info "Installing python3.12 via apt..."
-            sudo apt-get update -qq
-            sudo apt-get install -y python3.12 python3.12-venv python3.12-dev
+            print_detail "Installing python3.12 via apt..."
+            as_admin apt-get update -qq
+            as_admin apt-get install -y python3.12 python3.12-venv python3.12-dev
             PYTHON="python3.12"
         elif command_exists dnf; then
-            print_info "Installing python3.12 via dnf..."
-            sudo dnf install -y python3.12
+            print_detail "Installing python3.12 via dnf..."
+            as_admin dnf install -y python3.12
             PYTHON="python3.12"
         elif command_exists pacman; then
-            print_info "Installing python via pacman..."
-            sudo pacman -Sy --noconfirm python
+            print_detail "Installing python via pacman..."
+            as_admin pacman -Sy --noconfirm python
             PYTHON="python3"
         elif command_exists zypper; then
-            print_info "Installing python312 via zypper..."
-            sudo zypper install -y python312
+            print_detail "Installing python312 via zypper..."
+            as_admin zypper install -y python312
             PYTHON="python3.12"
         else
-            print_err "No supported package manager found (apt, dnf, pacman, zypper)."
+            print_trouble "Nullion runs on Python, and setup can't install it on this system." "No supported package manager found (apt, dnf, pacman, zypper)."
             print_info "Please install Python 3.12 manually from https://python.org"
             exit 1
         fi
 
         # Verify install succeeded
         if ! command_exists "$PYTHON"; then
-            print_err "Python install failed. Please install Python 3.12 manually."
+            print_trouble "Python couldn't be installed. Please install Python 3.12 from https://python.org and run the same command again." "Python install failed. Please install Python 3.12 manually."
             exit 1
         fi
-        print_ok "Python installed: $($PYTHON --version)"
+        print_done "Python installed: $($PYTHON --version)"
     fi
 fi
 
 # Ensure we have venv module available (some Linux distros package it separately)
 if [[ "$PLATFORM" == "linux" ]]; then
     if ! "$PYTHON" -m venv --help &>/dev/null; then
-        print_info "Installing python3-venv..."
+        print_detail "Installing python3-venv..."
         if command_exists apt-get; then
-            sudo apt-get install -y python3-venv python3-pip
+            as_admin apt-get install -y python3-venv python3-pip
         fi
     fi
 fi
 
 # ── Step 2: Install Nullion ────────────────────────────────────────────────
-print_header "Step 2 of 4 — Installing Nullion"
+if [[ "$GUIDED" == "true" ]]; then
+    print_ok "Your computer is ready"
+else
+    print_header "Step 2 of 4 — Installing Nullion"
+fi
 
 mkdir -p "$NULLION_INSTALL_DIR" "$NULLION_LOG_DIR"
 # While this file is new, a click on the icon does not start Nullion from half-replaced files.
@@ -1282,33 +1570,39 @@ if [[ -n "$SCRIPT_SOURCE" && -f "$SCRIPT_SOURCE" ]]; then
 fi
 if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/pyproject.toml" ]]; then
     SOURCE_DIR="$SCRIPT_DIR"
-    print_info "Installing from local source at $SOURCE_DIR"
+    print_detail "Installing from local source at $SOURCE_DIR"
     backup_runtime_before_install "$SOURCE_DIR"
 else
-    print_info "Cloning Nullion from GitHub..."
+    print_detail "Cloning Nullion from GitHub..."
     ensure_git
     SOURCE_DIR="$NULLION_INSTALL_DIR/src"
     cd "$NULLION_INSTALL_DIR"
+    repair_source "$SOURCE_DIR"
     if [[ -d "$SOURCE_DIR/.git" ]]; then
         git -C "$SOURCE_DIR" remote set-url origin "$REPO_URL" >/dev/null 2>&1 || true
         checkout_latest_release "$SOURCE_DIR"
     else
-        git clone --quiet "$REPO_URL" "$SOURCE_DIR"
-        print_ok "Cloned."
+        quietly git clone --quiet "$REPO_URL" "$SOURCE_DIR" \
+            || setup_stopped "Nullion couldn't be downloaded. Is this computer online?"
+        print_done "Cloned."
         checkout_latest_release "$SOURCE_DIR"
     fi
+fi
+
+if [[ "$GUIDED" == "true" ]]; then
+    print_ok "Nullion is downloaded"
 fi
 
 VENV_DIR="$NULLION_INSTALL_DIR/venv"
 if [[ -d "$VENV_DIR" ]]; then
     recreate_venv=false
     if [[ ! -x "$VENV_DIR/bin/python" ]]; then
-        print_info "Existing virtual environment is incomplete. Recreating it."
+        print_detail "Existing virtual environment is incomplete. Recreating it."
         recreate_venv=true
     else
         venv_version="$("$VENV_DIR/bin/python" --version 2>&1 || true)"
         if ! python_version_supported "$venv_version"; then
-            print_info "Existing virtual environment uses unsupported Python ($venv_version). Recreating it."
+            print_detail "Existing virtual environment uses unsupported Python ($venv_version). Recreating it."
             recreate_venv=true
         fi
     fi
@@ -1318,15 +1612,16 @@ if [[ -d "$VENV_DIR" ]]; then
 fi
 
 if [[ ! -d "$VENV_DIR" ]]; then
-    print_info "Creating virtual environment..."
-    "$PYTHON" -m venv "$VENV_DIR"
-    print_ok "Virtual environment created."
+    print_detail "Creating virtual environment..."
+    quietly "$PYTHON" -m venv "$VENV_DIR"
+    print_done "Virtual environment created."
 fi
 
-print_info "Installing dependencies (this may take a minute)..."
-"$VENV_DIR/bin/python" -m ensurepip --upgrade
-"$VENV_DIR/bin/python" -m pip install --quiet --no-cache-dir --upgrade pip
-"$VENV_DIR/bin/python" -m pip install --quiet --no-cache-dir -e "$SOURCE_DIR"
+print_detail "Installing dependencies (this may take a minute)..."
+quietly "$VENV_DIR/bin/python" -m ensurepip --upgrade
+quietly "$VENV_DIR/bin/python" -m pip install --quiet --no-cache-dir --upgrade pip
+quietly "$VENV_DIR/bin/python" -m pip install --quiet --no-cache-dir -e "$SOURCE_DIR" \
+    || setup_stopped "A part of Nullion couldn't be downloaded. Is this computer online?"
 
 verify_python_runtime() {
     "$VENV_DIR/bin/python" - <<'PY'
@@ -1339,21 +1634,21 @@ PY
 
 repair_pydantic_runtime() {
     if [[ "$PLATFORM" == "macos" ]]; then
-        print_info "Refreshing macOS pydantic runtime..."
+        print_detail "Refreshing macOS pydantic runtime..."
     else
-        print_info "Repairing pydantic runtime..."
+        print_detail "Repairing pydantic runtime..."
     fi
     # The same versions again, only freshly unpacked.
-    "$VENV_DIR/bin/python" -m pip install --quiet --no-cache-dir --force-reinstall --no-deps --only-binary=:all: \
+    quietly "$VENV_DIR/bin/python" -m pip install --quiet --no-cache-dir --force-reinstall --no-deps --only-binary=:all: \
         $("$VENV_DIR/bin/python" -m pip freeze | grep -E "^pydantic(_core|-core)?==")
 }
 
-if [[ "$PLATFORM" == "macos" ]] || ! verify_python_runtime; then
+if [[ "$PLATFORM" == "macos" ]] || ! quietly verify_python_runtime; then
     repair_pydantic_runtime
 fi
-if ! verify_python_runtime; then
-    print_err "Python runtime is still broken after repair."
-    print_err "This usually points to an incomplete dependency install in the ephemeral installer environment."
+if ! quietly verify_python_runtime; then
+    print_trouble "Nullion is installed but doesn't start yet." "Python runtime is still broken after repair."
+    print_detail "This usually points to an incomplete dependency install in the ephemeral installer environment."
     exit 1
 fi
 "$VENV_DIR/bin/python" - <<'PY'
@@ -1362,18 +1657,45 @@ import pypdf
 import pypdfium2
 import pdfplumber
 PY
-verify_python_runtime
+quietly verify_python_runtime
 
-install_playwright_runtime
-if ! verify_python_runtime; then
+if ! install_playwright_runtime; then
+    print_guided "Setup stops here, because Nullion needs that browser to open websites."
+    exit 1
+fi
+if ! quietly verify_python_runtime; then
     repair_pydantic_runtime
-    if ! verify_python_runtime; then
-        print_err "Python runtime is still broken after Playwright refresh."
+    if ! quietly verify_python_runtime; then
+        print_trouble "Nullion is installed but doesn't start yet." "Python runtime is still broken after Playwright refresh."
         exit 1
     fi
 fi
 rm -f "$NULLION_INSTALL_DIR/installing"
-print_ok "Nullion installed."
+if [[ "$GUIDED" == "true" ]]; then
+    print_ok "Nullion is installed"
+else
+    print_ok "Nullion installed."
+fi
+
+# Everything that an earlier setup saved. A setup that was stopped halfway saved only some of it.
+SETUP_COMPLETE=true
+SOMETHING_THERE=false
+for part in MESSAGING PROVIDER BROWSER SEARCH ACCOUNT MEDIA; do
+    if [[ "$(env_value "NULLION_SETUP_${part}_DONE")" == "true" ]]; then
+        SOMETHING_THERE=true
+    else
+        SETUP_COMPLETE=false
+    fi
+done
+[[ -n "$(env_value NULLION_MODEL_PROVIDER)" ]] || SETUP_COMPLETE=false
+PLUGINS_BEFORE="$(env_value NULLION_ENABLED_PLUGINS)"
+if [[ "$GUIDED" == "true" && ( "$SOMETHING_THERE" == "true" || -n "$(env_value NULLION_MODEL_PROVIDER)" ) ]]; then
+    echo
+    echo "  Nullion already has settings on this computer."
+    if confirm_yes "Keep all of them?"; then
+        KEEP_ALL=true
+    fi
+fi
 
 EXISTING_KEY_STORAGE="$(env_value NULLION_KEY_STORAGE)"
 choose_key_storage "$EXISTING_KEY_STORAGE"
@@ -1381,6 +1703,14 @@ initialize_key_storage
 lend_env_secrets
 
 # ── Step 3: Capabilities ─────────────────────────────────────────────────
+# Somebody at the keyboard first sets up only what Nullion needs and then chooses how to go on.
+# EXTRAS=false answers the other parts with "skip", so they save what a "skip" always saved.
+EXTRAS=true
+OPEN_AT=""
+GUIDES="https://www.nullion.ai/how-to/"
+
+setup_messaging() {
+if [[ "$GUIDED" != "true" ]]; then
 print_header "Step 3 of 4 — Capabilities (optional)"
 
 echo
@@ -1391,6 +1721,7 @@ echo "  browser/search access, account/API tools, media tools, and skill packs."
 echo
 echo "  First, choose any messaging apps you want to connect."
 echo
+fi
 
 BOT_TOKEN=""
 CHAT_ID=""
@@ -1423,8 +1754,7 @@ PHONE_SERVER="$(env_value NULLION_PHONE_SERVER)"
 
 if [[ "$EXISTING_MESSAGING_DONE" == "true" || -n "$EXISTING_TELEGRAM_TOKEN$EXISTING_SLACK_BOT_TOKEN$EXISTING_DISCORD_BOT_TOKEN" ]]; then
     EXISTING_MESSAGING_SUMMARY="$(existing_messaging_summary)"
-    print_info "Found existing messaging settings in $NULLION_ENV_FILE: ${EXISTING_MESSAGING_SUMMARY:-configured}."
-    if confirm_yes "Use existing messaging setup instead of setting it up again?"; then
+    if keep_existing "Found existing messaging settings in $NULLION_ENV_FILE: ${EXISTING_MESSAGING_SUMMARY:-configured}." "Use existing messaging setup instead of setting it up again?"; then
         SKIP_MESSAGING_SETUP=true
         if [[ "$EXISTING_TELEGRAM_ENABLED" == "true" || -n "$EXISTING_TELEGRAM_TOKEN$EXISTING_TELEGRAM_CHAT_ID" ]]; then
             TELEGRAM_ENABLED=true
@@ -1443,25 +1773,29 @@ if [[ "$EXISTING_MESSAGING_DONE" == "true" || -n "$EXISTING_TELEGRAM_TOKEN$EXIST
             DISCORD_BOT_TOKEN="$EXISTING_DISCORD_BOT_TOKEN"
             DISCORD_OPERATOR_USER_ID="$EXISTING_DISCORD_OPERATOR_USER_ID"
         fi
-        print_ok "Using existing messaging setup."
+        print_done "Using existing messaging setup."
     fi
 fi
 
 if [[ "$SKIP_MESSAGING_SETUP" == "false" ]]; then
+if [[ "$EXTRAS" == "true" ]]; then
 print_bold "  Choose messaging apps to configure:"
 print_menu_item "1" "Telegram" "Best mobile setup, voice notes, and direct chats" "[recommended]"
-print_menu_item "2" "Slack" "Team workspace messaging through Slack Socket Mode"
-print_menu_item "3" "Discord" "Server/community bot with Message Content intent"
+print_menu_item "2" "Slack" "For a team that already uses Slack"
+print_menu_item "3" "Discord" "For your own Discord server"
 print_menu_item "4" "Phone app (Beta)" "Nullion on your phone, without another chat app. Needs a free Cloudflare account"
-print_menu_item "5" "Skip" "Set up messaging later from the web dashboard"
+print_menu_item "5" "Skip" "Set up chat apps later in Nullion"
 echo
 prompt_read -rp "  Select one or more [1]: " MESSAGING_CHOICES
+else
+    MESSAGING_CHOICES=5
+fi
 MESSAGING_CHOICES="${MESSAGING_CHOICES:-1}"
 MESSAGING_CHOICES="$(echo "$MESSAGING_CHOICES" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
 
 if [[ "$MESSAGING_CHOICES" == *"5"* || "$MESSAGING_CHOICES" == "skip" || "$MESSAGING_CHOICES" == "none" ]]; then
     MESSAGING_CHOICES=""
-    print_ok "Skipped messaging apps. You can set them up later from the web dashboard at http://localhost:${NULLION_WEB_PORT}"
+    print_done "Skipped messaging apps. You can set them up later from the web dashboard at http://localhost:${NULLION_WEB_PORT}"
 fi
 
 if [[ "$MESSAGING_CHOICES" == *"1"* || "$MESSAGING_CHOICES" == *"telegram"* ]]; then
@@ -1628,11 +1962,22 @@ if [[ "$TELEGRAM_ENABLED" == "true" || "$SLACK_ENABLED" == "true" || "$DISCORD_E
         checkpoint_env_value "NULLION_DISCORD_OPERATOR_USER_ID" "$DISCORD_OPERATOR_USER_ID"
     fi
     [[ -n "$PHONE_ENABLED" ]] && checkpoint_env_raw "NULLION_PHONE_ENABLED" "$PHONE_ENABLED"
-    print_ok "Messaging setup checkpoint saved to $NULLION_ENV_FILE"
+    print_done "Messaging setup checkpoint saved to $NULLION_ENV_FILE"
 fi
 fi
 
+}
+
 # ── Check for existing credentials ───────────────────────────────────────────
+# The same as choosing no provider.
+connect_ai_later() {
+    MODEL_PROVIDER=""
+    MODEL_BASE_URL=""
+    MODEL_NAME=""
+    print_info "You can connect your AI later in Nullion, in Settings > Model. It can't answer before that."
+}
+
+setup_provider() {
 CREDENTIALS_FILE="$NULLION_INSTALL_DIR/credentials.json"
 ANTHROPIC_KEY=""
 OPENAI_KEY=""
@@ -1650,32 +1995,38 @@ if [[ -z "$EXISTING_OPENAI_KEY" ]]; then
 fi
 EXISTING_ANTHROPIC_KEY="$(env_value_any NULLION_ANTHROPIC_API_KEY ANTHROPIC_API_KEY)"
 EXISTING_PROVIDER_DONE="$(env_value NULLION_SETUP_PROVIDER_DONE)"
+# Somebody who left the AI for later is asked again when they run setup again.
+[[ "$GUIDED" != "true" ]] || EXISTING_PROVIDER_DONE=""
 if [[ "$EXISTING_PROVIDER_DONE" == "true" || -n "$EXISTING_MODEL_PROVIDER$EXISTING_MODEL_NAME$EXISTING_OPENAI_KEY$EXISTING_ANTHROPIC_KEY" ]]; then
-    echo
-    print_ok "Found existing AI provider settings: $(existing_ai_provider_summary)"
-    if confirm_yes "Use existing AI provider setup instead of setting it up again?"; then
+    if [[ "$KEEP_ALL" != "true" ]]; then
+        echo
+        print_ok "Found existing AI provider settings: $(existing_ai_provider_summary)"
+    fi
+    if keep_existing "" "Use existing AI provider setup instead of setting it up again?"; then
         SKIP_PROVIDER=true
         MODEL_PROVIDER="$EXISTING_MODEL_PROVIDER"
         MODEL_BASE_URL="$EXISTING_MODEL_BASE_URL"
         MODEL_NAME="$EXISTING_MODEL_NAME"
         OPENAI_KEY="$EXISTING_OPENAI_KEY"
         ANTHROPIC_KEY="$EXISTING_ANTHROPIC_KEY"
-        print_ok "Using existing AI provider setup."
+        print_done "Using existing AI provider setup."
     fi
 fi
 
 _EXISTING_STORED_PROVIDER="$(stored_credential_value provider)"
 _EXISTING_STORED_KEY="$(stored_credential_value api_key_prefix)"
 if [[ "$SKIP_PROVIDER" == "false" && -n "$_EXISTING_STORED_PROVIDER" && -n "$_EXISTING_STORED_KEY" ]]; then
-    echo
-    print_ok "Found existing encrypted credentials for: $_EXISTING_STORED_PROVIDER"
-    if confirm "Keep existing credentials and skip provider setup?"; then
+    if [[ "$KEEP_ALL" != "true" ]]; then
+        echo
+        print_ok "Found existing encrypted credentials for: $_EXISTING_STORED_PROVIDER"
+    fi
+    if [[ "$KEEP_ALL" == "true" ]] || confirm "Keep existing credentials and skip provider setup?"; then
         SKIP_PROVIDER=true
         MODEL_PROVIDER="$_EXISTING_STORED_PROVIDER"
         MODEL_BASE_URL="$(stored_credential_value base_url)"
         MODEL_NAME="$(stored_credential_value model)"
         OPENAI_KEY="$(stored_credential_value api_key)"
-        print_ok "Using existing encrypted credentials."
+        print_done "Using existing encrypted credentials."
     fi
 fi
 
@@ -1684,30 +2035,35 @@ if [[ "$SKIP_PROVIDER" == "false" ]]; then
 # Ask for model provider
 echo
 print_bold "  Choose your AI provider:"
-print_menu_item "1" "OpenAI" "GPT-5.5, GPT-4.5, GPT-4o, o4-mini..." "[recommended]"
-print_menu_item "2" "Anthropic" "Claude Opus 4.6, Sonnet 4.6..."
-print_menu_item "3" "OpenRouter" "GPT, Gemini, Llama, Claude, DeepSeek, and many more" "[broadest]"
-print_menu_item "4" "Google Gemini" "Gemini models through the OpenAI-compatible API"
-print_menu_item "5" "Ollama local" "OpenAI-compatible localhost endpoint; private and low-cost"
+print_guided "Nullion itself is free. The AI you choose may cost money or need a subscription."
+print_menu_item "1" "OpenAI" "GPT models, with your ChatGPT account or a key" "[recommended]"
+print_menu_item "2" "Anthropic" "Claude models, with a key"
+print_menu_item "3" "OpenRouter" "One key for GPT, Gemini, Claude and many more"
+print_menu_item "4" "Google Gemini" "Gemini models, with a key"
+print_menu_item "5" "Ollama local" "Runs on this computer and stays private. Needs the free program Ollama"
 print_menu_item "6" "Groq" "Fast hosted inference"
 print_menu_item "7" "Mistral" "Mistral and Pixtral models"
 print_menu_item "8" "DeepSeek" "DeepSeek chat and reasoning models"
 print_menu_item "9" "xAI" "Grok models"
 print_menu_item "10" "Together AI" "Open-source model hosting"
-print_menu_item "11" "Local / custom endpoint" "vLLM, LM Studio, LiteLLM, or any compatible URL"
+print_menu_item "11" "Local / custom endpoint" "For experts: your own AI server"
 echo
-prompt_read -rp "  Enter 1-11: " PROVIDER_CHOICE
+prompt_choice PROVIDER_CHOICE 11 1 "  Enter 1-11: "
 
 case "$PROVIDER_CHOICE" in
     1)
         MODEL_PROVIDER="openai"
         MODEL_NAME="gpt-5.5"
         echo
-        print_bold "  How would you like to authenticate with OpenAI?"
-        print_menu_item "1" "API key" "Paste a key from platform.openai.com"
-        print_menu_item "2" "OAuth" "Sign in with your OpenAI account in the browser"
+        print_bold "  How would you like to sign in to OpenAI?"
+        print_menu_item "1" "API key" "Paste a key from platform.openai.com. OpenAI charges for what you use"
+        if [[ "$GUIDED" == "true" ]]; then
+            print_menu_item "2" "ChatGPT account" "Sign in on the page that opens. The limits of your plan apply" "[recommended]"
+        else
+            print_menu_item "2" "OAuth" "Sign in with your OpenAI account in the browser"
+        fi
         echo
-        prompt_read -rp "  Enter 1 or 2: " OPENAI_AUTH_CHOICE
+        prompt_choice OPENAI_AUTH_CHOICE 2 2 "  Enter 1 or 2: "
         echo
 
         if [[ "$OPENAI_AUTH_CHOICE" == "2" ]]; then
@@ -1723,9 +2079,13 @@ case "$PROVIDER_CHOICE" in
             if [[ -n "$OAUTH_TOKEN" ]]; then
                 MODEL_PROVIDER="codex"
                 OPENAI_KEY="$OAUTH_TOKEN"
-                print_ok "Authenticated via OAuth."
+                if [[ "$GUIDED" == "true" ]]; then
+                    print_ok "You're signed in."
+                else
+                    print_ok "Authenticated via OAuth."
+                fi
             else
-                print_err "OAuth failed: ${OAUTH_ERR:-unknown error}. Falling back to API key."
+                print_trouble "The sign-in didn't work. You can paste a key instead, or press Enter and sign in later in Nullion." "OAuth failed: ${OAUTH_ERR:-unknown error}. Falling back to API key."
                 OPENAI_AUTH_CHOICE="1"
                 MODEL_PROVIDER="openai"
             fi
@@ -1737,6 +2097,7 @@ case "$PROVIDER_CHOICE" in
                 echo -n "  Paste your OpenAI API key (hidden): "
                 prompt_read -rs OPENAI_KEY
                 echo
+                [[ "$GUIDED" != "true" || -n "$OPENAI_KEY" ]] || break
                 if [[ "$OPENAI_KEY" =~ ^sk- ]]; then
                     print_ok "Key accepted."
                     break
@@ -1756,6 +2117,7 @@ case "$PROVIDER_CHOICE" in
             echo -n "  Paste your Anthropic API key (hidden): "
             prompt_read -rs ANTHROPIC_KEY
             echo
+            [[ "$GUIDED" != "true" || -n "$ANTHROPIC_KEY" ]] || break
             if [[ "$ANTHROPIC_KEY" =~ ^sk-ant- ]]; then
                 print_ok "Key accepted."
                 break
@@ -1775,6 +2137,7 @@ case "$PROVIDER_CHOICE" in
             echo -n "  Paste your OpenRouter API key (hidden): "
             prompt_read -rs OPENAI_KEY
             echo
+            [[ "$GUIDED" != "true" || -n "$OPENAI_KEY" ]] || break
             if [[ "$OPENAI_KEY" =~ ^sk-or- ]]; then
                 print_ok "Key accepted."
                 break
@@ -1794,7 +2157,7 @@ case "$PROVIDER_CHOICE" in
         prompt_read -rs OPENAI_KEY
         echo
         prompt_model_name MODEL_NAME
-        print_ok "Gemini selected."
+        [[ "$GUIDED" == "true" ]] || print_ok "Gemini selected."
         ;;
     5)
         MODEL_PROVIDER="ollama"
@@ -1871,16 +2234,28 @@ case "$PROVIDER_CHOICE" in
         ;;
 esac
 
-fi  # end SKIP_PROVIDER
+# Somebody pressed Enter instead of pasting a key.
+if [[ "$GUIDED" == "true" && -z "$OPENAI_KEY$ANTHROPIC_KEY" ]]; then
+    connect_ai_later
+fi
 
+fi  # end SKIP_PROVIDER
+}
+
+save_provider() {
 checkpoint_provider_setup
-print_ok "AI provider setup checkpoint saved to $NULLION_ENV_FILE"
+print_done "AI provider setup checkpoint saved to $NULLION_ENV_FILE"
+
+}
 
 # ── Browser setup ──────────────────────────────────────────────────────────
+setup_browser() {
+if [[ "$KEEP_ALL" != "true" ]]; then
 echo
-print_bold "  Would you like Nullion to control a browser?"
-echo "  This lets it browse the web, fill forms, and take screenshots on your behalf."
+print_bold "  Which browser should Nullion use?"
+echo "  Nullion uses it to look things up and fill in forms for you."
 echo
+fi
 BROWSER_BACKEND=""
 BROWSER_CDP_URL=""
 BROWSER_PREFERRED=""
@@ -1892,25 +2267,26 @@ EXISTING_BROWSER_CDP_URL="$(env_value NULLION_BROWSER_CDP_URL)"
 EXISTING_BROWSER_PREFERRED="$(env_value NULLION_BROWSER_PREFERRED)"
 EXISTING_BROWSER_DONE="$(env_value NULLION_SETUP_BROWSER_DONE)"
 if [[ "$EXISTING_BROWSER_DONE" == "true" || -n "$EXISTING_BROWSER_BACKEND$EXISTING_BROWSER_CDP_URL$EXISTING_BROWSER_PREFERRED" ]]; then
-    print_info "Found existing browser setup: ${EXISTING_BROWSER_PREFERRED:-${EXISTING_BROWSER_BACKEND}}"
-    if confirm_yes "Use existing browser setup instead of setting it up again?"; then
+    if keep_existing "Found existing browser setup: ${EXISTING_BROWSER_PREFERRED:-${EXISTING_BROWSER_BACKEND}}" "Use existing browser setup instead of setting it up again?"; then
         SKIP_BROWSER_SETUP=true
         BROWSER_BACKEND="$EXISTING_BROWSER_BACKEND"
         BROWSER_CDP_URL="$EXISTING_BROWSER_CDP_URL"
         BROWSER_PREFERRED="$EXISTING_BROWSER_PREFERRED"
-        print_ok "Using existing browser setup."
+        print_done "Using existing browser setup."
     fi
 fi
 
 if [[ "$SKIP_BROWSER_SETUP" == "false" ]]; then
 BRAVE_STATUS="$(browser_status_label brave)"
 CHROME_STATUS="$(browser_status_label chrome)"
-print_menu_item "1" "Attach to Brave" "Uses your existing Brave window (${BRAVE_STATUS})" "[recommended]"
-print_menu_item "2" "Attach to Chrome" "Uses your existing Chrome window (${CHROME_STATUS})"
-print_menu_item "3" "Headless" "Invisible Chromium running in the background"
-print_menu_item "4" "None" "No browser access"
+BRAVE_DETAIL="You can watch what Nullion does (${BRAVE_STATUS})"
+[[ "$BRAVE_STATUS" == "installed" ]] || BRAVE_DETAIL="Not installed yet, setup can install it for you"
+print_menu_item "1" "Brave" "$BRAVE_DETAIL" "[recommended]"
+print_menu_item "2" "Chrome" "You can watch what Nullion does (${CHROME_STATUS})"
+print_menu_item "3" "Invisible" "Nullion's own browser works in the background"
+print_menu_item "4" "None" "Nullion can't open websites"
 echo
-prompt_read -rp "  Enter 1, 2, 3, or 4: " BROWSER_CHOICE
+prompt_choice BROWSER_CHOICE 4 1 "  Enter 1, 2, 3, or 4: "
 case "$BROWSER_CHOICE" in
     1)
         BROWSER_BACKEND="auto"
@@ -1918,7 +2294,7 @@ case "$BROWSER_CHOICE" in
         BROWSER_PREFERRED="brave"
         print_ok "Brave selected."
         if ! browser_installed brave; then
-            print_info "Brave was not detected. Install Brave or choose another browser if attach fails."
+            offer_brave
         fi
         BROWSER_EXTRA_NOTE="  Browser automation will attach to Brave on port 9222 if available, otherwise Nullion will open a visible automation window."
         ;;
@@ -1948,11 +2324,35 @@ esac
 fi
 
 checkpoint_browser_setup
-print_ok "Browser setup checkpoint saved to $NULLION_ENV_FILE"
+print_done "Browser setup checkpoint saved to $NULLION_ENV_FILE"
+
+}
+
+# ── How to go on ─
+choose_how_to_go_on() {
+    [[ "$KEEP_ALL" != "true" || "$SETUP_COMPLETE" != "true" ]] || { EXTRAS=false; return 0; }
+    echo
+    print_ok "That's all Nullion needs."
+    print_bold "How would you like to go on?"
+    print_menu_item "1" "Continue in the Nullion UI" "It opens in its own window. Everything else is a few clicks there, any time" "[recommended]"
+    print_menu_item "2" "Continue here" "Chat apps, search, email, voice and pictures, step by step"
+    echo
+    echo -e "  Guides with pictures: ${CYAN}${GUIDES}${RESET}"
+    echo
+    local choice
+    prompt_choice choice 2 1 ""
+    if [[ "$choice" == "1" ]]; then
+        EXTRAS=false
+        OPEN_AT="#setup"
+    fi
+}
 
 # ── Search provider setup ─────────────────────────────────────────────────
+setup_search() {
+if [[ "$EXTRAS" == "true" ]]; then
 echo
 print_bold "  Choose your search provider:"
+fi
 SEARCH_PROVIDER="builtin_search_provider"
 BRAVE_SEARCH_KEY=""
 GOOGLE_SEARCH_KEY=""
@@ -1972,27 +2372,30 @@ elif [[ "$EXISTING_SEARCH_DONE" == "true" ]]; then
     EXISTING_SEARCH_PROVIDER="builtin_search_provider"
 fi
 if [[ -n "${EXISTING_SEARCH_PROVIDER:-}" ]]; then
-    print_info "Found existing search provider: $EXISTING_SEARCH_PROVIDER"
-    if confirm_yes "Use existing search setup instead of setting it up again?"; then
+    if keep_existing "Found existing search provider: $EXISTING_SEARCH_PROVIDER" "Use existing search setup instead of setting it up again?"; then
         SKIP_SEARCH_SETUP=true
         SEARCH_PROVIDER="$EXISTING_SEARCH_PROVIDER"
         BRAVE_SEARCH_KEY="$EXISTING_BRAVE_SEARCH_KEY"
         GOOGLE_SEARCH_KEY="$EXISTING_GOOGLE_SEARCH_KEY"
         GOOGLE_SEARCH_CX="$EXISTING_GOOGLE_SEARCH_CX"
         PERPLEXITY_SEARCH_KEY="$EXISTING_PERPLEXITY_SEARCH_KEY"
-        print_ok "Using existing search setup."
+        print_done "Using existing search setup."
     fi
 fi
 
 if [[ "$SKIP_SEARCH_SETUP" == "false" ]]; then
+if [[ "$EXTRAS" == "true" ]]; then
 print_info "Search works without a key. A search API key makes it faster and more reliable. Providers can charge for searches, so check their prices first."
-print_menu_item "1" "Brave Search API" "Fast live search results; needs an API key" "[default]"
-print_menu_item "2" "Built-in browser search (free)" "No extra key; uses the browser instead of direct fetch"
+print_menu_item "1" "Brave Search API" "Faster, needs a key from Brave"
+print_menu_item "2" "Built-in browser search (free)" "Works right away, nothing to set up" "[recommended]"
 print_menu_item "3" "Google Custom Search API" "Existing customers only; Google ends it on January 1, 2027"
-print_menu_item "4" "Perplexity Search API" "Ranked AI-oriented web results"
-print_menu_item "5" "DuckDuckGo Instant Answers" "Legacy keyless adapter; browser remains the default fallback"
+print_menu_item "4" "Perplexity Search API" "Faster, needs a key from Perplexity"
+print_menu_item "5" "DuckDuckGo Instant Answers" "Older way without a key; the browser does most of the work"
 echo
-prompt_read -rp "  Enter 1, 2, 3, 4, or 5: " SEARCH_CHOICE
+prompt_choice SEARCH_CHOICE 5 2 "  Enter 1, 2, 3, 4, or 5: "
+else
+    SEARCH_CHOICE=2
+fi
 case "$SEARCH_CHOICE" in
     ""|1)
         SEARCH_PROVIDER="brave_search_provider"
@@ -2005,7 +2408,7 @@ case "$SEARCH_CHOICE" in
         ;;
     2)
         SEARCH_PROVIDER="builtin_search_provider"
-        print_info "Using the built-in browser search. You can add a search API key later in Settings."
+        print_detail "Using the built-in browser search. You can add a search API key later in Settings."
         ;;
     3)
         SEARCH_PROVIDER="google_custom_search_provider"
@@ -2035,15 +2438,25 @@ esac
 fi
 
 checkpoint_search_setup
-print_ok "Search setup checkpoint saved to $NULLION_ENV_FILE"
+print_done "Search setup checkpoint saved to $NULLION_ENV_FILE"
+
+}
 
 # ── Account / API tools setup ──────────────────────────────────────────────
+setup_accounts() {
+if [[ "$GUIDED" == "true" && "$EXTRAS" == "true" ]]; then
+echo
+print_bold "Would you like to connect your email or other services?"
+echo "  This part is for experts. In Nullion you connect them in Settings > Connections."
+echo
+elif [[ "$GUIDED" != "true" ]]; then
 echo
 print_bold "  Choose account/API tools to enable:"
 echo "  These add account-aware tools. Native support is available for Gmail/Google"
 echo "  Calendar; connector gateways can bridge other apps when they expose a"
 echo "  compatible HTTP API."
 echo
+fi
 
 EMAIL_CALENDAR_ENABLED=false
 CONNECTOR_CREDENTIALS_ENABLED=false
@@ -2083,8 +2496,7 @@ if [[ -n "$MATON_API_KEY$COMPOSIO_API_KEY$NANGO_SECRET_KEY$ACTIVEPIECES_API_KEY$
     CONNECTOR_SKILLS_ENABLED=true
 fi
 if [[ "$EXISTING_ACCOUNT_DONE" == "true" || ",$EXISTING_ENABLED_PLUGINS," == *",email_plugin,"* || ",$EXISTING_ENABLED_PLUGINS," == *",calendar_plugin,"* || "$CONNECTOR_SKILLS_ENABLED" == "true" ]]; then
-    print_info "Found existing account/API tools setup."
-    if confirm_yes "Use existing account/API setup instead of setting it up again?"; then
+    if keep_existing "Found existing account/API tools setup." "Use existing account/API setup instead of setting it up again?"; then
         if [[ "$(env_value NULLION_PROVIDER_BINDINGS)" == *"email_plugin=custom_api_provider"* ]]; then
             CUSTOM_EMAIL_API_ENABLED=true
         elif [[ ",$EXISTING_ENABLED_PLUGINS," == *",email_plugin,"* || ",$EXISTING_ENABLED_PLUGINS," == *",calendar_plugin,"* ]]; then
@@ -2095,17 +2507,21 @@ if [[ "$EXISTING_ACCOUNT_DONE" == "true" || ",$EXISTING_ENABLED_PLUGINS," == *",
             CONNECTOR_CREDENTIALS_ENABLED=true
             CONNECTOR_SKILLS_ENABLED=true
         fi
-        print_ok "Using existing account/API setup."
+        print_done "Using existing account/API setup."
     fi
 fi
 
 if [[ "$EMAIL_CALENDAR_ENABLED" == "false" && "$CUSTOM_EMAIL_API_ENABLED" == "false" && "$CONNECTOR_CREDENTIALS_ENABLED" == "false" ]]; then
-    print_menu_item "1" "Gmail" "Local setup with Himalaya; use a connector for Google Calendar" "[recommended]"
-    print_menu_item "2" "Connector skill credentials" "Maton, Composio, Nango, Activepieces, n8n, or custom gateway"
-    print_menu_item "3" "Custom email API bridge" "Bind Nullion email tools to your own HTTP bridge"
-    print_menu_item "4" "Skip" "Set up account/API tools later in the web UI"
+    if [[ "$EXTRAS" == "true" ]]; then
+    print_menu_item "1" "Gmail" "Email only, with the free program Himalaya"
+    print_menu_item "2" "Connector services" "Maton, Composio, Nango, Activepieces, n8n, or custom gateway"
+    print_menu_item "3" "Custom email API bridge" "Your own server for email"
+    print_menu_item "4" "Skip" "Connect email and other services later in Nullion" "[recommended]"
     echo
-    prompt_read -rp "  Enter 1, 2, 3, or 4 [4]: " ACCOUNT_TOOLS_CHOICE
+    prompt_choice ACCOUNT_TOOLS_CHOICE 4 4 "  Enter 1, 2, 3, or 4 [4]: "
+    else
+        ACCOUNT_TOOLS_CHOICE=4
+    fi
     ACCOUNT_TOOLS_CHOICE="${ACCOUNT_TOOLS_CHOICE:-4}"
     case "$ACCOUNT_TOOLS_CHOICE" in
         1)
@@ -2210,13 +2626,14 @@ if [[ "$EMAIL_CALENDAR_ENABLED" == "false" && "$CUSTOM_EMAIL_API_ENABLED" == "fa
             print_ok "Custom email API tools will be enabled."
             ;;
         *)
-            print_info "Skipped account/API tools. You can easily enable them later in the web UI."
+            print_detail "Skipped account/API tools. You can easily enable them later in the web UI."
             ;;
     esac
 fi
 
 checkpoint_account_setup
-print_ok "Account/API setup checkpoint saved to $NULLION_ENV_FILE"
+print_done "Account/API setup checkpoint saved to $NULLION_ENV_FILE"
+}
 
 media_model_supports() {
     local capability="$1"
@@ -2490,11 +2907,16 @@ prompt_media_model_provider() {
 }
 
 # ── Local media tools setup ────────────────────────────────────────────────
+setup_media() {
+if [[ "$GUIDED" == "true" ]]; then
+[[ "$EXTRAS" != "true" ]] || print_bold "Voice messages and pictures"
+else
 echo
 print_bold "  Configure media tools?"
 echo "  We'll set these up separately so local tools are used where they are cheap"
 echo "  and fast, while image/video AI can use your current provider or a media provider."
 echo
+fi
 
 MEDIA_ENABLED=false
 IMAGE_OCR_COMMAND=""
@@ -2524,12 +2946,16 @@ VIDEO_INPUT_PROVIDER=""
 VIDEO_INPUT_MODEL=""
 VIDEO_INPUT_ENABLED=false
 WHISPER_CPP_READY=false
-print_info "Installing default local media runtime so you can switch to local audio/OCR later."
+print_guided "${YELLOW}→${RESET}  Adding free tools for voice messages and for text in pictures. This can take a few minutes."
+print_detail "Installing default local media runtime so you can switch to local audio/OCR later."
 install_default_local_media_runtime
 EXISTING_MEDIA_DONE="$(env_value NULLION_SETUP_MEDIA_DONE)"
+# The search part has just switched this on, which doesn't mean that somebody set it up before.
+if [[ "$GUIDED" == "true" ]]; then
+    EXISTING_ENABLED_PLUGINS="$PLUGINS_BEFORE"
+fi
 if [[ "$EXISTING_MEDIA_DONE" == "true" || ",$EXISTING_ENABLED_PLUGINS," == *",media_plugin,"* ]]; then
-    print_info "Found existing media tools setup."
-    if confirm_yes "Use existing media setup instead of setting it up again?"; then
+    if keep_existing "Found existing media tools setup." "Use existing media setup instead of setting it up again?"; then
         MEDIA_ENABLED=true
         MEDIA_OPENAI_KEY="$(env_value NULLION_MEDIA_OPENAI_API_KEY)"
         MEDIA_ANTHROPIC_KEY="$(env_value NULLION_MEDIA_ANTHROPIC_API_KEY)"
@@ -2557,10 +2983,10 @@ if [[ "$EXISTING_MEDIA_DONE" == "true" || ",$EXISTING_ENABLED_PLUGINS," == *",me
         VIDEO_INPUT_ENABLED="$(env_value NULLION_VIDEO_INPUT_ENABLED)"
         VIDEO_INPUT_PROVIDER="$(env_value NULLION_VIDEO_INPUT_PROVIDER)"
         VIDEO_INPUT_MODEL="$(env_value NULLION_VIDEO_INPUT_MODEL)"
-        print_ok "Using existing media setup."
+        print_done "Using existing media setup."
     fi
 fi
-if [[ "$MEDIA_ENABLED" == "false" ]] && confirm "Configure media tools now?"; then
+if [[ "$MEDIA_ENABLED" == "false" && "$EXTRAS" == "true" ]] && confirm "Configure media tools now?"; then
     if [[ "$MODEL_PROVIDER" == "codex" || ( "$MODEL_PROVIDER" == "openai" && "${OPENAI_KEY:-}" != sk-* ) ]]; then
         print_info "Codex/OpenAI OAuth works for chat sign-in, but audio transcription APIs need a provider API key or custom endpoint."
     fi
@@ -2709,13 +3135,38 @@ if [[ "$MEDIA_ENABLED" == "false" ]] && confirm "Configure media tools now?"; th
         fi
     fi
 elif [[ "$MEDIA_ENABLED" == "false" ]]; then
-    print_info "Skipped media tools. You can easily set them up later in the web UI."
+    print_detail "Skipped media tools. You can easily set them up later in the web UI."
 fi
 
 checkpoint_media_setup
-print_ok "Media setup checkpoint saved to $NULLION_ENV_FILE"
+print_done "Media setup checkpoint saved to $NULLION_ENV_FILE"
+
+}
+
+if [[ "$GUIDED" == "true" ]]; then
+    if [[ "$KEEP_ALL" != "true" || "$SETUP_COMPLETE" != "true" ]]; then
+        print_header "Step 2 of 3 · Your AI"
+    fi
+    setup_provider
+    save_provider
+    if [[ "$KEEP_ALL" != "true" || "$SETUP_COMPLETE" != "true" ]]; then
+        print_header "Step 3 of 3 · Your browser"
+    fi
+    setup_browser
+    choose_how_to_go_on
+    setup_messaging
+else
+    setup_messaging
+    setup_provider
+    save_provider
+    setup_browser
+fi
+setup_search
+setup_accounts
+setup_media
 
 # ── Skill pack setup ───────────────────────────────────────────────────────
+if [[ "$GUIDED" != "true" ]]; then
 echo
 print_bold "  Skill packs:"
 echo "  Core skill packs ship with Nullion and are enabled automatically."
@@ -2723,6 +3174,7 @@ echo "  Add or remove custom skill packs later in Settings."
 echo "  Skill packs add workflow guidance only; account access still requires"
 echo "  workspace-scoped provider connections and enabled tools."
 echo
+fi
 CORE_SKILL_PACKS="nullion/web-research,nullion/browser-automation,nullion/files-and-docs,nullion/pdf-documents,nullion/email-calendar,nullion/github-code,nullion/media-local,nullion/productivity-memory,nullion/connector-skills"
 ENABLED_SKILL_PACKS=""
 trim_skill_pack_id() {
@@ -2785,10 +3237,10 @@ add_skill_pack_list "$CORE_SKILL_PACKS"
 add_skill_pack_list "$EXISTING_SKILL_PACKS"
 add_skill_pack_list "$CONNECTOR_SELECTED_SKILL_PACKS"
 ENABLED_SKILL_PACKS="$(normalize_skill_pack_list "$ENABLED_SKILL_PACKS")"
-print_skill_pack_list "Skill packs enabled" "$ENABLED_SKILL_PACKS"
+quietly print_skill_pack_list "Skill packs enabled" "$ENABLED_SKILL_PACKS"
 
 checkpoint_skill_setup
-print_ok "Skill setup checkpoint saved to $NULLION_ENV_FILE"
+print_done "Skill setup checkpoint saved to $NULLION_ENV_FILE"
 
 # Write .env
 BOT_TOKEN="${BOT_TOKEN:-$(env_value NULLION_TELEGRAM_BOT_TOKEN)}"
@@ -2937,9 +3389,9 @@ fi
     echo "NULLION_LOG_LEVEL=INFO"
 } > "$NULLION_ENV_FILE"
 chmod 600 "$NULLION_ENV_FILE"
-print_ok "Configuration saved to $NULLION_ENV_FILE"
+print_done "Configuration saved to $NULLION_ENV_FILE"
 # The icon exists from the next step on. A click must not open the database while it is changed.
-trap 'rm -f "$NULLION_INSTALL_DIR/installing"; return_env_secrets' EXIT
+FINALIZING=true
 touch "$NULLION_INSTALL_DIR/installing"
 finalize_runtime_database
 save_connector_connections
@@ -2947,21 +3399,31 @@ encrypt_env_secrets
 rm -f "$NULLION_INSTALL_DIR/installing"
 
 # ── Step 4: Auto-start ────────────────────────────────────────────────────
-print_header "Step 4 of 4 — Auto-start"
+if [[ "$GUIDED" != "true" ]]; then
+    print_header "Step 4 of 4 — Auto-start"
+fi
 
 echo
 
+AUTOSTART_QUESTION="Set up auto-start at login?"
+[[ "$GUIDED" != "true" ]] || AUTOSTART_QUESTION="Start Nullion when you log in?"
 if [[ "$PLATFORM" == "macos" ]]; then
-    echo "  Nullion can start automatically when you log in to your Mac."
-    if [[ "$TELEGRAM_ENABLED" == "true" ]]; then
-        echo "  This will register the web dashboard, menu bar icon, and your Telegram operator bot."
+    if [[ "$GUIDED" == "true" ]]; then
+        echo "  Nullion can start by itself when you log in, so it's always there and your reminders and"
+        echo "  scheduled tasks run on time."
     else
-        echo "  This will register the web dashboard and menu bar icon."
+        echo "  Nullion can start automatically when you log in to your Mac."
+        if [[ "$TELEGRAM_ENABLED" == "true" ]]; then
+            echo "  This will register the web dashboard, menu bar icon, and your Telegram operator bot."
+        else
+            echo "  This will register the web dashboard and menu bar icon."
+        fi
+        echo "  This uses launchd — the standard macOS service manager."
+        echo
     fi
-    echo "  This uses launchd — the standard macOS service manager."
     echo
 
-    if confirm_yes "Set up auto-start at login?"; then
+    if confirm_yes "$AUTOSTART_QUESTION"; then
         mkdir -p "$(dirname "$LAUNCHD_PLIST")"
         cat > "$LAUNCHD_PLIST" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -3005,7 +3467,7 @@ PLIST
 
         WEB_LAUNCHD_CONFIGURED=false
         if launchd_register_agent "$LAUNCHD_LABEL" "$LAUNCHD_PLIST" "Web dashboard"; then
-            print_ok "Web auto-start registered via launchd."
+            print_done "Web auto-start registered via launchd."
             WEB_LAUNCHD_CONFIGURED=true
         fi
 
@@ -3051,7 +3513,7 @@ PLIST
 PLIST
         TRAY_LAUNCHD_CONFIGURED=false
         if launchd_register_agent "$TRAY_LAUNCHD_LABEL" "$TRAY_LAUNCHD_PLIST" "Menu bar icon"; then
-            print_ok "Menu bar icon registered via launchd."
+            print_done "Menu bar icon registered via launchd."
             MACOS_TRAY_CONFIGURED=true
             TRAY_LAUNCHD_CONFIGURED=true
         fi
@@ -3099,20 +3561,20 @@ PLIST
 PLIST
             TELEGRAM_LAUNCHD_CONFIGURED=false
             if launchd_register_agent "$TELEGRAM_LAUNCHD_LABEL" "$TELEGRAM_LAUNCHD_PLIST" "Telegram operator"; then
-                print_ok "Telegram auto-start registered via launchd."
+                print_done "Telegram auto-start registered via launchd."
                 TELEGRAM_LAUNCHD_CONFIGURED=true
             fi
         else
             launchctl bootout "gui/$(id -u)/${TELEGRAM_LAUNCHD_LABEL}" >/dev/null 2>&1 || true
             rm -f "$TELEGRAM_LAUNCHD_PLIST"
-            print_info "Telegram auto-start disabled."
+            print_detail "Telegram auto-start disabled."
         fi
 
         if [[ "$SLACK_ENABLED" == "true" ]]; then
             write_chat_launchd_plist "$SLACK_LAUNCHD_PLIST" "$SLACK_LAUNCHD_LABEL" "nullion-slack" "slack" 5
             SLACK_LAUNCHD_CONFIGURED=false
             if launchd_register_agent "$SLACK_LAUNCHD_LABEL" "$SLACK_LAUNCHD_PLIST" "Slack adapter"; then
-                print_ok "Slack auto-start registered via launchd."
+                print_done "Slack auto-start registered via launchd."
                 SLACK_LAUNCHD_CONFIGURED=true
             fi
         else
@@ -3124,7 +3586,7 @@ PLIST
             write_chat_launchd_plist "$DISCORD_LAUNCHD_PLIST" "$DISCORD_LAUNCHD_LABEL" "nullion-discord" "discord" 5
             DISCORD_LAUNCHD_CONFIGURED=false
             if launchd_register_agent "$DISCORD_LAUNCHD_LABEL" "$DISCORD_LAUNCHD_PLIST" "Discord adapter"; then
-                print_ok "Discord auto-start registered via launchd."
+                print_done "Discord auto-start registered via launchd."
                 DISCORD_LAUNCHD_CONFIGURED=true
             fi
         else
@@ -3137,27 +3599,33 @@ PLIST
             AUTOSTART_CONFIGURED=true
         else
             AUTOSTART_CONFIGURED=false
-            print_info "Auto-start was not registered. You can still start Nullion manually below."
+            print_detail "Auto-start was not registered. You can still start Nullion manually below."
         fi
     else
         AUTOSTART_CONFIGURED=false
     fi
 
 elif [[ "$PLATFORM" == "linux" ]]; then
-    echo "  Nullion can start automatically when you log in."
-    if [[ "$TELEGRAM_ENABLED" == "true" ]]; then
-        echo "  This will register the web dashboard and your Telegram operator bot."
+    if [[ "$GUIDED" == "true" ]]; then
+        echo "  Nullion can start by itself when you log in, so it's always there and your reminders and"
+        echo "  scheduled tasks run on time."
     else
-        echo "  This will register the web dashboard."
+        echo "  Nullion can start automatically when you log in."
+        if [[ "$TELEGRAM_ENABLED" == "true" ]]; then
+            echo "  This will register the web dashboard and your Telegram operator bot."
+        else
+            echo "  This will register the web dashboard."
+        fi
+        echo "  This uses systemd user services — no root required."
+        echo
     fi
-    echo "  This uses systemd user services — no root required."
     echo
 
-    if confirm_yes "Set up auto-start at login?"; then
+    if confirm_yes "$AUTOSTART_QUESTION"; then
         # Ensure systemd user session is available
-        if ! command_exists systemctl; then
-            print_err "systemctl not found. Is systemd running?"
-            print_info "Skipping auto-start. You can set this up manually later."
+        if ! user_services_work; then
+            print_trouble "This system can't start Nullion by itself. You can open it from your app menu." "systemd user services are not available. Is systemd running?"
+            print_detail "Skipping auto-start. You can set this up manually later."
             AUTOSTART_CONFIGURED=false
         else
             mkdir -p "$SYSTEMD_USER_DIR"
@@ -3183,21 +3651,16 @@ StartLimitBurst=5
 WantedBy=default.target
 UNIT
 
-            # Enable lingering so service starts at boot even without interactive login
-            if command_exists loginctl; then
-                loginctl enable-linger "$USER" 2>/dev/null || true
-            fi
-
             systemctl --user daemon-reload
-            systemctl --user enable "$SYSTEMD_SERVICE"
-            print_ok "Web auto-start registered via systemd user service."
+            quietly systemctl --user enable "$SYSTEMD_SERVICE"
+            print_done "Web auto-start registered via systemd user service."
 
             if [[ "$TELEGRAM_ENABLED" == "true" ]]; then
                 write_chat_systemd_unit "${SYSTEMD_USER_DIR}/${TELEGRAM_SYSTEMD_SERVICE}" "Nullion Telegram Operator" "nullion-telegram" "telegram" 5
                 systemctl --user daemon-reload
-                systemctl --user enable "$TELEGRAM_SYSTEMD_SERVICE"
+                quietly systemctl --user enable "$TELEGRAM_SYSTEMD_SERVICE"
                 systemctl --user restart "$TELEGRAM_SYSTEMD_SERVICE" 2>/dev/null || true
-                print_ok "Telegram auto-start registered via systemd user service."
+                print_done "Telegram auto-start registered via systemd user service."
             else
                 rm -f "${SYSTEMD_USER_DIR}/${TELEGRAM_SYSTEMD_SERVICE}"
             fi
@@ -3205,9 +3668,9 @@ UNIT
             if [[ "$SLACK_ENABLED" == "true" ]]; then
                 write_chat_systemd_unit "${SYSTEMD_USER_DIR}/${SLACK_SYSTEMD_SERVICE}" "Nullion Slack Adapter" "nullion-slack" "slack" 5
                 systemctl --user daemon-reload
-                systemctl --user enable "$SLACK_SYSTEMD_SERVICE"
+                quietly systemctl --user enable "$SLACK_SYSTEMD_SERVICE"
                 systemctl --user restart "$SLACK_SYSTEMD_SERVICE" 2>/dev/null || true
-                print_ok "Slack auto-start registered via systemd user service."
+                print_done "Slack auto-start registered via systemd user service."
             else
                 rm -f "${SYSTEMD_USER_DIR}/${SLACK_SYSTEMD_SERVICE}"
             fi
@@ -3215,15 +3678,15 @@ UNIT
             if [[ "$DISCORD_ENABLED" == "true" ]]; then
                 write_chat_systemd_unit "${SYSTEMD_USER_DIR}/${DISCORD_SYSTEMD_SERVICE}" "Nullion Discord Adapter" "nullion-discord" "discord" 5
                 systemctl --user daemon-reload
-                systemctl --user enable "$DISCORD_SYSTEMD_SERVICE"
+                quietly systemctl --user enable "$DISCORD_SYSTEMD_SERVICE"
                 systemctl --user restart "$DISCORD_SYSTEMD_SERVICE" 2>/dev/null || true
-                print_ok "Discord auto-start registered via systemd user service."
+                print_done "Discord auto-start registered via systemd user service."
             else
                 rm -f "${SYSTEMD_USER_DIR}/${DISCORD_SYSTEMD_SERVICE}"
             fi
 
             systemctl --user daemon-reload
-            print_info "Nullion will start when you log in (lingering enabled)."
+            print_detail "Nullion will start when you log in (lingering enabled)."
             AUTOSTART_STOP_CMD="systemctl --user stop ${SYSTEMD_SERVICE} ${TELEGRAM_SYSTEMD_SERVICE} ${SLACK_SYSTEMD_SERVICE} ${DISCORD_SYSTEMD_SERVICE} && systemctl --user disable ${SYSTEMD_SERVICE} ${TELEGRAM_SYSTEMD_SERVICE} ${SLACK_SYSTEMD_SERVICE} ${DISCORD_SYSTEMD_SERVICE}"
             AUTOSTART_CONFIGURED=true
         fi
@@ -3232,6 +3695,7 @@ UNIT
     fi
 fi
 
+show_manual_start() {
 if [[ "${AUTOSTART_CONFIGURED:-false}" == "false" ]]; then
     print_info "Skipped auto-start. You can start Nullion manually any time:"
     echo
@@ -3256,14 +3720,24 @@ if [[ "${AUTOSTART_CONFIGURED:-false}" == "false" ]]; then
     fi
     echo
 fi
+}
+quietly show_manual_start
 
 # ── Start now ─────────────────────────────────────────────────────────────
-echo
-print_header "All done!"
-echo
-print_ok "Nullion v${NULLION_VERSION} is installed."
+if [[ "$GUIDED" == "true" ]]; then
+    print_header "Nullion is ready"
+    echo
+    print_detail "Nullion v${NULLION_VERSION} is installed."
+else
+    echo
+    print_header "All done!"
+    echo
+    print_ok "Nullion v${NULLION_VERSION} is installed."
+fi
 APP_ICON="$("$VENV_DIR/bin/python" -c 'import sys; from pathlib import Path; from nullion.app_launcher import installed; print(installed(Path(sys.argv[1])) or "")' "$NULLION_INSTALL_DIR" 2>/dev/null || true)"
-if [[ -n "$APP_ICON" && "$PLATFORM" == "macos" ]]; then
+if [[ -n "$APP_ICON" && "$PLATFORM" == "macos" && "$GUIDED" == "true" ]]; then
+    print_info "Open it any time with the Nullion app in your Applications folder."
+elif [[ -n "$APP_ICON" && "$PLATFORM" == "macos" ]]; then
     print_info "Open it any time with the Nullion app: $APP_ICON"
 elif [[ -n "$APP_ICON" ]]; then
     print_info "Open it any time with Nullion in your app menu."
@@ -3275,20 +3749,22 @@ echo
 
 if [[ "${MACOS_TRAY_CONFIGURED:-false}" == "true" && "$PLATFORM" == "macos" ]]; then
     open_native_webview_now
-elif confirm "Open Nullion in your browser now?"; then
+elif [[ -n "$OPEN_AT" ]] || { [[ "$GUIDED" == "true" ]] && confirm_yes "Open Nullion now?"; } \
+    || { [[ "$GUIDED" != "true" ]] && confirm "Open Nullion in your browser now?"; }; then
     # If autostart is configured on Linux, use systemctl to start
     if [[ "${AUTOSTART_CONFIGURED:-false}" == "true" && "$PLATFORM" == "linux" ]]; then
-        systemctl --user start "$SYSTEMD_SERVICE"
+        systemctl --user start "$SYSTEMD_SERVICE" || true
         sleep 2
         if systemctl --user is-active --quiet "$SYSTEMD_SERVICE"; then
-            print_ok "Nullion is running!"
+            print_done "Nullion is running!"
         else
+            STARTED=false
             print_err "Nullion failed to start. Check the log:"
             echo "    journalctl --user -u $SYSTEMD_SERVICE -n 50"
             echo "    tail -50 $NULLION_LOG_DIR/nullion-error.log"
         fi
     else
-        print_info "Starting Nullion..."
+        print_detail "Starting Nullion..."
         set -a
         # shellcheck source=/dev/null
         source "$NULLION_ENV_FILE"
@@ -3299,20 +3775,25 @@ elif confirm "Open Nullion in your browser now?"; then
         WEB_PID=$!
         sleep 2
         if kill -0 "$WEB_PID" 2>/dev/null; then
-            print_ok "Nullion is running (PID $WEB_PID)"
+            print_done "Nullion is running (PID $WEB_PID)"
         else
+            STARTED=false
             print_err "Nullion exited unexpectedly. Check the log:"
             echo "    tail -50 $NULLION_LOG_DIR/nullion-error.log"
         fi
     fi
-    # Open browser
-    echo
-    echo -e "  ${BOLD}${GREEN}→  http://localhost:${NULLION_WEB_PORT}${RESET}"
-    echo
-    if [[ "$PLATFORM" == "macos" ]]; then
-        open "http://localhost:${NULLION_WEB_PORT}" 2>/dev/null || true
+    if [[ "$GUIDED" == "true" ]]; then
+        [[ "${STARTED:-true}" != "true" ]] || open_native_webview_now
     else
-        xdg-open "http://localhost:${NULLION_WEB_PORT}" 2>/dev/null || true
+        # Open browser
+        echo
+        echo -e "  ${BOLD}${GREEN}→  http://localhost:${NULLION_WEB_PORT}${RESET}"
+        echo
+        if [[ "$PLATFORM" == "macos" ]]; then
+            open "http://localhost:${NULLION_WEB_PORT}" 2>/dev/null || true
+        else
+            xdg-open "http://localhost:${NULLION_WEB_PORT}" 2>/dev/null || true
+        fi
     fi
 else
     echo
@@ -3323,7 +3804,7 @@ else
     echo
 fi
 
-if [[ -n "${BROWSER_EXTRA_NOTE:-}" ]]; then
+if [[ -n "${BROWSER_EXTRA_NOTE:-}" && "$GUIDED" != "true" ]]; then
     echo
     echo -e "${YELLOW}  Browser note:${RESET}"
     echo -e "  $BROWSER_EXTRA_NOTE"
@@ -3352,13 +3833,14 @@ if [[ -n "$SHELL_PROFILE" ]]; then
         echo "" >> "$SHELL_PROFILE"
         echo "# Nullion CLI tools" >> "$SHELL_PROFILE"
         echo "$PATH_LINE" >> "$SHELL_PROFILE"
-        print_ok "Added nullion to PATH in $SHELL_PROFILE"
-        echo -e "  Run ${CYAN}source $SHELL_PROFILE${RESET} or open a new terminal to use ${BOLD}nullion${RESET} directly."
+        print_done "Added nullion to PATH in $SHELL_PROFILE"
+        quietly echo -e "  Run ${CYAN}source $SHELL_PROFILE${RESET} or open a new terminal to use ${BOLD}nullion${RESET} directly."
     else
-        print_ok "nullion already in PATH ($SHELL_PROFILE)"
+        print_done "nullion already in PATH ($SHELL_PROFILE)"
     fi
 fi
 
+show_places() {
 echo
 echo -e "  Logs:    ${CYAN}${NULLION_LOG_DIR}/nullion.log${RESET}"
 echo -e "  Config:  ${CYAN}${NULLION_ENV_FILE}${RESET}"
@@ -3366,3 +3848,15 @@ if [[ -n "${AUTOSTART_STOP_CMD:-}" ]]; then
     echo -e "  To stop: ${CYAN}${AUTOSTART_STOP_CMD}${RESET}"
 fi
 echo
+}
+quietly show_places
+if [[ "$GUIDED" == "true" ]]; then
+    if [[ "${STARTED:-true}" == "true" ]]; then
+        echo
+        echo "  You can close this window now."
+    fi
+    echo -e "  Guides with pictures: ${CYAN}${GUIDES}${RESET}"
+    echo -e "  ${DIM}If something doesn't work, the details are in ${SETUP_LOG}${RESET}"
+    echo
+fi
+SETUP_FINISHED=true

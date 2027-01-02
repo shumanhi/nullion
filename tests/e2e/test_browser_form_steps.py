@@ -3,7 +3,7 @@ import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-from threading import Thread
+from threading import Event, Thread
 import time
 
 import pytest
@@ -342,6 +342,79 @@ def test_a_read_only_field_is_pressed_and_the_value_goes_into_what_it_opens(tmp_
     assert [row["status"] for row in choices] == {"panel": ["chosen"], "calendar": ["nothing_typed"], "late": [], "other_list": ["chosen_in_opened_field"], "goes_on": [], "own_buttons": [], "other_host": [], "closes": []}.get(
         kind, ["typed_in_opened_field"]), choices
     assert all(row["field"] == {"other_field": "出発地", "other_list": "出発地"}.get(kind, "どこで") for row in choices if row["status"] != "nothing_typed"), choices
+
+
+@pytest.mark.parametrize("kind", ["two_parts", "held_part", "always_asks", "stays_open"])
+def test_a_list_that_loads_in_parts_is_read_once_it_is_there(tmp_path, monkeypatch, kind):
+    """The heading changes with the first answer. The rows need a second request, and the old ones stay until then."""
+    from nullion.plugins.browser_plugin.adaptive_browser import run_adaptive_browser_task
+    from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
+    from nullion.plugins.browser_plugin.browser_use_adapter import BrowserTask
+    from tests.e2e.sent_request_answers import judged
+
+    after = {"always_asks": "setInterval(() => fetch('/poll'), 300);", "stays_open": "fetch('/open');"}.get(kind, "")
+    method, body = ("POST", "'q=1'") if kind == "held_part" else ("GET", "undefined")
+    page = ("<!doctype html><title>店</title><main><button onclick='show()'>イタリア料理</button><h1 id='head'>すべて</h1>"
+            "<p id='rows'>古い店 12:00</p></main><script>async function show() {"
+            "await fetch('/head'); head.textContent = 'イタリア料理'; setTimeout(async () => {"
+            f"await fetch('/rows', {{method: '{method}', body: {body}}}); rows.textContent = '新しい店 18:40'; {after} }}, 100); }}</script>")
+    views, closing = [], Event()
+
+    class Source(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/open":
+                closing.wait(30)
+            time.sleep({"/head": 0.2, "/rows": 0.8}.get(self.path, 0))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(page.encode())
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.do_GET()
+
+        def log_message(self, *_):
+            pass
+
+    class Provider:
+        model = "list-in-parts-fixture"
+
+        def create(self, *, messages, tools, **_):
+            if tools[0]["name"] == "judge_sent_requests":
+                time.sleep(1)  # A model takes its time, and the page waits for it.
+                return judged(messages, "looks_up")
+            context = messages[-1]["content"]
+            state, _ = json.JSONDecoder().raw_decode(context[context.index('{"page"'):])
+            views.append((time.monotonic(), " ".join(row["text"] for row in state["page"]["text_lines"])))
+            if len(views) == 1:
+                offered = next(message["content"] for message in messages[1:-1] if '"target"' in message["content"])
+                rows, _ = json.JSONDecoder().raw_decode(offered[offered.index('[{"target"'):])
+                name, value = "browser_control_action", {"target": rows[0]["target"], "method": "click"}
+            else:
+                name, value = "record_browser_evidence", {"goal_status": "answered", "next_action": "report", "observations": [
+                    {"label": "時刻", "value": "18:40", "quote": "18:40"}]}
+            return {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": str(time.time_ns()), "name": name, "input": value}]}
+
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("NULLION_WORKSPACE_STORAGE_ROOT", str(tmp_path / "workspaces"))
+    monkeypatch.delenv("NULLION_BROWSER_NAVIGATION_ENGINE", raising=False)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Source) as server:
+        server.daemon_threads = True
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            policy = BrowserPolicy()
+            policy.block_private = False
+            out = asyncio.run(run_adaptive_browser_task(
+                BrowserTask(task="イタリア料理の店を探す", url=f"http://127.0.0.1:{server.server_port}/", max_steps=4),
+                client=Provider(), principal_id="fixture", policy=policy, browser_mode="headless", timeout=40))
+        finally:
+            closing.set()
+            server.shutdown()
+    assert "新しい店 18:40" in views[1][1] and "古い店" not in views[1][1], views
+    # From the press to the next look: both answers, the check, and at most the three seconds for more parts.
+    assert views[1][0] - views[0][0] < 8, views
+    assert out["report_status"] == "completed", out
 
 
 @pytest.mark.parametrize("kind", ["box", "choice", "link_inside", "role_inside", "focus_inside"])

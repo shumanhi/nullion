@@ -86,6 +86,11 @@ function render(source) {
       const table = el("table", {}, el("tr", {}, ...cells(line).map(c => el("th", {}, ...inline(c)))));
       for (i += 1; /^\s*\|/.test(lines[i + 1] || ""); i++) table.append(el("tr", {}, ...cells(lines[i + 1]).map(c => el("td", {}, ...inline(c)))));
       out.push(el("div", { className: "table" }, table));
+    } else if (/^\s*>/.test(line)) {       // A quote in a quote is shown as one.
+      const quoted = [line];
+      while (/^\s*>/.test(lines[i + 1] || "")) quoted.push(lines[++i]);
+      const words = render(quoted.map(row => row.replace(/^(?:\s*>)+ ?/, "")).join("\n"));
+      if (words.length) out.push(el("blockquote", {}, ...words));
     } else if (/^#{1,6} /.test(line)) out.push(el("h3", {}, ...inline(line.replace(/^#+ /, ""))));
     else {
       const item = line.match(/^\s*(?:([-*•])|(\d+)[.)])\s+(.*)$/);

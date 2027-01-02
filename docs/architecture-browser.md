@@ -13,6 +13,11 @@ operations. A worker attached to the managed browser borrows the session and
 its sign-in state. Cleanup releases task-owned targets and leaves unrelated
 tabs and the browser profile in place.
 
+`page_size.py` alone decides the page size of Nullion's own tabs. In a window narrower than `NARROW`, many sites show
+their phone page. A tab of the browser worker or of a page read then gets the size `PAGE`. The setting belongs to the
+connection of that tab and ends with it. The window and the person's tabs keep their size. Limit: the tab of the
+single-step browser tools keeps the window's size, because the person looks at it.
+
 Browser tools never open Nullion's own pages, for any user. The page of the phone app
 is one of them, at the usual server and at the person's own. Settings and approvals there
 belong to a person. `own_pages.py` alone decides this. It asks the server at a local address
@@ -59,6 +64,10 @@ it: the main model selects the browser tools again and names the action. Pages
 that were read before can add to that, but never replace the browser tools. The
 link gives no permission. The last press still needs its own confirmation.
 
+The number on a card is different: it is the whole answer. `_return_to_browser_page` goes back to that tab with the yes before the
+model says anything, so the yes does not depend on how the model describes its goal. An answer in words gives no yes, and
+it takes the tab only if the model names a required action.
+
 A press that can send filled contact or payment details needs a confirmation
 first. `browser_tools.py` holds the press back until the user confirms it on a
 card with its numbered choice, not in words. One confirmation covers one press,
@@ -84,6 +93,16 @@ as "Continue as guest": none that agrees, names a price, sits in a frame, sends 
 first try of each press never lets the last button pass, so code knows which kind it was. The page stays watched afterwards. If it presses a held button by itself, or is replaced
 unwatched, the yes ends. The last press ends the yes in
 any case, and so do an edit, `YES_SECONDS` and a stop. It never opens the address of a held link, in no tab. If the last button or its page is not clear, one yes covers one press.
+A button that only says "send" or "submit" still asks. `only_sends` in `press_guard.py` marks it if nothing on the whole page names an order, a
+booking, a cancellation or an account: no word of the lists in its title, texts, labels, fields or address, no currency sign and no date field. If
+the model names no day or term of an order either, one line on the card says that no date was named and no price or cancellation rule was found, in place of three.
+A place is no such term (`names_order_terms`), because the model names the heading of any page as one.
+All texts beside the button stay on it, because one of them can be a condition. Limits: an amount in words, what a frame shows, and an order in words that the lists do not know. So the card never says that nothing is ordered.
+For the answers of a quiz or a game such a card can offer a second choice: press the same button whenever it is needed until the request is done (`repeat_yes.py`).
+`repeats` in `press_guard.py` allows the offer: the button says "submit" and not "send", and the page has no field for a message, a review or contact details.
+It is not offered in a saved job, in a chat that others can read, or once the button was pressed. The guard judges every press first as if there were no yes. Only the same button,
+in the same tab and site, held for the same reason, goes through. Anything else gives a card and ends this yes. So do `MOST_PRESSES`, `IDLE_SECONDS` without a press, and the end of the request.
+Limits: in languages with one word for both, such as "enviar", there is no offer, and neither with a field whose name means an answer as well as a reply, such as "respuesta". A new question to the person ends the yes too. What is typed in between is not compared, and the card says so.
 Limits: a day also counts if another text of the card names it, such as the last day to cancel. A new condition outside that form or window and without an amount is not noticed. A step that orders although its
 button does not say so is seen only if its form or a click of the page says it. Texts are compared by their place, so a page
 that inserts a line asks again. After a button on the way, a press of the person in that same tab is held too, for `YES_SECONDS`.
@@ -569,17 +588,23 @@ Several steps on a live page belong to code, so they work the same with any conf
   as plain numbered lines, up to 24,000 characters, so most lists need one more look. Rows are compared
   by shape, with numbers masked. That cannot tell which rows match the request, so no count
   reaches the user. A list that still has unchecked rows is partial.
-  Further pages count only when the page marks them, in a navigation element with page
-  numbers or by `rel="next"`. Numbers elsewhere, such as guest counts or booking steps, are
-  never pages, and neither is any navigation on a page whose result is not in a list. A pager
-  without a navigation element and a "load more" button are not seen. Code offers each next page
+  Further pages count when the page marks them, in a navigation element with page
+  numbers or by `rel="next"`. Only a page without such an element is searched for a box that holds nothing but numbers from
+  1 up, with dots where some are left out (`numberRows`). All but one can be pressed, and that one is plain text or marked
+  as the current page. The box must stand behind the last row of the main list, in no form, and with no other such numbers
+  beside it (`page_navigation`). So guest counts above a list, sizes in its rows and an own rating are no pages. A press
+  there starts a new list, unless the next capture shows another number and mostly other items (`turned_the_page`). One
+  limit: rooms or booking steps as plain text below a list look like page numbers. Navigation on a page whose result is not in
+  a list never counts. A "load more" button is not seen. Code offers each next page
   once, for at most three pages, and never after personal details were typed or the page itself
   was submitted, also when the task's own click sends its form into a frame or a new tab. A
   form that another frame sends, such as an advertising pixel, does not end the offers, and
   neither does one that a page script sends inside a frame after a click. Both do count for
   failed pages below. The model decides whether the next rows matter. When only a
   class sets the current page number apart from the others, that finds the next page to offer,
-  but never proves that a page is the last. While
+  but never proves that a page is the last. The controls around the numbers can prove it (`atOneEnd`): all before
+  them on and all after them off is the last page, the other way round the first. The class has to agree, because such
+  controls can also turn a group of numbers. Without a class the numbers have to run from 1. While
   the page shows a later page that was not read, the list is partial. The result then names the
   pages read and the first row after the reported ones (`listing_coverage`). The reader can tell
   from it whether a sorted list has passed the asked range. Code does not decide that.
@@ -589,7 +614,8 @@ Several steps on a live page belong to code, so they work the same with any conf
   above the rows, other rows on a page that was read, or a second page navigation (`same_list`).
   Forgetting costs a repeated look. Remembering too much would hide results. Two cases go
   unnoticed: a strip of days that is the only navigation element and shows plain numbers, such
-  as 25, 26 and 27, looks like page numbers, and a site can change a choice while it turns the
+  as 25, 26 and 27, looks like page numbers, and counts as the last page if its last day is the
+  marked one and nothing later can be opened. Two days with the numbers 1 and 2 count as two pages. And a site can change a choice while it turns the
   page without any other sign of it.
   Captures count as pages of one list only if nothing was chosen or typed between them (`choices_made`). A sort order or
   a filter makes a new list, also at the same address. Known limits: a site that
@@ -631,7 +657,9 @@ Several steps on a live page belong to code, so they work the same with any conf
 - **Too few results** (`_more_results`). When a task asks for a number of results, the model says in its report how many
   are still missing (`results_missing`). A candidate that turned out unavailable does not count. The worker then goes on
   to the next candidate, up to four times and only while each report adds a fact. It starts from the page that led to the
-  last candidate, which is opened again by its address, never after a form was submitted. A task that ends short is
+  last candidate, which is opened again by its address, never after a form was submitted. If a reported item
+  stands in a list on the open page (`reported_from_a_list`), the worker stays there, since going back could lose its
+  filters. An item's own page is no such list, even if its path or its free times form one. A task that ends short is
   `partial` and says how many results are missing. A task that names its subject counts no missing results.
 - **Filters that count for the results.** A kept filter gets `applies_to_results: true` only when the page proves it.
   It is on in every view that the items came from, stands above their list with no other list between, and waits for no
@@ -668,7 +696,9 @@ Several steps on a live page belong to code, so they work the same with any conf
 - **An item's own link.** The capture keeps the text and address of each visible link. A reported item gets `own_url`
   (`_own_address`), so the answer can link each hotel or flight itself and not the list. It is the one address that goes
   by the item's name on that page. If several do, the one in the cited lines counts. If no link shows the name, the
-  address counts to which every link of its card leads. The item gets none if another item has the same address, or if the address is private or can do something.
+  address counts to which every link of its card leads. That can be an advert if it is the card's only link. The item gets none if another item has the same address, or if the address is private or can do something.
+  An address that the worker reads and reports itself is confirmed if its link shows the item's name, or if it is this
+  same address (`_is_link_of`), so the report never doubts a link that the item already has.
 - **A site that leads to another one.** The worker compares the page's publisher with the one where the task
   began (`another_site`), unless it began on a page of search results. On a different one it is told to go on and report
   there instead of calling that a blocker, without signing in, entering personal details or booking. The result then has
@@ -708,6 +738,17 @@ Several steps on a live page belong to code, so they work the same with any conf
   chosen text field has been replaced since the capture, `_same_field` takes the only one with the same kind, name,
   heading and row at the same address. A press is never carried over: a new button with the same name can belong to
   another item or to the next step, so it goes back to the model.
+- **What a step offers the model** (`BrowserDecisionModel.choose`). The choices come in a fixed order: the ones that every
+  step has first, those that depend on the page last. Their descriptions hold no control IDs, which stand only in the
+  page's action list. So the start of each request stays the same and a provider can reuse it. The task also names
+  its owner to the provider (`model_prompt_context`), because some look for an earlier request only under that name. Code checks each ID
+  (`NavigationControls.resolve`) and runs nothing for one that was not offered.
+- **Lists that load after a press** (`_page_answered`, `ActionNetworkObservation.wait`). A page often asks for the next
+  part only once it has the first, and keeps the old rows under a new heading until then. So the page counts as answered
+  once no data request to its own host is open and none follows within 0.4 seconds. The first answer has 6 seconds, and
+  all parts after it have 3 together, because some pages keep a request open or ask again all the time. Time in which Nullion
+  itself holds a request for its check is not part of that: the page gets that time again after each one. Limits: a
+  request to another host is not waited for, and a page that is slower is read as it is, with `request_pending`.
 - **Pages that move on.** A site can send the browser through several addresses. Each new document ends a read that is
   under way, so `_capture_ready_page` reads again for up to 8 seconds before the page counts as unreadable.
 - **A question one website left open** (`_operate_named_site` in `agent_turn/discovery.py`). Reading a page is tried

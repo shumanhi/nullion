@@ -692,3 +692,22 @@ def test_the_result_takes_the_place_of_the_status(world, result, last_status, to
     assert last_status in last if last_status else last == ""
     world.deliveries.deliver_due()
     assert [last_status in text for text, _ in world.apps.of(WEB)] == [True] * told and not world.apps.of(TELEGRAM)
+
+
+@pytest.mark.parametrize("chat", [TELEGRAM, "web:asked"])
+def test_the_note_about_a_closed_card_reaches_the_chat_that_asked(world, monkeypatch, chat):
+    from nullion import approval_resume
+    from nullion.approvals import create_approval_request
+    from nullion.suspended_turns import SuspendedTurn
+
+    world.runtime.app_deliveries = world.deliveries
+    monkeypatch.setattr(approval_resume, "deletion_target_is_gone", lambda *_: True)
+    approval = create_approval_request(requested_by="operator", action="use_tool", resource="delete_cron", context={
+        "workspace_id": "workspace_admin", "scheduler_target": {"id": "j1", "name": "Lluvia"}})
+    held = SuspendedTurn(approval.approval_id, chat, None, "Borra Lluvia y suma", None, None, datetime.now(UTC), pending_tool_calls=[
+        {"workflow_checkpoint": {"outcomes": {"1": {"status": "pending"}, "2": {"status": "pending"}}}}])
+    for _ in range(2):  # Two processes can close it in the same moment.
+        approval_resume._tell_what_stays_undone(world.runtime, approval, held)
+    world.deliveries.deliver_due()
+    assert set(states(world, f"closed-card:{approval.approval_id}")) >= {app_deliveries.app_of_chat(chat)}
+    assert len([sent for sent in world.apps.of(TELEGRAM) if "Lluvia" in str(sent)]) == 1

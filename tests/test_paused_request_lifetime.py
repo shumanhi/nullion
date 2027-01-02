@@ -424,3 +424,57 @@ def test_a_tap_in_telegram_on_the_card_of_a_deleted_task_says_so_and_runs_nothin
         assert runtime.store.get_approval_request(key).status is ApprovalStatus.DENIED
     assert bool(continued) is (not gone and press != "deny")
     assert not gone or not runtime.store.list_permission_grants()
+
+
+@pytest.mark.parametrize("target", ["scheduler_target", "live_tracker_target"])
+@pytest.mark.parametrize(("kinds", "told"), [
+    ({"action": "pending"}, False), ({"action": "pending", "computation": "pending"}, True), ({"action": "pending", "fact": "verified"}, False),
+    ({"action": "pending", "artifact": "blocked"}, True), ({}, False)])
+def test_the_rest_of_a_message_does_not_end_without_a_word(tmp_path, monkeypatch, target, kinds, told):
+    from nullion import approval_resume
+    from nullion.app_deliveries import AppDeliveries
+
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    said = []
+    monkeypatch.setattr(AppDeliveries, "share", lambda self, result, **options: said.append((result, options)) or True)
+    monkeypatch.setattr(approval_resume, "deletion_target_is_gone", lambda *_: True)
+    approval = create_approval_request(requested_by="web:a", action="use_tool", resource="delete_cron", context={
+        "tool_name": "delete_cron", target: {"id": "j1", "name": "日次 レポート"}})
+    runtime.store.add_approval_request(approval)
+    goals = {str(number): {"kind": kind, "status": status, "required": False} for number, (kind, status) in enumerate(kinds.items())}
+    runtime.store.add_suspended_turn(SuspendedTurn(
+        approval.approval_id, "web:a", None, "/chat 削除して、計算して。", None, None, datetime.now(UTC), messages_snapshot=[],
+        pending_tool_calls=[{"tool_name": "delete_cron", "workflow_checkpoint": {"outcomes": goals}}]))
+    runtime.checkpoint(force=True)
+    assert approval_resume.close_cards(runtime) == 1 and approval_resume.close_cards(runtime) == 0
+    assert len(said) == told
+    if told:
+        (result, options), = said
+        assert "“日次 レポート” was already deleted" in result.text and "The rest of that request isn’t done." in result.text
+        # The same ID from two processes is one message.
+        assert result.id == f"closed-card:{approval.approval_id}" and options["came_from"] == options["conversation_id"] == "web:a"
+    assert runtime.store.get_approval_request(approval.approval_id).status is ApprovalStatus.DENIED
+
+
+def test_a_failed_note_never_keeps_a_card_open(tmp_path, monkeypatch):
+    from nullion import approval_resume
+
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    keys = [_pause(runtime, context={"scheduler_target": {"id": name, "name": name}}) for name in ("uno", "dos")]
+    monkeypatch.setattr(approval_resume, "deletion_target_is_gone", lambda *_: True)
+    monkeypatch.setattr(approval_resume, "_tell_what_stays_undone", lambda *_: 1 / 0)
+    assert approval_resume.close_cards(runtime) == 2
+    assert all(runtime.store.get_approval_request(key).status is ApprovalStatus.DENIED for key in keys)
+
+
+def test_a_no_of_the_person_in_the_same_moment_needs_no_note(tmp_path, monkeypatch):
+    from nullion import approval_resume
+
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    key = _pause(runtime, context={"scheduler_target": {"id": "j1", "name": "uno"}})
+    told, close = [], type(runtime).deny_approval_request
+    monkeypatch.setattr(approval_resume, "deletion_target_is_gone", lambda *_: True)
+    monkeypatch.setattr(approval_resume, "_tell_what_stays_undone", lambda *args: told.append(args))
+    monkeypatch.setattr(type(runtime), "deny_approval_request", lambda self, ident, **_: close(self, ident, actor="operator"))
+    approval_resume.close_cards(runtime)
+    assert not told and runtime.store.get_approval_request(key).status is ApprovalStatus.DENIED

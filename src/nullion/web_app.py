@@ -1587,6 +1587,7 @@ _HTML = r"""<!DOCTYPE html>
   .pref-row:last-child { padding-bottom: 0; }
   .pref-row-title { font-size: var(--text-md); font-weight: 600; color: var(--text); }
   .pref-row-desc { font-size: var(--text-xs); color: var(--muted); line-height: 1.35; margin-top: 2px; }
+  .level-desc { margin-top: 8px; }
   /* Skills: one list, and one screen at a time for adding, looking inside and changing. */
   .skills-view { display: grid; gap: 14px; font-size: var(--text-md); }
   .skills-view > * { min-width: 0; }
@@ -4489,14 +4490,17 @@ _HTML = r"""<!DOCTYPE html>
               <div class="pref-row">
                 <div>
                   <div class="pref-row-title">Auto mode</div>
-                  <div class="pref-row-desc">Let safe, low-risk tasks continue without stopping for approval.</div>
+                  <div class="pref-row-desc">If you turn this off, Relaxed asks as often as Balanced. Nothing changes on Strict or Balanced.</div>
                 </div>
                 <label class="toggle-switch"><input type="checkbox" id="pref-auto-mode" checked><span class="toggle-slider"></span></label>
               </div>
               <div class="pref-row">
                 <div>
                   <div class="pref-row-title">Approval strictness</div>
-                  <div class="pref-row-desc">How often Nullion asks when it decides by risk.</div>
+                  <div class="pref-row-desc">Counts while Tool actions is on Risk based. An email always waits for your yes.</div>
+                  <div class="pref-row-desc level-desc"><strong>Strict</strong> asks like Balanced, and also before it changes a file that already exists, unless it made the file in the same request. Always allow covers one exact command, and an earlier yes to all commands doesn't count. Scheduled tasks wait for your answer.</div>
+                  <div class="pref-row-desc level-desc"><strong>Balanced</strong> asks before it opens a new website or a file outside its folders, uses a connected account, runs a command, changes your calendar or deletes a scheduled task, unless you chose Always allow.</div>
+                  <div class="pref-row-desc level-desc"><strong>Relaxed</strong> asks only before it uses a connected account, runs a command or changes your calendar.</div>
                 </div>
                 <select id="pref-approval-strictness">
                   <option value="strict">Strict</option>
@@ -9392,12 +9396,15 @@ function openAttentionItems() {
   openPanel('attention');
 }
 
-// The menu bar opens the page with #approvals.
+// The menu bar opens the page with #approvals, and the installer with #setup.
 function openAddressedPart() {
   if (location.hash === '#approvals') openAttentionItems();
+  if (location.hash === '#setup') {
+    openSettings();
+    showTab('setup', document.querySelector('.snav-btn[data-tab="setup"]'));
+  }
 }
 window.addEventListener('hashchange', openAddressedPart);
-openAddressedPart();
 
 function attentionModalIsOpen() {
   return currentPage === 'attention';
@@ -9553,10 +9560,15 @@ function permissionName(raw) {
   return words ? words[0].toUpperCase() + words.slice(1) : 'Permission';
 }
 
+function fileAccessName(access) {
+  return {read: 'Read a file', change: 'Change or delete a file'}[access] || 'Read, change or delete a file';
+}
+
 function renderPermissions(data) {
   const activePermissionGrants = new Map();
   for (const grant of (data.permission_grants || []).filter(item => item.active)) {
-    const key = `${grant.principal_id || ''}\u0000${grant.permission || ''}`;
+    // Each exact command is a permission of its own, beside a general one for all commands.
+    const key = `${grant.principal_id || ''}\u0000${grant.permission || ''}\u0000${grant.exact_command ? grant.grant_id : ''}`;
     const current = activePermissionGrants.get(key);
     const currentTime = Date.parse(current?.granted_at || '') || 0;
     const grantTime = Date.parse(grant.granted_at || '') || 0;
@@ -9564,11 +9576,14 @@ function renderPermissions(data) {
   }
   const items = [
     ...activePermissionGrants.values(),
-    ...(data.boundary_rules || []).filter(item => item.active),
+    ...(data.boundary_rules || []).filter((item, index, all) => item.active
+      // Yeses that cover the same thing about a file are one line, and are taken back together.
+      && !(item.boundary_kind === 'filesystem_access' && all.slice(0, index).some(other => other.active
+        && ['boundary_kind', 'mode', 'principal_id', 'selector', 'file_access'].every(key => other[key] === item[key])))),
   ];
   const activeBoundaryPermits = new Map();
   for (const permit of (data.boundary_permits || []).filter(item => item.active)) {
-    const key = `${permit.principal_id || ''}\u0000${permit.boundary_kind || ''}\u0000${permit.selector || ''}`;
+    const key = `${permit.principal_id || ''}\u0000${permit.boundary_kind || ''}\u0000${permit.selector || ''}\u0000${permit.file_access || ''}`;
     const current = activeBoundaryPermits.get(key);
     const currentTime = Date.parse(current?.granted_at || '') || 0;
     const permitTime = Date.parse(permit.granted_at || '') || 0;
@@ -9631,6 +9646,8 @@ function renderPermissions(data) {
     const isWeb = (isRule || isPermit) && item.boundary_kind === 'outbound_network';
     const title = isWeb
       ? (item.selector === '*' ? 'All websites' : `Website ${item.selector}`)
+      : item.exact_command ? 'One exact command'
+      : item.boundary_kind === 'filesystem_access' ? fileAccessName(item.file_access)
       : item.name || permissionName(isRule || isPermit ? item.boundary_kind : item.permission);
     const scope = item.owner_name ? `Only ${item.owner_name}` : item.principal_id === 'global:operator'
       ? 'In every chat'
@@ -9641,7 +9658,8 @@ function renderPermissions(data) {
     return rowHtml({
       title,
       lines: [escHtml([scope, permissionExpiryLabel(item.expires_at), given ? `allowed ${given}` : ''].filter(Boolean).join(' · '))],
-      more: (isRule || isPermit) && !isWeb && !item.name ? targetCodeBlockHtml(item.selector, 'Target') : '',
+      more: item.exact_command ? targetCodeBlockHtml(item.exact_command, 'Command')
+        : (isRule || isPermit) && !isWeb && !item.name ? targetCodeBlockHtml(item.selector, 'Target') : '',
       actions: `<button class="mini-btn danger" onclick="revokePermission('${revokeKind}','${escHtml(id)}')">Take back</button>`,
     });
   };
@@ -15448,6 +15466,7 @@ setInterval(updateElapsedCounters, 1000);
 checkForUpdates();
 loadCronsTab();
 _restoreConversation();
+openAddressedPart();  // Last, because a part may use anything above.
 </script>
 </body>
 </html>
@@ -21852,6 +21871,8 @@ def create_app(runtime, orchestrator, registry):
         # Approvals
         active_grants_by_approval: dict[str, list[str]] = {}
         permission_grants = []
+        from nullion.approval_display import always_allowed_command
+
         for grant in store.list_permission_grants():
             active = is_permission_grant_active(grant)
             if active:
@@ -21868,9 +21889,12 @@ def create_app(runtime, orchestrator, registry):
                 "expires_at": grant.expires_at.isoformat() if grant.expires_at else None,
                 "revoked_at": grant.revoked_at.isoformat() if grant.revoked_at else None,
                 "active": active,
+                "exact_command": always_allowed_command(store.get_approval_request(grant.approval_id)) if active else None,
             })
         from nullion.approval_decisions import standing_selector
         from nullion.approval_display import account_permission_words
+        from nullion.approvals import boundary_operation, permit_as_rule
+        from nullion.policy import file_access
 
         active_rules_by_approval: dict[str, list[str]] = {}
         boundary_rules = []
@@ -21893,6 +21917,7 @@ def create_app(runtime, orchestrator, registry):
                 "boundary_kind": str(getattr(rule.kind, "value", rule.kind)),
                 "mode": str(getattr(rule.mode, "value", rule.mode)),
                 "selector": rule.selector,
+                "file_access": file_access(rule.operation),
                 "name": account_permission_words(rule.selector),
                 "created_by": rule.created_by,
                 "created_at": rule.created_at.isoformat(),
@@ -21916,6 +21941,7 @@ def create_app(runtime, orchestrator, registry):
                     and rule["principal_id"] in permission_owner_candidates(
                         approval.requested_by, boundary_kind=BoundaryKind(rule["boundary_kind"]))
                     and rule["selector"] == selector
+                    and (rule["file_access"] is None or rule["file_access"] == file_access(boundary_operation(approval)))
                 ):
                     active_rules_by_approval.setdefault(approval.approval_id, []).append(str(rule["rule_id"]))
         active_permits_by_approval: dict[str, list[str]] = {}
@@ -21970,6 +21996,7 @@ def create_app(runtime, orchestrator, registry):
                 "owner_name": requester_name(permit.principal_id),
                 "boundary_kind": str(getattr(permit.boundary_kind, "value", permit.boundary_kind)),
                 "selector": permit.selector,
+                "file_access": file_access(permit_as_rule(store, permit, "").operation),
                 "granted_by": permit.granted_by,
                 "granted_at": permit.granted_at.isoformat(),
                 "expires_at": permit.expires_at.isoformat() if permit.expires_at else None,
@@ -22643,7 +22670,8 @@ def create_app(runtime, orchestrator, registry):
                     runtime.revoke_permission_grant(grant.grant_id, actor="operator", reason="Revoked from web UI")
                     revoked += 1
             approval = runtime.store.get_approval_request(approval_id)
-            from nullion.policy import permission_owner_candidates
+            from nullion.approvals import boundary_operation
+            from nullion.policy import file_access, permission_owner_candidates
             from nullion.approval_decisions import standing_selector
 
             selector = standing_selector(approval) if approval is not None else None
@@ -22657,6 +22685,7 @@ def create_app(runtime, orchestrator, registry):
                     and rule.principal_id in permission_owner_candidates(
                         approval.requested_by, boundary_kind=rule.kind)
                     and rule.selector == selector
+                    and (rule.operation is None or file_access(rule.operation) == file_access(boundary_operation(approval)))
                 )
                 if matches_approval or matches_selector:
                     runtime.store.add_boundary_policy_rule(replace(rule, revoked_at=datetime.now(UTC)))

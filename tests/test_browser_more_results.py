@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from nullion.captured_rows import CARD, LIST_ROW
-from nullion.plugins.browser_plugin.browser_repeats import applies_to_list
+from nullion.plugins.browser_plugin.browser_repeats import applies_to_list, page_navigation, turned_the_page
 from nullion.plugins.browser_plugin.adaptive_browser import MAX_MORE_RESULTS, _earlier_pages, _is_same_search, _more_results, _open_page_first, _page_before
 from nullion.plugins.browser_plugin.browser_use_adapter import BrowserReport, PageEvidence
 from nullion.plugins.browser_plugin.browser_policy import BrowserPolicy
@@ -53,6 +53,60 @@ PLACE = {"label": "店", "semantic_role": "entity", "value": "x", "quote": "x"}
 ])
 def test_the_way_back_is_the_page_that_led_to_a_single_candidate(visited, entities, expected):
     assert _page_before([{"url": url} for url in visited], report(1, observations=[PLACE] * entities)) == expected
+
+
+def test_one_reported_row_of_a_list_does_not_lead_away_from_that_list():
+    pages = [{"url": LIST}, {"url": LIST + "&kind=7"}]
+    assert _page_before(pages, report(1, observations=[PLACE]), in_list=True) is None
+    evidence = PageEvidence("web:test", BrowserPolicy())
+    row = {"visible_text": "Liste\nLaden 5 70 €\nLaden 6 80 €", "url": LIST, "marks": [(6, 18, 1, LIST_ROW), (19, 31, 1, LIST_ROW)]}
+    evidence.pages, evidence.observations = [row], [{"semantic_role": "entity", "value": "Laden 5"}]
+    evidence._item_places = {0: SimpleNamespace(page=row, control_place=None, spans=[(6, 13)])}
+    assert evidence.reported_from_a_list()
+    evidence._item_places = {0: SimpleNamespace(page=row, control_place=None, spans=[(0, 5)])}
+    assert not evidence.reported_from_a_list()
+    evidence.pages = [row, {**row}]  # The page that is open now is another one.
+    assert not evidence.reported_from_a_list()
+
+
+@pytest.mark.parametrize("name,role,stays", [("Laden 5", "entity", True), ("19:30", "attribute", False), ("Laden 6", "entity", False)])
+def test_an_items_own_page_is_not_a_list_of_results(name, role, stays):
+    """A free time in a list, or the page's own name in the path at the top, does not make it one."""
+    page = {"visible_text": "Laden 6\nStart\nLaden 6\n19:30\nLaden 5", "url": LIST, "subject": ((0, 7), (0, 7)),
+            "marks": [(14, 21, 1, LIST_ROW), (22, 27, 1, LIST_ROW), (28, 35, 1, LIST_ROW)]}
+    evidence = PageEvidence("web:test", BrowserPolicy())
+    at = page["visible_text"].rindex(name)
+    evidence.pages, evidence.observations = [page], [{"semantic_role": role, "value": name}]
+    page["marks"] = [(at, at + len(name) + 1, 1, LIST_ROW)]
+    evidence._item_places = {0: SimpleNamespace(page=page, control_place=None, spans=[(at, at + len(name))])}
+    assert evidence.reported_from_a_list() is stays
+
+
+def _listing(names, number, *, bare=True, before=""):
+    text = before + "\n".join(f"{name}\n19:00" for name in names) + "\n1\n2\n3"
+    rows, at = [], len(before)
+    for name in names:
+        rows.append((at, at + len(name) + 6, 1, LIST_ROW)); at += len(name) + 7
+    return {"visible_text": text, "url": LIST, "marks": rows, "pager": [{"at": at, "end": len(text), "number": number, "more": True, "next": f"n{number + 1}",
+            "controls": ["n1", "n2", "n3"], "numbered": [[1, "n1"], [2, "n2"], [3, "n3"]], **({"bare": True} if bare else {})}]}
+
+
+def test_numbers_outside_a_navigation_element_turn_the_page_only_if_other_items_follow():
+    first = _listing(["Uhu", "Eule", "Kauz"], 1)
+    assert page_navigation(first, first["pager"]) == first["pager"]
+    above = {**first["pager"][0], "at": 0, "end": 5}
+    assert page_navigation(first, [above]) == [] and page_navigation({**first, "marks": []}, first["pager"]) == []
+    assert page_navigation(first, [above, *first["pager"]]) == first["pager"]
+    assert page_navigation(first, [*first["pager"], {**first["pager"][0], "number": 2}]) == []
+    assert turned_the_page(first, _listing(["Falke", "Adler", "Uhu", "Milan", "Sperber"], 2))
+    assert not turned_the_page(first, _listing(["Uhu", "Eule", "Kauz"], 2))  # Other prices for more guests.
+    assert not turned_the_page(first, _listing(["Falke", "Adler", "Milan"], 1))
+
+    evidence = PageEvidence("web:test", BrowserPolicy())
+    for page, start in ((first, 0), (_listing(["Uhu", "Eule", "Kauz"], 1, bare=False), None)):
+        evidence.pages, evidence._list_from = [page], 0
+        evidence.note_action("n2", "click")
+        assert (evidence._list_from, evidence._maybe_turned) == ((1, (page, 0)) if start is not None else (0, None))
 
 
 @pytest.mark.parametrize("missing,status,said", [(0, "completed", False), (1, "partial", True), (2, "partial", True)])
@@ -259,7 +313,7 @@ def test_a_page_whose_rows_cannot_be_read_keeps_the_rest_of_the_capture():
 
     async def read():
         return {"url": "https://homes.example/", "text": text, "controls": [{"tag": "BUTTON", "label": "Next"}],
-                "text_places": {"failed": True, "controls": [[9, 13]], "pager": [0]}}
+                "text_places": {"failed": True, "controls": [[9, 13]], "pager": [{"at": None, "end": None}]}}
 
     evidence = PageEvidence("operator", BrowserPolicy(), text_capture=read)
     asyncio.run(evidence.capture(SimpleNamespace(url="https://homes.example/", title="Homes", dom_state=None, screenshot=None)))
@@ -308,3 +362,20 @@ def test_an_item_gets_the_link_that_shows_its_name(links, address):
         {"label": "Hotel", "semantic_role": "entity", "text_selection": {"source_id": 0, "start_line": 0, "end_line": 0}},
         {"label": "Hotel", "semantic_role": "entity", "text_selection": {"source_id": 0, "start_line": 2, "end_line": 2}}]))
     assert evidence.observations[0].get("own_url") == address
+
+
+@pytest.mark.parametrize("cited,sure", [("aurora", True), ("aurora#fotos", True), ("gastgeber", False), ("birke", False)])
+def test_a_cited_address_is_sure_if_the_page_gives_it_to_the_item(cited, sure):
+    """The link over a card says "詳細を見る: Hotel Aurora", so no line of it is the name alone."""
+    evidence = PageEvidence("web:test", BrowserPolicy())
+    lines = ["Hotel Aurora", "217 €", "Hotel Birke", "190 €"]
+    text = "\n".join(lines)
+    addresses = [("詳細を見る: " + name, f"https://h.test/{path}", (at := text.index(name), at + len(name)))
+                 for name, path in (("Hotel Aurora", "aurora"), ("Hotel Birke", "birke"))]
+    evidence.pages = [{"source_id": 0, "url": ONE, "title": "", "text_lines": lines, "visible_text": text, "text": "", "path": None,
+                       "captured_at": 1.0, "controls": [], "addresses": addresses, "marks": [(0, 18, 1, LIST_ROW), (19, len(text), 1, LIST_ROW)],
+                       "attributes": [{"attribute": "href", "value": f"https://h.test/{cited}", "of": "詳細を見る"}]}]
+    evidence.retain(report(observations=[
+        {"label": "Hotel", "semantic_role": "entity", "text_selection": {"source_id": 0, "start_line": 0, "end_line": 0}},
+        {"label": "Adresse", "semantic_role": "attribute", "entity_index": 0, "source_id": 0, "attribute_index": 0}]))
+    assert ("not_confirmed_for" not in evidence.observations[1]) is sure, evidence.observations

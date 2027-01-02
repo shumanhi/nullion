@@ -315,20 +315,67 @@ _PAGE_NUMBERS = """
     const kids = el => ownPart(el, 'children');
     // The marks only help to read the page. Without them its text and its controls still count.
     const marked = read => { try { return read(); } catch (error) { return {failed: true}; } };
+    // The current page from the controls before the first number and after the last one: off on one side means that there is
+    // nothing further that way. Both off can be a page that still loads. Such controls can also turn a group of numbers or a
+    // strip of days, and then say nothing about the page. So the class of the current number has to agree. Without one, the
+    // numbers have to start at 1 with a way back from them, which a first group does not have, or there are only 1 and 2.
+    const atOneEnd = (nav, pages, odd) => {
+        const arrows = [...nav.querySelectorAll('a,button,[role="button"],[role="link"],[aria-disabled]')].filter(el => visiblePopup(el)
+            && !el.querySelector('a,button,[role="button"],[role="link"],[aria-disabled]') && !pages.some(page => page.el.contains(el) || el.contains(page.el)));
+        const side = (page, where) => {
+            const off = arrows.filter(el => page.el.compareDocumentPosition(el) & where).map(el => disabledControl(el));
+            return off.length && off.every(value => value === off[0]) ? off[0] : null;
+        };
+        // Dots that are a control, also one that is off, say that there are more pages.
+        if (!pages.length || arrows.some(el => /^[.…⋯\\s]+$/.test(el.innerText || ''))) return null;
+        const before = side(pages[0], Node.DOCUMENT_POSITION_PRECEDING), after = side(pages.at(-1), Node.DOCUMENT_POSITION_FOLLOWING);
+        if (before === null || after === null || before === after) return null;
+        const at = before ? pages[0] : pages.at(-1);
+        if (odd.length === 1) return odd[0] === at ? at : null;
+        return pages.every((page, index) => page.number === index + 1) && (after || pages.length === 2) ? at : null;
+    };
+    // Page numbers that stand in no navigation element: a box that holds only numbers, from 1 up, with dots where some are
+    // left out. All but one can be pressed, and that one is plain text or marked as the current page. A number that is switched
+    // off can be a full size or the own rating. Numbers beside other numbers are a calendar or a table, and those in a form
+    // belong to what it asks. Whether the box stands behind the list is checked with the rows (page_navigation).
+    const numberRows = () => {
+        const words = el => (el.textContent || '').trim(), bare = text => !/[\\p{L}\\p{N}]/u.test(text), digits = text => /^[0-9]{1,4}$/.test(text);
+        return [...document.querySelectorAll('ul,ol,div')].filter(row => {
+            const parts = kids(row);
+            if (parts.length < 2 || parts.length > 20 || words(row).length > 60 || !visiblePopup(row)
+                || row.closest('nav,[role="navigation"],table,[role="grid"],[role="listbox"],[role="radiogroup"],[role="tablist"],form,fieldset,label')) return false;
+            let before = 0, gap = false;
+            for (const part of parts) {
+                const text = words(part);
+                if (digits(text)) {
+                    if (gap ? Number(text) <= before : Number(text) !== before + 1) return false;
+                    before = Number(text); gap = false;
+                } else if (!bare(text)) return false;
+                else if (text) gap = before > 0;
+            }
+            return before > 1;
+        }).map(row => {
+            // The arrows often stand beside the numbers.
+            while (row.parentElement !== document.body && words(row.parentElement) === words(row)) row = row.parentElement;
+            return row;
+        }).filter(row => ![row.previousElementSibling, row.nextElementSibling].some(other => other && /^[0-9\\s]+$/.test(words(other))));
+    };
     // The page navigation of a list: a navigation element with numbered pages, or a link that the page marks as next.
     const pageNumbers = (controls, places) => {
         const number = el => /^[0-9]{1,4}$/.test((el.innerText || '').trim()) ? Number(el.innerText) : null;
         const found = [];
-        for (const nav of controlNodes(document, 'nav,[role="navigation"]').filter(visiblePopup)) {
-            if (nav.querySelector('[aria-current="step"]')) continue;
+        const read = (nav, bare) => {
+            if (nav.querySelector('[aria-current="step"]')) return;
             const leaves = [...nav.querySelectorAll('*')].filter(el => number(el) !== null
                 && ![...kids(el)].some(child => number(child) !== null) && visiblePopup(el));
             const pages = leaves.map(el => ({el, number: number(el), current: composedClosest(el, '[aria-current]:not([aria-current="false"])'),
                 control: controls.find(control => control.contains(el) && nav.contains(control) && !disabledControl(control))}));
             const next = nav.querySelector('a[rel~="next"]');
-            if (pages.length < 2 && !next) continue;
+            if (pages.length < 2 && !next) return;
             const plain = pages.filter(page => !page.control);
-            const now = pages.find(page => page.current && nav.contains(page.current)) || (plain.length === 1 ? plain[0] : null);
+            if (bare && !nav.querySelector('[aria-current="page"]') && (plain.length !== 1
+                || composedClosest(plain[0].el, 'button,input,[role],[aria-disabled],[disabled]'))) return;
+            const named = pages.find(page => page.current && nav.contains(page.current)) || (plain.length === 1 ? plain[0] : null);
             const last = Math.max(...pages.map(page => page.number));
             // Many sites mark the current page only by a class that no other number has. That finds the next page to
             // offer. It does not prove that a page is the last one.
@@ -339,13 +386,16 @@ _PAGE_NUMBERS = """
             });
             const odd = pages.filter((page, at) => classes.length && [...classes[at]].some(name =>
                 classes.every((other, index) => index === at || !other.has(name))));
+            const now = named || (next ? null : atOneEnd(nav, pages, odd));
             const from = now || (odd.length === 1 ? odd[0] : null);
             const after = next || (from && pages.find(page => page.number === from.number + 1)?.control);
             found.push({at: places.get(nav)?.[0] ?? null, end: places.get(nav)?.[1] ?? null, current: now?.number ?? null, more: !!next || !now || now.number < last,
                         number: from?.number ?? null, next: after ? controlId(after) : null,
                         controls: controls.filter(control => nav.contains(control)).map(controlId),
-                        numbered: pages.filter(page => page.control).map(page => [page.number, controlId(page.control)])});
-        }
+                        numbered: pages.filter(page => page.control).map(page => [page.number, controlId(page.control)]), ...(bare ? {bare} : {})});
+        };
+        for (const nav of controlNodes(document, 'nav,[role="navigation"]').filter(visiblePopup)) read(nav, false);
+        if (!found.length) for (const box of numberRows()) read(box, true);
         return found;
     };
 """
@@ -596,41 +646,44 @@ class BrowserDecisionModel:
         self.report = None
         self.inspection = None
         self.expand = False
-        tools = [{"name": _REPORT, "description": "Return exact captured facts, a blocker, or required user input.",
-                  "input_schema": self.report_schema.model_json_schema()}]
+        # A provider can reuse the start of a request only while it stays the same. So what every step offers comes first, and what
+        # depends on the page comes last. No description holds anything from the page.
+        nothing = {"type": "object", "additionalProperties": False}
+        tools = []
+        if actions is not None and actions.schema:
+            tools.append({"name": self.action_tool, "description": "Choose the next observed browser action and any later steps that are already clear.",
+                          "input_schema": actions.schema})
+        tools.append({"name": _REPORT, "description": "Return exact captured facts, a blocker, or required user input.",
+                      "input_schema": self.report_schema.model_json_schema()})
         if not final:
-            tools.extend([
-                {"name": _INSPECT, "description": "Retrieve omitted captured lines or controls by source ID or query.",
-                 "input_schema": self.read_schema.model_json_schema()},
-            ])
-            if self.earlier_pages:
-                tools.append({"name": _RETURN, "description": "Open an earlier page of this task again by its source ID, such as the list of "
-                              "results that led here. Its address keeps only the filters and the order that the site puts into it.",
-                              "input_schema": {"type": "object", "properties": {"source_id": {"type": "integer", "enum": self.earlier_pages}},
-                                               "required": ["source_id"], "additionalProperties": False}})
+            tools.append({"name": _INSPECT, "description": "Retrieve omitted captured lines or controls by source ID or query.",
+                          "input_schema": self.read_schema.model_json_schema()})
+        if actions is not None:
+            tools.append({"name": _SELECT, "description": "Select an exact enabled option from the current captured native dropdown, including hidden selects used by custom controls. Use the source ID, capture control index, and option value.",
+                          "input_schema": self.select_schema.model_json_schema()})
+        if not final:
+            if actions is None:
+                tools.append({"name": _CONTINUE, "description": f"Continue interaction for a specific unresolved requirement. What you write here is not kept as a "
+                              f"result. If a page already proves one of several requested results, call {_REPORT} first, with that result, "
+                              "goal_status partial and results_missing. It is kept, and the search for the others goes on.",
+                              "input_schema": {"type": "object", "properties": {
+                                  "missing": {"type": "string", "minLength": 1, "maxLength": 500}},
+                                  "required": ["missing"], "additionalProperties": False}})
             if self.attributes_offered:
                 tools.append({"name": _ATTRIBUTES, "description": "Read exact public DOM attributes of visible elements on the current page, "
                               "such as the href of a result's link. Cite the returned source_id and attribute_index.",
                               "input_schema": BrowserAttributeRead.model_json_schema()})
             if self.images_accepted:
                 tools.append({"name": _VISUAL, "description": "Inspect the current screenshot when page text is insufficient.",
-                              "input_schema": {"type": "object", "additionalProperties": False}})
-        if actions is not None:
-            tools.append({"name": _SELECT, "description": "Select an exact enabled option from the current captured native dropdown, including hidden selects used by custom controls. Use the source ID, capture control index, and option value.",
-                          "input_schema": self.select_schema.model_json_schema()})
-            if actions.schema:
-                tools.insert(0, {"name": self.action_tool, "description": "Choose the next observed browser action and any later steps that are already clear.",
-                                 "input_schema": actions.schema})
-            if self.scoped:
-                tools.append({"name": _EXPAND, "description": "Show the next group of controls from this capture, including those outside the active form.",
-                              "input_schema": {"type": "object", "additionalProperties": False}})
-        elif not final:
-            tools.append({"name": _CONTINUE, "description": f"Continue interaction for a specific unresolved requirement. What you write here is not kept as a "
-                          f"result. If a page already proves one of several requested results, call {_REPORT} first, with that result, "
-                          "goal_status partial and results_missing. It is kept, and the search for the others goes on.",
-                          "input_schema": {"type": "object", "properties": {
-                              "missing": {"type": "string", "minLength": 1, "maxLength": 500}},
-                              "required": ["missing"], "additionalProperties": False}})
+                              "input_schema": nothing})
+            if self.earlier_pages:
+                tools.append({"name": _RETURN, "description": "Open an earlier page of this task again by its source ID, such as the list of "
+                              "results that led here. Its address keeps only the filters and the order that the site puts into it.",
+                              "input_schema": {"type": "object", "properties": {"source_id": {"type": "integer", "enum": self.earlier_pages}},
+                                               "required": ["source_id"], "additionalProperties": False}})
+        if actions is not None and self.scoped:
+            tools.append({"name": _EXPAND, "description": "Show the next group of controls from this capture, including those outside the active form.",
+                          "input_schema": nothing})
         if actions is not None:
             planner_chars = sum(len(json.dumps(row, ensure_ascii=False)) for row in messages) + len(system)
             self.performance["planner_input_chars"] = self.performance.get("planner_input_chars", 0) + planner_chars
@@ -1428,10 +1481,11 @@ def _is_same_search(pages, url):
                or path.startswith(row[1].rstrip("/") + "/") and row[1].strip("/") and names <= row[2] for row in here)
 
 
-def _page_before(pages, report):
-    """The address of the page that led to a single candidate, or None. A list of several results is left as it is."""
+def _page_before(pages, report, *, in_list=False):
+    """The address of the page that led to a single candidate, or None. A list of several results is left as it is,
+    also if only one of them was reported."""
     here = urldefrag(pages[-1]["url"]).url
-    if sum(row.semantic_role == "entity" for row in report.observations) > 1:
+    if in_list or sum(row.semantic_role == "entity" for row in report.observations) > 1:
         return None
     earlier = [url for page in reversed(pages) if (url := urldefrag(page["url"]).url) != here and same_publisher(url, here)
                and not acting_address(url)]
@@ -1613,6 +1667,7 @@ class _Visit:
         self.inspected_pages, self.rejected_reports, self.pages_offered = set(), set(), set()
         self.reconsidered = None
         self.more_results = self.late_looks = self.grown_looks = self.returns = self.listing_reads = self.empty_looks = 0
+        self.question_checked = self.question_open = False
         self.looked_back = False
 
     def check_cancelled(self):
@@ -1793,6 +1848,9 @@ class _Visit:
             final = index == self.last_turn or self.repeated_action
             decision = await self._decide(index, final)
             asked = self.model.inspection
+            if self.question_open and (decision is not None or isinstance(asked, (self.model.select_schema, BrowserPageReturn))):
+                self.question_open = False
+                self.evidence.withdraw_question()  # The page is about to change, and the model goes on without an answer.
             if asked == _VISUAL:
                 await self._look_at_screenshot()
             elif isinstance(asked, BrowserPageReturn):
@@ -1879,6 +1937,7 @@ class _Visit:
             decision = await self.planner.plan(model, self.objective, window, stalled_actions=self.stalled_actions)
             self.check_cancelled()
         except TargetUnavailable:
+            model.performance["targets_not_offered"] = model.performance.get("targets_not_offered", 0) + 1
             if first and not last:
                 return None
             self.prior = {"action": "not_executed", "reason": "target_unavailable",
@@ -2015,6 +2074,7 @@ class _Visit:
     async def _take_report(self, report, final):
         """Keep what the report proves, and whether the visit ends with it."""
         evidence = self.evidence
+        self.question_open = False
         if report.source_failed == "site_error" and not final and (
                 failure := evidence.failure_shown(report)) and await self._open_failed_again():
             evidence.note_failure(failure)
@@ -2029,6 +2089,8 @@ class _Visit:
         evidence.note_reported()
         if evidence.last_rejections:
             return self._refused_again(added)
+        if evidence.user_choice and not final and not self.question_checked and not self.tabs.may_have_committed:
+            return self._check_the_question()
         remaining = _remaining_interaction(
             evidence, self.current, self.reconsidered, final=final,
             inspected=bool(added and self.prior.get("inspected_capture")),
@@ -2053,6 +2115,18 @@ class _Visit:
         self.done = True
         self.progress("finishing_source_review")
         return True
+
+    def _check_the_question(self):
+        """A question ends the visit and costs the person a turn. Look once more whether they already gave the answer.
+
+        The question stays until the model goes on without it, so it is still asked if the model does not answer."""
+        self.question_checked = self.question_open = True
+        self.review = False
+        self.prior = {"question_not_asked_yet": self.evidence.user_choice["user_question"], "next": (
+            "Read the original user objective again. If it already gives what this question asks for, set it with the controls "
+            "of this page and go on. What a page shows before you set anything is only its default. If the objective "
+            "does not give it, report the same question again. Then it is asked.")}
+        return False
 
     async def _back_to_first_page(self):
         """The first click on some pages only opens an advertisement. Whether the page that opened it is open again."""
@@ -2176,7 +2250,7 @@ class _Visit:
             return False
         self.more_results += 1
         self.prior = more
-        if results := _page_before(evidence.pages, report):
+        if results := _page_before(evidence.pages, report, in_list=evidence.reported_from_a_list()):
             # A candidate's own page often has no way back. This only reads an earlier page of this
             # task again. Many sites search in the background, so that alone does not rule it out.
             if opened := await self._open_again(results):
@@ -2219,9 +2293,7 @@ class _Visit:
             if "selected_value" in selection or selection.get("option_activated"):
                 self.actions.append(_SELECT)
                 self.steps += 1
-                await watch.wait(6)
-                if await self.tabs.sent.judged():
-                    await watch.wait(6)
+                await self._page_answered(watch)
             before, after = self.current, await self._capture(self.current)
             changed = self._now_shows(after)
             self.changed_at = self.steps if changed else self.changed_at
@@ -2341,9 +2413,7 @@ class _Visit:
             else:
                 await act(action, self._as_listed(action.target) if presses else None)
             if presses or step.presses or step.choice:
-                await watch.wait(6)
-                if await self.tabs.sent.judged():
-                    await watch.wait(6)
+                await self._page_answered(watch)
             if self.tabs.page.url.split("#")[0] != step.before["url"].split("#")[0]:
                 # A new page often shows an empty frame first and builds the rest later.
                 await _wait_for_quiet_page(self.tabs.page)
@@ -2359,6 +2429,12 @@ class _Visit:
             return await self._follow_opened_tab(step, after), network
         finally:
             await watch.close()
+
+    async def _page_answered(self, watch):
+        """Wait for what a press asked for. A request held for a check has its own time after it, and so has the next one."""
+        await watch.wait(6)
+        while await self.tabs.sent.judged():
+            await watch.wait(6)
 
     async def _fill(self, step, act, watch):
         """Type into the field that takes the value, and pick the matching choice if it offers any."""
@@ -2615,6 +2691,8 @@ def _visit_result(visit, end, *, shared):
     cancelled = end.error is not None and tool_execution_cancelled()
     if cancelled:
         end.error = "The adaptive browser step was cancelled."
+    elif visit.question_open and not end.capture_failed:
+        visit.done, end.error, end.stopped_by = True, None, None  # Only the second look failed. The question still stands.
     read_only = visit.read_only()
     # The isolated tab is about to be released. Never advertise controls
     # from before an interrupted action as a resumable interaction.

@@ -1,5 +1,6 @@
 """Page-bound prerequisites use the shared numbered clarification contract."""
 import asyncio
+from collections import deque
 from types import SimpleNamespace
 
 import pytest
@@ -108,3 +109,83 @@ def test_shared_sanitation_keeps_current_choice_ahead_of_earlier_source_inventor
     assert 'Which exact destination?' in text and '1.' in text and '2.' in text
     assert metadata['needs_input'] is True and 'Unrelated task' not in text
     assert render_tool_user_choice({**output,'recovery_options':[{'number':9,'label':'bad'}]}) is None
+
+
+def visit_with_a_question(**changed):
+    """A visit whose next report asks the person something."""
+    from nullion.plugins.browser_plugin.adaptive_browser import _Visit
+    evidence, _, current = captured_evidence()
+    visit = _Visit.__new__(_Visit)
+
+    async def nothing_left(*_): return False
+    visit.__dict__.update(evidence=evidence, current={**current, 'actions':[]}, prior={}, question_checked=False, question_open=False,
+        review=True, then_report=None, reconsidered=None, stalled_actions=set(), empty_looks=0, done=False, came_from=None,
+        progress=lambda *_: None, _keep_findings=lambda: None, _something_left_to_read=nothing_left, started=0, steps=0,
+        actions=[], interaction_pending=False, held_presses=[], stopped_action=None, read_only=lambda: True,
+        check_cancelled=lambda: None, last_turn=9, repeated_action=False, task=SimpleNamespace(max_steps=1),
+        execution_audit=lambda **_: {}, _already_stalled=lambda *_: False,
+        model=SimpleNamespace(performance={}, inspection=None, report=None, select_schema=type('Select', (), {})),
+        tabs=SimpleNamespace(may_have_committed=False, sent=SimpleNamespace(presses=[], cart_press=None, waited_ms=0)))
+    visit.__dict__.update(changed)
+    return visit
+
+
+def ended(visit, error=None, **how):
+    from nullion.plugins.browser_plugin.adaptive_browser import _Ending, _visit_result
+    return _visit_result(visit, _Ending(error=error, waiting_for_browser=False, **how), shared=False)
+
+
+def test_a_question_reaches_the_person_only_when_the_model_keeps_it_after_a_second_look():
+    visit = visit_with_a_question()
+    assert asyncio.run(visit._take_report(report('¿Qué destino?'), False)) is False
+    assert visit.prior['question_not_asked_yet'] == '¿Qué destino?' and not visit.done and not visit.review
+    assert asyncio.run(visit._take_report(report('¿Qué destino?'), False)) is True
+    assert ended(visit)['user_question'] == '¿Qué destino?'
+
+
+@pytest.mark.parametrize('failure', ['decision', 'timeout'])
+def test_the_question_still_stands_if_the_second_look_fails(failure):
+    from nullion.plugins.browser_plugin.adaptive_browser import _DecisionError
+    error = _DecisionError('unusable') if failure == 'decision' else TimeoutError()
+    visit = visit_with_a_question(turns=deque([1, 2]))
+
+    async def decide(index, final):
+        if index == 2: raise error
+        visit.model.report = report()
+    visit._decide = decide
+    with pytest.raises(type(error)):
+        asyncio.run(visit.run())
+    result = ended(visit, 'The model did not answer.', stopped_by={'category': 'x'})
+    assert result['requires_user_choice'] is True and 'stopped_by' not in result
+    assert result['blocker'] == 'The current selection conflicts with the supplied area.'
+
+
+def test_a_cancelled_second_look_stays_cancelled():
+    from nullion.tools import tool_execution_cancellation_scope
+    visit = visit_with_a_question()
+    asyncio.run(visit._take_report(report(), False))
+    with tool_execution_cancellation_scope(lambda: True):
+        result = ended(visit, 'stopped')
+    assert not result.get('requires_user_choice') and 'cancelled' in result['blocker']
+
+
+def test_the_question_is_gone_once_the_model_goes_on_without_it():
+    visit = visit_with_a_question(turns=deque([1, 2, 3]))
+
+    async def decide(index, final):
+        visit.model.report = report() if index == 1 else None
+        if index == 3: raise TimeoutError
+        return object() if index == 2 else None
+
+    async def carried(_): pass
+    visit._decide, visit._carry_out = decide, carried
+    with pytest.raises(TimeoutError):
+        asyncio.run(visit.run())
+    assert not ended(visit, 'out of time').get('requires_user_choice')
+
+
+@pytest.mark.parametrize('final,sent', [(True, False), (False, True)])
+def test_the_last_turn_and_a_visit_that_may_have_sent_something_ask_at_once(final, sent):
+    visit = visit_with_a_question()
+    visit.tabs.may_have_committed = sent
+    assert asyncio.run(visit._take_report(report(), final)) is True and visit.evidence.user_choice

@@ -218,7 +218,7 @@ RESEARCH_LABELS = {
 
 
 def _starts_with(value, label):
-    return value[:len(label)].casefold() == label.casefold() and value[len(label):len(label) + 1] == ' '
+    return value[:len(label)].casefold() == label.casefold() and value[len(label):len(label) + 1] in ('', ' ')
 
 
 def _row(label, value, mark=''):
@@ -227,7 +227,7 @@ def _row(label, value, mark=''):
     if not label:
         return f'{value}{mark}'
     if _starts_with(value, label):
-        # The detail begins with its own label, as in "Open tonight until 10:00 PM".
+        # The detail begins with its own label, as in "Open tonight until 10:00 PM", or says nothing else, as in "Table for 2 at 7:30 PM".
         return f'**{value[:len(label)]}**{value[len(label):]}{mark}'
     return f'**{label}:** {value}{mark}'
 

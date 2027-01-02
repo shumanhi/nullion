@@ -109,7 +109,7 @@ def _mail_places(message, pointer):
 
 def _page_places(document, pointer, url_field):
     url = document.get(url_field) if isinstance(document.get(url_field), str) else ""
-    title = next((document[key] for key in ("title", "observed_title", "heading") if isinstance(document.get(key), str)), "") or url
+    title = next((document[key] for key in ("title", "document_title", "observed_title", "heading") if isinstance(document.get(key), str)), "") or url
     texts = [key for key in ("text", "observed_text") if isinstance(document.get(key), str) and document[key].strip()]
     for key in texts[:1]:
         yield "P", "page", title, f"{pointer}/{key}", document[key], url

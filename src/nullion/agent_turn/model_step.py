@@ -36,6 +36,8 @@ from nullion.agent_turn.listings import (
     _compact_listing_selection,
     _native_listing_reply,
 )
+from nullion.agent_turn.document_portions import read_long_documents
+from nullion.agent_turn.mail_portions import read_mails_in_portions
 from nullion.agent_turn.native import (
     _complete_listing_selection,
     _complete_native_read_presentation,
@@ -909,6 +911,8 @@ def _run_provider(plan: _PreparedModel):
 def _execute_model_request(turn: _ModelRequest):
     if (terminal := _recover_model_scope(turn)) is not None:
         return terminal
+    read_mails_in_portions(turn)
+    read_long_documents(turn)
     source = _source_context(turn)
     _assess_public_reads(turn, source)
     prompt = _ModelPrompt()
@@ -930,4 +934,6 @@ def _publish_model_reply(reply: _ModelReply):
         update = _consume_research_reply(plan, attempt, parsed)
     if update is None:
         update = _model_result(plan, attempt, parsed)
+    if plan.turn.checkpoint is not None and attempt.evidence is not None and attempt.evidence.pages is not None:
+        plan.turn.checkpoint._pages_in_answer = attempt.evidence.pages.in_answer()
     return update

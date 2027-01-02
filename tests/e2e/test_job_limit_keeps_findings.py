@@ -75,7 +75,7 @@ def test_a_job_at_its_limit_reports_everything_it_read(tmp_path, monkeypatch, la
                          delivery_channel='telegram', delivery_target='2222')
     names = ['email_search', 'email_read']
     groups = [ids[at:at + 10] for at in range(0, MAILS if limit == 'lookups' else 100, 10)]
-    after = []
+    after, portions = [], []
 
     class Client:
         steps = 0
@@ -83,6 +83,14 @@ def test_a_job_at_its_limit_reports_everything_it_read(tmp_path, monkeypatch, la
         def create(self, **kwargs):
             if protocol := workflow_provider_reply(kwargs, completion=True):
                 return protocol
+            if [tool['name'] for tool in kwargs.get('tools') or ()] == ['report_mails']:
+                # What was read since the last step goes into small questions first. Here every bill is found.
+                asked = kwargs['messages'][0]['content'][0]['text']
+                mails = json.loads(asked[asked.rindex('\n[{"number"'):asked.rindex('\n')])
+                portions.append(len(mails))
+                return tool_response('report_mails', {'emails': [
+                    {'number': mail['number'], 'matters': 'yes' if due else 'no', 'findings': [{'text': bill, 'quote': bill} for bill in due]}
+                    for mail in mails for due in [[bill for bill in bills.values() if bill in mail['text']]]]})
             self.steps += 1
             if self.steps == 1:
                 return tool_response('request_tool_scope', {
@@ -119,6 +127,8 @@ def test_a_job_at_its_limit_reports_everything_it_read(tmp_path, monkeypatch, la
     assert len(reads) == {'steps': 100, 'tokens': 10}.get(limit, len(reads)) and (limit != 'lookups' or 120 <= len(reads) < MAILS)
     assert all(bill in text for bill in read), text
     assert 'Zwei Mails wurden nicht geöffnet.' in text and len(after) == 1, after
+    # With lookups or tokens used up, only the answer is left, and it works from the key lines.
+    assert sum(portions) == (100 if limit == 'steps' else 0)
 
     if arrives:
         # As in the email report of 27 December: the report is out and names its open goal. Nothing follows it.

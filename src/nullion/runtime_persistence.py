@@ -1323,6 +1323,7 @@ def _serialize_boundary_policy_rule(rule: BoundaryPolicyRule) -> dict[str, objec
         "reason": rule.reason,
         "expires_at": _dt(rule.expires_at),
         "revoked_at": _dt(rule.revoked_at),
+        "operation": rule.operation,
     }
 
 
@@ -1339,6 +1340,7 @@ def _deserialize_boundary_policy_rule(payload: dict[str, object]) -> BoundaryPol
         reason=payload.get("reason"),
         expires_at=_parse_dt(payload.get("expires_at")),
         revoked_at=_parse_dt(payload.get("revoked_at")),
+        operation=payload.get("operation"),
     )
 
 
@@ -3879,21 +3881,21 @@ def _load_runtime_store_sqlite_payload(
         for collection in collections:
             table_name = _SQLITE_RUNTIME_TABLES[collection]
             known_content = matching_history.get(collection, {}) if matching_history else {}
-            order_clause = (
-                "json_extract(payload, '$.created_at'), rowid"
-                if collection == "conversation_events"
-                else "rowid"
-            )
-            condition, values = loaded_rows(collection)
+            condition, values = loaded_rows(collection, table_name)
+            by_time = collection == "conversation_events"
+            created_at = ", json_extract(payload, '$.created_at') AS created_at" if by_time else ""
             # Rows that another process adds from here on belong to the next save, not to this list.
             saved = (_measure_history(conn, collection, 0, None)
                      if saved_history is not None and collection in _SQLITE_HISTORY_COLLECTIONS else None)
             if saved is not None:
                 condition, values = f"rowid <= ? AND {condition}", (saved.last_rowid, *values)
             rows = conn.execute(
-                f"SELECT rowid, item_key, payload FROM {table_name} WHERE collection = ? AND {condition} ORDER BY {order_clause}",
+                f"SELECT rowid, item_key, payload{created_at} FROM {table_name} WHERE collection = ? AND {condition} ORDER BY rowid",
                 (collection, *values),
             ).fetchall()
+            if by_time:
+                # SQLite would first write all rows to a temporary file. Rows of the same time keep their order.
+                rows.sort(key=lambda row: str(row["created_at"] or ""))
             decoded_rows: list[dict[str, object]] = []
             memory_cipher = None
             unreadable = 0

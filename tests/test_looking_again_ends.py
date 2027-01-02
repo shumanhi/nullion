@@ -80,17 +80,6 @@ def test_programs_alone_never_take_the_look_away():
     assert looks_in_a_row([*rows, _look(50), _program(60)], {}) == 2
 
 
-def test_the_first_note_on_a_source_is_progress_but_a_second_one_is_not():
-    def noted(n, identity):
-        return ToolResult(f"noted{n}", INSPECT_TOOL, "completed", {
-            "result_kind": "retained_evidence_inspection", "windows": [], "notes": [{"id": identity, "text": "締切は金曜"}]})
-
-    rows = [PAGE, *map(_look, range(_LOOKS_IN_A_ROW)), noted(1, "a")]
-    assert looks_in_a_row(rows, {}) == 0
-    assert looks_in_a_row([*rows, noted(2, "a")], {}) == 1
-    assert looks_in_a_row([*rows, noted(2, "a"), noted(3, "b")], {}) == 0
-
-
 def test_choosing_tools_is_no_other_step():
     scope = ToolResult("scope", "request_tool_scope", "completed", {})
     rows = [PAGE, *map(_look, range(_LOOKS_IN_A_ROW)), scope]

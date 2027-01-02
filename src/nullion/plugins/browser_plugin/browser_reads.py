@@ -888,7 +888,7 @@ class VirtualItemsRead(BaseModel):
 MAX_PAGE_TEXT_CHARS = 50_000
 # A page or PDF that is read whole keeps this much, so that its last part can still be found. What the writer sees of it
 # is decided later.
-MAX_WHOLE_TEXT_CHARS = 400_000
+MAX_WHOLE_TEXT_CHARS = 2_000_000
 # A check that a search engine shows instead of a result has a few sentences and no link.
 ENGINE_CHECK_CHARS = 1_000
 

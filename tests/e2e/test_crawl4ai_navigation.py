@@ -165,7 +165,7 @@ def test_crawl4ai_uses_only_its_owned_tab_with_existing_login(tmp_path, monkeypa
                         UNTRUSTED_TOOL_OUTPUT_BOUNDARY_END)
                     controls = json.loads(payload)
                     schema = next(t["input_schema"] for t in tools if t["name"] == name)
-                    assert schema["properties"]["target"]["enum"] == [r["target"] for r in controls]
+                    assert "enum" not in schema["properties"]["target"]  # The page's own list names the targets.
                     if self.bad_index:
                         self.bad_index = False
                         # An evidence index from an older capture isn't an action ID.

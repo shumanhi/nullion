@@ -58,6 +58,70 @@ def test_the_first_paragraph_arrives_before_the_answer_is_finished(tmp_path, mon
     assert previews == ([FIRST.strip()] if shows else []) + ([""] if then == "words and a tool" else [])
 
 
+@pytest.mark.parametrize("link", [True, False])
+def test_a_follow_up_to_pages_read_before_shows_only_the_answer_that_stays(tmp_path, monkeypatch, link):
+    """Its first words go back to the model if they name a link before the sources are chosen, so nobody may see them."""
+    import json
+
+    from fastapi.testclient import TestClient
+    from nullion import model_clients
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.chat_operator import _remember_chat_turn
+    from nullion.tools import ToolRegistry, ToolResult, ToolRiskLevel, ToolSideEffectClass, ToolSpec
+    from nullion.web_app import create_app
+    from tests.e2e.test_quoted_reply_review_and_cleanup import isolate, text
+    from tests.workflow_provider_protocol import workflow_provider_reply
+
+    runtime, registry, cid = isolate(tmp_path, monkeypatch), ToolRegistry(), "web:mond"
+    monkeypatch.setenv("NULLION_WEB_CHAT_STREAMING_ENABLED", "true")
+    registry.register(ToolSpec("browser_read_pages", "Read public pages", ToolRiskLevel.LOW, ToolSideEffectClass.READ, False, 5,
+                               capability_tags=("web",), input_schema={"type": "object"}),
+                      lambda invocation: pytest.fail("Nobody asked for a page"))
+    runtime.active_tool_registry = registry
+    page = {"url": "https://mond.example.test/a", "title": "Mond", "text": "Der Mond ist 384.400 km entfernt."}
+    runtime.process_conversation_message(conversation_id=cid, chat_id=cid, user_message="Wie weit ist der Mond?", turn_id="t0")
+    _remember_chat_turn(runtime, chat_id=cid, conversation_id=cid, conversation_turn_id="t0", user_message="Wie weit ist der Mond?",
+        assistant_reply="384.400 km.", response_fulfilled=True, tool_results=[ToolResult("read", "browser_read_pages", "completed", {
+            "result_kind": "browser_page_collection", "documents": [page],
+            "pages": [{"requested_url": page["url"], "page_url": page["url"], "status": "completed", "read_kind": "text"}]})])
+    first = WHOLE + ("\n\nMehr: https://sonne.example.test/b" if link else "")
+    asked = []
+
+    class Model:
+        def create(self, **kw):
+            if "allowed_target_indexes" in json.dumps(kw.get("messages", []), default=str):
+                return text(json.dumps({"relationship": "follow_up", "effect": "revise", "confidence": 1, "target_index": 0,
+                                        "target_is_explicit": True}))
+            if (reply := workflow_provider_reply(kw, completion=True)) is not None:
+                return reply
+            asked.append(str(kw["messages"]))
+            if len(asked) == 1:
+                model_clients._tell_argument_reader("start")
+                model_clients._tell_argument_reader("feed", None, FIRST + "\n\nEin zwei")
+                return text(first)
+            return text("Die neue Antwort.")
+
+    previews, whole = [], ""
+    with TestClient(create_app(runtime, AgentOrchestrator(model_client=Model()), registry)) as client:
+        with client.websocket_connect("/ws/chat") as socket:
+            socket.send_json({"type": "chat", "text": "Und die Sonne?", "conversation_id": cid, "turn_id": "t1"})
+            while True:
+                event = socket.receive_json()
+                if event.get("type") == "preview":
+                    previews.append(event["text"])
+                elif event.get("type") == "chunk":
+                    whole += event["text"]
+                elif event.get("type") in {"done", "error"}:
+                    break
+    assert previews == []
+    # A change of an earlier request leaves the choice between its pages and new ones to the model. Only then can words go back.
+    policy = [row for row in runtime.store.list_recent_conversation_events(cid, event_type="conversation.observation_policy", limit=5)
+              if row["turn_id"] != "t0"]
+    assert [(row["evidence_policy"], row["scope_valid"], row["retained_read_available"]) for row in policy] == [("undecided", False, True)]
+    assert len(asked) == (2 if link else 1) and ("Select the current source evidence policy" in asked[-1]) is link
+    assert whole.strip() == ("Die neue Antwort." if link else WHOLE), (whole, event)
+
+
 def test_after_a_beginning_is_taken_back_the_newest_status_stands_there(tmp_path, monkeypatch):
     from playwright.sync_api import expect
     from nullion.agent_orchestrator import AgentOrchestrator

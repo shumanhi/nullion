@@ -14,7 +14,7 @@ from nullion.agent_turn_limits import (
     AGENT_TURN_LIMIT_EXTENSION_TOOL_NAME,
     is_agent_turn_limit_extension_request,
 )
-from nullion.approvals import TERMINAL_DESTRUCTIVE_ACTION_REQUEST_KIND, is_mcp_tool_approval
+from nullion.approvals import TERMINAL_DESTRUCTIVE_ACTION_REQUEST_KIND, is_mcp_tool_approval, is_strict_approval
 from nullion.mcp_input import as_block, plain_line, shorten_middle
 from nullion.policy import CONNECTOR_ADDRESS_PREFIX, MCP_SERVICE_PREFIX, MCP_TOOL_PREFIX
 from nullion.redaction import REDACTION
@@ -500,9 +500,11 @@ def numbered_approval_message(approval: Any, *, reply_here: bool) -> str:
 
 
 def card_detail_for_chat(approval: Any, display: ApprovalDisplay) -> str:
-    """Chats turn some signs into links or bold words. The input of a connection's tool is shown exactly as written."""
+    """Chats turn some signs into links or bold words. What a tool gets, a command and a path are shown exactly as written."""
     first, _, lines = display.detail.partition("\n")
-    return f"{first}\n{as_block(lines)}" if lines and is_mcp_tool_approval(approval) else display.detail
+    if lines and is_mcp_tool_approval(approval):
+        return f"{first}\n{as_block(lines)}"
+    return format_approval_detail_markdown(display.detail) if is_strict_approval(approval) else display.detail
 
 
 def _calendar_event_time(value: object) -> tuple[str, str]:
@@ -659,8 +661,8 @@ def _visible_command_pieces(line: str, limit: int = 700) -> list[str]:
     return ["".join(piece) for piece in pieces]
 
 
-def _terminal_command_lines(command: str) -> list[str]:
-    """Show the command for review. Hide simple secrets, and say so whenever something is hidden."""
+def _masked_command(command: str) -> str:
+    """Hide simple secrets. Saved arguments are already masked in part."""
     # A value that the command uses again could itself be what runs.
     reused = set(re.findall(r"\$\{?#?(\w+)", command))
     any_reused = re.search(r"\beval\b|\$\{!", command) is not None
@@ -672,6 +674,12 @@ def _terminal_command_lines(command: str) -> list[str]:
     shown = _COMMAND_ASSIGNMENT.sub(assignment, command)
     for pattern in _COMMAND_LOGINS:
         shown = pattern.sub(lambda match: match.group(1) + REDACTION, shown)
+    return shown
+
+
+def _terminal_command_lines(command: str) -> list[str]:
+    """Show the command for review. Hide simple secrets, and say so whenever something is hidden."""
+    shown = _masked_command(command)
     lines = []
     if REDACTION in shown:
         # Saved arguments are already masked, and that masking can cover more than a password.
@@ -808,6 +816,15 @@ def _tool_result_detail(output: dict[str, object], *, approval_id: str | None, t
     if tool_name in {"terminal_exec", "run_shell", "execute_code"}:
         return "Command details were not provided by the runtime."
     return f"Request {approval_id[:8]}" if approval_id else approval_label_for_tool(tool_name)
+
+
+def always_allowed_command(approval: Any) -> str | None:
+    """The one command that an "Always allow" on Strict covers, with its secrets masked. None for a general permission."""
+    context = getattr(approval, "context", None) or {}
+    if not is_strict_approval(approval) or context.get("decision_mode") != "always":
+        return None
+    arguments = context.get("tool_arguments")
+    return _masked_command(_string(arguments.get("command")) if isinstance(arguments, dict) else "") or None
 
 
 def approval_display_from_request(approval: Any) -> ApprovalDisplay:
@@ -1039,14 +1056,23 @@ def approval_display_from_request(approval: Any) -> ApprovalDisplay:
         request_kind=request_kind,
         side_effect=side_effect,
     )
+    flow = context.get("trigger_flow")
+    waits = ("This scheduled job waits for your answer. " if isinstance(flow, dict) and flow.get("scheduled_task_run") is True
+             else "")
     if context.get("asks_each_time") is True:
-        flow = context.get("trigger_flow")
-        waits = ("This scheduled job waits for your answer. " if isinstance(flow, dict) and flow.get("scheduled_task_run") is True
-                 else "")
         return ApprovalDisplay(
             label=label, detail=detail or label, title=title, is_web_request=False, choices=("Allow once", "Deny"),
             copy=waits + "This command runs without Nullion's own limits. It could change Nullion's settings, read its keys or "
                  "answer a request like this one for you. Allow only a command you would run yourself.")
+    if is_strict_approval(approval):
+        command = tool_name == "terminal_exec"
+        return ApprovalDisplay(label=label, detail=detail or label, title=title, is_web_request=False, choices=(
+            "Allow once", f"Always allow this {'command' if command else 'file'}", "Deny"), copy=waits + (
+            "Security is set to Strict, so Nullion asks before it runs a command. \"Always allow\" covers only this exact "
+            "command, and only while the websites it may reach stay the same."
+            if command else
+            "Security is set to Strict, so Nullion asks before it changes a file that already exists. \"Always allow\" covers "
+            "only this file."))
     copy = (
         "Nullion may need a few external sites to finish this request. Choose the web access scope to continue."
         if is_web

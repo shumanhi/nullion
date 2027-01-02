@@ -6,7 +6,7 @@ from nullion import runtime_persistence
 
 
 def everything_saved(path):
-    with patch.object(runtime_persistence, 'loaded_rows', lambda collection: ('1', ())):
+    with patch.object(runtime_persistence, 'loaded_rows', lambda *_: ('1', ())):
         return runtime_persistence.load_runtime_store(path)
 
 

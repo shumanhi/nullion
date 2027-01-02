@@ -106,6 +106,14 @@ _MONEY = (r"(?:\p{Sc}|(?<!\p{L})(?:USD|EUR|GBP|CHF|CAD|AUD|JPY|INR|CNY|SEK|NOK|D
           r"\s*\d[\d.,'’]*|\d[\d.,'’]*\s*(?:\p{Sc}|(?:USD|EUR|GBP|CHF|CAD|AUD|JPY|INR|CNY|SEK|NOK|DKK|PLN|CZK|HUF|BRL|MXN|TRY|kr|zł|Kč|Ft|lei)(?!\p{L}))")
 COVERED = ("en", "de", "nl", "fr", "es", "pt", "it", "ca", "ro", "pl", "cs", "sk", "hr", "sl", "hu", "sv", "no", "nb", "nn", "da", "fi",
            "tr", "id", "ms", "vi", "el", "ru", "uk", "bg", "ja", "zh", "ko", "ar", "he", "iw", "hi", "th")
+# What a person tells about themselves or to others. See repeats.
+_ABOUT_PEOPLE = (r"(?:^|[^\p{L}])(?:(?:first|last|full|user|your|sur)?-?\s*name|phone|mobile|e-?mail|address|contact|birth(?:-?\s*(?:day|date))?|city|street|zip|postal|company|passport|ssn|review|feedback|post|vor-?name|nachname|telefon|"
+                 r"adresse|kontakt|bewert\p{L}*|nom|prénom|téléphone|courriel|avis|nombre|apellidos?|teléfono|correo|dirección|reseña|cognome|telefono|"
+                 r"indirizzo|recension\p{L}*|naam|telefoon|adres)(?![\p{L}])|имя|телефон|адрес|отзыв|名前|氏名|電話|住所|姓名|电话|電話|地址|이름|전화|주소")
+# Names of what a person orders, books or ends, as starts of words. See onlySends.
+_ABOUT = (r"appointment|account|subscri|cancell|charge|fees?(?!\p{L})|price|invoice|rechnung|termin|konto|künd|storn|abonn|rendez-vous|compte|"
+          r"résili|cita(?!\p{L})|cuenta|suscri|conta(?!\p{L})|assinatura|appuntament|abbonament|afspra|opzeg|wizyt|rezerw|запис|счет|счёт|аккаунт|подписк|"
+          r"アカウント|料金|退会|账户|帳戶|费用|계정|요금|حساب|موعد|חשבון|תור|खाता|บัญชี")
 # Words that agree to something. Such a button is never just a step on the way to the last one.
 _AGREE = (r"agree|consent|zustimm|stimme .*zu|einverstanden|akkoord|d.accord|consen[st]|de acuerdo|acepto|concord|acconsent|zgadzam|souhlas|"
           r"godkänn|godkjenn|godkend|hyväksy|согласен|согласна|同意|承諾|동의|أوافق|מסכימ|सहमत|ยอมรับ|ยินยอม")
@@ -296,6 +304,40 @@ _JUDGE = CONTROL_DOM + PRESSABLE_TEXT + """
         && !atOnce.test(namesOf(control)) && !named.test(spaced(action)) && !acts.test(spaced(action))
         && !asksToCommit(control) && !checkout() && !unknownLanguage(control);
   };
+  // Whether a held button says only that something is sent, like "Submit", on a page that says nothing about an order, a
+  // booking, an account or money. The press still needs a yes. Only its card is shorter.
+  const starts = new RegExp(""" + json.dumps(r"(?<![\p{L}\p{N}])(?:" + "|".join((_SPACED, _LAST_WORDS)).replace(r"\w", r"[\p{L}\p{N}]") + "|" + _ABOUT + ")|" + _ATTACHED + "|" + _LAST_ATTACHED) + """, 'iu');
+  const onlySends = control => {
+    const without = text => text.normalize('NFKC').replace(sendOnly, ' ');
+    // Here a word counts with any ending, such as "reservations".
+    const commits = text => starts.test(without(text)) || /\\p{Sc}/u.test(text) || money.test(text.normalize('NFKC'));
+    if (!control.matches(buttonParts) || !wordsOn(control).some(text => without(text) !== text) || named.test(namesOf(control))
+        || asksToCommit(control) || checkout() || unknownLanguage(control)) return false;
+    const fields = controlNodes(document, 'input,select,textarea');
+    if (fields.some(el => ['date', 'time', 'datetime-local', 'month', 'week'].includes((el.getAttribute('type') || '').toLowerCase()))) return false;
+    // What the page is about often stands far from the button, so all of it counts.
+    const roots = [document, ...controlNodes(document, '*').map(el => el.shadowRoot).filter(Boolean)];
+    const texts = [document.title, ...roots.flatMap(root => root === document ? [document.body] : [...root.children]).map(part => part?.innerText),
+        ...fields.map(el => el.value), ...controlNodes(document, '[aria-label],[placeholder],[title],[alt]')
+          .flatMap(el => ['aria-label', 'placeholder', 'title', 'alt'].map(name => el.getAttribute(name)))];
+    const addresses = [location.pathname + location.search + location.hash, control.getAttribute('formaction'), ...[...document.forms].map(form => form.getAttribute('action'))]
+        .map(text => spaced(text || ''));
+    return ![...texts, ...addresses.map(text => text.replace(/[^\\p{L}\\p{N}]+/gu, ' '))].some(text => { money.lastIndex = 0; return text && commits(text); })
+        && !addresses.some(text => acts.test(text.replace(/submit/g, '')) || named.test(text));
+  };
+  // Whether such a button may be pressed again and again under one yes, like the answers of a quiz. Not if it says "send", and not
+  // on a page with a field for a message, a review or contact details.
+  const aboutPeople = new RegExp(""" + json.dumps(_ABOUT_PEOPLE) + """, 'iu');
+  const repeats = control => {
+    const submits = text => text.normalize('NFKC').replace(/(?<![\\p{L}\\p{N}])(?:submit|valider)(?![\\p{L}\\p{N}])|提交/giu, ' ');
+    if (says(control, {test: text => words.test(submits(text))})) return false;
+    if (controlNodes(document, 'textarea,[contenteditable]:not([contenteditable="false" i]),[role="textbox"]').length) return false;
+    return !controlNodes(document, 'input').some(field => field.type !== 'hidden' && (['email', 'tel', 'password', 'url', 'file'].includes(field.type)
+        || (field.getAttribute('autocomplete') || '').toLowerCase().split(/\\s+/).some(token => detailTokens.test(token) || token === 'username')
+        || [field.getAttribute('aria-label'), field.placeholder, spaced(field.name || ''), spaced(field.id || ''), nameOfField(field)].some(text => text && (messageField.test(text) || aboutPeople.test(text)))));
+  };
+  const nameOfField = field => [...[...field.labels || []].map(part => part.innerText), ...(field.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)
+      .map(id => field.getRootNode().getElementById?.(id)?.innerText || '')].join(' ');
   // Text that the page makes pressable without calling it a button. The press can hit any part of it, such as its price.
   const textAround = el => { while (el && !(el.nodeType === 1 && pressableText(el))) el = composedParent(el); return el || null; };
   // Why this press needs a yes, or null. A page that cannot be judged counts as doubt.
@@ -340,7 +382,7 @@ _JUDGE = CONTROL_DOM + PRESSABLE_TEXT + """
     if (button && !sends && closesSignIn(button) && !asksToCommit(button) && !checkout()) return null;
     if (sends && sendsOneSearch(button) && !asksToCommit(button) && !checkout()) return null;
     if (says(control) || sends && named.test((button.form.getAttribute('action') || '').toLowerCase()))
-      return result('says_so', leadsToCart(control) ? {leads_to_cart: true} : {});
+      return result('says_so', leadsToCart(control) ? {leads_to_cart: true} : onlySends(control) ? {only_sends: true, ...(repeats(control) ? {repeats: true} : {})} : {});
     if (asksToCommit(control)) return result('dialog_says_so');
     if (searches(control)) return null;
     // A form that sends without any field to fill in is an action, not a question to the site.

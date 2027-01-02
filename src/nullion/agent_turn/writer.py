@@ -385,12 +385,13 @@ def may_show_reply_early(turn, prompt, options, budget):
     """Whether the first step of a chat request can show its plain words while it writes them.
 
     Nothing has run yet, and no goal, file or saved work is open that could send the words back or replace them.
+    A follow-up to pages that were read before can go back too: it has to choose its sources before it names a link.
     Mail, calendar and file requests answer after a tool, so they are shown in one piece, as before."""
     from nullion.request_outcomes import pending
 
     return bool(
         budget is not None and not budget.answer_shown and not turn.results and not turn.verified_delivery
-        and turn.compact_listing is None and not (prompt.production or prompt.message_only_repair)
+        and turn.compact_listing is None and not (prompt.production or prompt.message_only_repair or prompt.deferred_observation)
         and "text_delta_callback" not in options  # This step already shows each word.
         and not (turn.checkpoint is not None and pending(turn.checkpoint.outcomes))
         and not (turn.state.get("artifacts") or turn.state.get("is_request_recovery"))
@@ -847,6 +848,7 @@ def _page_message(
     allow_parent_observations,
 ):
     """Hand every captured page to the writer, whole and in reading order."""
+    from nullion.agent_turn.document_portions import document_notes_by_place
     from nullion.page_answer import PageEvidence
     from nullion.retained_work_context import INSPECT_TOOL
 
@@ -855,7 +857,8 @@ def _page_message(
     questions = packet_request, *(row['description'] for row in turn.checkpoint.outcomes.values())
     pages = PageEvidence(packet_results, turn.budget.source_completed, retained=allow_parent_observations,
                          request=' '.join(questions), questions=questions, person=_words_of_the_person(turn.state),
-                         zone=((turn.state.get("tool_flow_context") or {}).get("request_time_context") or {}).get("timezone"))
+                         zone=((turn.state.get("tool_flow_context") or {}).get("request_time_context") or {}).get("timezone"),
+                         notes=document_notes_by_place(turn.checkpoint, packet_results))
     pages.forecast_references = {field["evidence_ref"]: field["invocation_id"] for field in metadata.get("daily_forecasts", ())}
     pages.account_references = {field["evidence_ref"]: field["invocation_id"] for field in metadata.get("native_account_fields", ())}
     indexed.metrics.update(pages.counts())

@@ -21,6 +21,8 @@ from nullion.live_tracking import (
     LiveTrackerPlanError,
     LiveTrackerStateError,
     LiveTrackerDeletionBusy,
+    NOT_RUNNING,
+    tracker_runs,
     STRUCTURED_OPERATORS,
     public_tracker,
     utcnow,
@@ -448,6 +450,8 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
                             "something else in the cart, use remove_cart_step=true first and then send the new cart_step.",
                             code='cart_question_open')
                 after_match = cart_step(invocation, args, saved['probe'])
+                if (after_match is not None or confirmed) and not tracker_runs(saved):
+                    raise LiveTrackerStateError(NOT_RUNNING, saved)
                 if after_match is not None:
                     store.check_cart_step(ident, after_match)
                 job = saved if not window_change else store.update_window(ident,workspace,_conversation(invocation),request_key=request_key,
@@ -462,21 +466,27 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
                                                answers=answered, request_id=tracker_cart_step.request_id(invocation),
                                                require_start_receipt='prepared_observations' in (invocation.flow_context or {}))
                     job = store.get(ident, workspace)
-                summary = (f"Live tracker “{job['name']}” is {job['state']}. Checking every {interval_text(job['interval_seconds'])} "
-                           f"until {local_time(job['expires_at'])}. "
-                           + ('Its alert condition was updated' + (' and will be checked in a moment' if job['state'] == 'active' else '')
+                running = tracker_runs(job)
+                changed_interval = args.get('interval_seconds') is not None
+                every = interval_text(job['interval_seconds'])
+                summary = (f"Live tracker “{job['name']}” is {job['state']}. Checking every {every} until {local_time(job['expires_at'])}. "
+                           if running else f"Live tracker “{job['name']}” is still {job['state']}. "
+                           + (f"It checks every {every} once you resume it. " if changed_interval else ""))
+                summary += (('Its alert condition was updated' + (' and will be checked in a moment' if job['state'] == 'active' else '')
                               + '; its saved source is unchanged.' if matcher is not None
                               else 'Its saved source and condition are unchanged.')
                            + (' Nothing is put in the cart any more.' if args.get('remove_cart_step') is True and after_match is None else ''))
-                changed_interval = args.get('interval_seconds') is not None
                 changed_end = duration is not None or args.get('expires_at') is not None
                 cart = store.cart_step(ident)
                 # A yes to buy was for the old condition, so the question is open again.
-                cart_change = cart_change or bool(matcher is not None and cart and cart.get('buy_limits') and tracker_cart_step.open_question(cart))
-                output = {**public_tracker({**job, 'cart_step': cart_state(cart) if cart_change else tracker_cart_step.public(cart)}),'deferred_execution':_deferred_execution_receipt(job,duration),
+                # Of a tracker that doesn't run it is asked at the resume, because only then a number answers it.
+                cart_change = cart_change or bool(running and matcher is not None and cart and cart.get('buy_limits') and tracker_cart_step.open_question(cart))
+                output = {**public_tracker({**job, 'cart_step': cart_state(cart) if cart_change else tracker_cart_step.public(cart)}),
+                    **({'deferred_execution': _deferred_execution_receipt(job,duration)} if running else {}),
                     'message':summary,'action_receipt':_action_receipt(action='updated',object_type='live_tracker',
                         object_id=job['id'],object_name=job['name'],summary=summary,delivery_required=True,
-                        restated_by=schedule_numbers(job, interval=changed_interval or not changed_end, end=changed_end or not changed_interval),
+                        restated_by=schedule_numbers(job, interval=changed_interval or not changed_end, end=changed_end or not changed_interval)
+                            if running or changed_interval and matcher is None else [],
                         must_say=cart_words(invocation, cart) if cart_change else '')}
             elif invocation.tool_name in {"stop_live_tracker", "resume_live_tracker"}:
                 ident = args.get("id")
@@ -745,7 +755,7 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
                 'tracker_state': exc.tracker_state,
                 'recovery': {'kind': 'correct_arguments',
                     'required_tool_names': ['list_live_trackers', 'update_live_tracker'],
-                    'instruction': 'Inspect the saved tracker state. Amend an active tracker with update_live_tracker; do not restart its window or replay completed updates.'},
+                    'instruction': NOT_RUNNING if str(exc) == NOT_RUNNING else 'Inspect the saved tracker state. Amend an active tracker with update_live_tracker; do not restart its window or replay completed updates.'},
             }, str(exc))
         except (ValueError, KeyError, TypeError) as exc:
             if isinstance(exc, TrackingDeadlineError):
@@ -949,7 +959,7 @@ def register_live_tracker_tools(registry, *, model_client_getter=None, runtime_s
             "Set changes_since and changes_until for a certain period.",
         "stop_live_tracker": "Stop one temporary live tracker by id, from current conversation context or list_live_trackers. When only one tracker is active, stop that one without asking which. Say which one was stopped. Does not delete recurring crons.",
         "delete_live_tracker": "Permanently remove one exact live tracker and cancel its future checks and alerts. Nullion then shows the user a card with Delete and Cancel, so don't ask in text first. Use list_live_trackers to resolve the target in the current workspace. Only use this when the user asks to remove the tracker permanently. Use stop_live_tracker for a tracker they may want to resume.",
-        "update_live_tracker": "Amend an active or paused live tracker's alert condition (matcher), end time, cadence, stop_after_match policy, or what it puts in the cart after a match and whether it then offers the order (cart_step) in its original chat. Read the saved matcher with list_live_trackers, then pass the complete revised matcher to change which updates qualify. Reuses its id, source and observation history; does not restart or extend the window for a condition-only update. A paused tracker stays paused. Set stop_after_match=false to keep alerting on new changes until the deadline, without per-alert continuation choices. Use duration_seconds for the full requested new window from acceptance, or expires_at for an exact future deadline; never both. Omitted fields keep their saved values. For finished trackers use resume_live_tracker.",
+        "update_live_tracker": "Amend a live tracker's alert condition (matcher), end time, cadence, stop_after_match policy, or what it puts in the cart after a match and whether it then offers the order (cart_step) in its original chat. Read the saved matcher with list_live_trackers, then pass the complete revised matcher to change which updates qualify. Reuses its id, source and observation history; does not restart or extend the window for a condition-only update. A paused, stopped, matched or expired tracker stays as it is: change its condition, cadence or stop_after_match without resuming it, and don't ask for a new end time. Set stop_after_match=false to keep alerting on new changes until the deadline, without per-alert continuation choices. Use duration_seconds for the full requested new window from acceptance, or expires_at for an exact future deadline; never both. Omitted fields keep their saved values. Only if the user wants a finished tracker to run again, use resume_live_tracker.",
         "resume_live_tracker": "Continue a matched tracker for new results, or resume a blocked or stopped tracker after its source/access issue was resolved. Reuse the saved tracker rather than creating a duplicate. Previously found results are skipped. Without duration_seconds, preserves an unexpired deadline. For an expired tracker, reuse the saved setup with an explicit user-selected duration_seconds. If no duration is known, call this tool without it to offer numbered continuation choices; do not repeat the identical failed call.",
     }
     for name, schema in schemas.items():

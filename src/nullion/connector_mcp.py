@@ -245,6 +245,97 @@ def mcp_failure(payload: object) -> str | None:
 _LISTS = ("tools", "resources", "resourceTemplates", "prompts", "content", "contents")
 
 
+_OUTLINE_STEPS, _OUTLINE_DEPTH = 300, 12
+_OUTLINE_KEEPS_WHOLE = {"oneOf", "allOf", "not", "patternProperties", "prefixItems", "if", "$dynamicRef"}
+
+
+class _KeepWhole(Exception):
+    """The short form would lose a field, a choice or a rule of this schema."""
+
+
+def _followed(part: object, root: Mapping) -> tuple[Mapping, bool]:
+    """The part itself behind a shared name or "this or null", and whether it can be null. Words beside a reference win."""
+    nullable = False
+    for _ in range(_OUTLINE_DEPTH):
+        if not isinstance(part, Mapping) or part.keys() & _OUTLINE_KEEPS_WHOLE:
+            raise _KeepWhole
+        nullable = nullable or part.get("nullable") is True
+        if "$ref" in part:
+            match str(part["$ref"]).split("/"):
+                case ["#", "$defs" | "definitions" as group, name] if isinstance(root.get(group), Mapping):
+                    inner = root[group].get(name)
+                case _:
+                    raise _KeepWhole
+            left = "$ref"
+        elif "anyOf" in part:
+            ways = part["anyOf"] if isinstance(part["anyOf"], list) else []
+            real = [way for way in ways if not (isinstance(way, Mapping) and way.get("type") == "null")]
+            if len(real) != 1 or len(real) == len(ways):
+                raise _KeepWhole
+            inner, left, nullable = real[0], "anyOf", True
+        else:
+            return part, nullable
+        if not isinstance(inner, Mapping):
+            raise _KeepWhole
+        beside = {key: value for key, value in part.items() if key != left}
+        if beside.keys() & inner.keys() - {"title", "description", "default", "nullable"}:
+            raise _KeepWhole  # Two rules for the same thing, and both count.
+        part = {**inner, **beside}
+    raise _KeepWhole
+
+
+def output_outline(schema: object) -> dict[str, str] | None:
+    """What a tool returns, as field paths with the server's own words: {"rows[].version": "string: A is current, B is old"}.
+
+    A whole schema says the same in several times the room, so a list of tools gets cut and has to be looked up again.
+    None if this form would lose a field or a choice, or if the schema is too large to look through quickly."""
+    found: dict[str, str] = {}
+    steps = 0
+
+    def walk(part: object, path: str, depth: int, optional: bool) -> None:
+        nonlocal steps
+        steps += 1
+        if steps > _OUTLINE_STEPS or depth > _OUTLINE_DEPTH:
+            raise _KeepWhole
+        part, nullable = _followed(part, schema)
+        fields, rows = part.get("properties", {}), part.get("items")
+        if not isinstance(fields, Mapping) or isinstance(part.get("additionalProperties"), Mapping):
+            raise _KeepWhole
+        kinds = part.get("type") or []
+        kinds = [str(kind) for kind in (kinds if isinstance(kinds, list) else [kinds])]
+        choices = [part["const"]] if "const" in part else part.get("enum")
+        label = " or ".join([*kinds, "null"] if nullable and "null" not in kinds else kinds)
+        label += f", {part['format']}" if part.get("format") else ""
+        label += f" of {json.dumps(choices, ensure_ascii=False)}" if choices else ""
+        label += " (may be missing)" if optional else ""
+        words = " ".join(str(part.get("description") or "").split())
+        if words or choices or optional or nullable or "null" in kinds or not (fields or rows):
+            found[path or "."] = ": ".join(filter(None, [label.strip(), words]))
+        required = part.get("required")
+        for name, field in fields.items():
+            if not name or any(mark in name for mark in ".[]"):
+                raise _KeepWhole  # Its path could be read as another one.
+            walk(field, f"{path}.{name}" if path else name, depth + 1, isinstance(required, list) and name not in required)
+        if rows is not None:
+            walk(rows, f"{path}[]", depth + 1, False)
+
+    try:
+        walk(schema, "", 0, False)
+    except _KeepWhole:
+        return None
+    return found if found.keys() - {"."} else None
+
+
+def _with_outline(tool: object) -> object:
+    """The tool with a short form of its output. Its input stays whole, because a call is written from it."""
+    if not isinstance(tool, Mapping) or "outputSchema" not in tool or "output" in tool:
+        return tool
+    outline = output_outline(tool["outputSchema"])
+    if outline is None or len(json.dumps(outline)) >= len(json.dumps(tool["outputSchema"])):
+        return tool
+    return {**{key: value for key, value in tool.items() if key != "outputSchema"}, "output": outline}
+
+
 def without_protocol_details(payload: object) -> object:
     """The reply without what is only meant for programs, such as an icon that fills the room of the answer."""
     result = payload.get("result") if isinstance(payload, Mapping) else None
@@ -255,6 +346,8 @@ def without_protocol_details(payload: object) -> object:
         if isinstance(kept.get(name), list):
             kept[name] = [{key: value for key, value in row.items() if key not in {"_meta", "icons"}}
                           if isinstance(row, Mapping) else row for row in kept[name]]
+    if isinstance(kept.get("tools"), list):
+        kept["tools"] = [_with_outline(tool) for tool in kept["tools"]]
     return {**payload, "result": kept}
 
 

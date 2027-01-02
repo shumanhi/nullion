@@ -75,6 +75,14 @@ def _provider(output) -> str:
     return str(output.get('provider_id') or '') if isinstance(output, dict) else ''
 
 
+def forget_job(connection, cron_id: str) -> None:
+    """Drop what a job remembers, in the transaction that deletes the job."""
+    from nullion.sqlite_connections import table_exists
+
+    if table_exists(connection, 'job_mail_memory'):
+        connection.execute('DELETE FROM job_mail_memory WHERE cron_id=?', (cron_id,))
+
+
 @dataclass(slots=True)
 class JobMailMemory:
     path: str
@@ -284,9 +292,13 @@ class JobMailMemory:
                 or max(row.get('days') or ('',)) >= today}
 
     def save(self, rows) -> None:
+        from nullion.crons import is_deleted_job
         from nullion.sqlite_connections import sqlite_connection
 
         with sqlite_connection(self.path, timeout=10) as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            if is_deleted_job(connection, self.cron_id):
+                return  # It was deleted while this run was still at work.
             connection.execute('CREATE TABLE IF NOT EXISTS job_mail_memory (cron_id TEXT PRIMARY KEY, scope TEXT NOT NULL, '
                                'payload TEXT NOT NULL, updated_at TEXT NOT NULL)')
             connection.execute('INSERT INTO job_mail_memory VALUES (?,?,?,?) ON CONFLICT(cron_id) DO UPDATE SET '

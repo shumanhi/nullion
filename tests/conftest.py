@@ -91,6 +91,11 @@ def _reset_browser_policy(monkeypatch, _isolate_nullion_data_dir):
     own_pages = sys.modules.get("nullion.plugins.browser_plugin.own_pages")
     if own_pages is not None:
         monkeypatch.setattr(own_pages, "_answers", {})
+    # A tab that one test left open for the person is known to the whole process, so the next test would avoid its own tabs.
+    # Other modules hold the same set, so it is emptied and not replaced.
+    cdp_backend = sys.modules.get("nullion.plugins.browser_plugin.backends.cdp_backend")
+    if cdp_backend is not None:
+        cdp_backend.TABS_FOR_THE_PERSON.clear()
     # A search engine that refused one test's request must not be skipped in the next.
     browser_config = sys.modules.get("nullion.plugins.browser_plugin.browser_config")
     if browser_config is not None:
