@@ -100,7 +100,7 @@ With v0.14.3, you can reply to one message, and links lead to the item itself mo
 
 Everything else is in the release notes for [v0.14.0](docs/releases/v0.14.0.md),
 [v0.14.1](docs/releases/v0.14.1.md), [v0.14.2](docs/releases/v0.14.2.md), [v0.14.3](docs/releases/v0.14.3.md),
-[v0.14.4](docs/releases/v0.14.4.md) and [v0.14.5](docs/releases/v0.14.5.md).
+[v0.14.4](docs/releases/v0.14.4.md), [v0.14.5](docs/releases/v0.14.5.md) and [v0.14.6](docs/releases/v0.14.6.md).
 
 ## Watch it work, in a browser you share
 
@@ -215,11 +215,11 @@ curl -fsSL "https://raw.githubusercontent.com/shumanhi/nullion/main/install.sh?$
 irm https://raw.githubusercontent.com/shumanhi/nullion/main/install.ps1 | iex
 ```
 
-The installer asks a few questions and sets everything up. The first download can
-take several minutes.
+Setup installs Nullion, asks which AI and which browser to use, and opens Nullion.
+You set up the rest there with a few clicks, whenever you like. The first download
+can take several minutes.
 
-**Then open [localhost:8742](http://localhost:8742)**, choose your AI under
-**Settings → Model**, and try this:
+**Then try this** in Nullion, which you also find at [localhost:8742](http://localhost:8742):
 
 > Open https://example.com in the browser and summarize what the page says.
 
@@ -303,7 +303,7 @@ that's private. Found a security problem? Please don't post it there. The
 
 ## Updates and help
 
-See the [release notes](docs/releases/v0.14.5.md) for what's new and what to
+See the [release notes](docs/releases/v0.14.6.md) for what's new and what to
 check after an update.
 
 Update an installed copy to the latest release:

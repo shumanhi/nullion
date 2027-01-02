@@ -18,7 +18,7 @@ from nullion.answer_preview import AnswerPreview
 from nullion.approval_context import approval_belongs_to_conversation
 from nullion.approval_display import approval_display_from_request
 from nullion.approval_resume import ScheduledReportPublication
-from nullion.approvals import is_calendar_change_approval
+from nullion.approvals import has_numbered_choices
 from nullion.chat_attachments import FILES_WITHOUT_WORDS
 from nullion.chat_text import strip_emoji_characters
 from nullion.chat_store import get_chat_store
@@ -157,7 +157,7 @@ def _decisions(approval) -> list[Decision]:
 
     approve, deny = f"/approve {approval.approval_id}", f"/deny {approval.approval_id}"
     labels = approval_display_from_request(approval).choices
-    if is_calendar_change_approval(approval) or is_agent_turn_limit_extension_request(approval):
+    if has_numbered_choices(approval) or is_agent_turn_limit_extension_request(approval):
         return [Decision(label, f"{approve} {number}") for number, label in enumerate(labels, 1)]
     if len(labels) == 2:
         return [Decision(labels[0], approve), Decision(labels[1], deny)]

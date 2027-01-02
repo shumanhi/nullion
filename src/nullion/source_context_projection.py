@@ -765,6 +765,73 @@ def account_time_leaf(value):
     return (), value
 
 
+def _fact_spans(text, *, side):
+    """Every amount, the largest first, and every date of a text with the words around it: two lists of (offset, end).
+
+    No span begins or ends inside a number. Half of one would read as another amount or day.
+    """
+    from nullion.page_answer import _shown_days
+
+    numbers = [match.span() for match in _WHOLE_NUMBER.finditer(text)]
+    starts = [low for low, _ in numbers]
+
+    def around(at):
+        index = bisect_right(starts, at) - 1
+        return numbers[index] if index >= 0 and numbers[index][0] < at < numbers[index][1] else (at, at)
+
+    amounts, dates, above = {}, {}, None
+    for line in re.finditer(r'[^\r\n]+', text):
+        if line[0].isspace():
+            continue
+        for match in _NUMBER.finditer(line[0]):
+            at = line.start() + match.start()
+            own = numbers[bisect_right(starts, at) - 1]
+            if (rank := _number_rank(line[0], match)) == 2 and len(match[0]) <= 2:
+                near = text[max(line.start(), own[0] - 24):min(line.end(), own[1] + 24)]
+                if any(int(match[0]) == day for _, _, day, _ in _shown_days(near, numbers=False)):
+                    rank = 1
+            if rank == 2:
+                continue
+            low, high = max(line.start(), own[0] - side), min(line.end(), own[1] + side // 2)
+            if above and low == line.start():
+                low = _with_its_name(text, low, high, above, side)
+            span = around(low)[1], around(high)[0]
+            if rank == 0:
+                amounts[span] = max(_amount_size(match[0]), amounts.get(span, 0))
+            else:
+                dates[span] = None
+        above = line.span()
+    return sorted(amounts, key=amounts.get, reverse=True), list(dates)
+
+
+def _cut_body_lines(result, pointer, text, *, receipt, max_chars):
+    """The amounts and dates of a text that is shown only in part, as exact passages with their references.
+
+    An amount often stands between the beginning and the end that are shown. Also says whether any had to stay out.
+    """
+    from nullion.redaction import redact_text, whole_secrets
+    from nullion.request_outcomes import register_excerpt_reference
+
+    piece, most = whole_secrets(text), 12
+    for count, side in ((most, 60), (most, 30), (6, 30), (3, 30), (3, 16), (1, 16)):
+        amounts, dates = _fact_spans(text, side=side)
+        more, joined = len(amounts) > count or len(dates) > count, []
+        for low, high in sorted([*amounts[:count], *dates[:count]]):
+            if joined and low < joined[-1][1]:
+                joined[-1][1] = max(high, joined[-1][1])
+            else:
+                joined.append([low, high])
+        if not joined:
+            return [], False
+        pieces = [(low, text[low:high]) for low, high in (piece(*span) for span in joined)]
+        parts = [(low, part) for low, part in pieces if part.strip() and redact_text(part) == part]
+        # Every line gets its reference below, so its size counts here already.
+        if _mail_json_size([{'text': part, 'evidence_ref': 'E' * 17} for _, part in parts]) <= max_chars:
+            return [{'text': part, **({'evidence_ref': identity} if (identity := register_excerpt_reference(
+                result, pointer, low, part, receipt=receipt)) else {})} for low, part in parts], more or len(parts) < len(joined)
+    return [], True
+
+
 def bound_account_items(result, items, budget):
     """Size complete rows with their citation IDs. Never splice a displayed quote."""
     from jsonpointer import JsonPointer, JsonPointerException
@@ -818,6 +885,10 @@ def bound_account_items(result, items, budget):
                 item[name] = redact_text(shown)
                 continue
             pointer = root.join(JsonPointer.from_parts([key, *suffix])).path
+            if name == 'evidence_excerpt' and (len(shown) < len(value) or _mail_json_size(item) + _mail_json_size(value) > allowance):
+                lines, more = _cut_body_lines(result, pointer, value, receipt=receipt, max_chars=(
+                    allowance - _mail_json_size({**item, 'evidence_refs': refs, 'more_amounts_or_dates': True})) * 2 // 3)
+                item.update({**({'amounts_and_dates': lines} if lines else {}), **({'more_amounts_or_dates': True} if more else {})})
             base, native_text = 0, value
             if redact_text(value) != value:
                 if name not in ('evidence_excerpt', 'excerpt_end'):
@@ -860,7 +931,7 @@ def bound_account_items(result, items, budget):
             # Preserve a selected passage and identity ahead of incidental
             # metadata when even the header does not fit.
             omitted = True
-            item = {k: item[k] for k in ('source_pointer', 'source_record_id', 'selected_excerpts', 'title') if k in item}
+            item = {k: item[k] for k in ('source_pointer', 'source_record_id', 'selected_excerpts', 'title', 'more_amounts_or_dates') if k in item}
             if _mail_json_size(item) > allowance:
                 item.pop('title', None)
         if item and (cost := _mail_json_size(item)) <= allowance:
@@ -978,6 +1049,8 @@ MAX_ITEM_PASSAGES = 6  # A group of ten must fit the references one read can hol
 
 
 _NUMBER = re.compile(r"\d(?:[\d.,'’\u00a0]*\d)?")
+# With its sign, and a date or a time in digits as one.
+_WHOLE_NUMBER = re.compile(r"[^\w\s]?\d(?:[\d.,'’\u00a0:/-]*\d)?")
 
 
 def _number_rank(line, match):
@@ -995,6 +1068,13 @@ def _number_rank(line, match):
 def _amount_size(number):
     whole, cents = re.fullmatch(r'(.*?)(?:[.,](\d{1,2}))?', number).groups()
     return int('0' + re.sub(r'\D', '', whole)) + int(cents or 0) / 100
+
+
+def _with_its_name(text, low, high, above, side):
+    """Where a passage at the start of a line begins. A bare amount says what it is in the line above it."""
+    if sum(map(str.isalpha, text[low:high])) < 4 and low - above[1] <= 8:
+        return max(above[0], above[1] - side)
+    return low
 
 
 def fact_passages(text, *, start=0):
@@ -1020,11 +1100,8 @@ def fact_passages(text, *, start=0):
             spans[low, high] = rank
         for (low, high), rank in spans.items():
             low, high = left + low, left + high
-            # A bare amount says what it is in the line above it.
-            if index and low == left and sum(map(str.isalpha, text[low:high])) < 4:
-                above, end = lines[index - 1]
-                if low - end <= 8:
-                    low = max(above, end - _PASSAGE_SIDE)
+            if index and low == left:
+                low = _with_its_name(text, low, high, lines[index - 1], _PASSAGE_SIDE)
             ranked[rank].append((low, high))
     # When there is no room for all, a sum is at least as large as its parts, and it tends to stand last.
     ordered = [span for span in ranked[0] if largest[1] is not None and span[0] <= largest[1] < span[1]]

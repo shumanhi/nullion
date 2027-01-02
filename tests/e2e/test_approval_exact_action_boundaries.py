@@ -518,19 +518,22 @@ def test_allow_once_does_not_cover_second_action_and_two_drafts_do_not_reconcile
     assert writes == ["会議 A"]
 
 
-def test_telegram_approval_shows_progress_before_exact_email_delivery(tmp_path, monkeypatch):
+@pytest.mark.parametrize("line_fails", [False, True])
+def test_telegram_approval_shows_progress_before_exact_email_delivery(tmp_path, monkeypatch, line_fails):
+    """The line shows before the mail goes. If it cannot be shown, the approved mail goes all the same."""
     import asyncio
     from datetime import UTC, datetime
     from types import SimpleNamespace
     from nullion.runtime_store import SuspendedTurn
     from nullion.config import NullionSettings, TelegramSettings
     from nullion import telegram_app
+    from tests.telegram_status_line import edited_words, status_line_bot
 
     progress_published = threading.Event()
     views, card_edits, sent = [], [], []
 
     def sender(message, attachments):
-        assert progress_published.wait(8), "Approval did not publish progress while the provider was working"
+        assert line_fails or progress_published.wait(8), "Approval did not publish progress while the provider was working"
         sent.append(message.get_body(preferencelist=("html",)).get_content())
         return {"message": "Sent approved email", "message_id": "native-fixture-message"}
 
@@ -543,7 +546,7 @@ def test_telegram_approval_shows_progress_before_exact_email_delivery(tmp_path, 
 
     class Notice:
         async def edit_text(self, text, **kwargs):
-            views.append(text)
+            views.append(edited_words(text, kwargs))
 
         async def delete(self):
             pass
@@ -551,6 +554,12 @@ def test_telegram_approval_shows_progress_before_exact_email_delivery(tmp_path, 
     class Message:
         chat = SimpleNamespace(id=123, send_action=lambda **_: asyncio.sleep(0))
         message_id = 7
+        is_topic_message = False
+
+        def get_bot(self):
+            if line_fails:
+                raise RuntimeError("The line cannot be shown")
+            return status_line_bot(self.reply_text)
 
         async def edit_text(self, text, **kwargs):
             card_edits.append(text)
@@ -574,7 +583,7 @@ def test_telegram_approval_shows_progress_before_exact_email_delivery(tmp_path, 
     service = telegram_app.ChatOperatorService(runtime, "123456:synthetic", "123", settings)
     asyncio.run(service.on_callback_query(SimpleNamespace(callback_query=Query()), None))
     assert len(sent) == 1 and "承認された本文" in sent[0]
-    assert any("Continuing the approved action" in text for text in views)
+    assert any("Continuing the approved action" in text for text in views) is not line_fails
     assert any("email sent" in text.lower() for text in views)
     assert any("email" in text.lower() for text in card_edits)
     assert not any("Approved web access" in text for text in card_edits)

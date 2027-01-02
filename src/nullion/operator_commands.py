@@ -1442,7 +1442,7 @@ def _approve_request(runtime: PersistentRuntime, token: str | None, choice: str 
         return f"Approval request not found: {normalized_token}"
     from nullion.approval_decisions import (
         approve_request_with_mode, card_modes, is_outbound_boundary_approval)
-    from nullion.approvals import has_numbered_choices, is_mcp_tool_approval
+    from nullion.approvals import has_numbered_choices, is_mcp_tool_approval, is_strict_approval
 
     numbered, mode = has_numbered_choices(approval), "once"
     if choice is not None:
@@ -1489,12 +1489,15 @@ def _approve_request(runtime: PersistentRuntime, token: str | None, choice: str 
     if numbered:
         if decision.mode != mode:
             return ApprovalCommandFailure("This request already has an approval with a different scope.")
-        from nullion.approval_display import approval_label_for_tool, mcp_decision_text
+        from nullion.approval_display import approval_inline_code, approval_label_for_tool, mcp_decision_text
 
         if is_mcp_tool_approval(updated):
             return ApprovalCommandSuccess(mcp_decision_text(updated, mode), updated.approval_id, once=mode == "once")
 
         label = approval_label_for_tool(updated.resource)
+        if is_strict_approval(updated):
+            label = ("this exact command" if updated.resource == "terminal_exec"
+                     else f"changes to the file {approval_inline_code(updated.context.get('target'))}")
         return ApprovalCommandSuccess(
             f"Always allowed: {label}. This lasts until you revoke it." if mode == "always" else f"Allowed once: {label}.",
             updated.approval_id, once=mode == "once",
@@ -1528,6 +1531,24 @@ def _deny_request(runtime: PersistentRuntime, token: str | None) -> str:
 
     tell_member_denied(approval)
     return f"Denied: {_what_was_asked(approval)}."
+
+
+def _grant_covers(store, grant, *, limit: int | None = None) -> str:
+    """Name the one command that this permission covers. Empty for a general permission."""
+    from nullion.approval_display import always_allowed_command, approval_inline_code
+
+    command = always_allowed_command(store.get_approval_request(grant.approval_id)) or ""
+    command = " ⏎ ".join(line for line in command.splitlines() if line.strip()).replace("`", "\u02cb")
+    if limit and len(command) > limit:
+        command = command[:limit] + "…"
+    return f"only this exact command: {approval_inline_code(command)}" if command else ""
+
+
+def _grant_line(store, grant, index: int) -> str:
+    covers = _grant_covers(store, grant, limit=120)
+    covers = f", {covers}" if covers else ""
+    return _display_ref(f"{grant.grant_id} — {grant.principal_id} can {grant.permission}{covers} "
+                        f"(from {grant.approval_id}) [{_grant_state(grant)}]", index)
 
 
 def _render_grants(
@@ -1577,12 +1598,7 @@ def _render_grants(
     if len(grants) <= _DENSE_LIST_LIMIT:
         lines = ["🛡️ Permission grants", ""]
         for index, grant in enumerate(grants, start=1):
-            lines.append(
-                _display_ref(
-                    f"{grant.grant_id} — {grant.principal_id} can {grant.permission} (from {grant.approval_id}) [{_grant_state(grant)}]",
-                    index,
-                )
-            )
+            lines.append(_grant_line(store, grant, index))
         _append_next(lines, "Use /grant <n> to inspect or /revoke-grant <grant_id> to revoke.")
         return OperatorAccessList("\n".join(lines), "grant", grants)
 
@@ -1598,12 +1614,7 @@ def _render_grants(
     ]
     shown = grants[:_DENSE_LIST_LIMIT]
     for index, grant in enumerate(shown, start=1):
-        lines.append(
-            _display_ref(
-                f"{grant.grant_id} — {grant.principal_id} can {grant.permission} (from {grant.approval_id}) [{_grant_state(grant)}]",
-                index,
-            )
-        )
+        lines.append(_grant_line(store, grant, index))
     remaining = len(grants) - len(shown)
     label = "permission grant" if remaining == 1 else "permission grants"
     lines.append(f"... and {remaining} more {label}.")
@@ -1620,11 +1631,13 @@ def _render_grant(runtime: PersistentRuntime, token: str | None, *, access_store
         return f"Permission grant not found: {normalized_token}"
     expires = "never" if grant.expires_at is None else grant.expires_at.isoformat()
     status = _grant_state(grant)
+    covers = _grant_covers(access_store if access_store is not None else runtime.store, grant)
     return (
         "🛡️ Permission grant\n"
         f"ID: {grant.grant_id}\n"
         f"Principal: {grant.principal_id}\n"
         f"Permission: {grant.permission}\n"
+        + (f"Covers {covers}\n" if covers else "") +
         f"Approval: {grant.approval_id}\n"
         f"Granted by: {grant.granted_by}\n"
         f"Status: {status}\n"

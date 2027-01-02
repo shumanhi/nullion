@@ -220,6 +220,8 @@ def _source_context(turn: _ModelRequest) -> _SourceContext:
         if turn.budget is not None and (not focused_artifact or turn.pending_report_outcomes)
         else None
     )
+    from nullion.mail_view import read_places
+    from nullion.notebook import PORTION_NOTES_CHARS
     from nullion.search_coverage import compact_context, state_ledger
 
     checkpoint = turn.state.get("workflow_checkpoint")
@@ -372,10 +374,12 @@ def _source_context(turn: _ModelRequest) -> _SourceContext:
     )
     history_chars = HISTORY_CHARS
     remaining = None
+    read_mail = read_places(checkpoint, turn.results)
     if source.evidence_budget is not None:
         allocated = model_evidence_chars(source.notes, context_start=0)
         mail_budget = mail_history_chars(
-            turn.results, source.metadata, turn.iterations - 1, standard=max(0, source.evidence_budget - allocated)
+            turn.results, source.metadata, turn.iterations - 1, standard=max(0, source.evidence_budget - allocated),
+            read_places=read_mail,
         )
         source.evidence_budget = max(source.evidence_budget, mail_budget + allocated)
         remaining = max(0, source.evidence_budget - allocated)
@@ -391,6 +395,9 @@ def _source_context(turn: _ModelRequest) -> _SourceContext:
         lambda result: protected_action_receipt(result, turn.registry))
     # So do the findings of a task that worked through a site. They would push out everything else, or be cut themselves.
     own_room = opened_chars + sum(task_findings(turn.results).values())
+    if read_mail:
+        # What the mails say, the list of the others, and the words and fields around them.
+        own_room += PORTION_NOTES_CHARS * 2 + 4_000
     history_chars += own_room
     if remaining is not None:
         source.evidence_budget += own_room
@@ -447,7 +454,7 @@ def _source_context(turn: _ModelRequest) -> _SourceContext:
     if turn.budget is not None and turn.budget.job_writes_from_mail():
         from nullion.retained_work_context import closed_job_mail
 
-        if mail := closed_job_mail(turn.results):
+        if mail := closed_job_mail(turn.results, read_places=read_mail):
             source.messages = [*source.messages, mail]
     # Code Mode may return a compact owned view even while the parent history
     # itself is still small. Its omitted native fields remain inspectable.

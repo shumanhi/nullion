@@ -8,7 +8,7 @@ difference, such as another date or price, keeps both.
 """
 from __future__ import annotations
 
-from nullion.captured_rows import CARD, LIST_ROW, TABLE_ROW, row_of, same_row
+from nullion.captured_rows import CARD, LIST_ROW, TABLE_ROW, row_of, same_row, text_spans
 
 # What changes when a page is read again, although nothing about the page did.
 _UNSTABLE = {"node_ref", "id"}
@@ -55,6 +55,31 @@ def _rows(page, start):
     return [page["visible_text"][mark[0]:mark[1]] for mark in page.get("marks") or () if group is not None and mark[2] == group]
 
 
+def page_navigation(page, pagers):
+    """The page navigations of this capture.
+
+    Numbers outside a navigation element count only behind the last row of the main list, and only if no other numbers stand
+    there. A number of guests stands above the list, and sizes stand in its rows.
+    """
+    places = text_spans(page["visible_text"], [pager["at"] is not None and (pager["at"], pager["end"]) or None for pager in pagers])
+    pagers = [{**pager, "at": place and place[0], "end": place and place[1]} for pager, place in zip(pagers, places)]
+    rows = _main_rows(page)
+    bare = [pager for pager in pagers if pager.get("bare") and rows and pager["at"] is not None and pager["at"] >= max(mark[1] for mark in rows)]
+    alike = {(pager["number"], *(number for number, _ in pager["numbered"])) for pager in bare}
+    return [pager for pager in pagers if not pager.get("bare")] + (bare[-1:] if len(alike) == 1 else [])
+
+
+def turned_the_page(before, after):
+    """Whether a press on such numbers showed another page of the list: another number, and mostly other items.
+
+    Another number of guests or rooms shows the same items again, with other prices.
+    """
+    if not page_number(before) or not page_number(after) or page_number(before) == page_number(after):
+        return False
+    old, new = ({page["visible_text"][mark[0]:mark[1]].strip().split("\n")[0] for mark in _main_rows(page)} for page in (before, after))
+    return bool(old and new) and len(old & new) * 2 < min(len(old), len(new))
+
+
 def _chosen(page, start):
     """The fields and marked choices above the list that starts here, without its page numbers."""
     pagers = [(pager["at"], pager["end"]) for pager in page.get("pager") or () if pager.get("end") is not None]
@@ -86,14 +111,19 @@ def _same_control(page, control):
     return [index for index, row in enumerate(page.get("controls") or ()) if _control_name(row) == _control_name(control)]
 
 
-def _main_list(page):
-    """The rows of the longest list with several lines in each row, or None."""
+def _main_rows(page):
+    """The marks of the longest list with several lines in each row."""
     lists = {}
     for mark in page.get("marks") or ():
         if mark[3] in {CARD, LIST_ROW, TABLE_ROW}:
-            lists.setdefault(mark[2], []).append(page["visible_text"][mark[0]:mark[1]])
-    lists = [rows for rows in lists.values() if len(rows) > 1 and any("\n" in row for row in rows)]
-    return max(lists, key=lambda rows: sum(map(len, rows)), default=None)
+            lists.setdefault(mark[2], []).append(mark)
+    lists = [rows for rows in lists.values() if len(rows) > 1 and any("\n" in page["visible_text"][row[0]:row[1]] for row in rows)]
+    return max(lists, key=lambda rows: sum(row[1] - row[0] for row in rows), default=[])
+
+
+def _main_list(page):
+    """The rows of that list as text, or None."""
+    return [page["visible_text"][mark[0]:mark[1]] for mark in _main_rows(page)] or None
 
 
 def _changed_the_list(pages, control):

@@ -1,4 +1,5 @@
 """Old history stays in the database: a start does not load it, a save never touches it, and code that needs it finds it."""
+import contextlib
 import json
 import sqlite3
 from contextlib import closing
@@ -240,3 +241,29 @@ def test_a_damaged_database_gets_its_old_history_back(path, readable):
     after = rows(path)
     assert {key: after.get(key, (None,))[0] for key in old} == {key: before[key][0] for key in old}
     assert ('runtime_events', 'events', 'event-after') in after
+
+
+def test_a_start_reads_no_timing_rows_and_keeps_the_order_by_time(path, monkeypatch):
+    """Timing rows can be half of a large database. The start took minutes on a busy disk because it read them all."""
+    with sqlite3.connect(path) as conn:
+        conn.execute("DELETE FROM conversation_events")
+        for number, (kind, at) in enumerate([('conversation.chat_turn', '2027-01-02'), (TIMING_EVENTS[0], '2027-01-01'),
+                                             ('conversation.chat_turn', None), ('conversation.session_reset', '2027-01-01'),
+                                             ('conversation.chat_turn', '2027-01-02'), ('conversation.chat_turn', '2026-12-31')]):
+            row = {'conversation_id': CHAT, 'turn_id': str(number), 'event_type': kind, 'created_at': at}
+            conn.execute("INSERT INTO conversation_events (collection, item_key, payload, updated_at) VALUES (?, ?, ?, ?)",
+                         ('conversation_events', str(number), json.dumps({key: value for key, value in row.items() if value}), '2027'))
+    statements, connect = [], persistence.sqlite_connection
+
+    @contextlib.contextmanager
+    def watched(*args, **options):
+        with connect(*args, **options) as conn:
+            conn.set_trace_callback(statements.append)
+            yield conn
+    monkeypatch.setattr(persistence, 'sqlite_connection', watched)
+    loaded = persistence._load_runtime_store_sqlite_payload(path, ('conversation_events',), timing_operation='test')
+    assert [row['turn_id'] for row in loaded['conversation_events']] == ['2', '5', '3', '0', '4']
+    with sqlite3.connect(path) as conn:
+        plans = [' '.join(str(step[3]) for step in conn.execute('EXPLAIN QUERY PLAN ' + statement))
+                 for statement in statements if 'AS created_at FROM conversation_events' in statement]
+    assert len(plans) == 1 and 'SEARCH conversation_events USING INDEX idx_conversation_events_type_created' in plans[0].replace('COVERING ', '') and 'TEMP B-TREE' not in plans[0]

@@ -118,14 +118,13 @@ def test_each_look_is_recorded_with_counts_and_no_text(monkeypatch):
     assert events[0]["iteration"] == 4 and ident not in str(events) and "工場" not in str(events)
 
 
-def look_through(count, *, write_notes):
+def look_through(count):
     """Open many long pages one after the other, and give the index the model sees after the last one."""
     pages = [page(f"p{n}", 12_000) for n in range(count)]
     ids = [source.id for source in request_sources(pages) if source.kind == "page"]
     results, texts, cache = list(pages), [json.dumps({"output": "x"})] * count, {}
     for n, identity in enumerate(ids):
-        notes = {"notes": [{"id": ids[n - 1], "text": f"{FACT}p{n - 1}"}]} if write_notes and n else {}
-        output = inspect_retained({"requests": [{"id": identity}], **notes}, results, max_chars=48_000)
+        output = inspect_retained({"requests": [{"id": identity}]}, results, max_chars=48_000)
         remember_review_inspections(cache, output["windows"], results=pages, references={})
         results.append(ToolResult(f"look{n}", INSPECT_TOOL, "completed", output))
         texts.append(json.dumps({"output": output}, ensure_ascii=False))
@@ -136,61 +135,7 @@ def look_through(count, *, write_notes):
 
 
 def test_when_the_room_is_full_the_newest_texts_stay_whole_and_the_others_are_named():
-    ids, index, text = look_through(9, write_notes=False)
+    ids, index, text = look_through(9)
     whole = [n for n in range(9) if f"{FACT}p{n}" in text]
     assert len(whole) >= 3 and whole == list(range(9 - len(whole), 9))
     assert index["no_longer_shown"] == ids[:9 - len(whole)]
-
-
-def test_a_note_keeps_what_a_text_said_after_the_text_left():
-    ids, index, text = look_through(9, write_notes=True)
-    assert all(f"{FACT}p{n}" in text for n in range(9))
-    assert {row["id"] for row in index["own_notes"]["sources"]} == set(ids[:8])
-
-
-def test_a_note_on_a_source_that_was_never_opened_is_dropped_and_a_wrong_form_refuses_nothing():
-    pages = [page("one", 600), page("two", 600)]
-    one, two = (source.id for source in request_sources(pages) if source.kind == "page")
-    look = ToolResult("look", INSPECT_TOOL, "completed", inspect_retained({"requests": [{"id": one}]}, pages))
-    output = inspect_retained({"requests": [{"id": two}], "notes": [
-        {"id": one, "text": "x " * 400}, {"id": two, "text": "y"}, {"id": "P999", "text": "z"}, "?"]}, [*pages, look])
-    note, = output["notes"]
-    assert note["id"] == one and len(note["text"]) <= 300
-    assert "notes" not in inspect_retained({"requests": [{"id": two}], "notes": "?"}, pages)
-
-
-def test_a_note_with_a_number_that_the_source_does_not_have_is_marked():
-    pages = [page("one", 18_000), page("two", 18_000)]
-    one, two = (source.id for source in request_sources(pages) if source.kind == "page")
-    look = ToolResult("look", INSPECT_TOOL, "completed", inspect_retained({"requests": [{"id": one}, {"id": two}]}, pages))
-    output = inspect_retained({"requests": [{"id": two}], "notes": [
-        {"id": one, "text": "第3工場 47台"}, {"id": two, "text": "第3工場 740台, 2027-01-15"}]}, [*pages, look])
-    assert [note.get("unconfirmed", False) for note in output["notes"]] == [False, True]
-    results = [*pages, look, ToolResult("again", INSPECT_TOOL, "completed", output)]
-    messages, metadata = conversation(results, [json.dumps({"output": row.output}, ensure_ascii=False) for row in results])
-    view, _ = producer_context(messages, results, metadata)
-    assert [row.get("unconfirmed", False) for row in index_of(view)["own_notes"]["sources"]] == [False, True]
-
-
-@pytest.mark.parametrize("cited", ["look", "program"])
-def test_a_note_is_never_proof_also_when_a_program_prints_it(cited):
-    from nullion.request_outcomes import apply_scope
-    from nullion.tools import ToolRegistry
-
-    source = page("one", 600)
-    one, = (row.id for row in request_sources([source]) if row.kind == "page")
-    look = ToolResult("first", INSPECT_TOOL, "completed", inspect_retained({"requests": [{"id": one}]}, [source]))
-    noted = ToolResult("look", INSPECT_TOOL, "completed", inspect_retained(
-        {"requests": [{"id": one}], "notes": [{"id": one, "text": FACT}]}, [source, look]))
-    printed = ToolResult("program", "code_mode", "completed", {"value": FACT, "operations": []})
-    pointer = {"look": "/notes/0/text", "program": "/value"}[cited]
-    goals = apply_scope({}, {"required_outcomes": [{"id": "g", "kind": "fact", "description": "生産数"}]}, [])
-
-    def close(ref):
-        return apply_scope(goals, {"outcome_updates": [{"id": "g", "status": "verified", "evidence": [ref]}]},
-                           [source, look, noted, printed], registry=ToolRegistry())
-
-    with pytest.raises(ValueError):
-        close({"invocation_id": cited, "json_pointer": pointer, "value": FACT})
-    text = source.output["documents"][0]["text"]
-    assert close({"invocation_id": "one", "json_pointer": "/documents/0/text", "value": text})["g"]["status"] == "verified"

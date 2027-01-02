@@ -641,6 +641,47 @@ def test_the_yes_ends_with_its_condition_and_at_its_time(shop):
     assert asked and shop.state() == "offered" and not shop.browser.placed
 
 
+@pytest.mark.parametrize("end", ["expired", "matched"])
+def test_a_condition_changed_after_the_end_needs_a_new_yes_to_buy(shop, end):
+    def allowed():
+        with shop.store.connection() as db:
+            return tracker_order.limits_of(db, shop.ident)["allowed"]
+
+    def match(at):
+        job, token = shop.store.claim(1, now=at)
+        assert shop.store.finish(job["id"], token, Observation("matched", "Karten da", match_keys=(at.isoformat(),)), now=at)
+
+    def change(made):
+        with shop.store.connection() as db:
+            tracker_order.allow(db, shop.ident, True)
+        assert allowed()
+        if end == "expired":
+            shop.store.expire(utcnow() + timedelta(hours=2))
+        else:
+            match(utcnow() + timedelta(minutes=4))
+        changed = shop.call("update_live_tracker", {"id": shop.ident, "matcher": {"kind": "structured", "summary": "Karten da", "conditions": [
+            {"step": 0, "pointer": "/open", "op": "greater_than", "value": 5, "label": "Karten"}]}}, "ab 5", "t5")
+        assert changed.output["state"] == end and not changed.output["action_receipt"].get("must_say"), changed
+        assert not allowed()
+        # The question can only be answered once the tracker runs again.
+        assert shop.says("1", turn="t6", later=60) is None and not allowed()
+        resumed = shop.call("resume_live_tracker", {"id": shop.ident, "duration_seconds": 7200}, "weiter", "t7")
+        shop.question = resumed.output["action_receipt"]["must_say"]
+        assert "When: Karten greater than 5" in shop.question and "1. Yes, buy it within these limits." in shop.question
+        assert not allowed()
+        match(utcnow() + timedelta(minutes=5))
+        raise StopIteration
+
+    with pytest.raises(StopIteration):
+        shop.offer({**STEP, "buy_limits": {"count": 2, "max_total": "110 EUR"}}, change)
+    shop.deliver_all()
+    if step := tracker_cart_step.claim(shop.store, utcnow() + timedelta(minutes=6)):
+        shop.engine._run_cart_step(*step)
+    shop.work()
+    # Without the new yes, the card with the final price asks.
+    assert shop.state() == "offered" and not shop.browser.placed and not allowed()
+
+
 def test_a_stopped_and_resumed_tracker_has_no_permission_left(shop):
     def stop(made):
         with shop.store.connection() as db:
@@ -648,6 +689,9 @@ def test_a_stopped_and_resumed_tracker_has_no_permission_left(shop):
         shop.call("stop_live_tracker", {"id": shop.ident}, "stop", "t5")
         with shop.store.connection() as db:
             assert tracker_order.get(db, shop.ident)["state"] == "void" and not tracker_order.wanted(db, shop.ident)
+        changed = shop.call("update_live_tracker", {"id": shop.ident, "matcher": {"kind": "structured", "summary": "Karten da", "conditions": [
+            {"step": 0, "pointer": "/open", "op": "greater_than", "value": 5, "label": "Karten"}]}}, "ab 5", "t5b")
+        assert changed.output["state"] == "stopped" and not changed.output["action_receipt"].get("must_say"), changed
         resumed = shop.call("resume_live_tracker", {"id": shop.ident}, "weiter", "t6")
         assert resumed.status == "completed", resumed
         said, step = tracker_cart_step.explain(shop.store.cart_step(shop.ident)), resumed.output["cart_step"]

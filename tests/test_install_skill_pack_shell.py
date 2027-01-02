@@ -124,7 +124,7 @@ def test_fresh_install_provisions_media_and_browser_runtime_by_default() -> None
     install_sh = _read_app_file("install.sh")
     install_ps1 = _read_app_file("install.ps1")
 
-    assert '\ninstall_playwright_runtime\n' in install_sh
+    assert '\nif ! install_playwright_runtime; then\n' in install_sh
     assert 'install_default_local_media_runtime' in install_sh
     assert 'ENABLED_PLUGINS="search_plugin,browser_plugin,workspace_plugin,media_plugin"' in install_sh
     assert 'PROVIDER_BINDINGS="search_plugin=${SEARCH_PROVIDER},media_plugin=local_media_provider"' in install_sh

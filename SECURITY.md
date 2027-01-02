@@ -43,7 +43,9 @@ browser permissions, API keys, schedules, and approval modes you enable.
 Before running Nullion against sensitive workspaces or connected accounts:
 
 - Review enabled plugins and tool permissions.
-- Keep approval mode strict until you trust the workflow.
+- Set Approval strictness in Settings > Security to Strict until you trust the workflow. Nullion
+  then also asks before it changes a file that already exists, and "Always allow" on a command
+  covers only that exact command.
 - Add only people you trust as members. They share the browser profile, including
   the accounts signed in there.
 - Follow along when a browser task involves money or a binding booking. Nullion asks
@@ -69,10 +71,13 @@ tools of the AI model can't open Nullion's own pages, use the connection of its 
 read its key and settings files, or change the files directly in its folder. A command that
 needs one of these asks you first and can only be allowed once.
 
-"Always allow" on a terminal request covers every later command within these limits.
+"Always allow" on a terminal request covers every later command within these limits. On Strict
+it covers only the exact command on the card. That command can still do something else later if a
+program or file that it uses changes.
 The activity record keeps the program names, the time and the result of a command, not
 its text. Of a connection it keeps the site, not the rest of the address. The approval
-card and the chat can still hold the text.
+card and the chat can still hold the text. In a shared channel, everyone there can read a card and the
+command or file it names.
 These limits remain:
 
 - A program that another app or a background job starts for a command has no such limit.

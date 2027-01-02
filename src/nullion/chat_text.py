@@ -391,10 +391,7 @@ def _report_json_candidate(text: str | None) -> str | None:
     if not raw.startswith(_ROLE_ICON_PREFIXES):
         return None
     # Older saved replies can carry a single presentation icon.
-    for icon in _ROLE_ICONS.values():
-        if raw.startswith(icon + ' '):
-            raw = raw[len(icon) + 1:].lstrip()
-            break
+    raw = without_role_icon(raw)
     return raw if raw.startswith('{') else None
 
 
@@ -643,6 +640,14 @@ _ROLE_ICONS = {'email':'✉️', 'calendar':'📅', 'update':'🔔', 'report':'�
                'update_wait':'⏳', 'update_install':'📦', 'up_to_date':'✨', 'tip':'💡'}
 _IMPORTANT_ROLES = frozenset({'success', 'warning', 'error'})
 _ROLE_ICON_PREFIXES = tuple(icon + ' ' for icon in _ROLE_ICONS.values())
+
+
+def without_role_icon(text: str) -> str:
+    """The same text without the one icon that names its kind."""
+    for prefix in _ROLE_ICON_PREFIXES:
+        if text.startswith(prefix):
+            return text[len(prefix):].lstrip()
+    return text
 
 
 def _decorative_character(char):

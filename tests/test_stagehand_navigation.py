@@ -102,7 +102,7 @@ def test_scoped_choices_exclude_siblings_and_keep_native_only_targets(ordinal, r
         async def choose(self, messages, system, actions):
             body = messages[-1]["content"].split(UNTRUSTED_TOOL_OUTPUT_BOUNDARY_START, 1)[1].strip()
             controls, _ = json.JSONDecoder().raw_decode(body)
-            assert actions.schema["properties"]["target"]["enum"] == [c["target"] for c in controls]
+            assert list(actions.offered) == [c["target"] for c in controls]
             by_record = {c["record_text"]: c for c in controls}
             assert by_record["乙"]["stalled_methods"] == ["click"]
             assert "stalled_methods" not in by_record["甲"]
@@ -180,7 +180,7 @@ def test_observer_failure_cannot_multiply_or_swallow_a_decision(when, intent, fr
                 raise RuntimeError("agent failed")
             if intent == "report":
                 return "record_browser_evidence", {}
-            target, = actions.schema["properties"]["target"]["enum"]
+            target, = actions.offered
             return self.action_tool, actions.resolve({"target": target, "method": "click"})
 
     async def check():
@@ -245,7 +245,7 @@ def test_observer_cancellation_cannot_select_or_run_a_second_model(after_choice)
                 if not after_choice:
                     started.set()
                     await stop.wait()
-                target, = actions.schema["properties"]["target"]["enum"]
+                target, = actions.offered
                 return "action", actions.resolve({"target": target, "method": "click"})
 
         async def observe(*args, **kwargs):

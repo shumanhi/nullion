@@ -545,7 +545,7 @@ def _browser_extract_items_script(*, max_items: int = 30, selector: str | None =
     const candidates = [];
     const looksLikeNestedUrl = (candidate) => {{
       const text = String(candidate || '').trim();
-      return /^https?:\/\//i.test(text) || /^\/(?!\/)/.test(text) || /^\/\/[^/]/.test(text);
+      return /^https?:\\/\\//i.test(text) || /^\\/(?!\\/)/.test(text) || /^\\/\\/[^/]/.test(text);
     }};
     try {{
       const parsed = new URL(raw, location.href);
@@ -561,13 +561,13 @@ def _browser_extract_items_script(*, max_items: int = 30, selector: str | None =
     const decodedRaw = (() => {{
       try {{ return decodeURIComponent(raw); }} catch (_) {{ return raw; }}
     }})();
-    for (const match of decodedRaw.matchAll(/https?:\/\//ig)) {{
+    for (const match of decodedRaw.matchAll(/https?:\\/\\//ig)) {{
       const start = Number(match.index || 0);
       if (start <= 0) continue;
       const nested = absoluteUrl(decodedRaw.slice(start));
       if (nested) candidates.push(nested);
     }}
-    const matches = decodedRaw.match(/https?:\/\/[^\s"'<>]+/g) || [];
+    const matches = decodedRaw.match(/https?:\\/\\/[^\\s"'<>]+/g) || [];
     for (const match of matches.slice(1)) {{
       const nested = absoluteUrl(match);
       if (nested) candidates.push(nested);
@@ -575,7 +575,7 @@ def _browser_extract_items_script(*, max_items: int = 30, selector: str | None =
     return candidates.filter(Boolean).pop() || '';
   }};
   const resolvedItemUrl = (value) => nestedHttpUrl(value) || absoluteUrl(value);
-	  const tokenSet = (value) => new Set((String(value || '').toLowerCase().match(/[\p{{L}}\p{{N}}]{{3,}}/gu) || []).slice(0, 50));
+	  const tokenSet = (value) => new Set((String(value || '').toLowerCase().match(/[\\p{{L}}\\p{{N}}]{{3,}}/gu) || []).slice(0, 50));
 	  const searchQueryTokens = (() => {{
 	    try {{
 	      const params = new URL(location.href).searchParams;
@@ -595,7 +595,7 @@ def _browser_extract_items_script(*, max_items: int = 30, selector: str | None =
 	    const haystack = String(value || '').toLowerCase();
 	    return searchQueryTokens.some((token) => haystack.includes(token));
 	  }};
-	  const stableTextKey = (value) => (String(value || '').toLowerCase().match(/[\p{{L}}\p{{N}}]+/gu) || [])
+	  const stableTextKey = (value) => (String(value || '').toLowerCase().match(/[\\p{{L}}\\p{{N}}]+/gu) || [])
 	    .slice(0, 32)
 	    .join(' ');
   const tokenOverlap = (left, right) => {{
@@ -1674,7 +1674,7 @@ def _browser_extract_detail_script(*, selector: str | None = None, expected_head
       let depth = 0;
       let current = '';
       for (const character of String(value || '').trim()) {{
-        if (/\s/u.test(character) && depth === 0) {{
+        if (/\\s/u.test(character) && depth === 0) {{
           if (current) tokens.push(current);
           current = '';
           continue;
@@ -1690,7 +1690,7 @@ def _browser_extract_detail_script(*, selector: str | None = None, expected_head
       const normalized = String(token || '').trim().toLocaleLowerCase();
       if (normalized === 'auto') return autoValue;
       const calcMatch = normalized.match(
-        /^calc\(\s*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))%\s*([+-])\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+)px\s*\)$/u
+        /^calc\\(\\s*([+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+))%\\s*([+-])\\s*([0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)px\\s*\\)$/u
       );
       if (calcMatch) {{
         return (
@@ -1699,7 +1699,7 @@ def _browser_extract_detail_script(*, selector: str | None = None, expected_head
         );
       }}
       const match = normalized.match(
-        /^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))(px|%)?$/u
+        /^([+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+))(px|%)?$/u
       );
       if (!match) return Number.NaN;
       const amount = Number(match[1]);
@@ -1727,7 +1727,7 @@ def _browser_extract_detail_script(*, selector: str | None = None, expected_head
         return {{percent: 1, pixels: 0}};
       }}
       const calcMatch = normalized.match(
-        /^calc\(\s*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))%\s*([+-])\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+)px\s*\)$/u
+        /^calc\\(\\s*([+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+))%\\s*([+-])\\s*([0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)px\\s*\\)$/u
       );
       if (calcMatch) {{
         return {{
@@ -1736,7 +1736,7 @@ def _browser_extract_detail_script(*, selector: str | None = None, expected_head
         }};
       }}
       const match = normalized.match(
-        /^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))(px|%)?$/u
+        /^([+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+))(px|%)?$/u
       );
       if (!match) return null;
       const amount = Number(match[1]);
@@ -2333,9 +2333,9 @@ def _browser_extract_detail_script(*, selector: str | None = None, expected_head
     }}
   }}
   const schemaTypeName = (element) => {{
-    const types = String(element.getAttribute('itemtype') || '').split(/\s+/).filter(Boolean);
+    const types = String(element.getAttribute('itemtype') || '').split(/\\s+/).filter(Boolean);
     for (const type of types) {{
-      const name = String(type.split(/[\/#]/).filter(Boolean).pop() || '').toLowerCase();
+      const name = String(type.split(/[\\/#]/).filter(Boolean).pop() || '').toLowerCase();
       if (name === 'offer' || name === 'product') return name;
     }}
     return '';
@@ -2959,7 +2959,7 @@ def _browser_extract_detail_script(*, selector: str | None = None, expected_head
     }}
     if (!availabilityMatch.element.matches('meta')) return '';
     const value = String(availabilityMatch.value || '').trim();
-    if (!/^(?:[a-z][a-z0-9+.-]*:|\/\/)/iu.test(value)) return '';
+    if (!/^(?:[a-z][a-z0-9+.-]*:|\\/\\/)/iu.test(value)) return '';
     try {{
       return new URL(value, location.href).href;
     }} catch (_error) {{
@@ -3129,7 +3129,7 @@ def _browser_type_id_script(element_id: str, text: str, *, clear: bool = True) -
   if (!editable) return {{ok: false, reason: 'element_not_editable', element_id: elementId}};
   el.scrollIntoView({{block: 'center', inline: 'center'}});
   if (!focusControl(el, elementId)) return {{ok:false, reason:'element_not_found', element_id:elementId}};
-  const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const normalize = (value) => String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
   const privateField = el.matches({json.dumps(_PRIVATE_CONTROL_SELECTOR)});
   const before = 'value' in el ? String(el.value || '') : String(el.textContent || '');
   if ('value' in el) {{
@@ -3842,7 +3842,7 @@ def _browser_assert_page_state_script(
       let depth = 0;
       let current = '';
       for (const character of String(value || '').trim()) {{
-        if (/\s/u.test(character) && depth === 0) {{
+        if (/\\s/u.test(character) && depth === 0) {{
           if (current) tokens.push(current);
           current = '';
           continue;
@@ -3858,7 +3858,7 @@ def _browser_assert_page_state_script(
       const normalized = String(token || '').trim().toLocaleLowerCase();
       if (normalized === 'auto') return autoValue;
       const calcMatch = normalized.match(
-        /^calc\(\s*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))%\s*([+-])\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+)px\s*\)$/u
+        /^calc\\(\\s*([+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+))%\\s*([+-])\\s*([0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)px\\s*\\)$/u
       );
       if (calcMatch) {{
         return (
@@ -3867,7 +3867,7 @@ def _browser_assert_page_state_script(
         );
       }}
       const match = normalized.match(
-        /^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))(px|%)?$/u
+        /^([+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+))(px|%)?$/u
       );
       if (!match) return Number.NaN;
       const amount = Number(match[1]);
@@ -3895,7 +3895,7 @@ def _browser_assert_page_state_script(
         return {{percent: 1, pixels: 0}};
       }}
       const calcMatch = normalized.match(
-        /^calc\(\s*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))%\s*([+-])\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+)px\s*\)$/u
+        /^calc\\(\\s*([+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+))%\\s*([+-])\\s*([0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)px\\s*\\)$/u
       );
       if (calcMatch) {{
         return {{
@@ -3904,7 +3904,7 @@ def _browser_assert_page_state_script(
         }};
       }}
       const match = normalized.match(
-        /^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))(px|%)?$/u
+        /^([+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+))(px|%)?$/u
       );
       if (!match) return null;
       const amount = Number(match[1]);
@@ -4797,6 +4797,8 @@ class BrowserTools:
         self._pressed_confirmations: dict[str, str] = {}
         # What one yes for a whole booking covers, by its lease. See booking_yes.
         self._agreements: dict[str, object] = {}
+        # A yes for the same harmless button until the request is done. See repeat_yes.py.
+        self._repeated: dict[str, object] = {}
         # The last press per tab that waits for a yes, and the addresses of held links.
         self._held_presses: dict[str, dict] = {}
         # What was pressed or filled in since a tab loaded its page: (address before it, target or None).
@@ -5689,6 +5691,13 @@ class BrowserTools:
         # The yes is for the last button, also if another one was held last.
         self._held_presses[session_id] = dict(agreed.press)
 
+    def allow_repeats(self, lease_id: str, session_id: str, offered) -> None:
+        from nullion.plugins.browser_plugin.repeat_yes import IDLE_SECONDS, RepeatYes
+
+        with self._cleanup_lock:
+            self._repeated = {lease: kept for lease, kept in self._repeated.items() if kept.until > time.monotonic()}
+            self._repeated[lease_id] = RepeatYes(session_id, offered["control"], offered["site"], time.monotonic() + IDLE_SECONDS)
+
     def adopt_paused_sessions(self, lease_id: str, *, browser_scope: str, destination_scope: str) -> bool:
         from nullion.plugins.browser_plugin.booking_yes import YES_SECONDS
 
@@ -5744,6 +5753,7 @@ class BrowserTools:
                 if lease:
                     lease[1].cancel()
                     self._agreements.pop(scope_id, None)
+                    self._repeated.pop(scope_id, None)
                 session_ids = set(self._sessions_by_scope.pop(str(scope_id), set()))
                 sessions_still_in_use = {
                     session_id
@@ -6145,14 +6155,31 @@ class BrowserTools:
         finally:
             self._field_will_change(invocation)
 
+    def _press_again(self, invocation, session_id, repeated, press):
+        """Press under a yes for the same button. Every press is judged first without a yes, as if there were none."""
+        result = press(again=False)
+        if result.output.get("failure_reason") != "confirmation_required":
+            return result
+        held = self._held_presses.get(session_id) or {}
+        if not result.output.get("filled_fields") and repeated.covers(session_id, held):
+            repeated.used()
+            result = press(again=held)
+            # Held although it was allowed: the page changed between the two tries.
+            if result.output.get("failure_reason") != "confirmation_required":
+                return result
+        with self._cleanup_lock:
+            self._repeated.pop((invocation.flow_context or {}).get("browser_action_repeats"), None)
+        return result
+
     def _watched_press(self, invocation, session_id, act, *, script=False, details=(), view=False, target=None,
-                       between=None, confirmed=None):
+                       between=None, confirmed=None, again=None):
         """Run one action while the page watches what it really presses. See press_guard.
 
         `details` names the personal details that the page holds. A press that can send them needs a yes too.
         `view` is a press from a saved recipe that only shows another part of the page. It has no confirmation.
         `target` returns how a fresh page can repeat the press, from its result.
         `between` and `confirmed` come from a yes for a whole booking, for a button on the way and for the last one.
+        `again` comes from a yes for the same button: False for the first look without a yes, then the press it held.
         """
         from nullion.plugins.browser_plugin.booking_yes import YES_SECONDS
         from nullion.plugins.browser_plugin.press_guard import arm_script, verdict_script
@@ -6167,6 +6194,11 @@ class BrowserTools:
                 return (result := act())
             finally:
                 self._remember_press(session_id, None, result)
+        context = invocation.flow_context or {}
+        if (again is None and not (script or view or _flow_context_is_scheduled_task_run(context))
+                and (repeated := self._repeated.get(context.get("browser_action_repeats")))):
+            return self._press_again(invocation, session_id, repeated, partial(
+                self._watched_press, invocation, session_id, act, details=details, target=target))
         confirmation = None if script or view else self._open_confirmation(invocation)
         agreed = self._agreements.get(confirmation)
         if agreed is not None and agreed.session != session_id:
@@ -6175,14 +6207,14 @@ class BrowserTools:
             return self._press_within_agreement(invocation, session_id, agreed, partial(
                 self._watched_press, invocation, session_id, act, details=details, target=target))
         watched = YES_SECONDS if between else 0
-        held_before = confirmed or self._held_presses.get(session_id)
+        held_before = confirmed or again or self._held_presses.get(session_id)
         stop_watching = None
         try:
             if (watch := getattr(self._backend, "watch_new_pages", None)) is not None:
                 # The page can change between this check and the press.
                 stop_watching = _run(watch(session_id, arm_script(script=script, details=bool(details), new_page=True, view=view, watched=watched)), timeout_seconds=5)
             armed = _run(run_js(session_id, arm_script(
-                allowed=bool(confirmation) and between is None, between=between, watched=watched,
+                allowed=bool(confirmation or again) and between is None, between=between, watched=watched,
                 single=bool(confirmed), script=script, confirmed=held_before, details=bool(details),
                 held_url=(held_before or {}).get("url"), view=view)), timeout_seconds=5)
             if not isinstance(armed, dict) or not (armed.get("armed") or armed.get("refused")):
@@ -6194,7 +6226,7 @@ class BrowserTools:
         if armed.get("refused"):
             self._stop_watching(stop_watching)
             return self._script_refused(invocation, session_id)
-        if confirmation and not begin_tool_action():
+        if (confirmation or again) and not begin_tool_action():
             self._stop_watching(stop_watching)
             return ToolResult(invocation.invocation_id, invocation.tool_name, "failed",
                 {"reason": "request_cancelled", "executed": False})
@@ -6211,6 +6243,8 @@ class BrowserTools:
             # `held` alone says that the press was stopped. On the way, the last button was never let through.
             if confirmation and between is None and any(seen.get(key) for key in ("used", "passed", "touched", "gone")):
                 self._pressed_confirmations[confirmation] = str((held_before or {}).get("control") or "")
+            if again:
+                self._held_presses.pop(session_id, None)
             # Without a clear answer the confirmation counts as used, so nothing is ever sent twice on one yes.
             # A held press ends it as well: the person said yes to something else.
             if confirmation and between is None and (seen.get("used") or seen.get("gone") or seen.get("held")):
@@ -6222,7 +6256,7 @@ class BrowserTools:
                     # A script can show another view as well, and no recipe can repeat it.
                     self._remember_step(session_id, armed.get("url"))
             elif not isinstance(seen.get("held"), dict):
-                self._remember_press(session_id, armed.get("url"), result, None if confirmation else target)
+                self._remember_press(session_id, armed.get("url"), result, None if confirmation or again else target)
         held = seen.get("held")
         if (confirmed or between) and isinstance(held, dict) and any(seen.get(key) for key in ("passed", "touched", "stepped", "gone")):
             # Part of the press reached the page, or the page was replaced. So nothing may say that it was not made.
@@ -6248,7 +6282,8 @@ class BrowserTools:
         if held.get("href"):
             self._held_links[self._link_key(invocation, held["href"])] = held
         return self._held_press(invocation, session_id, page_url=held.get("url"), control=held.get("control"),
-                                held_because=held.get("why"), **({"amounts": held["amounts"][:12]} if held.get("amounts") else {}),
+                                held_because=held.get("why"), **{key: True for key in ("only_sends", "repeats") if held.get(key)},
+                                **({"amounts": held["amounts"][:12]} if held.get("amounts") else {}),
                                 **({"filled_fields": list(details)} if details else {}))
 
     @staticmethod

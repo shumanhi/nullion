@@ -661,6 +661,9 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
             },
             "research_effort": {"type": "string", "enum": list(RESEARCH_EFFORTS),
                 "description": _RESEARCH_EFFORT_GUIDANCE},
+            "whole_documents": {"type": "boolean", "description": (
+                "True only when the request needs every part of the documents, files or pages it opens, such as a summary, review or "
+                "report over their whole text. Long ones are then read completely. Omit it for finding something in them.")},
             "research_questions": {"type": "array", "maxItems": 16, "items": {"type": "string", "maxLength": 1200},
                 "description": "Material facts required by the original request, in the user's language. Exclude optional background, media and invented extra requirements."},
             **_goal_fields(),
@@ -1379,6 +1382,8 @@ class TurnToolScopeDecision:
     evidence_policy_open: bool = False
     research_effort: str = "standard"
     research_questions: tuple[str, ...] = ()
+    # The request needs every part of what it opens, so long texts are read from beginning to end.
+    whole_documents: bool = False
 
     @property
     def allow_web_tools(self) -> bool:
@@ -4093,7 +4098,9 @@ class ScopedTurnToolRegistry:
                     invocation.arguments.get("initial_public_search") or invocation.arguments.get("initial_public_pages")),
                 **_research_scope_values({
                     'research_effort': invocation.arguments.get('research_effort', existing.research_effort),
-                    'research_questions': invocation.arguments.get('research_questions', existing.research_questions)}),
+                    'research_questions': invocation.arguments.get('research_questions', existing.research_questions),
+                    # A later plan that leaves it out doesn't take it back.
+                    'whole_documents': existing.whole_documents or invocation.arguments.get('whole_documents')}),
                 tracking_mode=mode,
                 tracking_question_deferred=deferred or defer_tracking,
                 tracking_answer=existing.tracking_answer,
@@ -4740,7 +4747,8 @@ def _research_scope_values(payload):
     questions = payload.get('research_questions', ())
     return {'research_effort': effort if isinstance(effort, str) and effort in RESEARCH_EFFORTS else 'standard',
         'research_questions': tuple(q for q in questions if isinstance(q, str) and 0 < len(q) <= 1200)[:16]
-            if isinstance(questions, (list, tuple)) else ()}
+            if isinstance(questions, (list, tuple)) else (),
+        'whole_documents': payload.get('whole_documents') is True}
 
 
 _SCOPE_DECISION_ADAPTER = TypeAdapter(TurnToolScopeDecision)

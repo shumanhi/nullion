@@ -362,6 +362,25 @@ def test_the_menu_bar_address_shows_what_waits_for_a_yes(tmp_path) -> None:
             playwright.stop()
 
 
+def test_the_address_from_setup_opens_settings_and_the_page_keeps_working(tmp_path) -> None:
+    from playwright.sync_api import expect
+
+    app, _runtime, _registry = _web_app(tmp_path)
+    with _UvicornThread(app, _free_port()) as server:
+        playwright, browser, page, errors = _open_page(server.base_url + "/#setup")
+        try:
+            expect(page.locator("#tab-setup")).to_be_visible(timeout=10000)
+            _open_panel(page, "chat")
+            page.locator("#user-input").fill("/help")
+            page.locator("#user-input").press("Enter")
+            expect(page.locator("#messages .msg.user .bubble").filter(has_text="/help")).to_be_visible()
+            expect(page.locator("#messages .msg.bot .bubble").last).to_contain_text("/status", timeout=10000)
+            assert not errors
+        finally:
+            browser.close()
+            playwright.stop()
+
+
 def test_a_live_answer_brings_its_own_options_and_ends_the_old_ones(chat) -> None:  # noqa: F811
     from playwright.sync_api import expect
 

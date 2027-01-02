@@ -415,4 +415,9 @@ The accepted receipt contains the persisted matcher and condition revision.
 The same operation is available through the PATCH route. Invalid conditions
 leave the stored tracker unchanged. Pending alerts and unfinished checks from
 the superseded condition are invalidated. Already delivered alerts remain in
-history. A paused tracker stays paused until explicitly resumed.
+history. A paused tracker stays paused until explicitly resumed. The condition,
+the check interval and `stop_after_match` of a stopped, matched or expired
+tracker can be changed as well. It stays as it is, and after a resume the first
+check reports what already meets the new condition. A new end time or a cart step
+needs a resume. An alert of a matched tracker that wasn't delivered before the
+change is canceled, and the same result isn't reported again.

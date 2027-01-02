@@ -622,6 +622,14 @@ def _payload_is_deleted(value: object) -> bool:
     return isinstance(payload, dict) and payload.get(_CRON_DELETED_MARKER) is True
 
 
+def is_deleted_job(conn, cron_id: str) -> bool:
+    from nullion.sqlite_connections import table_exists
+
+    row = (conn.execute(f"SELECT payload FROM {_CRON_TABLE} WHERE collection = ? AND item_key = ?", (_CRON_COLLECTION, cron_id)).fetchone()
+           if table_exists(conn, _CRON_TABLE) else None)
+    return row is not None and _payload_is_deleted(row[0])
+
+
 def _save_crons_db(
     jobs: list[CronJob],
     *,
@@ -633,6 +641,7 @@ def _save_crons_db(
     try:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         from nullion.cron_changes import record_cron_change
+        from nullion.job_mail_memory import forget_job
         from nullion.runtime_persistence import runtime_store_replacement_lock
 
         job_ids = {str(job.id or "").strip() for job in jobs if str(job.id or "").strip()}
@@ -685,6 +694,7 @@ def _save_crons_db(
                             now,
                         ),
                     )
+                    forget_job(conn, cron_id)
                 for job in jobs:
                     existing = conn.execute(
                         f"SELECT payload, updated_at FROM {_CRON_TABLE} WHERE collection = ? AND item_key = ?",

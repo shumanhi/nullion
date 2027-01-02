@@ -42,6 +42,38 @@ function Write-Header { param([string]$Text)
 function Write-Ok     { param([string]$Text) Write-Host "  [OK]  $Text" -ForegroundColor Green }
 function Write-Info   { param([string]$Text) Write-Host "  [->]  $Text" -ForegroundColor Yellow }
 function Write-Err    { param([string]$Text) Write-Host "  [!!]  $Text" -ForegroundColor Red }
+# Somebody at the keyboard sees plain sentences, and the details go into a file. A run without a person shows everything,
+# asks the same questions in the same order as always and takes the same answers. Same texts as in install.sh.
+$GUIDED = $false
+$SETUP_LOG = Join-Path $NULLION_LOG_DIR "setup.log"
+$WHAT_FAILED = ""
+function Write-SetupLog { param([AllowEmptyString()][string]$Text)
+    # Cleaning up an old installation also removes this folder.
+    if (-not (Test-Path -LiteralPath $NULLION_LOG_DIR)) { [void](New-Item -ItemType Directory -Force -Path $NULLION_LOG_DIR) }
+    Add-Content -LiteralPath $SETUP_LOG -Value $Text -Encoding UTF8 -ErrorAction SilentlyContinue
+}
+function Write-Detail { param([string]$Text) if ($GUIDED) { Write-SetupLog $Text } else { Write-Info $Text } }
+# Something worked that only matters to somebody who looks into the details.
+function Write-Done { param([string]$Text) if ($GUIDED) { Write-SetupLog "done: $Text" } else { Write-Ok $Text } }
+# A plain sentence for a person. The second text says what exactly went wrong.
+function Write-Trouble { param([string]$Plain, [string]$Technical)
+    if ($GUIDED) { Write-Err $Plain; Write-SetupLog $Technical } else { Write-Err $Technical }
+}
+# The output of a program goes into the details. Programs write progress to the error stream, which is no error here.
+function Invoke-Quietly { param([Parameter(Mandatory=$true)][scriptblock]$Block)
+    if (-not $GUIDED) { & $Block; return }
+    $ErrorActionPreference = "Continue"
+    & $Block *>&1 | ForEach-Object { Write-SetupLog "$_" }
+}
+# The window often closes by itself after the last line, so somebody has to be able to read it first.
+function Show-SetupStopped {
+    if (-not $GUIDED) { return }
+    Write-Host ""
+    Write-Err "Setup stopped before it was finished."
+    Write-Info "Run the same command again. Answers you already gave are kept."
+    Write-Info "If it stops again, the details are in $SETUP_LOG"
+    [void](Read-Host "  Press Enter to close setup")
+}
 function Write-Chip   { param([string]$Label, [string]$Text) Write-Host "  [$Label] $Text" -ForegroundColor DarkGray }
 
 function Get-InstallerScriptPath {
@@ -103,14 +135,14 @@ function Add-UserPathEntry {
         $expandedPart = [System.Environment]::ExpandEnvironmentVariables($part).TrimEnd("\")
         if ($expandedPart.Equals($expandedEntry, [System.StringComparison]::OrdinalIgnoreCase)) {
             Refresh-ProcessPath
-            Write-Ok "Nullion command folder is already on your user PATH."
+            Write-Done "Nullion command folder is already on your user PATH."
             return
         }
     }
     $newUserPath = if ($userPath) { "$userPath;$PathEntry" } else { $PathEntry }
     [System.Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
     Refresh-ProcessPath
-    Write-Ok "Added Nullion commands to your user PATH."
+    Write-Done "Added Nullion commands to your user PATH."
 }
 
 function Invoke-SchtasksCommand {
@@ -140,10 +172,10 @@ function Start-NullionScheduledTaskNow {
     )
     $result = Invoke-SchtasksCommand @("/Run", "/TN", $TaskName)
     if ($result.ExitCode -eq 0) {
-        Write-Ok "Started $Label from Task Scheduler."
+        Write-Done "Started $Label from Task Scheduler."
         return $true
     }
-    Write-Info "Could not start $Label from Task Scheduler: $($result.Output)"
+    Write-Detail "Could not start $Label from Task Scheduler: $($result.Output)"
     return $false
 }
 
@@ -180,10 +212,10 @@ function Start-NullionTrayNow {
         [void](Start-NullionScheduledTaskNow $TRAY_TASK_NAME "Nullion tray")
         Start-Sleep -Seconds 3
         if (Get-Process -Name "nullion-tray" -ErrorAction SilentlyContinue) {
-            Write-Ok "Nullion tray process is running."
+            Write-Done "Nullion tray process is running."
             return $true
         }
-        Write-Info "Tray task started, but the tray process is not visible yet. Trying a direct interactive launch."
+        Write-Detail "Tray task started, but the tray process is not visible yet. Trying a direct interactive launch."
     }
 
     if ($env:NULLION_INSTALLER_SMOKE -eq "true") {
@@ -212,7 +244,7 @@ function Start-NullionTrayNow {
             Write-Host "    notepad `"$trayErrFile`"" -ForegroundColor Cyan
             return $false
         }
-        Write-Ok "Started Nullion tray icon."
+        Write-Done "Started Nullion tray icon."
         return $true
     } catch {
         Write-Err "Could not start Nullion tray: $($_.Exception.Message)"
@@ -341,7 +373,10 @@ function Get-ExistingInstallHealthIssues {
             $issues += "The app source folder exists but pyproject.toml is missing."
         }
         if ((Test-Path -LiteralPath (Join-Path $sourceDir ".git")) -and (Get-Command "git" -ErrorAction SilentlyContinue)) {
+            # Windows PowerShell would stop at the first line on the error stream.
+            $ErrorActionPreference = "Continue"
             & git -C $sourceDir rev-parse --is-inside-work-tree *> $null
+            $ErrorActionPreference = "Stop"
             if ($LASTEXITCODE -ne 0) {
                 $issues += "The app source git checkout is not readable."
             }
@@ -393,16 +428,22 @@ function Invoke-ExistingInstallFreshResetOffer {
     if ($issues.Count -eq 0) { return }
 
     Write-Header "Previous install check"
-    Write-Err "The existing Nullion install looks damaged or left over from a failed setup."
+    Write-Trouble "Nullion is on this computer, but a part of it is missing or damaged." "The existing Nullion install looks damaged or left over from a failed setup."
     foreach ($issue in $issues) {
-        Write-Host "  - $issue" -ForegroundColor Yellow
+        if ($GUIDED) { Write-SetupLog "- $issue" } else { Write-Host "  - $issue" -ForegroundColor Yellow }
     }
     Write-Host ""
-    Write-Info "A fresh reset removes $NULLION_DIR, scheduled tasks, temp installer files, logs, runtime DB, .env, source, and venv."
-    if (Confirm-PromptDefaultYes "Start completely fresh and let setup clean this machine first?") {
+    Write-Detail "A fresh reset removes $NULLION_DIR, scheduled tasks, temp installer files, logs, runtime DB, .env, source, and venv."
+    if ($GUIDED) {
+        Write-Info "Press Enter, and setup tries to repair it. Your chats and settings stay."
+        $startFresh = Confirm-Prompt "Or delete everything from Nullion on this computer, also your chats, and start fresh?"
+    } else {
+        $startFresh = Confirm-PromptDefaultYes "Start completely fresh and let setup clean this machine first?"
+    }
+    if ($startFresh) {
         Reset-NullionInstallState "previous install health check failed"
     } else {
-        Write-Info "Continuing without a full reset."
+        Write-Detail "Continuing without a full reset."
     }
 }
 
@@ -411,10 +452,18 @@ function Invoke-FreshResetAfterInstallFailure {
     if ($env:NULLION_FRESH_RESET_ALREADY_TRIED -eq "true") { return $false }
 
     Write-Host ""
-    Write-Err $Reason
-    Write-Info "This can happen when a previous setup left a broken source checkout, venv, config, or runtime state behind."
-    if (-not (Confirm-PromptDefaultYes "Clean the old install completely and restart setup?")) {
-        return $false
+    if ($GUIDED) {
+        # The usual reason is the connection, and nobody should lose their chats for that.
+        Write-Trouble "A part of Nullion couldn't be downloaded or installed. Is this computer online?" $Reason
+        if (-not (Confirm-Prompt "Delete everything from Nullion on this computer, also your chats, and start fresh?")) {
+            return $false
+        }
+    } else {
+        Write-Err $Reason
+        Write-Info "This can happen when a previous setup left a broken source checkout, venv, config, or runtime state behind."
+        if (-not (Confirm-PromptDefaultYes "Clean the old install completely and restart setup?")) {
+            return $false
+        }
     }
 
     $env:NULLION_FRESH_RESET_ALREADY_TRIED = "true"
@@ -449,7 +498,13 @@ function Invoke-FreshResetAfterInstallFailure {
 
 function Read-ModelName {
     param([Parameter(Mandatory=$true)][string]$Current)
-    Write-Info "Press Enter to use the default ($Current), or type a different model name."
+    if ($GUIDED) {
+        # Without a key there is no model to choose yet.
+        if (-not "$OPENAI_KEY$ANTHROPIC_KEY") { return $Current }
+        Write-Info "Nullion suggests the model $Current. Press Enter to take it. You can change it later in Settings."
+    } else {
+        Write-Info "Press Enter to use the default ($Current), or type a different model name."
+    }
     $modelInput = Read-Host "  Model [$Current]"
     if ($modelInput) { return $modelInput.Trim() }
     return $Current
@@ -542,6 +597,36 @@ function Confirm-PromptDefaultYes {
     return (-not $ans -or $ans -match '^(y|yes)$')
 }
 
+function Test-PersonCanAnswer {
+    return ($env:NULLION_INSTALLER_SMOKE -ne "true" -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected)
+}
+
+# One question keeps everything that is already set up. Without it, each part asks for itself.
+$KEEP_ALL = $false
+# Somebody at the keyboard first sets up only what Nullion needs and then chooses how to go on.
+# $EXTRAS = $false answers the other parts with "skip", so they save what a "skip" always saved.
+$EXTRAS = $true
+$OPEN_AT = ""
+$GUIDES = "https://www.nullion.ai/how-to/"
+function Confirm-KeepExisting {
+    param([string]$Found, [Parameter(Mandatory=$true)][string]$Question)
+    if ($KEEP_ALL -or -not $EXTRAS) { return $true }
+    if ($Found) { Write-Info $Found }
+    return (Confirm-PromptDefaultYes $Question)
+}
+
+# A number from 1 to $Highest. Somebody at the keyboard gets another try, and Enter takes $Suggested.
+function Read-Choice {
+    param([int]$Highest, [string]$Suggested, [string]$Prompt)
+    if (-not $GUIDED) { return (Read-Host $Prompt) }
+    while ($true) {
+        $answer = ([string](Read-Host "  Enter a number from 1 to $Highest [$Suggested]")) -replace '\s', ''
+        if (-not $answer) { $answer = $Suggested }
+        if ($answer -match '^[1-9][0-9]?$' -and [int]$answer -le $Highest) { return $answer }
+        Write-Err "Please enter a number from 1 to $Highest."
+    }
+}
+
 function Get-EnvValue {
     param([Parameter(Mandatory=$true)][string]$Key)
     if (-not (Test-Path $NULLION_ENV_FILE)) { return "" }
@@ -593,9 +678,10 @@ function Protect-EnvFile {
             $env:USERNAME, "FullControl", "Allow")
         $acl.SetAccessRule($rule)
         Set-Acl -Path $NULLION_ENV_FILE -AclObject $acl
-        Write-Ok "Restricted configuration file access to the current user."
+        Write-Done "Restricted configuration file access to the current user."
     } catch {
-        Write-Info "Could not restrict .env permissions automatically. Setup can continue; keep $NULLION_ENV_FILE private."
+        if ($GUIDED) { Write-Info "Other people who use this computer may be able to read your settings file. Setup goes on." }
+        Write-Detail "Could not restrict .env permissions automatically. Setup can continue; keep $NULLION_ENV_FILE private."
     }
 }
 
@@ -608,13 +694,20 @@ function Format-BoolText {
 function Choose-KeyStorage {
     $existing = Get-EnvValue "NULLION_KEY_STORAGE"
     if ($existing) {
-        Write-Info "Found existing local data key storage: $existing"
-        if (Confirm-PromptDefaultYes "Keep existing encryption key storage setting?") {
+        if (Confirm-KeepExisting "Found existing local data key storage: $existing" "Keep existing encryption key storage setting?") {
             return $existing
         }
     }
 
     Write-Host ""
+    if ($GUIDED) {
+        Write-Host "  Protect your chats" -ForegroundColor White
+        Write-Host "  Nullion stores your chats and keys encrypted on this computer."
+        Write-Host "  The Credential Manager of Windows can keep the key to them. That's the safest place."
+        Write-Host ""
+        if (Confirm-PromptDefaultYes "Keep the key in the Credential Manager?") { return "system" }
+        return "local"
+    }
     Write-Host "  Local data encryption" -ForegroundColor White
     Write-Host "  Nullion encrypts local chat history and saved provider credentials."
     Write-Host "  On Windows, Nullion can protect the encryption key with Windows Credential Manager,"
@@ -640,9 +733,9 @@ function Initialize-KeyStorage {
         & $VENV_PYTHON -W ignore -m nullion.secure_storage --init --storage $Storage 1> $outputFile 2> $errorFile
         if ($LASTEXITCODE -eq 0) {
             if ($Storage -eq "system") {
-                Write-Ok "Local data key protected with Windows Credential Manager."
+                Write-Done "Local data key protected with Windows Credential Manager."
             } else {
-                Write-Ok "Local data key stored at $NULLION_DIR\chat_history.key."
+                Write-Done "Local data key stored at $NULLION_DIR\chat_history.key."
             }
             return
         }
@@ -734,7 +827,7 @@ function Save-MessagingCheckpoint {
         Set-EnvValue "NULLION_DISCORD_OPERATOR_USER_ID" $DISCORD_OPERATOR_USER_ID
     }
     if ($PHONE_ENABLED) { Set-EnvValue "NULLION_PHONE_ENABLED" $PHONE_ENABLED -Raw }
-    Write-Ok "Messaging setup checkpoint saved to $NULLION_ENV_FILE"
+    Write-Done "Messaging setup checkpoint saved to $NULLION_ENV_FILE"
 }
 
 # The ChatGPT sign-in lives in the encrypted store, which renews it. A copy in .env would go stale.
@@ -752,7 +845,7 @@ function Save-ProviderCheckpoint {
     if ($MODEL_PROVIDER) { Set-EnvValue "NULLION_MODEL_PROVIDER" $MODEL_PROVIDER }
     if ($MODEL_BASE_URL) { Set-EnvValue "NULLION_OPENAI_BASE_URL" $MODEL_BASE_URL }
     if ($MODEL_NAME) { Set-EnvValue "NULLION_MODEL" $MODEL_NAME }
-    Write-Ok "Provider setup checkpoint saved to $NULLION_ENV_FILE"
+    Write-Done "Provider setup checkpoint saved to $NULLION_ENV_FILE"
 }
 
 function Save-BrowserCheckpoint {
@@ -760,7 +853,7 @@ function Save-BrowserCheckpoint {
     if ($BROWSER_BACKEND) { Set-EnvValue "NULLION_BROWSER_BACKEND" $BROWSER_BACKEND }
     if ($BROWSER_CDP_URL) { Set-EnvValue "NULLION_BROWSER_CDP_URL" $BROWSER_CDP_URL }
     if ($BROWSER_PREFERRED) { Set-EnvValue "NULLION_BROWSER_PREFERRED" $BROWSER_PREFERRED }
-    Write-Ok "Browser setup checkpoint saved to $NULLION_ENV_FILE"
+    Write-Done "Browser setup checkpoint saved to $NULLION_ENV_FILE"
 }
 
 function Save-SearchCheckpoint {
@@ -770,7 +863,7 @@ function Save-SearchCheckpoint {
     if ($GOOGLE_SEARCH_KEY) { Set-EnvValue "NULLION_GOOGLE_SEARCH_API_KEY" $GOOGLE_SEARCH_KEY }
     if ($GOOGLE_SEARCH_CX) { Set-EnvValue "NULLION_GOOGLE_SEARCH_CX" $GOOGLE_SEARCH_CX }
     if ($PERPLEXITY_SEARCH_KEY) { Set-EnvValue "NULLION_PERPLEXITY_API_KEY" $PERPLEXITY_SEARCH_KEY }
-    Write-Ok "Search setup checkpoint saved to $NULLION_ENV_FILE"
+    Write-Done "Search setup checkpoint saved to $NULLION_ENV_FILE"
 }
 
 function Save-AccountCheckpoint {
@@ -785,7 +878,7 @@ function Save-AccountCheckpoint {
     if ($CONNECTOR_GATEWAY) { Set-EnvValue "NULLION_CONNECTOR_GATEWAY" $CONNECTOR_GATEWAY }
     if ($CUSTOM_API_BASE_URL) { Set-EnvValue "NULLION_CUSTOM_API_BASE_URL" $CUSTOM_API_BASE_URL }
     if ($CUSTOM_API_TOKEN) { Set-EnvValue "NULLION_CUSTOM_API_TOKEN" $CUSTOM_API_TOKEN }
-    Write-Ok "Account/API setup checkpoint saved to $NULLION_ENV_FILE"
+    Write-Done "Account/API setup checkpoint saved to $NULLION_ENV_FILE"
 }
 
 function Save-MediaCheckpoint {
@@ -817,7 +910,7 @@ function Save-MediaCheckpoint {
     if ($VIDEO_INPUT_ENABLED) { Set-EnvValue "NULLION_VIDEO_INPUT_ENABLED" "true" -Raw }
     if ($VIDEO_INPUT_PROVIDER) { Set-EnvValue "NULLION_VIDEO_INPUT_PROVIDER" $VIDEO_INPUT_PROVIDER }
     if ($VIDEO_INPUT_MODEL) { Set-EnvValue "NULLION_VIDEO_INPUT_MODEL" $VIDEO_INPUT_MODEL }
-    Write-Ok "Media setup checkpoint saved to $NULLION_ENV_FILE"
+    Write-Done "Media setup checkpoint saved to $NULLION_ENV_FILE"
 }
 
 function Save-SkillCheckpoint {
@@ -829,7 +922,7 @@ function Save-SkillCheckpoint {
             Set-EnvValue "NULLION_CONNECTOR_ACCESS_ENABLED" "true" -Raw
         }
     }
-    Write-Ok "Skill setup checkpoint saved to $NULLION_ENV_FILE"
+    Write-Done "Skill setup checkpoint saved to $NULLION_ENV_FILE"
 }
 
 function Format-MaskedSecret {
@@ -915,7 +1008,7 @@ function Download-WhisperCppModel {
 }
 
 function Invoke-NullionRuntimeFinalization {
-    Write-Info "Finalizing local runtime database..."
+    Write-Detail "Finalizing local runtime database..."
     $checkpointPath = Join-Path $NULLION_DIR "runtime.db"
     $code = @'
 import json
@@ -947,12 +1040,12 @@ print(json.dumps({"ok": True, "warnings": details.get("warnings") or []}, sort_k
             Remove-Item Env:NULLION_UPDATE_PREPARED -ErrorAction SilentlyContinue
         }
         if ($exitCode -eq 0) {
-            Write-Ok "Local runtime database is ready."
+            Write-Done "Local runtime database is ready."
         } else {
-            Write-Err "Could not finalize the local runtime database. Setup can continue; run Nullion once to retry migrations."
+            Write-Trouble "One step didn't work. Nullion tries it again when it starts." "Could not finalize the local runtime database. Setup can continue; run Nullion once to retry migrations."
         }
     } catch {
-        Write-Err "Could not finalize the local runtime database. Setup can continue; run Nullion once to retry migrations."
+        Write-Trouble "One step didn't work. Nullion tries it again when it starts." "Could not finalize the local runtime database. Setup can continue; run Nullion once to retry migrations."
     }
 }
 
@@ -983,8 +1076,7 @@ function Protect-EnvSecrets {
         & $VENV_PYTHON -m nullion.env_secrets $NULLION_ENV_FILE | ForEach-Object { Write-Info $_ }
         Write-Info "They can move to $NULLION_ENV_FILE.encrypted. An older version of Nullion can't read that file,"
         Write-Info "so before going back to one: $VENV_PYTHON -m nullion.env_secrets $NULLION_ENV_FILE --undo"
-        $person = $env:NULLION_INSTALLER_SMOKE -ne "true" -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
-        if (-not $person -or -not (Confirm-Prompt "Move them now?")) {
+        if (-not (Test-PersonCanAnswer) -or -not (Confirm-Prompt "Move them now?")) {
             Write-Info "They stay readable in $NULLION_ENV_FILE. The same command with --move moves them later."
             return
         }
@@ -1197,6 +1289,45 @@ function Get-BrowserStatusLabel {
     return "not detected"
 }
 
+# Brave's own release, started only if Brave signed it. Its installer may go on after the wait, so it is never stopped.
+function Install-Brave {
+    $ProgressPreference = "SilentlyContinue"
+    $setup = Join-Path ([System.IO.Path]::GetTempPath()) "brave-setup-$([guid]::NewGuid()).exe"
+    $kind = if ("$env:PROCESSOR_ARCHITECTURE $env:PROCESSOR_ARCHITEW6432" -match "ARM64") { "Arm64" } else { "" }
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/brave/brave-browser/releases/latest/download/BraveBrowserStandaloneSilentSetup$kind.exe" -OutFile $setup
+        $signature = Get-AuthenticodeSignature $setup
+        if ("$($signature.Status)" -ne "Valid" -or $signature.SignerCertificate.GetNameInfo("SimpleName", $false) -ne "Brave Software, Inc.") {
+            throw "The download isn't signed by Brave."
+        }
+        $running = Start-Process -FilePath $setup -PassThru
+        [void]$running.WaitForExit(600000)
+    } catch {
+        Write-Err "$_"
+        Write-Err "Brave couldn't be installed. Setup goes on without it."
+        return $false
+    } finally {
+        Remove-Item -Force $setup -ErrorAction SilentlyContinue
+    }
+    if (Test-BrowserInstalled "brave") {
+        Write-Ok "Brave is installed."
+        return $true
+    }
+    Write-Info "Brave isn't ready yet. Its installer may still be running."
+    return $false
+}
+
+function Request-Brave {
+    Write-Info "Brave isn't installed yet."
+    if (Test-PersonCanAnswer) {
+        Write-Info "Setup can download Brave's own installer (about 180 MB) and run it. It may take a few minutes."
+        Write-Info "Windows may ask for your permission. Your default browser stays the same. Brave's own terms apply."
+        if ((Confirm-Prompt "Install Brave now?") -and (Install-Brave)) { return }
+    }
+    Write-Info "You can get Brave here at any time: https://brave.com/download/"
+    Write-Info "Nullion uses it as soon as it's installed."
+}
+
 function Install-PlaywrightRuntime {
     if ($script:PLAYWRIGHT_RUNTIME_READY) { return $true }
     $pwPython = Join-Path $NULLION_VENV_DIR "Scripts\python.exe"
@@ -1206,17 +1337,17 @@ function Install-PlaywrightRuntime {
         return $false
     }
     try {
-        Write-Info "Installing Playwright Chromium runtime so browser automation is ready when enabled..."
-        & $pwExe install chromium
+        Write-Detail "Installing Playwright Chromium runtime so browser automation is ready when enabled..."
+        Invoke-Quietly { & $pwExe install chromium }
         if ($LASTEXITCODE -eq 0) {
             $script:PLAYWRIGHT_RUNTIME_READY = $true
-            Write-Ok "Playwright Chromium runtime ready."
+            Write-Done "Playwright Chromium runtime ready."
             return $true
         }
-        Write-Err "Could not install Playwright Chromium. Re-run 'playwright install chromium' later if browser automation fails."
+        Write-Trouble "Nullion's own browser couldn't be installed. Is this computer online?" "Could not install Playwright Chromium. Re-run 'playwright install chromium' later if browser automation fails."
         return $false
     } catch {
-        Write-Err "Could not install Playwright Chromium: $_"
+        Write-Trouble "Nullion's own browser couldn't be installed. Is this computer online?" "Could not install Playwright Chromium: $_"
         return $false
     }
 }
@@ -1580,27 +1711,33 @@ function Get-MediaProviderLabel {
 
 function Ensure-Git {
     if (Get-Command "git" -ErrorAction SilentlyContinue) {
-        Write-Ok "Found git."
+        Write-Done "Found git."
         return
     }
 
-    Write-Info "git not found. Attempting to install via winget..."
+    Write-Detail "git not found. Attempting to install via winget..."
     $winget = Get-Command "winget" -ErrorAction SilentlyContinue
     if ($winget) {
         try {
-            winget install --id Git.Git --source winget --accept-package-agreements --accept-source-agreements -e
+            if ($GUIDED) { Write-Info "Windows may ask for your permission. It's to install git, which downloads Nullion." }
+            Invoke-Quietly { winget install --id Git.Git --source winget --accept-package-agreements --accept-source-agreements -e }
             Refresh-ProcessPath
         } catch {
-            Write-Err "winget Git install failed: $_"
+            Write-Trouble "The free program git couldn't be installed." "winget Git install failed: $_"
         }
     }
 
     if (-not (Get-Command "git" -ErrorAction SilentlyContinue)) {
-        Write-Err "git is required to clone Nullion."
-        Write-Info "Install Git from https://git-scm.com/download/win, then re-run this script."
+        Write-Trouble "Nullion needs the free program git, and setup couldn't install it." "git is required to clone Nullion."
+        if ($GUIDED) {
+            Write-Info "Get it from https://git-scm.com/download/win and install it. Then run the same command again."
+        } else {
+            Write-Info "Install Git from https://git-scm.com/download/win, then re-run this script."
+        }
+        Show-SetupStopped
         exit 1
     }
-    Write-Ok "git installed."
+    Write-Done "git installed."
 }
 
 function Test-SupportedPythonVersionText {
@@ -1610,6 +1747,36 @@ function Test-SupportedPythonVersionText {
         return ($maj -eq 3 -and $min -ge 11 -and $min -le 13)
     }
     return $false
+}
+
+# Empty if this Python no longer starts, for example because the one it was made with is gone.
+function Get-VenvPythonVersion { param([Parameter(Mandatory=$true)][string]$Python)
+    # Windows PowerShell would stop at the first line on the error stream.
+    $ErrorActionPreference = "Continue"
+    try { $version = [string](& $Python --version 2>&1) } catch { return "" }
+    if ($LASTEXITCODE -ne 0) { return "" }
+    return $version
+}
+
+# The part of Nullion that only holds the program can be downloaded again. Chats and settings are never in there.
+function Repair-Source { param([Parameter(Mandatory=$true)][string]$SourceDir)
+    if (-not $GUIDED -or -not (Test-Path -LiteralPath $SourceDir)) { return }
+    if (Test-Path -LiteralPath (Join-Path $SourceDir ".git")) {
+        $ErrorActionPreference = "Continue"
+        & git "--git-dir=$(Join-Path $SourceDir '.git')" rev-parse --quiet --verify "HEAD^{tree}" *> $null
+        $ErrorActionPreference = "Stop"
+        if ($LASTEXITCODE -eq 0) { return }
+    }
+    Write-Detail "The downloaded program in $SourceDir is damaged. Downloading it again."
+    Invoke-Quietly {
+        Stop-NullionProcesses
+        Remove-PathIfExists $SourceDir "the damaged program"
+        Remove-PathIfExists $NULLION_VENV_DIR "its virtual environment"
+    }
+    if (Test-Path -LiteralPath $SourceDir) {
+        $script:WHAT_FAILED = "A damaged part of Nullion couldn't be removed. Restart the computer first."
+        throw "Could not remove $SourceDir"
+    }
 }
 
 function Backup-RuntimeBeforeInstall {
@@ -1622,7 +1789,9 @@ function Backup-RuntimeBeforeInstall {
     $temporary = $null
     try {
         if ($TargetRef) {
+            $ErrorActionPreference = "Continue"
             $script = & git -C $SourceDir show "${TargetRef}:$helper" 2>$null
+            $ErrorActionPreference = "Stop"
             if ($LASTEXITCODE -ne 0) { return }
             $temporary = [System.IO.Path]::GetTempFileName()
             Set-Content -LiteralPath $temporary -Value $script -Encoding ascii
@@ -1631,11 +1800,14 @@ function Backup-RuntimeBeforeInstall {
             $scriptPath = Join-Path $SourceDir $helper
             if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { return }
         }
-        Write-Info "Backing up the runtime database before updating..."
-        Invoke-Python $PYTHON $scriptPath $database
+        Write-Detail "Backing up the runtime database before updating..."
+        Invoke-Quietly { Invoke-Python $PYTHON $scriptPath $database }
         if ($LASTEXITCODE -ne 0) { throw "Runtime database backup failed" }
     } catch {
-        Write-Warning "Runtime database backup could not be saved. Continuing the installer."
+        if ($GUIDED) {
+            Write-Info "No safety copy of your chats could be saved before this update. Setup goes on, and your chats stay where they are."
+            Write-SetupLog "Runtime database backup could not be saved. Continuing the installer."
+        } else { Write-Warning "Runtime database backup could not be saved. Continuing the installer." }
     } finally {
         if ($temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
     }
@@ -1646,36 +1818,37 @@ function Checkout-InstallTarget {
 
     $isShallow = (& git -C $SourceDir rev-parse --is-shallow-repository 2>$null)
     if ($isShallow -eq "true") {
-        & git -C $SourceDir fetch --quiet --unshallow origin
+        Invoke-Quietly { & git -C $SourceDir fetch --quiet --unshallow origin }
         if ($LASTEXITCODE -ne 0) { throw "git fetch --unshallow failed" }
     } else {
-        & git -C $SourceDir fetch --quiet origin main
+        Invoke-Quietly { & git -C $SourceDir fetch --quiet origin main }
         if ($LASTEXITCODE -ne 0) { throw "git fetch origin main failed" }
     }
 
-    & git -C $SourceDir fetch --quiet --prune --prune-tags --force origin "refs/tags/*:refs/tags/*"
+    Invoke-Quietly { & git -C $SourceDir fetch --quiet --prune --prune-tags --force origin "refs/tags/*:refs/tags/*" }
     if ($LASTEXITCODE -ne 0) { throw "git fetch release tags failed" }
 
     if ($script:NULLION_VERSION -eq "main") {
         Backup-RuntimeBeforeInstall $SourceDir "origin/main"
-        & git -C $SourceDir reset --quiet --hard origin/main
+        Invoke-Quietly { & git -C $SourceDir reset --quiet --hard origin/main }
         if ($LASTEXITCODE -ne 0) { throw "git reset to origin/main failed" }
-        & git -C $SourceDir clean --quiet -ffd
+        Invoke-Quietly { & git -C $SourceDir clean --quiet -ffd }
         if ($LASTEXITCODE -ne 0) { throw "git clean failed" }
-        Write-Ok "Checked out main."
+        Write-Done "Checked out main."
         return
     }
 
     $latestTag = (& git -C $SourceDir describe --tags --abbrev=0 --match "v[0-9]*" origin/main)
     if (-not $latestTag) {
-        Write-Err "No release tags found in Nullion repository."
+        Write-Trouble "Nullion couldn't be downloaded. Is this computer online?" "No release tags found in Nullion repository."
+        Show-SetupStopped
         exit 1
     }
 
     Backup-RuntimeBeforeInstall $SourceDir $latestTag
-    & git -C $SourceDir reset --quiet --hard $latestTag
+    Invoke-Quietly { & git -C $SourceDir reset --quiet --hard $latestTag }
     if ($LASTEXITCODE -ne 0) { throw "git reset to $latestTag failed" }
-    & git -C $SourceDir clean --quiet -ffd
+    Invoke-Quietly { & git -C $SourceDir clean --quiet -ffd }
     if ($LASTEXITCODE -ne 0) { throw "git clean failed" }
 
     if ($latestTag.StartsWith("v")) {
@@ -1683,18 +1856,20 @@ function Checkout-InstallTarget {
     } else {
         $script:NULLION_VERSION = $latestTag
     }
-    Write-Ok "Checked out latest release $latestTag."
+    Write-Done "Checked out latest release $latestTag."
 }
 
 function Get-PythonExe {
     # Try supported well-known names in PATH first. Python 3.14+ is skipped for
     # now because Windows tray/webview dependencies do not reliably publish
     # compatible wheels yet.
+    # Windows has a stand-in for python that only writes an error. Windows PowerShell would stop there.
+    $ErrorActionPreference = "Continue"
     foreach ($candidate in @("python3.13","python3.12","python3.11","python3","python")) {
         $found = Get-Command $candidate -ErrorAction SilentlyContinue
         if ($found) {
             $raw = & $candidate --version 2>&1
-            if ($raw -match '(\d+)\.(\d+)') {
+            if ($LASTEXITCODE -eq 0 -and $raw -match '(\d+)\.(\d+)') {
                 if (Test-SupportedPythonVersionText $raw) { return $candidate }
             }
         }
@@ -1704,7 +1879,7 @@ function Get-PythonExe {
     if ($py) {
         foreach ($minor in @("13","12","11")) {
             $raw = & py "-3.$minor" --version 2>&1
-            if ($raw -match '(\d+)\.(\d+)') {
+            if ($LASTEXITCODE -eq 0 -and $raw -match '(\d+)\.(\d+)') {
                 if (Test-SupportedPythonVersionText $raw) {
                     return @("py", "-3.$minor")
                 }
@@ -1739,10 +1914,20 @@ function Format-PythonCommand {
 # banner
 Clear-Host
 Write-Host ""
-Write-Logo
-Write-Host ""
-Write-Chip "platform" "Windows"
-Write-SetupOverview
+if (Test-PersonCanAnswer) {
+    Write-Header "Welcome to Nullion"
+    Write-Host ""
+    Write-Host "  Setup first installs what Nullion needs and asks a few questions."
+    Write-Host "  If you're not sure, press Enter to take the suggested answer."
+    Write-Host ""
+    Write-Host "  After that, you continue in the Nullion UI. It opens in its own window,"
+    Write-Host "  and you set up the rest there with a few clicks, without typing commands."
+} else {
+    Write-Logo
+    Write-Host ""
+    Write-Chip "platform" "Windows"
+    Write-SetupOverview
+}
 Write-Host ""
 
 if (-not (Confirm-PromptDefaultYes "Ready to start?")) {
@@ -1750,52 +1935,75 @@ if (-not (Confirm-PromptDefaultYes "Ready to start?")) {
     exit 0
 }
 
+if (Test-PersonCanAnswer) {
+    Write-SetupLog "=== Setup started $(Get-Date) ==="
+    $GUIDED = $true
+}
+# Every error that nothing else handles ends here.
+trap {
+    if (-not $GUIDED) { break }
+    Write-SetupLog "stopped: $_"
+    Write-SetupLog "$($_.ScriptStackTrace)"
+    if ($WHAT_FAILED) { Write-Err $WHAT_FAILED }
+    Show-SetupStopped
+    exit 1
+}
+
 # Step 1: Python
-Write-Header "Step 1 of 4 - Python"
+if ($GUIDED) {
+    Write-Header "Step 1 of 3 - Installing Nullion"
+    Write-Host "  This can take several minutes. You don't need to do anything."
+    Write-Host ""
+} else {
+    Write-Header "Step 1 of 4 - Python"
+}
 
 $PYTHON = Get-PythonExe
 
 if (-not $PYTHON) {
-    Write-Info "Python 3.11-3.13 not found. Attempting to install Python 3.12 via winget..."
+    Write-Detail "Python 3.11-3.13 not found. Attempting to install Python 3.12 via winget..."
 
     $winget = Get-Command "winget" -ErrorAction SilentlyContinue
     if ($winget) {
         try {
-            winget install --id Python.Python.3.12 --source winget --accept-package-agreements --accept-source-agreements -e
+            if ($GUIDED) { Write-Info "Windows may ask for your permission. It's to install Python, which Nullion runs on." }
+            Invoke-Quietly { winget install --id Python.Python.3.12 --source winget --accept-package-agreements --accept-source-agreements -e }
             Refresh-ProcessPath
             $PYTHON = Get-PythonExe
             if ($PYTHON) {
-                Write-Ok "Python installed via winget."
+                Write-Done "Python installed via winget."
             }
         } catch {
-            Write-Err "winget install failed: $_"
+            Write-Trouble "Python couldn't be installed." "winget install failed: $_"
         }
     }
 
     if (-not $PYTHON) {
-        Write-Err "Could not install Python automatically."
+        Write-Trouble "Nullion runs on Python, and setup couldn't install it." "Could not install Python automatically."
         Write-Host ""
         Write-Info "Please install Python 3.12 from https://python.org/downloads/release/python-312/"
         Write-Info "Do not use Python 3.14 for this install yet; some Windows wheels are not ready."
         Write-Info "Tick 'Add Python to PATH' during install, then re-run this script."
+        Show-SetupStopped
         exit 1
     }
 }
 
 $pyVersion = Invoke-Python $PYTHON --version 2>&1
 $pythonDisplay = Format-PythonCommand $PYTHON
-Write-Ok "Using $pythonDisplay ($pyVersion)"
+Write-Done "Using $pythonDisplay ($pyVersion)"
 
 Invoke-ExistingInstallFreshResetOffer
 
 # Step 2: Install Nullion
-Write-Header "Step 2 of 4 - Installing Nullion"
+if ($GUIDED) { Write-Ok "Your computer is ready" } else { Write-Header "Step 2 of 4 - Installing Nullion" }
 
 New-Item -ItemType Directory -Path $NULLION_DIR    -Force | Out-Null
 New-Item -ItemType Directory -Path $NULLION_LOG_DIR -Force | Out-Null
 # While this file is new, a click on the icon does not start Nullion from half-replaced files.
 New-Item -ItemType File -Path (Join-Path $NULLION_DIR "installing") -Force | Out-Null
 
+$WHAT_FAILED = "Nullion couldn't be downloaded. Is this computer online?"
 # If running from inside a cloned repo, install from there. When the installer is
 # piped through `irm ... | iex`, PowerShell runs it as a script block with no
 # backing file path.
@@ -1807,20 +2015,21 @@ $SCRIPT_DIR = if ($scriptPath) { Split-Path -Parent $scriptPath } else { $null }
 $SOURCE_DIR = $null
 if ($SCRIPT_DIR -and (Test-Path (Join-Path $SCRIPT_DIR "pyproject.toml"))) {
     $SOURCE_DIR = $SCRIPT_DIR
-    Write-Info "Installing from local source at $SOURCE_DIR"
+    Write-Detail "Installing from local source at $SOURCE_DIR"
     Backup-RuntimeBeforeInstall $SOURCE_DIR
 } else {
-    Write-Info "Cloning Nullion from GitHub..."
+    Write-Detail "Cloning Nullion from GitHub..."
     Ensure-Git
     $SOURCE_DIR = Join-Path $NULLION_DIR "src"
     Push-Location $NULLION_DIR
     try {
+        Repair-Source $SOURCE_DIR
         if (Test-Path (Join-Path $SOURCE_DIR ".git")) {
             git -C $SOURCE_DIR remote set-url origin $REPO_URL 2>$null
             Checkout-InstallTarget $SOURCE_DIR
         } else {
-            git clone --quiet $REPO_URL $SOURCE_DIR
-            Write-Ok "Cloned."
+            Invoke-Quietly { git clone --quiet $REPO_URL $SOURCE_DIR }
+            Write-Done "Cloned."
             Checkout-InstallTarget $SOURCE_DIR
         }
     } finally {
@@ -1828,16 +2037,19 @@ if ($SCRIPT_DIR -and (Test-Path (Join-Path $SCRIPT_DIR "pyproject.toml"))) {
     }
 }
 
+if ($GUIDED) { Write-Ok "Nullion is downloaded" }
+$WHAT_FAILED = "Nullion couldn't be installed."
+
 $VENV_PYTHON = Join-Path $NULLION_VENV_DIR "Scripts\python.exe"
 if (Test-Path $NULLION_VENV_DIR) {
     $recreateVenv = $false
     if (-not (Test-Path $VENV_PYTHON)) {
-        Write-Info "Existing virtual environment is incomplete. Recreating it."
+        Write-Detail "Existing virtual environment is incomplete. Recreating it."
         $recreateVenv = $true
     } else {
-        $venvVersion = & $VENV_PYTHON --version 2>&1
+        $venvVersion = Get-VenvPythonVersion $VENV_PYTHON
         if (-not (Test-SupportedPythonVersionText $venvVersion)) {
-            Write-Info "Existing virtual environment uses unsupported Python ($venvVersion). Recreating it."
+            Write-Detail "Existing virtual environment uses unsupported Python ($venvVersion). Recreating it."
             $recreateVenv = $true
         }
     }
@@ -1847,9 +2059,9 @@ if (Test-Path $NULLION_VENV_DIR) {
 }
 
 if (-not (Test-Path $NULLION_VENV_DIR)) {
-    Write-Info "Creating virtual environment..."
-    Invoke-Python $PYTHON -m venv $NULLION_VENV_DIR
-    Write-Ok "Virtual environment created."
+    Write-Detail "Creating virtual environment..."
+    Invoke-Quietly { Invoke-Python $PYTHON -m venv $NULLION_VENV_DIR }
+    Write-Done "Virtual environment created."
 }
 
 $NULLION_SCRIPTS_DIR = Join-Path $NULLION_VENV_DIR "Scripts"
@@ -1860,34 +2072,55 @@ $NULLION_SLACK_EXE = Join-Path $NULLION_SCRIPTS_DIR "nullion-slack.exe"
 $NULLION_DISCORD_EXE = Join-Path $NULLION_SCRIPTS_DIR "nullion-discord.exe"
 
 try {
-    Write-Info "Installing dependencies (this may take a minute)..."
-    & $VENV_PYTHON -m ensurepip --upgrade
+    Write-Detail "Installing dependencies (this may take a minute)..."
+    Invoke-Quietly { & $VENV_PYTHON -m ensurepip --upgrade }
     if ($LASTEXITCODE -ne 0) { throw "Could not bootstrap pip in the virtual environment." }
-    & $VENV_PYTHON -m pip install --quiet --no-cache-dir --upgrade pip
+    Invoke-Quietly { & $VENV_PYTHON -m pip install --quiet --no-cache-dir --upgrade pip }
     if ($LASTEXITCODE -ne 0) { throw "Could not upgrade pip in the virtual environment." }
     Install-WindowsProxyToolsWheel
-    & $VENV_PYTHON -m pip install --quiet --no-cache-dir -e $SOURCE_DIR
+    Invoke-Quietly { & $VENV_PYTHON -m pip install --quiet --no-cache-dir -e $SOURCE_DIR }
     if ($LASTEXITCODE -ne 0) { throw "Nullion dependency install failed." }
-    & $VENV_PYTHON -c "import PIL; import pypdf; import pypdfium2; import pdfplumber"
+    Invoke-Quietly { & $VENV_PYTHON -c "import PIL; import pypdf; import pypdfium2; import pdfplumber" }
     if ($LASTEXITCODE -ne 0) { throw "PDF runtime dependency check failed." }
 } catch {
     if (-not (Invoke-FreshResetAfterInstallFailure $_.Exception.Message)) {
+        $WHAT_FAILED = ""
         throw
     }
 }
 Test-NullionInstalledEntrypoints
 Remove-Item -Force (Join-Path $NULLION_DIR "installing") -ErrorAction SilentlyContinue
-Write-Ok "Nullion installed."
+Write-Ok $(if ($GUIDED) { "Nullion is installed" } else { "Nullion installed." })
 Add-UserPathEntry $NULLION_SCRIPTS_DIR
 
-if (-not (Install-PlaywrightRuntime)) { throw "Visual browser navigation setup failed." }
+$WHAT_FAILED = ""
+if (-not (Install-PlaywrightRuntime)) {
+    if ($GUIDED) { Write-Host "  Setup stops here, because Nullion needs that browser to open websites." }
+    throw "Visual browser navigation setup failed."
+}
 
+# Everything that an earlier setup saved. A setup that was stopped halfway saved only some of it.
+$SETUP_COMPLETE = [bool](Get-EnvValue "NULLION_MODEL_PROVIDER")
+$SOMETHING_THERE = $SETUP_COMPLETE
+foreach ($part in @("PROVIDER", "BROWSER", "SEARCH", "ACCOUNT", "MEDIA")) {
+    if ((Get-EnvValue "NULLION_SETUP_${part}_DONE") -eq "true") { $SOMETHING_THERE = $true } else { $SETUP_COMPLETE = $false }
+}
+$PLUGINS_BEFORE = Get-EnvValue "NULLION_ENABLED_PLUGINS"
+if ($GUIDED -and $SOMETHING_THERE) {
+    Write-Host ""
+    Write-Host "  Nullion already has settings on this computer."
+    $KEEP_ALL = Confirm-PromptDefaultYes "Keep all of them?"
+}
+
+$WHAT_FAILED = "The key for your chats couldn't be created. If you chose the Credential Manager, answer n there next time."
 $NULLION_KEY_STORAGE = Choose-KeyStorage
 Initialize-KeyStorage $NULLION_KEY_STORAGE
+$WHAT_FAILED = ""
 if (Test-Path "$NULLION_ENV_FILE.encrypted") {
     $script:EnvSecretsLent = $true
 } elseif (Test-Path $NULLION_ENV_FILE) {
-    $script:EnvSecretsReadableBefore = -not ([string](& $VENV_PYTHON -m nullion.env_secrets $NULLION_ENV_FILE)).StartsWith("0 ")
+    # If it can't be counted, there may be some. In quotes, no answer is an empty text and not a missing value.
+    $script:EnvSecretsReadableBefore = -not "$(& $VENV_PYTHON -m nullion.env_secrets $NULLION_ENV_FILE)".StartsWith("0 ")
 }
 try {
 # Setup would ask for everything again and then save without the keys it could not read.
@@ -1896,17 +2129,21 @@ if ($script:EnvSecretsLent -and -not (Move-EnvSecrets @("--undo", "--keep") -Qui
 }
 
 # Step 3: Capabilities
-Write-Header "Step 3 of 4 - Capabilities (optional)"
+if (-not $GUIDED) {
+    Write-Header "Step 3 of 4 - Capabilities (optional)"
 
-Write-Host ""
-Write-Host "  Nullion's web dashboard runs at http://localhost:$NULLION_WEB_PORT - no setup needed."
-Write-Host ""
-Write-Host "  Next you can enable optional capabilities: messaging apps, AI provider,"
-Write-Host "  browser/search access, account/API tools, media tools, and skill packs."
-Write-Host ""
-Write-Host "  First, choose any messaging apps you want to connect."
-Write-Host ""
+    Write-Host ""
+    Write-Host "  Nullion's web dashboard runs at http://localhost:$NULLION_WEB_PORT - no setup needed."
+    Write-Host ""
+    Write-Host "  Next you can enable optional capabilities: messaging apps, AI provider,"
+    Write-Host "  browser/search access, account/API tools, media tools, and skill packs."
+    Write-Host ""
+    Write-Host "  First, choose any messaging apps you want to connect."
+    Write-Host ""
+}
 
+# Each part is a block that runs in this scope, so the order can differ and the names stay the same.
+$SetupMessaging = {
 $BOT_TOKEN        = ""
 $CHAT_ID          = ""
 $TELEGRAM_ENABLED = $false
@@ -1938,8 +2175,7 @@ $PHONE_SERVER = Get-EnvValue "NULLION_PHONE_SERVER"
 if ("$ExistingTelegramToken$ExistingSlackBotToken$ExistingDiscordBotToken" -or ($PHONE_ENABLED -eq "true")) {
     $ExistingMessagingSummary = Get-ExistingMessagingSummary
     if (-not $ExistingMessagingSummary) { $ExistingMessagingSummary = "configured" }
-    Write-Info "Found existing messaging settings in ${NULLION_ENV_FILE}: $ExistingMessagingSummary."
-    if (Confirm-PromptDefaultYes "Use existing messaging setup instead of setting it up again?") {
+    if (Confirm-KeepExisting "Found existing messaging settings in ${NULLION_ENV_FILE}: $ExistingMessagingSummary." "Use existing messaging setup instead of setting it up again?") {
         $SKIP_MESSAGING_SETUP = $true
         if (($ExistingTelegramEnabled -eq "true") -or "$ExistingTelegramToken$ExistingTelegramChatId") {
             $TELEGRAM_ENABLED = $true
@@ -1958,24 +2194,28 @@ if ("$ExistingTelegramToken$ExistingSlackBotToken$ExistingDiscordBotToken" -or (
             $DISCORD_BOT_TOKEN = $ExistingDiscordBotToken
             $DISCORD_OPERATOR_USER_ID = $ExistingDiscordOperatorUserId
         }
-        Write-Ok "Using existing messaging setup."
+        Write-Done "Using existing messaging setup."
     }
 }
 
 if (-not $SKIP_MESSAGING_SETUP) {
+if ($EXTRAS) {
 Write-Host "  Choose messaging apps to configure:" -ForegroundColor White
 Write-MenuItem "1" "Telegram" "Best mobile setup, voice notes, and direct chats" "[recommended]"
-Write-MenuItem "2" "Slack" "Team workspace messaging through Slack Socket Mode"
-Write-MenuItem "3" "Discord" "Server/community bot with Message Content intent"
+Write-MenuItem "2" "Slack" "For a team that already uses Slack"
+Write-MenuItem "3" "Discord" "For your own Discord server"
 Write-MenuItem "4" "Phone app (Beta)" "Nullion on your phone, without another chat app. Needs a free Cloudflare account"
-Write-MenuItem "5" "Skip" "Set up messaging later from the web dashboard"
+Write-MenuItem "5" "Skip" "Set up chat apps later in Nullion"
 Write-Host ""
 $MESSAGING_CHOICES = (Read-Host "  Select one or more [1]").Trim().ToLower() -replace '\s',''
 if (-not $MESSAGING_CHOICES) { $MESSAGING_CHOICES = "1" }
+} else {
+    $MESSAGING_CHOICES = "5"
+}
 
 if ($MESSAGING_CHOICES -match '5|skip|none') {
     $MESSAGING_CHOICES = ""
-    Write-Ok "Skipped messaging apps. You can set them up later from the web dashboard at http://localhost:$NULLION_WEB_PORT"
+    Write-Done "Skipped messaging apps. You can set them up later from the web dashboard at http://localhost:$NULLION_WEB_PORT"
 }
 
 if (($MESSAGING_CHOICES -match '1') -or ($MESSAGING_CHOICES -match 'telegram')) {
@@ -2107,10 +2347,14 @@ if (($MESSAGING_CHOICES -match '4') -or ($MESSAGING_CHOICES -match 'phone')) {
 }
 
 Save-MessagingCheckpoint
+}
 
 # Model provider
-Write-Host ""
-Write-Host "  Choose your AI provider:" -ForegroundColor White
+$SetupProvider = {
+if (-not $GUIDED) {
+    Write-Host ""
+    Write-Host "  Choose your AI provider:" -ForegroundColor White
+}
 $ANTHROPIC_KEY   = ""
 $OPENAI_KEY      = ""
 $MODEL_PROVIDER  = ""
@@ -2126,54 +2370,63 @@ $ExistingAnthropicKey = Get-EnvValue "ANTHROPIC_API_KEY"
 $ExistingStoredProvider = Get-StoredCredentialValue "provider"
 $ExistingStoredKey = Get-StoredCredentialValue "api_key_prefix"
 if ("$ExistingModelProvider$ExistingModelName$ExistingOpenAiKey$ExistingAnthropicKey") {
-    Write-Ok "Found existing AI provider settings: $(Get-ExistingAiProviderSummary)"
-    if (Confirm-PromptDefaultYes "Use existing AI provider setup instead of setting it up again?") {
+    if (-not $KEEP_ALL) { Write-Ok "Found existing AI provider settings: $(Get-ExistingAiProviderSummary)" }
+    if (Confirm-KeepExisting "" "Use existing AI provider setup instead of setting it up again?") {
         $SKIP_PROVIDER_SETUP = $true
         $MODEL_PROVIDER = $ExistingModelProvider
         $MODEL_BASE_URL = $ExistingModelBaseUrl
         $MODEL_NAME = $ExistingModelName
         $OPENAI_KEY = $ExistingOpenAiKey
         $ANTHROPIC_KEY = $ExistingAnthropicKey
-        Write-Ok "Using existing AI provider setup."
+        Write-Done "Using existing AI provider setup."
     }
 }
 
 if ((-not $SKIP_PROVIDER_SETUP) -and $ExistingStoredProvider -and $ExistingStoredKey) {
-    Write-Ok "Found existing encrypted credentials for: $ExistingStoredProvider"
-    if (Confirm-PromptDefaultYes "Keep existing credentials and skip provider setup?") {
+    if (-not $KEEP_ALL) { Write-Ok "Found existing encrypted credentials for: $ExistingStoredProvider" }
+    if (Confirm-KeepExisting "" "Keep existing credentials and skip provider setup?") {
         $SKIP_PROVIDER_SETUP = $true
         $MODEL_PROVIDER = $ExistingStoredProvider
         $MODEL_BASE_URL = Get-StoredCredentialValue "base_url"
         $MODEL_NAME = Get-StoredCredentialValue "model"
         $OPENAI_KEY = Get-StoredCredentialValue "api_key"
-        Write-Ok "Using existing encrypted credentials."
+        Write-Done "Using existing encrypted credentials."
     }
 }
 
 if (-not $SKIP_PROVIDER_SETUP) {
-Write-MenuItem "1" "OpenAI" "GPT-5.5, GPT-4.5, GPT-4o, o4-mini..." "[recommended]"
-Write-MenuItem "2" "Anthropic" "Claude Opus 4.6, Sonnet 4.6..."
-Write-MenuItem "3" "OpenRouter" "GPT, Gemini, Llama, Claude, DeepSeek, and many more" "[broadest]"
-Write-MenuItem "4" "Google Gemini" "Gemini models through the OpenAI-compatible API"
-Write-MenuItem "5" "Ollama local" "OpenAI-compatible localhost endpoint; private and low-cost"
+if ($GUIDED) {
+    Write-Host ""
+    Write-Host "  Choose your AI provider:" -ForegroundColor White
+    Write-Host "  Nullion itself is free. The AI you choose may cost money or need a subscription."
+}
+Write-MenuItem "1" "OpenAI" "GPT models, with your ChatGPT account or a key" "[recommended]"
+Write-MenuItem "2" "Anthropic" "Claude models, with a key"
+Write-MenuItem "3" "OpenRouter" "One key for GPT, Gemini, Claude and many more"
+Write-MenuItem "4" "Google Gemini" "Gemini models, with a key"
+Write-MenuItem "5" "Ollama local" "Runs on this computer and stays private. Needs the free program Ollama"
 Write-MenuItem "6" "Groq" "Fast hosted inference"
 Write-MenuItem "7" "Mistral" "Mistral and Pixtral models"
 Write-MenuItem "8" "DeepSeek" "DeepSeek chat and reasoning models"
 Write-MenuItem "9" "xAI" "Grok models"
 Write-MenuItem "10" "Together AI" "Open-source model hosting"
-Write-MenuItem "11" "Local / custom endpoint" "vLLM, LM Studio, LiteLLM, or any compatible URL"
+Write-MenuItem "11" "Local / custom endpoint" "For experts: your own AI server"
 Write-Host ""
-$providerChoice = Read-Host "  Enter 1-11"
+$providerChoice = Read-Choice 11 "1" "  Enter 1-11"
 switch ($providerChoice) {
     "1" {
         $MODEL_PROVIDER = "openai"
         $MODEL_NAME = "gpt-5.5"
         Write-Host ""
-        Write-Host "  How would you like to authenticate with OpenAI?" -ForegroundColor White
-        Write-MenuItem "1" "API key" "Paste a key from platform.openai.com"
-        Write-MenuItem "2" "OAuth" "Sign in with your OpenAI account in the browser"
+        Write-Host "  How would you like to sign in to OpenAI?" -ForegroundColor White
+        Write-MenuItem "1" "API key" "Paste a key from platform.openai.com. OpenAI charges for what you use"
+        if ($GUIDED) {
+            Write-MenuItem "2" "ChatGPT account" "Sign in on the page that opens. The limits of your plan apply" "[recommended]"
+        } else {
+            Write-MenuItem "2" "OAuth" "Sign in with your OpenAI account in the browser"
+        }
         Write-Host ""
-        $openAiAuthChoice = Read-Host "  Enter 1 or 2"
+        $openAiAuthChoice = Read-Choice 2 "2" "  Enter 1 or 2"
         Write-Host ""
 
         if ($openAiAuthChoice -eq "2") {
@@ -2188,11 +2441,11 @@ switch ($providerChoice) {
                     if ($token) {
                         $MODEL_PROVIDER = "codex"
                         $OPENAI_KEY = $token
-                        Write-Ok "Authenticated via OAuth."
+                        Write-Ok $(if ($GUIDED) { "You're signed in." } else { "Authenticated via OAuth." })
                     }
                 }
             } catch {
-                Write-Err "OAuth failed: $_"
+                if ($GUIDED) { Write-SetupLog "OAuth failed: $_" } else { Write-Err "OAuth failed: $_" }
             } finally {
                 if ($null -eq $oldPythonPath) {
                     Remove-Item Env:\PYTHONPATH -ErrorAction SilentlyContinue
@@ -2202,7 +2455,7 @@ switch ($providerChoice) {
                 Remove-Item -Force $tokenFile -ErrorAction SilentlyContinue
             }
             if (-not $OPENAI_KEY) {
-                Write-Err "OAuth failed or did not return a token. Falling back to API key."
+                Write-Trouble "The sign-in didn't work. You can paste a key instead, or press Enter and sign in later in Nullion." "OAuth failed or did not return a token. Falling back to API key."
                 $openAiAuthChoice = "1"
             }
         }
@@ -2213,6 +2466,7 @@ switch ($providerChoice) {
                 $secure = Read-Host "  Paste your OpenAI API key (hidden)" -AsSecureString
                 $plain  = [Runtime.InteropServices.Marshal]::PtrToStringBSTR(
                               [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
+                if ($GUIDED -and -not $plain) { break }
                 if ($plain -match '^sk-') {
                     $OPENAI_KEY = $plain
                     Write-Ok "Key accepted."
@@ -2233,6 +2487,7 @@ switch ($providerChoice) {
             $secure = Read-Host "  Paste your Anthropic API key (hidden)" -AsSecureString
             $plain  = [Runtime.InteropServices.Marshal]::PtrToStringBSTR(
                           [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
+            if ($GUIDED -and -not $plain) { break }
             if ($plain -match '^sk-ant-') {
                 $ANTHROPIC_KEY = $plain
                 Write-Ok "Key accepted."
@@ -2252,6 +2507,7 @@ switch ($providerChoice) {
             $secure = Read-Host "  Paste your OpenRouter API key (hidden)" -AsSecureString
             $plain  = [Runtime.InteropServices.Marshal]::PtrToStringBSTR(
                           [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
+            if ($GUIDED -and -not $plain) { break }
             if ($plain -match '^sk-or-') {
                 $OPENAI_KEY = $plain
                 Write-Ok "Key accepted."
@@ -2271,7 +2527,7 @@ switch ($providerChoice) {
         $OPENAI_KEY = [Runtime.InteropServices.Marshal]::PtrToStringBSTR(
             [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
         $MODEL_NAME = Read-ModelName $MODEL_NAME
-        Write-Ok "Gemini selected."
+        if (-not $GUIDED) { Write-Ok "Gemini selected." }
     }
     "5" {
         $MODEL_PROVIDER = "ollama"
@@ -2351,15 +2607,26 @@ switch ($providerChoice) {
         Write-Info "You can finish model setup later in the web dashboard Settings."
     }
 }
+if ($GUIDED -and -not "$OPENAI_KEY$ANTHROPIC_KEY") {
+    # Somebody pressed Enter instead of pasting a key.
+    $MODEL_PROVIDER = ""
+    $MODEL_BASE_URL = ""
+    $MODEL_NAME = ""
+    Write-Info "You can connect your AI later in Nullion, in Settings > Model. It can't answer before that."
+}
 }
 
 Save-ProviderCheckpoint
+}
 
 # Browser setup
+$SetupBrowser = {
+if (-not $KEEP_ALL) {
 Write-Host ""
-Write-Host "  Would you like Nullion to control a browser?" -ForegroundColor White
-Write-Host "  This lets it browse the web, fill forms, and take screenshots on your behalf."
+Write-Host "  Which browser should Nullion use?" -ForegroundColor White
+Write-Host "  Nullion uses it to look things up and fill in forms for you."
 Write-Host ""
+}
 $BROWSER_BACKEND = ""
 $BROWSER_CDP_URL = ""
 $BROWSER_PREFERRED = ""
@@ -2370,25 +2637,26 @@ $ExistingBrowserBackend = Get-EnvValue "NULLION_BROWSER_BACKEND"
 $ExistingBrowserCdpUrl = Get-EnvValue "NULLION_BROWSER_CDP_URL"
 $ExistingBrowserPreferred = Get-EnvValue "NULLION_BROWSER_PREFERRED"
 if ("$ExistingBrowserBackend$ExistingBrowserCdpUrl$ExistingBrowserPreferred") {
-    Write-Info "Found existing browser setup: $ExistingBrowserPreferred$ExistingBrowserBackend"
-    if (Confirm-PromptDefaultYes "Use existing browser setup instead of setting it up again?") {
+    if (Confirm-KeepExisting "Found existing browser setup: $ExistingBrowserPreferred$ExistingBrowserBackend" "Use existing browser setup instead of setting it up again?") {
         $SKIP_BROWSER_SETUP = $true
         $BROWSER_BACKEND = $ExistingBrowserBackend
         $BROWSER_CDP_URL = $ExistingBrowserCdpUrl
         $BROWSER_PREFERRED = $ExistingBrowserPreferred
-        Write-Ok "Using existing browser setup."
+        Write-Done "Using existing browser setup."
     }
 }
 
 if (-not $SKIP_BROWSER_SETUP) {
 $BraveStatus = Get-BrowserStatusLabel "brave"
 $ChromeStatus = Get-BrowserStatusLabel "chrome"
-Write-MenuItem "1" "Attach to Brave" "Uses your existing Brave window ($BraveStatus)" "[recommended]"
-Write-MenuItem "2" "Attach to Chrome" "Uses your existing Chrome window ($ChromeStatus)"
-Write-MenuItem "3" "Headless" "Invisible Chromium running in the background"
-Write-MenuItem "4" "None" "No browser access"
+$BraveDetail = "You can watch what Nullion does ($BraveStatus)"
+if ($BraveStatus -ne "installed") { $BraveDetail = "Not installed yet, setup can install it for you" }
+Write-MenuItem "1" "Brave" $BraveDetail "[recommended]"
+Write-MenuItem "2" "Chrome" "You can watch what Nullion does ($ChromeStatus)"
+Write-MenuItem "3" "Invisible" "Nullion's own browser works in the background"
+Write-MenuItem "4" "None" "Nullion can't open websites"
 Write-Host ""
-$BrowserChoice = Read-Host "  Enter 1, 2, 3, or 4"
+$BrowserChoice = Read-Choice 4 "1" "  Enter 1, 2, 3, or 4"
 switch ($BrowserChoice) {
     "1" {
         $BROWSER_BACKEND = "auto"
@@ -2396,7 +2664,7 @@ switch ($BrowserChoice) {
         $BROWSER_PREFERRED = "brave"
         Write-Ok "Brave selected."
         if (-not (Test-BrowserInstalled "brave")) {
-            Write-Info "Brave was not detected. Install Brave or choose another browser if attach fails."
+            Request-Brave
         }
         $BrowserNote = "Browser automation will attach to Brave on port 9222 if available, otherwise Nullion will open a visible automation window."
     }
@@ -2425,10 +2693,34 @@ switch ($BrowserChoice) {
 }
 
 Save-BrowserCheckpoint
+}
+
+# How to go on
+$ChooseHowToGoOn = {
+if ($KEEP_ALL -and $SETUP_COMPLETE) {
+    $EXTRAS = $false
+} else {
+    Write-Host ""
+    Write-Ok "That's all Nullion needs."
+    Write-Host "  How would you like to go on?" -ForegroundColor White
+    Write-MenuItem "1" "Continue in the Nullion UI" "It opens in its own window. Everything else is a few clicks there, any time" "[recommended]"
+    Write-MenuItem "2" "Continue here" "Chat apps, search, email, voice and pictures, step by step"
+    Write-Host ""
+    Write-Host "  Guides with pictures: $GUIDES" -ForegroundColor Cyan
+    Write-Host ""
+    if ((Read-Choice 2 "1" "") -eq "1") {
+        $EXTRAS = $false
+        $OPEN_AT = "#setup"
+    }
+}
+}
 
 # Search provider setup
+$SetupSearch = {
+if ($EXTRAS) {
 Write-Host ""
 Write-Host "  Choose your search provider:" -ForegroundColor White
+}
 $SEARCH_PROVIDER = "builtin_search_provider"
 $BRAVE_SEARCH_KEY = ""
 $GOOGLE_SEARCH_KEY = ""
@@ -2443,27 +2735,30 @@ $ExistingGoogleSearchCx = Get-EnvValue "NULLION_GOOGLE_SEARCH_CX"
 $ExistingPerplexitySearchKey = Get-EnvValue "NULLION_PERPLEXITY_API_KEY"
 if ($ExistingProviderBindings -match 'search_plugin=([^,]+)') {
     $ExistingSearchProvider = $Matches[1]
-    Write-Info "Found existing search provider: $ExistingSearchProvider"
-    if (Confirm-PromptDefaultYes "Use existing search setup instead of setting it up again?") {
+    if (Confirm-KeepExisting "Found existing search provider: $ExistingSearchProvider" "Use existing search setup instead of setting it up again?") {
         $SKIP_SEARCH_SETUP = $true
         $SEARCH_PROVIDER = $ExistingSearchProvider
         $BRAVE_SEARCH_KEY = $ExistingBraveSearchKey
         $GOOGLE_SEARCH_KEY = $ExistingGoogleSearchKey
         $GOOGLE_SEARCH_CX = $ExistingGoogleSearchCx
         $PERPLEXITY_SEARCH_KEY = $ExistingPerplexitySearchKey
-        Write-Ok "Using existing search setup."
+        Write-Done "Using existing search setup."
     }
 }
 
 if (-not $SKIP_SEARCH_SETUP) {
+if ($EXTRAS) {
 Write-Info "Search works without a key. A search API key makes it faster and more reliable. Providers can charge for searches, so check their prices first."
-Write-MenuItem "1" "Brave Search API" "Fast live search results; needs an API key" "[default]"
-Write-MenuItem "2" "Built-in browser search (free)" "No extra key; uses the browser instead of direct fetch"
+Write-MenuItem "1" "Brave Search API" "Faster, needs a key from Brave" $(if ($GUIDED) { "" } else { "[default]" })
+Write-MenuItem "2" "Built-in browser search (free)" "Works right away, nothing to set up" $(if ($GUIDED) { "[recommended]" } else { "" })
 Write-MenuItem "3" "Google Custom Search API" "Existing customers only; Google ends it on January 1, 2027"
-Write-MenuItem "4" "Perplexity Search API" "Ranked AI-oriented web results"
-Write-MenuItem "5" "DuckDuckGo Instant Answers" "Legacy keyless adapter; browser remains the default fallback"
+Write-MenuItem "4" "Perplexity Search API" "Faster, needs a key from Perplexity"
+Write-MenuItem "5" "DuckDuckGo Instant Answers" "Older way without a key; the browser does most of the work"
 Write-Host ""
-$SearchChoice = Read-Host "  Enter 1, 2, 3, 4, or 5"
+$SearchChoice = Read-Choice 5 "2" "  Enter 1, 2, 3, 4, or 5"
+} else {
+    $SearchChoice = "2"
+}
 switch ($SearchChoice) {
     { $_ -eq "" -or $_ -eq "1" } {
         $SEARCH_PROVIDER = "brave_search_provider"
@@ -2476,7 +2771,7 @@ switch ($SearchChoice) {
     }
     "2" {
         $SEARCH_PROVIDER = "builtin_search_provider"
-        Write-Info "Using the built-in browser search. You can add a search API key later in Settings."
+        Write-Detail "Using the built-in browser search. You can add a search API key later in Settings."
     }
     "3" {
         $SEARCH_PROVIDER = "google_custom_search_provider"
@@ -2506,14 +2801,23 @@ switch ($SearchChoice) {
 }
 
 Save-SearchCheckpoint
+}
 
 # Account / API tools setup
+$SetupAccounts = {
+if ($GUIDED -and $EXTRAS) {
+Write-Host ""
+Write-Host "  Would you like to connect your email or other services?" -ForegroundColor White
+Write-Host "  This part is for experts. In Nullion you connect them in Settings > Connections."
+Write-Host ""
+} elseif (-not $GUIDED) {
 Write-Host ""
 Write-Host "  Choose account/API tools to enable:" -ForegroundColor White
 Write-Host "  These add account-aware tools. Native support is available for Gmail/Google"
 Write-Host "  Calendar; connector gateways can bridge other apps when they expose a"
 Write-Host "  compatible HTTP API."
 Write-Host ""
+}
 
 $EMAIL_CALENDAR_ENABLED = $false
 $CONNECTOR_CREDENTIALS_ENABLED = $false
@@ -2547,8 +2851,7 @@ if ("$MATON_API_KEY$COMPOSIO_API_KEY$NANGO_SECRET_KEY$ACTIVEPIECES_API_KEY$N8N_A
     $CONNECTOR_SKILLS_ENABLED = $true
 }
 if (",$ExistingEnabledPlugins," -match ',(email_plugin|calendar_plugin),' -or $CONNECTOR_SKILLS_ENABLED) {
-    Write-Info "Found existing account/API tools setup."
-    if (Confirm-PromptDefaultYes "Use existing account/API setup instead of setting it up again?") {
+    if (Confirm-KeepExisting "Found existing account/API tools setup." "Use existing account/API setup instead of setting it up again?") {
         if ((Get-EnvValue "NULLION_PROVIDER_BINDINGS") -match 'email_plugin=custom_api_provider') {
             $CUSTOM_EMAIL_API_ENABLED = $true
         } elseif (",$ExistingEnabledPlugins," -match ',(email_plugin|calendar_plugin),') {
@@ -2559,17 +2862,21 @@ if (",$ExistingEnabledPlugins," -match ',(email_plugin|calendar_plugin),' -or $C
             $CONNECTOR_CREDENTIALS_ENABLED = $true
             $CONNECTOR_SKILLS_ENABLED = $true
         }
-        Write-Ok "Using existing account/API setup."
+        Write-Done "Using existing account/API setup."
     }
 }
 
 if ((-not $EMAIL_CALENDAR_ENABLED) -and (-not $CUSTOM_EMAIL_API_ENABLED) -and (-not $CONNECTOR_CREDENTIALS_ENABLED)) {
-    Write-MenuItem "1" "Gmail" "Local setup with Himalaya; use a connector for Google Calendar" "[recommended]"
-    Write-MenuItem "2" "Connector skill credentials" "Maton, Composio, Nango, Activepieces, n8n, or custom gateway"
-    Write-MenuItem "3" "Custom email API bridge" "Bind Nullion email tools to your own HTTP bridge"
-    Write-MenuItem "4" "Skip" "Set up account/API tools later in the web UI"
+    if ($EXTRAS) {
+    Write-MenuItem "1" "Gmail" "Email only, with the free program Himalaya"
+    Write-MenuItem "2" "Connector services" "Maton, Composio, Nango, Activepieces, n8n, or custom gateway"
+    Write-MenuItem "3" "Custom email API bridge" "Your own server for email"
+    Write-MenuItem "4" "Skip" "Connect email and other services later in Nullion" "[recommended]"
     Write-Host ""
-    $AccountToolsChoice = Read-Host "  Enter 1, 2, 3, or 4 [4]"
+    $AccountToolsChoice = Read-Choice 4 "4" "  Enter 1, 2, 3, or 4 [4]"
+    } else {
+        $AccountToolsChoice = "4"
+    }
     if (-not $AccountToolsChoice) { $AccountToolsChoice = "4" }
     switch ($AccountToolsChoice) {
         "1" {
@@ -2672,19 +2979,28 @@ if ((-not $EMAIL_CALENDAR_ENABLED) -and (-not $CUSTOM_EMAIL_API_ENABLED) -and (-
             Write-Ok "Custom email API tools will be enabled."
         }
         default {
-            Write-Info "Skipped account/API tools. You can easily enable them later in the web UI."
+            Write-Detail "Skipped account/API tools. You can easily enable them later in the web UI."
         }
     }
 }
 
 Save-AccountCheckpoint
+}
 
 # Local media tools setup
+$SetupMedia = {
+if ($GUIDED -and $EXTRAS) {
+Write-Host ""
+Write-Host "  Voice messages and pictures" -ForegroundColor White
+} elseif (-not $GUIDED) {
 Write-Host ""
 Write-Host "  Configure media tools?" -ForegroundColor White
 Write-Host "  We'll set these up separately so local tools are used where they are cheap"
 Write-Host "  and fast, while image/video AI can use your current provider or a media provider."
 Write-Host ""
+}
+# The search part has just switched this on, which doesn't mean that somebody set it up before.
+if ($GUIDED) { $ExistingEnabledPlugins = $PLUGINS_BEFORE }
 
 $MEDIA_ENABLED = $false
 $AUDIO_TRANSCRIBE_COMMAND = ""
@@ -2713,11 +3029,10 @@ $IMAGE_GENERATE_ENABLED = $false
 $VIDEO_INPUT_PROVIDER = ""
 $VIDEO_INPUT_MODEL = ""
 $VIDEO_INPUT_ENABLED = $false
-Write-Info "Local media packages will only be installed if you choose local audio/OCR setup."
+Write-Detail "Local media packages will only be installed if you choose local audio/OCR setup."
 
 if (",$ExistingEnabledPlugins," -match ',media_plugin,') {
-    Write-Info "Found existing media tools setup."
-    if (Confirm-PromptDefaultYes "Use existing media setup instead of setting it up again?") {
+    if (Confirm-KeepExisting "Found existing media tools setup." "Use existing media setup instead of setting it up again?") {
         $MEDIA_ENABLED = $true
         $MEDIA_OPENAI_KEY = Get-EnvValue "NULLION_MEDIA_OPENAI_API_KEY"
         $MEDIA_ANTHROPIC_KEY = Get-EnvValue "NULLION_MEDIA_ANTHROPIC_API_KEY"
@@ -2745,11 +3060,11 @@ if (",$ExistingEnabledPlugins," -match ',media_plugin,') {
         $VIDEO_INPUT_ENABLED = (Get-EnvValue "NULLION_VIDEO_INPUT_ENABLED") -eq "true"
         $VIDEO_INPUT_PROVIDER = Get-EnvValue "NULLION_VIDEO_INPUT_PROVIDER"
         $VIDEO_INPUT_MODEL = Get-EnvValue "NULLION_VIDEO_INPUT_MODEL"
-        Write-Ok "Using existing media setup."
+        Write-Done "Using existing media setup."
     }
 }
 
-if ((-not $MEDIA_ENABLED) -and (Confirm-Prompt "Configure media tools now?")) {
+if ((-not $MEDIA_ENABLED) -and $EXTRAS -and (Confirm-Prompt "Configure media tools now?")) {
     if ($MODEL_PROVIDER -eq "codex" -or ($MODEL_PROVIDER -eq "openai" -and -not ([string]$OPENAI_KEY).StartsWith("sk-"))) {
         Write-Info "Codex/OpenAI OAuth works for chat sign-in, but audio transcription APIs need a provider API key or custom endpoint."
     }
@@ -2903,12 +3218,31 @@ if ((-not $MEDIA_ENABLED) -and (Confirm-Prompt "Configure media tools now?")) {
         $VIDEO_INPUT_ENABLED = $true
     }
 } elseif (-not $MEDIA_ENABLED) {
-    Write-Info "Skipped media tools. You can easily set them up later in the web UI."
+    Write-Detail "Skipped media tools. You can easily set them up later in the web UI."
 }
 
 Save-MediaCheckpoint
+}
+
+if ($GUIDED) {
+    $showSteps = -not ($KEEP_ALL -and $SETUP_COMPLETE)
+    if ($showSteps) { Write-Header "Step 2 of 3 - Your AI" }
+    . $SetupProvider
+    if ($showSteps) { Write-Header "Step 3 of 3 - Your browser" }
+    . $SetupBrowser
+    . $ChooseHowToGoOn
+    . $SetupMessaging
+} else {
+    . $SetupMessaging
+    . $SetupProvider
+    . $SetupBrowser
+}
+. $SetupSearch
+. $SetupAccounts
+. $SetupMedia
 
 # Skill pack setup
+if (-not $GUIDED) {
 Write-Host ""
 Write-Host "  Skill packs:" -ForegroundColor White
 Write-Host "  Core skill packs ship with Nullion and are enabled automatically."
@@ -2916,6 +3250,7 @@ Write-Host "  Add or remove custom skill packs later in Settings."
 Write-Host "  Skill packs add workflow guidance only; account access still requires"
 Write-Host "  workspace-scoped provider connections and enabled tools."
 Write-Host ""
+}
 
 $selectedSkillPacks = New-Object System.Collections.Generic.List[string]
 $CORE_SKILL_PACKS = @(
@@ -2942,7 +3277,7 @@ foreach ($pack in $CORE_SKILL_PACKS) {
     Add-SkillPackChoice $pack
 }
 if ($ExistingSkillPacks) {
-    Write-Info "Found existing skill packs: $ExistingSkillPacks"
+    Write-Detail "Found existing skill packs: $ExistingSkillPacks"
     foreach ($pack in ($ExistingSkillPacks -split ',')) {
         Add-SkillPackChoice $pack
     }
@@ -2953,7 +3288,7 @@ foreach ($pack in $CONNECTOR_SELECTED_SKILL_PACKS) {
 
 $ENABLED_SKILL_PACKS = ($selectedSkillPacks -join ",")
 if ($ENABLED_SKILL_PACKS) {
-    Write-Ok "Skill packs enabled: $ENABLED_SKILL_PACKS"
+    Write-Done "Skill packs enabled: $ENABLED_SKILL_PACKS"
 }
 
 Save-SkillCheckpoint
@@ -3078,7 +3413,7 @@ $envLines | Set-Content -Path $NULLION_ENV_FILE -Encoding UTF8
 
 Protect-EnvFile
 
-Write-Ok "Configuration saved to $NULLION_ENV_FILE"
+Write-Done "Configuration saved to $NULLION_ENV_FILE"
 # The icon exists from the next step on. A click must not open the database while it is changed.
 New-Item -ItemType File -Path (Join-Path $NULLION_DIR "installing") -Force | Out-Null
 Invoke-NullionRuntimeFinalization
@@ -3090,18 +3425,23 @@ Protect-EnvSecrets
 }
 
 # Step 4: Auto-start via Task Scheduler
-Write-Header "Step 4 of 4 - Auto-start"
+if (-not $GUIDED) { Write-Header "Step 4 of 4 - Auto-start" }
 
 Write-Host ""
-Write-Host "  Nullion can start automatically when you log in to Windows."
-Write-Host "  This uses Task Scheduler - no admin rights required."
+if ($GUIDED) {
+    Write-Host "  Nullion can start by itself when you log in, so it's always there and your reminders and"
+    Write-Host "  scheduled tasks run on time."
+} else {
+    Write-Host "  Nullion can start automatically when you log in to Windows."
+    Write-Host "  This uses Task Scheduler - no admin rights required."
+}
 Write-Host ""
 
 $AUTOSTART_CONFIGURED = $false
 $TRAY_AUTOSTART_CONFIGURED = $false
 $NULLION_STARTED_NOW = $false
 
-if (Confirm-PromptDefaultYes "Set up auto-start at login?") {
+if (Confirm-PromptDefaultYes $(if ($GUIDED) { "Start Nullion when you log in?" } else { "Set up auto-start at login?" })) {
     # Build a wrapper bat that sources the env file then launches the bot
     $wrapperBat = Join-Path $NULLION_DIR "start-nullion.bat"
     $trayWrapperBat = Join-Path $NULLION_DIR "start-nullion-tray.bat"
@@ -3176,11 +3516,11 @@ for /f "usebackq tokens=1,* delims==" %%A in ("$NULLION_ENV_FILE") do (
     )
     $result = Invoke-SchtasksCommand $taskArgs
     if ($result.ExitCode -eq 0) {
-        Write-Ok "Auto-start task registered in Task Scheduler."
+        Write-Done "Auto-start task registered in Task Scheduler."
         $AUTOSTART_CONFIGURED = $true
     } else {
-        Write-Err "schtasks failed: $($result.Output)"
-        Write-Info "You can start Nullion manually - see instructions below."
+        Write-Trouble "Windows can't start Nullion by itself at login yet. You can open it from your Start menu." "schtasks failed: $($result.Output)"
+        Write-Detail "You can start Nullion manually - see instructions below."
     }
 
     $trayTaskArgs = @(
@@ -3193,10 +3533,10 @@ for /f "usebackq tokens=1,* delims==" %%A in ("$NULLION_ENV_FILE") do (
     )
     $trayResult = Invoke-SchtasksCommand $trayTaskArgs
     if ($trayResult.ExitCode -eq 0) {
-        Write-Ok "Tray icon auto-start task registered in Task Scheduler."
+        Write-Done "Tray icon auto-start task registered in Task Scheduler."
         $TRAY_AUTOSTART_CONFIGURED = $true
     } else {
-        Write-Err "Tray schtasks failed: $($trayResult.Output)"
+        Write-Trouble "The Nullion icon can't start by itself at login yet." "Tray schtasks failed: $($trayResult.Output)"
     }
 
     if ($TELEGRAM_ENABLED) {
@@ -3210,9 +3550,9 @@ for /f "usebackq tokens=1,* delims==" %%A in ("$NULLION_ENV_FILE") do (
         )
         $telegramResult = Invoke-SchtasksCommand $telegramTaskArgs
         if ($telegramResult.ExitCode -eq 0) {
-            Write-Ok "Telegram auto-start task registered in Task Scheduler."
+            Write-Done "Telegram auto-start task registered in Task Scheduler."
         } else {
-            Write-Err "Telegram schtasks failed: $($telegramResult.Output)"
+            Write-Trouble "Telegram can't start by itself at login yet." "Telegram schtasks failed: $($telegramResult.Output)"
         }
     }
 
@@ -3227,9 +3567,9 @@ for /f "usebackq tokens=1,* delims==" %%A in ("$NULLION_ENV_FILE") do (
         )
         $slackResult = Invoke-SchtasksCommand $slackTaskArgs
         if ($slackResult.ExitCode -eq 0) {
-            Write-Ok "Slack auto-start task registered in Task Scheduler."
+            Write-Done "Slack auto-start task registered in Task Scheduler."
         } else {
-            Write-Err "Slack schtasks failed: $($slackResult.Output)"
+            Write-Trouble "Slack can't start by itself at login yet." "Slack schtasks failed: $($slackResult.Output)"
         }
     }
 
@@ -3244,9 +3584,9 @@ for /f "usebackq tokens=1,* delims==" %%A in ("$NULLION_ENV_FILE") do (
         )
         $discordResult = Invoke-SchtasksCommand $discordTaskArgs
         if ($discordResult.ExitCode -eq 0) {
-            Write-Ok "Discord auto-start task registered in Task Scheduler."
+            Write-Done "Discord auto-start task registered in Task Scheduler."
         } else {
-            Write-Err "Discord schtasks failed: $($discordResult.Output)"
+            Write-Trouble "Discord can't start by itself at login yet." "Discord schtasks failed: $($discordResult.Output)"
         }
     }
 }
@@ -3259,6 +3599,7 @@ if ($AUTOSTART_CONFIGURED) {
 }
 
 if (-not $AUTOSTART_CONFIGURED) {
+    Invoke-Quietly {
     Write-Info "Skipped auto-start. To start manually, run:"
     Write-Host ""
     Write-Host "    $NULLION_EXE --port $NULLION_WEB_PORT --checkpoint $NULLION_DIR\runtime.db --env-file $NULLION_ENV_FILE" -ForegroundColor Cyan
@@ -3282,13 +3623,14 @@ if (-not $AUTOSTART_CONFIGURED) {
         Write-Host "    nullion-discord --checkpoint $NULLION_DIR\runtime.db --env-file $NULLION_ENV_FILE" -ForegroundColor Cyan
     }
     Write-Host ""
+    }
 }
 
 # Start now
 Write-Host ""
-Write-Header "All done!"
+Write-Header $(if ($GUIDED) { "Nullion is ready" } else { "All done!" })
 Write-Host ""
-Write-Ok "Nullion v$NULLION_VERSION is installed."
+Write-Done "Nullion v$NULLION_VERSION is installed."
 if (Test-Path -LiteralPath (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Nullion.lnk")) {
     Write-Info "Open it any time with Nullion in your Start menu."
 }
@@ -3297,13 +3639,25 @@ if ($PHONE_ENABLED -eq "true") {
 }
 Write-Host ""
 
-if (Confirm-Prompt "Open Nullion in your browser now?") {
-    if ($NULLION_STARTED_NOW) {
-        Write-Info "Opening the running Nullion dashboard..."
-        Start-Sleep -Seconds 2
+# Somebody at the keyboard gets Nullion's own window, the same as from the Start menu.
+function Open-Nullion {
+    if (-not $GUIDED) {
         Start-Process "http://localhost:$NULLION_WEB_PORT"
+        return
+    }
+    $open = "import sys; from pathlib import Path; from nullion.desktop_entrypoint import open_window; open_window(port=int(sys.argv[1]), env_file=Path(sys.argv[2]), path=''.join(sys.argv[3:]))"
+    Invoke-Quietly { & $VENV_PYTHON -c $open $NULLION_WEB_PORT $NULLION_ENV_FILE "$OPEN_AT" }
+    if ($LASTEXITCODE -ne 0) { Start-Process "http://localhost:$NULLION_WEB_PORT/$OPEN_AT" }
+}
+
+$openNow = if ($OPEN_AT) { $true } elseif ($GUIDED) { Confirm-PromptDefaultYes "Open Nullion now?" } else { Confirm-Prompt "Open Nullion in your browser now?" }
+if ($openNow) {
+    if ($NULLION_STARTED_NOW) {
+        Write-Detail "Opening the running Nullion dashboard..."
+        Start-Sleep -Seconds 2
+        Open-Nullion
     } else {
-        Write-Info "Starting Nullion..."
+        Write-Detail "Starting Nullion..."
         # Load env vars into current session
         Get-Content $NULLION_ENV_FILE | ForEach-Object {
             if ($_ -match '^([^#=]+)="?([^"]*)"?$') {
@@ -3321,18 +3675,21 @@ if (Confirm-Prompt "Open Nullion in your browser now?") {
 
         Start-Sleep -Seconds 2
         if (-not $proc.HasExited) {
-            Write-Ok "Nullion is running (PID $($proc.Id))"
+            Write-Done "Nullion is running (PID $($proc.Id))"
             [void](Start-NullionTrayNow -PreferScheduledTask $false)
-            Write-Host ""
-            Write-Host "  --> http://localhost:$NULLION_WEB_PORT" -ForegroundColor Green
-            Write-Host ""
-            Start-Process "http://localhost:$NULLION_WEB_PORT"
+            if (-not $GUIDED) {
+                Write-Host ""
+                Write-Host "  --> http://localhost:$NULLION_WEB_PORT" -ForegroundColor Green
+                Write-Host ""
+            }
+            Open-Nullion
         } else {
-            Write-Err "Nullion exited unexpectedly. Check the log:"
+            Write-Trouble "Nullion didn't start. The reason is in this file:" "Nullion exited unexpectedly. Check the log:"
             Write-Host "    notepad `"$(Join-Path $NULLION_LOG_DIR 'nullion-error.log')`""
         }
     }
 } else {
+    Invoke-Quietly {
     Write-Host ""
     Write-Info "To start manually:"
     Write-Host "    $NULLION_EXE --port $NULLION_WEB_PORT --checkpoint $NULLION_DIR\runtime.db --env-file $NULLION_ENV_FILE" -ForegroundColor Cyan
@@ -3340,8 +3697,10 @@ if (Confirm-Prompt "Open Nullion in your browser now?") {
     Write-Host ""
     Write-Host "  Then open:  http://localhost:$NULLION_WEB_PORT" -ForegroundColor Green
     Write-Host ""
+    }
 }
 
+Invoke-Quietly {
 Write-Host ""
 if ($BrowserNote) {
     Write-Host ""
@@ -3358,3 +3717,11 @@ if ($AUTOSTART_CONFIGURED) {
     Write-Host "     or run: schtasks /Delete /TN `"$TASK_NAME`" /F; schtasks /Delete /TN `"$TRAY_TASK_NAME`" /F" -ForegroundColor Cyan
 }
 Write-Host ""
+}
+if ($GUIDED) {
+    Write-Host ""
+    Write-Host "  Guides with pictures: $GUIDES" -ForegroundColor Cyan
+    Write-Host "  If something doesn't work, the details are in $SETUP_LOG" -ForegroundColor DarkGray
+    Write-Host ""
+    [void](Read-Host "  Press Enter to close setup")
+}

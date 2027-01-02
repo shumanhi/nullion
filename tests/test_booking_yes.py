@@ -110,13 +110,32 @@ def test_a_number_in_a_box_of_its_own_leaves_the_amount_around_it_whole(text, in
     more = [{"place": "x", "text": text}, *({"place": f"x/s:{at}", "text": part} for at, part in enumerate(inside))]
     now = page(more=more) if beside else page(more=more, last=[BOOK])
     lines = card(now, ("place", "Lantern"))[0].lines
-    assert ("Beside the button: " if beside else "Another amount on the page: ") + text in lines, lines
+    name = "Beside the button: " if beside else "Other amounts on the page: "
+    assert any(line.startswith(name) and text in line.removeprefix(name).split(" · ") for line in lines), lines
 
 
 def test_a_field_named_with_an_amount_keeps_the_amount_on_the_card():
     now = page(more=[{"place": "x", "text": "Tip $5"}, {"place": "y", "text": "Note"}], empty=[{"place": "tip", "label": "Tip $5"}, {"place": "note", "label": "Note"}])
     lines = card(now, ("place", "Lantern"))[0].lines
-    assert "Beside the button: Tip $5" in lines and "Beside the button: Note" not in lines, lines
+    near = [text for line in lines if line.startswith("Beside the button: ") for text in line.removeprefix("Beside the button: ").split(" · ")]
+    assert "Tip $5" in near and "Note" not in near, lines
+
+
+def test_many_short_texts_share_a_line_and_each_stays_whole():
+    texts = [f"Zimmer {n}: {n}0 €" for n in range(1, 13)] + ["Frühstück 9 € " + "und Abendessen " * 9]
+    lines = card(page(more=[{"place": f"x{n}", "text": text} for n, text in enumerate(texts)]), ("place", "Lantern"))[0].lines
+    near = [line.removeprefix("Beside the button: ") for line in lines if line.startswith("Beside the button: ")]
+    assert [text for line in near for text in line.split(" · ")][-13:-1] == texts[:-1] and len(near) <= 4, lines
+    assert all(len(line) <= 180 or " · " not in line for line in near), lines
+
+
+def test_a_card_that_a_chat_could_split_covers_one_press_only():
+    def agreed(count):
+        return card(page(more=[{"place": f"x{n}", "text": f"Zimmer {n}: {n}0 €"} for n in range(100, 100 + count)]), ("place", "Lantern"))[0]
+
+    most = next(count for count in range(1, 400) if agreed(count) is None) - 1
+    letters = sum(map(len, agreed(most).lines))
+    assert 2900 < letters <= 3000 and len(agreed(most).lines) < 40 and agreed(most + 50) is None
 
 
 @pytest.mark.parametrize("chat,whole", [("web:operator", True), ("telegram:42", True), ("telegram:-42", False), ("slack:C1", False)])
@@ -225,3 +244,24 @@ def test_a_day_that_is_only_offered_is_not_the_day_of_the_order(row, chosen):
     now = page(more=[{"place": "d/span:0", "text": "Mar 9, 2027", **row}], choices=choices)
     made, _ = agree("tab", now, URL, HELD, TERMS, None, ["2027-03-09"])
     assert any("couldn't check Tue, Mar 9" in line for line in made.lines) == (chosen is not True), made.lines
+
+
+QUIZ = {"places": [{"place": "h", "text": "Round 3"}, {"place": "t", "text": "Enter the text"}, {"place": "a", "text": "›"}, {"place": "b", "text": "Submit"},
+                   {"place": "n", "text": "WWUS", "label": ""}], "choices": [], "boxes": [], "truncated": False, "empty": [],
+        "last": [{"why": "says_so", "control": "Submit", "place": "b", "amounts": [], "places": ["h", "t", "a", "b"]}]}
+
+
+@pytest.mark.parametrize("seen,terms,days,short", [
+    (True, [("other", "Round 3")], None, True), (False, [("other", "Round 3")], None, False),
+    # The model knows of a date or a term of an order, so the card stays whole.
+    (True, [("other", "Round 3")], ["2027-01-09"], False), (True, [("person", "Round 3")], None, False),
+    # The heading of a quiz is named as its place.
+    (True, [("place", "Round 3")], None, True)])
+def test_a_card_for_something_that_is_only_sent_names_nothing_of_an_order(seen, terms, days, short):
+    held = {"why": "says_so", "control": "Submit", "place": "b", **({"only_sends": True} if seen else {})}
+    made, _ = agree("tab", QUIZ, URL, held, [{"kind": kind, "text": text} for kind, text in [*terms, ("other", "Submit")]], days=days)
+    text = "\n".join(made.lines)
+    assert "WWUS" in text and "Enter the text" in text and "›" not in text and "Also: Submit" not in text
+    assert ("No total" not in text and "No cancellation" not in text and "No date was named here" not in text) == ("No date was named, and I found no price or cancellation rule" in text) == short, text
+    # What the card leaves out is still compared before the press.
+    assert {row["place"] for row in made.shown} >= {"h", "t", "a", "b", "n"}

@@ -147,6 +147,7 @@ from nullion.telegram_formatting import format_telegram_text, format_telegram_ch
 
 
 from nullion.telegram_transport import (
+    TelegramStatusLine,
     build_telegram_bot,
     build_telegram_polling_bot,
     telegram_media_read_timeout_seconds,
@@ -1538,8 +1539,8 @@ def _approval_card_actions(approval, *, display=None) -> tuple[tuple[str, str], 
         if tool_name == "email_send":
             return (("Send email", "allow_once"), ("Deny", "deny"))
     from nullion.approval_decisions import card_modes, is_outbound_boundary_approval
-    from nullion.approvals import is_mcp_tool_approval
-    if is_mcp_tool_approval(approval):
+    from nullion.approvals import has_numbered_choices
+    if has_numbered_choices(approval):
         choices = (display or approval_display_from_request(approval)).choices
         return tuple(zip(choices, (_ACTION_OF_MODE[mode] for mode in card_modes(approval)), strict=True))
     if is_outbound_boundary_approval(approval):
@@ -5137,18 +5138,10 @@ class ChatOperatorService:
         from nullion.agent_turn.early_answer import ANSWER_PREVIEW_KIND
         from nullion.artifacts import media_candidate_paths_from_text as names_a_file
         from nullion.request_progress import RequestProgressDelivery, PROGRESS_KIND
-        async def send_progress(text):
-            formatted, kwargs = format_telegram_text(text)
-            return await turn_registration.publication_gate.guard(message.reply_text, withdraw=remove_progress)(
-                formatted, do_quote=False, disable_web_page_preview=True, **kwargs)
-        async def edit_progress(sent, text):
-            formatted, kwargs = format_telegram_text(text)
-            await sent.edit_text(formatted, disable_web_page_preview=True, **kwargs)
-            return True
-        async def remove_progress(sent):
-            await sent.delete()
+        status_line = TelegramStatusLine(message)
         progress_delivery = RequestProgressDelivery(loop=telegram_loop,
-            send=send_progress, edit=edit_progress, remove=remove_progress,
+            send=turn_registration.publication_gate.guard(status_line.send, withdraw=status_line.remove),
+            edit=status_line.edit, remove=status_line.remove,
             delay=0 if command_head == "/update" else 2.5,
             publication_gate=turn_registration.publication_gate,
             on_published=lambda fact: _mark_timing('progress_'+fact['operation']+'_'+fact['phase_id']))
@@ -6040,18 +6033,9 @@ class ChatOperatorService:
                     if resume_delivery_channel == "telegram":
                         from nullion.request_progress import RequestProgressDelivery
 
-                        async def send_progress(text):
-                            formatted, kwargs = format_telegram_text(text)
-                            return await message.reply_text(formatted, do_quote=False,
-                                disable_web_page_preview=True, **kwargs)
-
-                        async def edit_progress(sent, text):
-                            formatted, kwargs = format_telegram_text(text)
-                            await sent.edit_text(formatted, disable_web_page_preview=True, **kwargs)
-                            return True
-
+                        status_line = TelegramStatusLine(message)
                         approval_progress = RequestProgressDelivery(loop=asyncio.get_running_loop(),
-                            send=send_progress, edit=edit_progress, remove=lambda sent: sent.delete())
+                            send=status_line.send, edit=status_line.edit, remove=status_line.remove)
                         resume_kwargs["activity_callback"] = approval_progress.emit
                     if self.model_client is not None:
                         resume_kwargs["model_client"] = self.model_client

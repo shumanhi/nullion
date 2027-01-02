@@ -90,6 +90,20 @@ def _keep_browser_page(state, tool_registry, tool_results, outcomes):
 def _return_to_browser_page(state):
     """Go on in the tab that was kept for this reply, and tell the model whether it is still open."""
     flow = dict(state.get("tool_flow_context") or {})
+    card = flow.get("browser_confirmation") or {}
+    if card.get("approved") is True or card.get("again") is True:
+        # The number on the card is the whole answer. How the model describes its goal now cannot lose it.
+        notice = _open_confirmed_page(state, state["tool_registry"])
+        if state["tool_flow_context"].get("browser_session_id") != card["session_id"]:
+            pass
+        elif card.get("again") is True:
+            _browser_resource(state["tool_registry"]).allow_repeats(card["lease_id"], card["session_id"], card["repeats"])
+            state["tool_flow_context"]["browser_action_repeats"] = card["lease_id"]
+        else:
+            # One press in this tab, or the whole booking that the card showed. The browser tools spend it.
+            state["tool_flow_context"]["browser_action_confirmed"] = card["lease_id"]
+        state["messages"].append({"role": "system", "content": [{"type": "text", "text": notice}]})
+        return
     page = flow.pop("browser_page", None)
     if not page:
         return
@@ -189,14 +203,20 @@ def _prepared_browser_confirmation(state, tool_registry, tool_results, choice, *
         from nullion.plugins.browser_plugin.press_card import on_card
 
         # The model may ask for the same press again. The person decides, and knows that it can order twice.
-        lines = (f"I already pressed “{on_card(pressed)}” once after your yes. Check whether it went through first.", *lines)
+        lines = (f"I already pressed “{on_card(pressed)}” once after your yes. If that was the order, another yes would order twice. Check the page first.", *lines)
+    from nullion.plugins.browser_plugin.repeat_yes import offer
+
+    repeats = offer(preparation.output, choice) if chat_has_one_reader(state.get("conversation_id")) else None
+    if repeats:
+        lines = (*lines, repeats[2])
     return UserMessage(
         paragraphs=(redact_text(question.strip()),),
         sections=(ReplySection(items=tuple(map(redact_text, lines)), unordered=True),) if lines else (),
-        choices=(redact_text(label.strip()), "Stop")
+        choices=(redact_text(label.strip()), *((redact_text(repeats[1]),) if repeats else ()), "Stop")
     ), {
         "original_request": _completion_review_original_request(state),
-        "browser_confirmation": {"lease_id": lease_id, "scope": scope, "session_id": session_id, "url": page_url},
+        "browser_confirmation": {"lease_id": lease_id, "scope": scope, "session_id": session_id, "url": page_url,
+                                 **({"repeats": repeats[0]} if repeats else {})},
     }
 
 
@@ -222,6 +242,7 @@ def _held_press_confirmation(state, tool_registry, result):
 
 
 def _adopt_browser_confirmation(state, tool_registry, invocation):
+    """An answer in words to a card gives no permission. It goes on in the tab if it continues the action."""
     from nullion.request_outcomes import proposed_required_action
     from nullion.turn_context_policy import _normalize_scope_capability
 
@@ -240,8 +261,17 @@ def _adopt_browser_confirmation(state, tool_registry, invocation):
     checkpoint = state.get("workflow_checkpoint")
     if not proposed_required_action(checkpoint.outcomes if checkpoint else {}, outcomes):
         return None
-    flow = dict(flow)
-    flow.pop("browser_confirmation")
+    return _open_confirmed_page(state, tool_registry)
+
+
+def _open_confirmed_page(state, tool_registry):
+    """Go on in the tab that the card was about, and return what the model is told about it."""
+    flow = dict(state.get("tool_flow_context") or {})
+    confirmation = flow.pop("browser_confirmation")
+    presses = ("The person allowed the button on the card in this tab as often as it is needed until the request is done. Press it for "
+               "each new answer, without asking. If a press is held all the same, ask."
+               ) if confirmation.get("again") is True else (
+               "Submit at most once and check for the site's confirmation before any retry. If the hold expired, recheck the terms.")
     browser = _browser_resource(tool_registry)
     if browser is not None and browser.adopt_paused_sessions(
         confirmation["lease_id"], browser_scope=confirmation["scope"], destination_scope=state["cleanup_scope"]
@@ -251,14 +281,12 @@ def _adopt_browser_confirmation(state, tool_registry, invocation):
             browser_session_id=confirmation["session_id"],
             resumed_browser_page=confirmation["url"],
         )
-        if confirmation.get("approved") is True:
-            # One press in this tab, or the whole booking that the card showed. The browser tools spend it.
-            flow["browser_action_confirmed"] = confirmation["lease_id"]
         message = (
-            "The exact prepared tab is still open. Inspect its current controls before acting. Keep the "
+            "The exact prepared tab is still open. Select the browser tools with request_tool_scope and go on in this tab with "
+            "browser_snapshot, without a url. browser_run_task opens another tab, where no confirmation counts. "
+            "Inspect its current controls before acting. Keep the "
             "verified terms and consent scope. Use native browser controls. When an observed control has no "
-            "snapshot ID, use its verified role and accessible name. Submit at most once and check for the "
-            "site's confirmation before any retry. If the hold expired, recheck the terms."
+            "snapshot ID, use its verified role and accessible name. " + presses
         )
     else:
         message = (

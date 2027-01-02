@@ -506,7 +506,8 @@ def test_two_readers_of_one_step_do_not_disturb_each_other():
 
 @pytest.mark.parametrize("change", [
     {}, {"shown": True}, {"results": [object()]}, {"open_goal": True}, {"production": True}, {"repair": True}, {"artifacts": ["/tmp/a.pdf"]},
-    {"recovery": True}, {"cancelled": True}, {"listing": object()}, {"delivery": True}, {"streams": True}])
+    {"recovery": True}, {"cancelled": True}, {"listing": object()}, {"delivery": True}, {"streams": True},
+    {"deferred": True}])
 def test_only_a_first_step_without_open_work_shows_its_words(change):
     from nullion.agent_turn.writer import may_show_reply_early
 
@@ -515,6 +516,7 @@ def test_only_a_first_step_without_open_work_shows_its_words(change):
         checkpoint=SimpleNamespace(outcomes={"a": {"required": True, "kind": "fact", "status": "pending"}} if change.get("open_goal") else {}),
         state={"artifacts": change.get("artifacts"), "is_request_recovery": change.get("recovery"), "tool_results": [],
                "cancellation_checker": lambda: change.get("cancelled", False)})
-    prompt = SimpleNamespace(production=change.get("production"), message_only_repair=change.get("repair"))
+    prompt = SimpleNamespace(production=change.get("production"), message_only_repair=change.get("repair"),
+                             deferred_observation=change.get("deferred"))
     assert may_show_reply_early(turn, prompt, {"text_delta_callback": print} if change.get("streams") else {},
                                 SimpleNamespace(answer_shown=change.get("shown", False))) is (not change)

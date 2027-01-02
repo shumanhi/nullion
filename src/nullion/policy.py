@@ -29,6 +29,15 @@ class PolicyDecision(str, Enum):
     REQUIRE_APPROVAL = "require_approval"
 
 
+# Only Strict asks with "change". There, a yes to deleting a file or to its rights is no yes to new contents.
+FILE_CONTENT_OPERATIONS = frozenset({"write", "change"})
+
+
+def file_access(operation: str | None) -> str | None:
+    """What a saved yes for a file covers: "read", or "change" for everything else. None covers both and is from before."""
+    return operation if operation in {None, "read"} else "change"
+
+
 class BoundaryKind(str, Enum):
     OUTBOUND_NETWORK = "outbound_network"
     INBOUND_NETWORK = "inbound_network"
@@ -52,9 +61,12 @@ class SentinelMode(str, Enum):
 class SentinelPolicy:
     mode: SentinelMode = SentinelMode.RISK_BASED
     risk_threshold: int = 4
+    # Strict also asks before an existing file is changed, and an earlier yes to every command doesn't count.
+    strict: bool = False
 
     @classmethod
-    def from_values(cls, *, mode: str | None = None, risk_threshold: int | str | None = None) -> "SentinelPolicy":
+    def from_values(cls, *, mode: str | None = None, risk_threshold: int | str | None = None,
+                    strict: bool = False) -> "SentinelPolicy":
         try:
             parsed_mode = SentinelMode(mode or SentinelMode.RISK_BASED.value)
         except ValueError:
@@ -63,7 +75,9 @@ class SentinelPolicy:
             parsed_threshold = int(risk_threshold if risk_threshold is not None else 4)
         except (TypeError, ValueError):
             parsed_threshold = 4
-        return cls(mode=parsed_mode, risk_threshold=min(10, max(3, parsed_threshold)))
+        # "Allow all" and "Ask all" decide for themselves.
+        return cls(mode=parsed_mode, risk_threshold=min(10, max(3, parsed_threshold)),
+                   strict=strict and parsed_mode is SentinelMode.RISK_BASED)
 
     def decision_for_risk(self, risk_score: int, *, baseline: PolicyDecision) -> PolicyDecision:
         """Apply the operator's Sentinel mode without weakening hard denies."""
@@ -210,6 +224,16 @@ class BoundaryPolicyRule:
     reason: str | None = None
     expires_at: datetime | None = None
     revoked_at: datetime | None = None
+    # What the card asked for, such as "read" or "write". None if it was saved before this was kept.
+    operation: str | None = None
+
+    @property
+    def changes_files(self) -> bool:
+        return self.operation in FILE_CONTENT_OPERATIONS
+
+
+def same_file_access(one: BoundaryPolicyRule, other: BoundaryPolicyRule) -> bool:
+    return file_access(one.operation) == file_access(other.operation)
 
 
 @dataclass(slots=True)
@@ -257,6 +281,13 @@ def recorded_site(target: str) -> str:
 
 
 def _selector_specificity(rule: BoundaryPolicyRule, request: BoundaryPolicyRequest) -> int:
+    boundary = request.boundary
+    if boundary.kind is BoundaryKind.FILESYSTEM_ACCESS and rule.mode is PolicyMode.ALLOW:
+        if boundary.operation == "change":
+            # Only Strict asks this. A yes counts if its card asked about changing this very file.
+            return 2 if rule.selector == boundary.target and rule.changes_files else 0
+        if rule.operation is not None and file_access(rule.operation) != file_access(boundary.operation):
+            return 0  # Reading and changing each need their own yes. One from before this was saved covers both.
     if rule.selector == "*":
         # Nobody who allowed everything saw a card about a connection's key or one of its tools. A no still counts.
         own_card = request.boundary.kind is BoundaryKind.ACCOUNT_ACCESS and request.boundary.target.startswith(
@@ -327,6 +358,18 @@ def _rule_precedence_key(rule: BoundaryPolicyRule, request: BoundaryPolicyReques
     return specificity, rule.priority, rule.created_at, mode_rank, rule.rule_id
 
 
+def rules_for_request(rules: Iterable[BoundaryPolicyRule], request: BoundaryPolicyRequest) -> list[BoundaryPolicyRule]:
+    """The saved rules that say something about this request."""
+    return [
+        rule
+        for rule in rules
+        if rule.principal_id == request.principal_id
+        and rule.kind is request.boundary.kind
+        and _rule_is_active(rule)
+        and _selector_specificity(rule, request) > 0
+    ]
+
+
 def evaluate_boundary_request(
     request: BoundaryPolicyRequest,
     rules: Iterable[BoundaryPolicyRule],
@@ -341,14 +384,7 @@ def evaluate_boundary_request(
     }:
         return PolicyDecision.DENY
 
-    matched_rules = [
-        rule
-        for rule in rules
-        if rule.principal_id == request.principal_id
-        and rule.kind is request.boundary.kind
-        and _rule_is_active(rule)
-        and _selector_specificity(rule, request) > 0
-    ]
+    matched_rules = rules_for_request(rules, request)
     if matched_rules:
         selected_rule = max(matched_rules, key=lambda rule: _rule_precedence_key(rule, request))
         if selected_rule.mode is PolicyMode.ALLOW:

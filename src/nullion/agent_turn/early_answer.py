@@ -246,6 +246,8 @@ def take_back_reply(provider, budget):
     """Remove the shown beginning of a reply, because it was not the answer. Without one this does nothing."""
     if budget is not None and budget.reply_shown:
         budget.reply_shown = False
+        # The person saw words that go away again. This should stay rare, so it is counted.
+        logger.warning("A shown beginning of a reply was taken back")
         if provider.progress is not None:
             provider.progress(_preview(""))
 

@@ -238,6 +238,7 @@ and reads the reply.
   A list with fewer entries than the user asked for says so in one line (`fewer_than_asked`), whether the rest was not read, not found or not provable. The number has to come from the request: written there, as that many addresses, or as a list that holds names of the shown entries.
 - `render_research_items` lays out every list, for all clients: a headline, then for each item
   its name, a lead sentence, its details as labelled bullets and its own links on a last line.
+  A detail that begins with its label, or only repeats it, has the label once.
   A detail that the page does not settle stays in its row and says so. The lists of open details
   leave out only what the built rows name for every item. Merged passages keep all their labels
   and links. A source or a statement stands below the list only when all items share it. Clients turn this Markdown into their own
@@ -810,10 +811,11 @@ person now. It doesn't ask in text before a card, and asks once in text where th
 one of the last messages created, changed, listed or started, or whose result just came. `approved_action_message`
 writes the one message after a yes, for every chat: what was done to what, and one line. A yes for a tracker, a task or
 a memory that is already gone says so and deletes nothing. If a scheduled task or tracker is deleted in another way while its
-card waits, the card closes by itself without a message (`close_cards`, with `deletion_target_is_gone` as the one check): at once
+card waits, the card closes by itself (`close_cards`, with `deletion_target_is_gone` as the one check): at once
 after a deletion in the web app, otherwise within Doctor's next round of 30 seconds. So does the Continue or Stop card of a
-deleted job. Closing counts as a No, so the rest of the waiting request ends with it, such as a report asked for in the same
-message. `closing_reason` keeps such a card closed, in every chat and process.
+deleted job. Closing counts as a No, so the rest of the waiting request ends with it. If its goals say
+that the message asked for more, one line in the chat says that this part isn't done (`_tell_what_stays_undone`), otherwise there
+is no message. `closing_reason` keeps such a card closed, in every chat and process.
 
 One-time tool consent binds the native request identity, principal and arguments.
 The decision and its grant are persisted together. A durable execution claim
@@ -840,6 +842,17 @@ commands goes through `sandboxed`, and the web app notes its port there at start
 replaces. After a failed command, `refusal` there tells who refused: Nullion (`nullion_limits`), only if the refused file or
 address is one of its own, or the system (`system_block`), with the place where the person can allow it. Nullion doesn't look
 for a way around the system. `met_limit_reply` puts either into the answer, above its menu.
+
+`SentinelPolicy` holds the level in Security. Strict has a flag of its own, because turning Auto mode off also lowers
+the risk threshold for the other levels. On Strict, `invoke` counts only a yes to the exact command, and an earlier yes to all
+commands stays saved for the other levels. Every file tool calls `ask_before_change` once, after it has settled all
+the files it will write and before it writes the first one. A new tool that writes to a path chosen by the model has to do
+the same. `file_change_refusal` then shows the usual card for file access if the file exists and the same request didn't make it.
+A job's own state file doesn't ask. The card names the level, and a job pauses on it like on any other card.
+
+A saved yes for a file keeps the `operation` its card asked about. Reading and changing each need their own yes, and
+`_selector_specificity` decides what a saved yes covers, for every place that asks. A yes without an operation is from
+before this was saved and covers both, so that no job stops. On Strict it doesn't cover a change.
 
 The audit list keeps the program names of a command, never its text, because deleting a
 chat doesn't reach that list.
@@ -935,7 +948,7 @@ do not count. A turn also keeps enough steps for its answer.
 Opening text that was already read (`inspect_retained_evidence`) does not count either. After five steps in a row that did only
 that (`looks_in_a_row`, `_LOOKS_IN_A_ROW`), the next step cannot open more. It has to act or answer, and after another step
 saved text can be opened again. A refused step and a repeated read are no other step, and a program without a lookup counts
-like a look when it follows one, because it only works on what was read. The first note on a source starts the count again. Each look outside a program is
+like a look when it follows one, because it only works on what was read. Each look outside a program is
 recorded with counts only (`look_counts`): what it asked for, how many places it showed, and how many of them had been opened before. The token limit of a job also counts
 after its reading has ended: then only the answer is left. A job that still owes a file or an action keeps its tools for that.
 At the end the request delivers what it has (`_reply_at_a_limit`): the answer, or else the proven findings, and what is
@@ -1049,6 +1062,8 @@ nothing reads them again. `saved_history.py` decides what stays out (`loaded_row
 process has added and not saved yet. `store.list_events()` and `store.list_audit_records()` hold only what came since the
 start, so code that needs an older record asks `saved_history.py`. The export of the debug page shows these lists, so it
 ends at the start, too. An import of old records asks `not_saved` first and takes each only once.
+Of the chat events it reads only the rows that it keeps: the index on type and time names the timings to skip, and Python sorts the
+rest by time, so SQLite needs no temporary file (`_load_runtime_store_sqlite_payload`). `loaded_rows` is the only place for what a start loads; the repair of a damaged database asks it, too.
 
 A save writes what is new and never deletes or replaces another row of these lists. A row without an id or a date is saved
 under a key made from its content, never under its position, because the same position can belong to a row that was not
@@ -1305,6 +1320,9 @@ over mail, is first composed from what it read. If no model wrote that text (`re
 answer and the finished actions instead. A text that was composed after the kept answer stands. Requests for a file keep their own ending,
 and so do those with an action, unless a limit or an error stopped them.
 In a job over mail, a kept answer that is nothing but the private search never comes back (`is_only_a_search`).
+Each mail or event in its evidence shows its beginning and its end. If a text doesn't fit, its amounts and dates stand beside
+them as exact passages (`amounts_and_dates`), because they often stand in between. If some had to stay out, the row says so
+(`more_amounts_or_dates`).
 The delivery decision sees the goals and which of them were proven. If all are, the code takes that as settled and the model
 gets one short question with three answers (`_PROVEN_CHECK_QUESTION`). If it can't tell, or its answer is missing or unreadable,
 the run is no failed check: its message says so and shows the goals, the pages and the words of a mail, never the run's own draft
@@ -1341,7 +1359,7 @@ If the message also asks for something else, the model answers. `_TurnCompletion
 answer doesn't name the job. For a calculation that isn't proven yet, `code_mode` is offered beside the scheduler tools.
 
 A scheduled report over mail remembers which messages it has dealt with. Only message ids and
-dates are kept, in `job_mail_memory` of the runtime database, never text. Its searches leave those
+dates are kept, in `job_mail_memory` of the runtime database, never text. Deleting the job deletes them too. Its searches leave those
 messages out and say how many. A message behind a reported item is opened in every run until its
 date is over. It counts as reported if the answer rests on it or shares a
 day after today with the report, then until that day. Two reports in a row settle a message that they leave out. At most 20 second looks
@@ -1913,6 +1931,8 @@ at every start, and can be deleted once no version with the old names is in use.
 
 Cards with named choices (`has_numbered_choices`) show the same numbers in every
 chat, and `approval_decisions.card_modes` holds the decision behind each number.
+Calendar changes, tools of connections and the cards that only Strict asks for are
+such cards. The phone app shows the same choices as buttons.
 `mcp_input` writes what a tool's card says about the input: every field on a line
 of its own, long values by kind, size and first words. "Show all" reads the
 paused request and shows it only if it is exactly what the card asks about. Only
@@ -2013,6 +2033,11 @@ renderer. It supports emphasis across a single soft line break, nested emphasis,
 formatted link labels, quotations, and literal code. Code entities stay outside
 emphasis, link, and quotation entities to satisfy Telegram's nesting rules.
 No classification or extra model call is needed for formatting.
+
+The line about a running request is smaller than an answer everywhere. Each app uses its own small style: Telegram a footer
+in subscript (`TelegramStatusLine` in `telegram_transport.py`), Slack a context block, Discord subtext, and the web chat and
+the phone app their stylesheets. In the first three it has no icon. Telegram has small text only in rich messages. If it refuses one, the line
+is an ordinary message. After an unclear failure there is no second attempt, because the first message may have arrived.
 
 Render before splitting: `format_telegram_chunks` closes and reopens formatting
 spans at message boundaries without splitting HTML tags or entities. Budgets are
@@ -2403,7 +2428,10 @@ its early ID, so a count of reads from that list has to leave out one of them.
 A longer reply of an ordinary chat is shown the same way as a web answer while it is written (`agent_turn/early_answer.py`,
 `EarlyReply`). `writer.may_show_reply_early` allows it only for the first step, before any tool has run and with no goal, file
 or saved work open. Finished paragraphs appear from 200 characters on, so the lead-in to a tool call stays hidden. If a tool call or another step follows
-all the same, `take_back_reply` removes them from the chat. Mail,
+all the same, `take_back_reply` removes them from the chat and logs it. Only these cases are counted, not a connection that
+breaks and ends the request, or a finished answer that differs from its shown beginning without another step. A follow-up to pages
+that an earlier request read is never shown early (`prompt.deferred_observation`): its first answer goes back to the model
+if it names a public link before the sources are chosen. Mail,
 calendar and file replies come in one piece, because Nullion can still send them back to the model after they look finished.
 
 Several items can sit in one section, card or line. Each item's name is part of its identity
@@ -2467,7 +2495,7 @@ tool, and the view of older results builds on them (`producer_context`):
 - Text opened by ID stays in view, up to what one look can open, until the run writes a file
   or does something else (`opened_text_chars`). This is the same for chats and all jobs. When the room is full, the newest
   texts stay whole and the oldest leave (`newest_whole`). An even share would cut all of them at once, and each would be
-  opened again. The index names the texts that left (`no_longer_shown`), and the model's notes on them stay.
+  opened again. The index names the texts that left (`no_longer_shown`).
 - What a step read is shown whole once, in the next step (`shown_once.py`), also when a program read it and
   printed only a part. After that its line in the source list stays, and its ID opens it. The note takes its
   room from the page excerpts of that step.
@@ -2479,7 +2507,7 @@ tool, and the view of older results builds on them (`producer_context`):
   A chat hands its pages to the writer.
 - Many opened mails keep one short row each with ID, sender, dates, amounts and proof IDs.
   Mail texts stay whole up to 96,000 characters together (`MAIL_TEXT_CHARS`), because a deadline in words
-  stands in no row.
+  stands in no row. In a job with a long mailbox they are read in portions instead (below).
 - Every event of the calendar lists stands once in the index (`calendar_rows`), because a
   reminder that is not visible looks like a missing one.
   If not all fit, the earliest are shown, the others are counted, and the ID of the whole list is named.
@@ -2506,10 +2534,47 @@ ending the request (`asks_for_a_calculation`), because no receipt shows the resu
 While the request runs, the confirmed sentences of proven goals stand in the index of everything read (`own_notes`), so
 they stay visible when older results are shortened. Each has the IDs that open its sources.
 
-A look can carry `notes`: for a source opened before, one sentence on what it says (`source_notes`). They lie in the receipt of
-that look and nowhere else, and the newest note on a source stands in `own_notes`, up to 12,000 characters together. They prove
-nothing. A note with a number that its source doesn't have is shown as unconfirmed, and the index asks to open the source again
-before a date, an amount or an address goes into an action. A note on a source that was never opened is dropped.
+The mails of a scheduled job are read once in portions (`agent_turn/mail_portions.py`), as soon as their texts together are longer
+than 48,000 characters (`START_CHARS`). This is the one way that what a mail says is written down. The model isn't asked to take notes
+in its looks. Chats never do this, files stay because their exact form can matter, and public pages have their own reader.
+
+- Before the next step, each mail goes whole into one small question with others, up to 40,000 characters together. The answer says
+  whether it matters for the job, and for each fact one sentence with its quote. When in doubt the model says so.
+- Code decides what counts. A mail with no row, two rows, an unsure answer, or a quote that it doesn't contain is asked about once
+  more and then stays in the view as before. So does a mail whose text looks like orders to the model; it is never asked about
+  beside others. A longer mail counts only when each of its parts has a clear answer, and an answer with as many facts as the
+  form can hold is no clear one.
+- The portions stop when the job's allowance is used (checked before each one), and after two failed calls in a
+  row, also when the form comes back empty.
+  After such failures the job doesn't ask again for the rest of the run. The mails that are left stay as they were.
+- The answers lie in `WorkflowCheckpoint.portions` by what the mail says, so the same mail read twice is asked about once.
+- The text of such a mail leaves the view (`mail_view.py`). The index has every sentence with its `evidence_ref`, and every other
+  mail with sender, subject and its dates and amounts (`portion_notes`), so a mail wrongly set aside can be noticed. A text that also
+  stands in a mail without a clear answer stays. A mail opened again by its ID is shown whole. A number that the mail
+  doesn't have marks the sentence as unconfirmed, and the index asks to open the source again before a date, an amount or an
+  address goes into an action.
+- A text report says at its end how many mails looked unimportant. The decision whether an alert goes out works on the
+  receipts, in the same shortened form as before, and doesn't depend on the portions.
+
+`mail_portions` asks, `notebook` keeps, and `mail_view` takes the texts out.
+
+### Long documents
+
+A chat request that needs every part of what it opens says so in its plan (`whole_documents`). If a page or file is then too long for
+one step to show (`long_documents`), it is read once from beginning to end before the next step (`agent_turn/document_portions.py`). Mails
+and documents share the one way to ask about a piece and to check the answer (`agent_turn/portions.py`). Every other request gets no
+extra call, and scheduled jobs don't do this.
+
+- Each piece of up to 60,000 characters is one question of its own, four at a time. The answer has notes with exact quotes. A note
+  whose quote isn't in the piece is dropped. An unclear or full answer is asked about once more in halves. Then the piece counts as unread.
+- The notes lie in `WorkflowCheckpoint.portions`, one entry for each piece, and stand in the order of the text. The page writer gets
+  them in place of the text (`Page.notes`), and every other step finds them in the index (`read_documents`) with their `evidence_ref`.
+- One request asks up to `MOST_QUESTIONS`, halves included, for at most `MOST_SECONDS`. This work has its own stage and doesn't use up the limits of a question, because those end the small
+  looks that it replaces. `/stop` ends it between two rounds. After a round without any usable answer it stops for this request.
+- Code writes the line above the answer that says how much was read (`coverage_line`), and never calls a document complete that was cut while
+  it was opened. When the plan didn't ask for all of it, a long file still gets the line if the steps saw only a part. A page that the writer
+  sees cut gets it if the writer's form says that the request needs all of it (`needs_whole_pages`).
+- Nothing of this is stored beyond the request. A document keeps up to 2,000,000 characters while the request runs.
 
 `research_findings` is the one reader for answers. An answer at a limit, a timeout, an unfinished answer and the Continue card all use it.
 A goal without a sentence shows its proven value. The notebook is part of the checkpoint: a paused request goes on with it,
@@ -2538,6 +2603,10 @@ A later step can turn an open goal into a list the same way. A chat, a single fa
 
 A program is written before its first receipt. So a reading tool declares where its output keeps what was asked for
 (`ToolSpec.output_fields`), and the program's signature shows it. A test compares each declaration with a real receipt.
+
+A connected MCP server can send the schema of each tool's output. Whole, it fills the tool list, which is then cut in the
+middle and looked up again. So the list shows it as field paths with the server's own words
+(`connector_mcp.output_outline`). A schema that this form would change in meaning stays as it is, and so does every input.
 
 The program tool shows the whole form of the tools that were picked, of the writers of a requested file and of a tool that
 was called with wrong arguments. Every other tool can still be called: it goes out with the type or choices of each
@@ -2620,6 +2689,16 @@ then use the Playwright-managed Chromium installed by the application installer.
 They verify the managed binary exists and report unavailable rendering when no
 binary is installed; rendering does not download browsers or change browser
 attachment settings or user profiles.
+
+Setup talks in two ways. Somebody at the keyboard (`person_can_answer`, `Test-PersonCanAnswer`) gets the guided one:
+only the AI and the browser are asked, then whether to go on in Nullion or step by step here. Plain sentences are shown,
+and the output of every program goes into `logs/setup.log`. A run without a person keeps its order, its questions and its
+output, because scripts answer them by position. Both run the same parts, and stopping early answers the other parts with
+"skip", so the same answers always save the same settings. Both installers use the same words.
+
+Setup is the only place that installs Brave: when it is chosen but missing, and only after a yes. On a Mac it takes the
+download from brave.com and on Windows Brave's release for that one person, both only if Brave signed them. The Mac
+must accept the app as well (`spctl`). On Linux it runs Brave's own script with administrator rights. Without a yes, or if it fails, setup shows the download page and goes on.
 
 Designed PDF producers expose up to three bounded previews rendered from the
 actual PDF bytes, bound to both PDF and image hashes. These internal previews

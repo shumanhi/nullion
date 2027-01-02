@@ -11,6 +11,7 @@ from nullion.agent_orchestrator import AgentOrchestrator
 from nullion.config import load_settings
 from nullion.telegram_app import ChatOperatorService
 from tests.e2e.test_tracker_status_delivery import setup
+from tests.telegram_status_line import edited_words, status_line_bot
 from tests.workflow_provider_protocol import workflow_provider_reply
 
 pytestmark = pytest.mark.skipif(os.environ.get("NULLION_RUN_E2E") != "1", reason="Docker E2E")
@@ -82,7 +83,7 @@ async def test_only_the_changed_request_answers(tmp_path, monkeypatch, change, n
             self.owner, self.text, self.message_id, self.chat, self.from_user = owner, text, 100 + len(screen), chat, bot
 
         async def edit_text(self, text, **kwargs):
-            self.text = text
+            self.text = edited_words(text, kwargs)
             return self
 
         async def delete(self):
@@ -90,6 +91,10 @@ async def test_only_the_changed_request_answers(tmp_path, monkeypatch, change, n
 
     class Message:
         reply_to_message = None
+        is_topic_message = False
+
+        def get_bot(self):
+            return status_line_bot(self.reply_text)
 
         def __init__(self, text, identity):
             self.text, self.message_id, self.chat, self.from_user = text, identity, chat, actor

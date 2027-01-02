@@ -886,11 +886,39 @@ def _deleted_reason(runtime, approval) -> str | None:
     return TASK_DELETED_REASON if gone else None
 
 
+def _tell_what_stays_undone(runtime, approval, held) -> None:
+    """Say it in the chat if the message of a closed deletion card asked for more, because that ends with the card too.
+
+    The goals of the paused request say so, not its words. The request isn't continued, because nobody answered its card.
+    """
+    from nullion.app_deliveries import OPEN, SharedResult, app_deliveries_for
+    from nullion.chat_text import finish_chat_reply
+    from nullion.workspace_notifications import approval_workspace_id
+
+    context = approval.context or {}
+    target = context.get("scheduler_target") or context.get("live_tracker_target")
+    if not isinstance(target, Mapping) or held is None or held.task_id or not held.conversation_id:
+        return
+    saved = next((row["workflow_checkpoint"] for row in held.pending_tool_calls or ()
+                  if isinstance(row, Mapping) and isinstance(row.get("workflow_checkpoint"), Mapping)), {})
+    # One open goal is the deletion itself.
+    if sum(row.get("status") != "verified" for row in (saved.get("outcomes") or {}).values()) < 2:
+        return
+    name = " ".join(str(target.get("name") or "").split())[:160]
+    text = finish_chat_reply(f"{f'“{name}”' if name else 'It'} was already deleted, so I closed its card. The rest of that request "
+                             "isn’t done. Ask for it again if you still need it.", message_kind="notice")
+    app_deliveries_for(runtime).share(
+        SharedResult(id=f"closed-card:{approval.approval_id}", workspace_id=approval_workspace_id(approval), text=text, kind="notice"),
+        came_from=held.conversation_id, state=OPEN, always=True,
+        conversation_id=held.conversation_id if held.conversation_id.startswith("web:") else None)
+
+
 def close_cards(runtime, reason_to_close=_deleted_reason) -> int:
     """Close each open card that has a reason, by default one whose task or tracker was deleted in another way.
 
     A card closes with the same No that a person gives, so a decision made in another process wins.
     """
+    from nullion.approval_decisions import closing_reason
     from nullion.approvals import ApprovalStatus
 
     closed = 0
@@ -899,8 +927,11 @@ def close_cards(runtime, reason_to_close=_deleted_reason) -> int:
             continue
         try:
             if reason := reason_to_close(runtime, approval):
-                runtime.deny_approval_request(approval.approval_id, actor="runtime", reason=reason)
+                held = runtime.store.get_suspended_turn(approval.approval_id)
+                ended = runtime.deny_approval_request(approval.approval_id, actor="runtime", reason=reason)
                 closed += 1
+                if closing_reason(ended):  # Not if the person said No in this moment.
+                    _tell_what_stays_undone(runtime, approval, held)
         except Exception:
             logging.getLogger(__name__).warning("An approval card could not be closed", exc_info=True)
     return closed

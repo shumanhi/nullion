@@ -46,6 +46,14 @@ def make_artifact(path):
     return path
 
 
+def status_line_words(fields):
+    """The words of a status line, which has to be small and, as a new message, silent."""
+    import json
+    from tests.telegram_status_line import small_words
+    assert 'text' not in fields and ('message_id' in fields or fields['disable_notification'] == ['true']), fields
+    return small_words(json.loads(fields['rich_message'][0]))
+
+
 class TelegramWire:
     def __init__(self, mode='ok'):
         self.errors = []
@@ -77,6 +85,11 @@ class TelegramWire:
             if self.mode == 'delayed': await asyncio.sleep(.015)
             return httpx.Response(200, json={'ok':True,'result':{'message_id':100+index,'date':1,
                 'chat':{'id':77,'type':'private'},'document':{'file_id':'f','file_unique_id':'u'}}})
+        if method == 'sendRichMessage':
+            from urllib.parse import parse_qs
+            self.texts.append(status_line_words(parse_qs(body.decode())))
+            return httpx.Response(200, json={'ok':True,'result':{'message_id':200+len(self.texts),
+                'date':1,'chat':{'id':77,'type':'private'}}})
         if method == 'sendMessage':
             # PTB currently uses form encoding for a text-only send.
             from urllib.parse import parse_qs

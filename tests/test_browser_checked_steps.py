@@ -243,7 +243,7 @@ def test_a_changed_page_with_other_words_is_waited_for_only_briefly(monkeypatch)
 
 def test_the_model_gets_ids_for_listed_controls_and_words_for_later_ones():
     controls = CheckedControls({"a1": "n1", "a2": "n2"})
-    assert controls.schema["properties"]["target"]["enum"] == ["a1", "a2"] and "control" not in controls.schema["properties"]
+    assert controls.schema == CheckedControls({"a7": "n7"}).schema and "control" not in controls.schema["properties"]
     action = controls.resolve({"target": "a1", "method": "click", "expect": "opens", "then": [
         {"control": "1月8日", "method": "click"}, {"target": "a2", "method": "click", "control": "検索"},
         {"target": "a9", "method": "click"}, {"target": "a1", "method": "click"}]})

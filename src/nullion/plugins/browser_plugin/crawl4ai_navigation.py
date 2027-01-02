@@ -151,13 +151,10 @@ class NavigationAction(NavigationStep):
 
 
 class NavigationControls:
-    """One action schema paired with exactly the aliases it offered."""
+    """One action schema and the aliases offered beside it. The schema never names them, so it is the same on every page."""
     def __init__(self, offered):
         self.offered = offered
         self.schema = NavigationAction.model_json_schema() if offered else {}
-        if offered:
-            for step in (self.schema, self.schema["$defs"]["NavigationStep"]):
-                step["properties"]["target"]["enum"] = list(offered)
 
     def resolve(self, value):
         target = value.get("target")

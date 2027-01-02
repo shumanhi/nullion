@@ -99,6 +99,15 @@ class LiveTrackerStateError(ValueError):
         self.tracker_state = {key: job[key] for key in ('id', 'state', 'expires_at')}
 
 
+NOT_RUNNING = ("This tracker isn't running, and nothing was changed. Its condition, check interval and stop_after_match can be "
+               "changed while it stays stopped: send only those. Only if the user wants it to run again, use resume_live_tracker "
+               "for a new end time first, and then change the cart step.")
+
+
+def tracker_runs(job, now=None):
+    return job["state"] in {"active", "blocked"} and job["expires_at"] > timestamp(now or utcnow())
+
+
 class LiveTrackerDeletionBusy(ValueError):
     """A tracker alert is still in the delivery critical section."""
 
@@ -546,7 +555,9 @@ def snapshot_plan_binding(probe, probe_contexts=()):
 def _needs_match_baseline(job):
     # Snapshot comparisons already establish their baseline from successful
     # observations. Dropping the first later match would discard a real change.
+    # After a change of the condition, its first match is news as well.
     return (not bool(job.get('seen_match_keys'))
+        and not job.get('condition_unchecked')
         and not bool(job.get('observation_baseline_set'))
         and job.get('matcher', {}).get('history_mode') != 'snapshot')
 
@@ -1292,9 +1303,8 @@ class LiveTrackerStore:
             job = json.loads(row[0]) if row else None
             if job is None or job["conversation_id"] != conversation_id:
                 raise ValueError("Amend this tracker in its original chat")
-            if (step is not None or confirmed) and (
-                    job["state"] not in {"active", "blocked"} or job["expires_at"] <= timestamp(utcnow())):
-                raise ValueError("Resume this saved tracker to start a new window")
+            if (step is not None or confirmed) and not tracker_runs(job):
+                raise LiveTrackerStateError(NOT_RUNNING, job)
             saved = tracker_cart_step.get(db, ident)
             if answers is not None and (saved is None or any(saved[key] != answers[key] for key in ("id", "state", "press", "buy_limits"))):
                 return None
@@ -1558,7 +1568,10 @@ class LiveTrackerStore:
                       duration_seconds=None, expires_at=None, interval_seconds=None,
                       stop_after_match=None, matcher=None,
                       require_start_receipt=False, now=None):
-        """Amend saved configuration atomically without restarting the source or window."""
+        """Amend saved configuration atomically without restarting the source or window.
+
+        A tracker that doesn't run can be changed as well and stays as it is. Only a resume gives it a new end.
+        """
         now = now or utcnow()
         if not isinstance(request_key, str) or not request_key:
             raise ValueError("An update request key is required")
@@ -1583,11 +1596,10 @@ class LiveTrackerStore:
                     raise ValueError("That update request belongs to another tracker")
                 return job
             end = tracking_deadline(duration_seconds=duration_seconds, expires_at=expires_at, now=now) if changing_end else None
-            if job['state'] not in {'active','blocked'} or job['expires_at'] <= timestamp(now):
-                raise ValueError("Resume this saved tracker to start a new window")
-            if end is None:
-                tracking_deadline(expires_at=job['expires_at'], now=now)
-            else:
+            running = tracker_runs(job, now)
+            if end is not None and not running:
+                raise LiveTrackerStateError(NOT_RUNNING, job)
+            if end is not None:
                 job.update(expires_at=timestamp(end), window_accepted_at=timestamp(now),
                            deadline_kind='duration' if duration_seconds is not None else 'absolute',
                            window_restart_key=request_key, require_start_receipt=require_start_receipt,
@@ -1598,6 +1610,7 @@ class LiveTrackerStore:
                 db.execute("UPDATE live_tracker_choices SET valid_until=? WHERE tracker_id=? AND selected IS NULL", (timestamp(now),ident))
             if interval_seconds is not None:
                 job['interval_seconds'] = interval_seconds
+            if interval_seconds is not None and running:
                 job['next_check_at'] = timestamp(min(end or datetime.fromisoformat(job['expires_at']), now+timedelta(seconds=interval_seconds)))
             if stop_after_match is not None:
                 job['stop_after_match'] = stop_after_match
@@ -1615,9 +1628,10 @@ class LiveTrackerStore:
                 job['last_match_keys'] = []
                 # What already meets the new condition is reported now, after the chat has confirmed the change.
                 job['condition_unchecked'] = True
-                job['require_start_receipt'] = require_start_receipt
-                job['next_check_at'] = timestamp(first_check_at(
-                    now, datetime.fromisoformat(job['expires_at']), require_start_receipt))
+                if running:
+                    job['require_start_receipt'] = require_start_receipt
+                    job['next_check_at'] = timestamp(first_check_at(
+                        now, datetime.fromisoformat(job['expires_at']), require_start_receipt))
                 if prior_matcher.get('history_mode') != matcher.get('history_mode'):
                     job.pop('comparison_snapshot', None)
                 # A queued or leased alert for the superseded filter must not

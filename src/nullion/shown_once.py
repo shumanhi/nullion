@@ -12,10 +12,11 @@ import json
 HEADING = "Text that the step above read, shown once. "
 
 
-def unshown_reads(shown, results, *, is_action=None):
+def unshown_reads(shown, results, *, is_action=None, read_places=frozenset()):
     """By tool call: the note with what the newest results read but don't show, and its windows.
 
-    `shown` maps the newest calls to (block as it is shown, receipt), the oldest first.
+    `shown` maps the newest calls to (block as it is shown, receipt), the oldest first. What the notebook already has
+    (`read_places`) isn't shown again.
     """
     by_id = {result.invocation_id: result for result in results}
     seen, notes = "", {}
@@ -24,7 +25,7 @@ def unshown_reads(shown, results, *, is_action=None):
         if is_action is not None and is_action(result):
             continue
         read = [result, *(by_id[row["invocation_id"]] for row in _operations(result) if row.get("invocation_id") in by_id)]
-        if windows := _unshown_windows(read, seen, results):
+        if windows := _unshown_windows(read, seen, results, read_places):
             notes[use] = _note(windows), windows
             seen += _text(notes[use][0]["content"])
     return notes
@@ -59,7 +60,7 @@ def _operations(result):
     return [row for row in rows or () if isinstance(row, dict)]
 
 
-def _unshown_windows(read, seen, results):
+def _unshown_windows(read, seen, results, read_places):
     """The texts of these receipts that the messages don't show whole, up to what one look can open.
 
     A text that doesn't fit is left out as a whole, so that no part passes for all of it. Only a first text that is
@@ -74,7 +75,8 @@ def _unshown_windows(read, seen, results):
     room, entries, texts = RETAINED_INSPECTION_CHAR_BUDGET, [], set()
     for source in request_sources(read):
         # An output without a text of its own is shown as it is, not as one long line.
-        if source.kind not in {"page", "file", "result"} or not source.pointer or source.text in texts:
+        if source.kind not in {"page", "file", "result"} or not source.pointer or source.text in texts or (
+                source.invocation_id, source.pointer) in read_places:
             continue
         texts.add(source.text)
         if json.dumps(source.text, ensure_ascii=False)[1:-1] in seen:

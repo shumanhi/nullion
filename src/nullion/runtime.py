@@ -28,6 +28,7 @@ from nullion.approvals import (
     BoundaryPermit,
     PermissionGrant,
     approve,
+    boundary_operation,
     consume_boundary_permit as consume_boundary_permit_record,
     create_approval_request,
     create_boundary_permit,
@@ -35,6 +36,7 @@ from nullion.approvals import (
     deny,
     is_boundary_permit_active,
     is_permission_grant_active,
+    permit_as_rule,
     revoke_permission_grant as revoke_permission_grant_record,
 )
 from nullion.artifacts import media_candidate_paths_from_text
@@ -110,6 +112,8 @@ from nullion.missions import (
 from nullion.mission_status import render_mission_for_telegram as render_mission_for_telegram_read_model
 from nullion.mini_agents import MiniAgentLaunchDecision
 from nullion.policy import (
+    file_access,
+    same_file_access,
     BoundaryFact,
     BoundaryKind,
     BoundaryPolicyRequest,
@@ -2150,6 +2154,11 @@ def _add_permission_grant_replacing_active_duplicates(
     return replaced
 
 
+def _same_file_question(one: BoundaryPolicyRule, other: BoundaryPolicyRule) -> bool:
+    """Whether one yes makes the other one needless. On Strict, a yes to deleting doesn't replace one to changing."""
+    return same_file_access(one, other) and one.changes_files == other.changes_files
+
+
 def _active_boundary_permit_duplicate(
     store: RuntimeStore,
     permit: BoundaryPermit,
@@ -2164,6 +2173,10 @@ def _active_boundary_permit_duplicate(
         if existing.boundary_kind is not permit.boundary_kind:
             continue
         if existing.selector != permit.selector:
+            continue
+        # A yes to reading a file is no yes to changing it.
+        if (permit.boundary_kind is BoundaryKind.FILESYSTEM_ACCESS
+                and not _same_file_question(permit_as_rule(store, existing, ""), permit_as_rule(store, permit, ""))):
             continue
         if is_boundary_permit_active(existing, now=now):
             return existing
@@ -2186,6 +2199,8 @@ def _active_boundary_rule_duplicate(
         if existing.mode is not rule.mode:
             continue
         if existing.selector != rule.selector:
+            continue
+        if rule.kind is BoundaryKind.FILESYSTEM_ACCESS and not _same_file_question(existing, rule):
             continue
         if existing.revoked_at is not None and existing.revoked_at <= now:
             continue
@@ -2229,20 +2244,7 @@ def _active_boundary_rules_for_approval(
             continue
         if not is_boundary_permit_active(permit, now=now):
             continue
-        rules.append(
-            BoundaryPolicyRule(
-                rule_id=f"permit:{permit.permit_id}",
-                principal_id=boundary_permission_principal(approval.requested_by, boundary_kind),
-                kind=permit.boundary_kind,
-                mode=PolicyMode.ALLOW,
-                selector=permit.selector,
-                created_by=permit.granted_by,
-                created_at=permit.granted_at,
-                expires_at=permit.expires_at,
-                revoked_at=permit.revoked_at,
-                reason="boundary_permit",
-            )
-    )
+        rules.append(permit_as_rule(store, permit, boundary_permission_principal(approval.requested_by, boundary_kind)))
     return rules
 
 
@@ -2528,6 +2530,7 @@ def _approval_decision_always_allow_node(state: _ApprovalDecisionState) -> dict[
         created_at=updated.decided_at,
         reason=updated.decision_reason,
         expires_at=state.get("expires_at"),
+        operation=boundary_operation(updated) if boundary_kind is BoundaryKind.FILESYSTEM_ACCESS else None,
     )
     if _active_boundary_rule_duplicate(state["store"], rule, now=updated.decided_at) is not None:
         return {"boundary_rules": []}
@@ -2786,6 +2789,7 @@ def revoke_related_boundary_permission(
         revoke_permits = True
         revoke_rules = True
         rule_mode = PolicyMode.ALLOW
+        row = permit_as_rule(store, target, "")
     elif permission_kind == "boundary-rule":
         target = store.get_boundary_policy_rule(permission_id)
         if target is None:
@@ -2795,6 +2799,7 @@ def revoke_related_boundary_permission(
         revoke_permits = target.mode is PolicyMode.ALLOW
         revoke_rules = True
         rule_mode = target.mode
+        row = target
     else:
         raise ValueError("unknown permission kind")
 
@@ -2814,6 +2819,8 @@ def revoke_related_boundary_permission(
                 continue
             if permit.boundary_kind is not boundary_kind or not selector_matches(permit.selector):
                 continue
+            if boundary_kind is BoundaryKind.FILESYSTEM_ACCESS and not same_file_access(permit_as_rule(store, permit, ""), row):
+                continue
             store.add_boundary_permit(
                 replace(
                     permit,
@@ -2829,6 +2836,8 @@ def revoke_related_boundary_permission(
             if rule.revoked_at is not None:
                 continue
             if rule.kind is not boundary_kind or rule.mode is not rule_mode or not selector_matches(rule.selector):
+                continue
+            if boundary_kind is BoundaryKind.FILESYSTEM_ACCESS and not same_file_access(rule, row):
                 continue
             store.add_boundary_policy_rule(replace(rule, revoked_at=now))
             revoked += 1
@@ -7013,7 +7022,7 @@ def _matching_active_boundary_permits_for_invocation(store: RuntimeStore, invoca
     facts = extract_boundary_facts(invocation)
     if not facts:
         return []
-    matched: dict[tuple[str, BoundaryKind, str], BoundaryPermit] = {}
+    matched: dict[tuple[object, ...], BoundaryPermit] = {}
     owners = {kind: permission_owner_candidates(invocation.principal_id, boundary_kind=kind)
               for kind in {fact.kind for fact in facts}}
     for permit in store.list_boundary_permits():
@@ -7021,25 +7030,14 @@ def _matching_active_boundary_permits_for_invocation(store: RuntimeStore, invoca
             continue
         if not is_boundary_permit_active(permit, now=now):
             continue
-        permit_rule = BoundaryPolicyRule(
-            rule_id=f"permit:{permit.permit_id}",
-            principal_id=boundary_permission_principal(invocation.principal_id, permit.boundary_kind),
-            kind=permit.boundary_kind,
-            mode=PolicyMode.ALLOW,
-            selector=permit.selector,
-            created_by=permit.granted_by,
-            created_at=permit.granted_at,
-            expires_at=permit.expires_at,
-            revoked_at=permit.revoked_at,
-            reason="boundary_permit",
-        )
+        permit_rule = permit_as_rule(store, permit, boundary_permission_principal(invocation.principal_id, permit.boundary_kind))
         for fact in facts:
             request = BoundaryPolicyRequest(
                 principal_id=boundary_permission_principal(invocation.principal_id, permit.boundary_kind),
                 boundary=fact,
             )
             if evaluate_boundary_request(request, rules=[permit_rule]) is PolicyDecision.ALLOW:
-                key = (permit.principal_id, permit.boundary_kind, permit.selector)
+                key = (permit.principal_id, permit.boundary_kind, permit.selector, file_access(permit_rule.operation))
                 current = matched.get(key)
                 if current is None or permit.granted_at >= current.granted_at:
                     matched[key] = permit
@@ -7066,18 +7064,7 @@ def _record_wildcard_boundary_permit_accesses(
                 principal_id=boundary_permission_principal(invocation.principal_id, permit.boundary_kind),
                 boundary=fact,
             )
-            permit_rule = BoundaryPolicyRule(
-                rule_id=f"permit:{permit.permit_id}",
-                principal_id=request.principal_id,
-                kind=permit.boundary_kind,
-                mode=PolicyMode.ALLOW,
-                selector=permit.selector,
-                created_by=permit.granted_by,
-                created_at=permit.granted_at,
-                expires_at=permit.expires_at,
-                revoked_at=permit.revoked_at,
-                reason="boundary_permit",
-            )
+            permit_rule = permit_as_rule(store, permit, request.principal_id)
             if evaluate_boundary_request(request, rules=[permit_rule]) is not PolicyDecision.ALLOW:
                 continue
             network = fact.kind is BoundaryKind.OUTBOUND_NETWORK

@@ -2380,24 +2380,35 @@ def _approved_pending_tool_resume_reply(result: ToolResult, *, store=None, appro
 def _numbered_choice_command(runtime, message: str, *, chat_id, reply_context=None) -> str | None:
     """Bind a bare number to the card with named choices that this chat's latest turn is waiting on."""
     from nullion.approval_decisions import card_modes
-    from nullion.approvals import CALENDAR_CHANGE_TOOLS, has_numbered_choices
+    from nullion.approvals import has_numbered_choices
 
     if message not in {"1", "2", "3", "4"}:
         return None
-    waiting = _card_of_latest_turn(runtime, chat_id=chat_id, reply_context=reply_context,
-                                   tools={*CALENDAR_CHANGE_TOOLS, "connector_request"}, is_card=has_numbered_choices)
+    waiting = _card_of_latest_turn(runtime, chat_id=chat_id, reply_context=reply_context, is_card=has_numbered_choices)
     if waiting is None or int(message) > len(card_modes(runtime.store.get_approval_request(waiting))):
         return None
     return f"/approve {waiting} {message}"
 
 
-def _card_of_latest_turn(runtime, *, chat_id, reply_context, tools, is_card) -> str | None:
+def _card_was_asked_here(store, approval, chat_id, conversation_id: str) -> bool:
+    """A number never answers a card of another chat."""
+    from nullion.approval_context import approval_belongs_to_conversation
+    from nullion.users import parse_messaging_chat
+
+    if approval_belongs_to_conversation(store, approval, conversation_id):
+        return True
+    # In a private chat the request can name the person. Then the paused turn must not be another chat's.
+    chat = parse_messaging_chat(chat_id)
+    person = approval.requested_by == "telegram_chat" or str(approval.requested_by).startswith("user:")
+    return person and (chat is None or chat.place is None) and store.get_suspended_turn(approval.approval_id) is None
+
+
+def _card_of_latest_turn(runtime, *, chat_id, reply_context, is_card) -> str | None:
     """The one card of this kind that this chat's latest turn is waiting on, so a bare number can only mean that card."""
     conversation_id = _conversation_id_for_chat(chat_id)
     turn = runtime.store.latest_conversation_event_after_reset(conversation_id, "conversation.chat_turn") or {}
     asked = [output.get("approval_id") for row in turn.get("tool_results") or ()
-             if isinstance(row, Mapping) and row.get("tool_name") in tools
-             and isinstance(output := row.get("output"), Mapping)]
+             if isinstance(row, Mapping) and isinstance(output := row.get("output"), Mapping)]
     if turn.get("turn_id"):
         # A saved program keeps the card with its paused turn, not in the shortened result of the call.
         asked += [held.approval_id for held in runtime.store.list_suspended_turns()
@@ -2406,7 +2417,8 @@ def _card_of_latest_turn(runtime, *, chat_id, reply_context, tools, is_card) -> 
     waiting = []
     for approval_id in asked:
         approval = runtime.store.get_approval_request(approval_id) if isinstance(approval_id, str) else None
-        if is_card(approval) and approval.status is ApprovalStatus.PENDING:
+        if (is_card(approval) and approval.status is ApprovalStatus.PENDING
+                and _card_was_asked_here(runtime.store, approval, chat_id, conversation_id)):
             waiting.append(approval_id)
     if len(set(waiting)) != 1:
         return None
@@ -16027,13 +16039,15 @@ def _render_chat_turn(
     browser_page = pending_request.pop("browser_page", None) if pending_request else None
     number = prompt.strip()
     selected_number = int(number) if numbered_option_context and len(number) <= 2 and number.isdecimal() else None
-    if browser_confirmation and selected_number == 2:
+    # A card that offers a yes for more presses has it as its second number.
+    browser_stop = 3 if (browser_confirmation or {}).get("repeats") else 2
+    if browser_confirmation and selected_number == browser_stop:
         from nullion.agent_turn.resources import _browser_resource
 
         browser = _browser_resource(base_tool_registry)
         if browser is not None:
             browser.close_paused_lease(browser_confirmation["lease_id"])
-    stop_number = 2 if browser_confirmation else (pending_request or {}).get("research_stop_option")
+    stop_number = browser_stop if browser_confirmation else (pending_request or {}).get("research_stop_option")
     if selected_number is not None and selected_number == stop_number:
         reply = "Okay, I’ll stop here."
         _remember_chat_turn(runtime, chat_id=chat_id, conversation_id=conversation_id,
@@ -16273,7 +16287,7 @@ def _render_chat_turn(
     if browser_confirmation:
         # Only the numbered choice approves. A question or a change in words goes on in the same tab.
         turn_tool_flow_context["browser_confirmation"] = {
-            **browser_confirmation, "approved": selected_number == 1}
+            **browser_confirmation, "approved": selected_number == 1, "again": browser_stop == 3 and selected_number == 2}
     if browser_page:
         turn_tool_flow_context["browser_page"] = browser_page
     if kept_browser_page:
@@ -18622,7 +18636,7 @@ def handle_chat_operator_message(
         from nullion.member_approvals import answering_as, is_memory_card
 
         memory_card = _card_of_latest_turn(
-            runtime, chat_id=chat_id, reply_context=reply_context, tools={"memory_forget"}, is_card=is_memory_card)
+            runtime, chat_id=chat_id, reply_context=reply_context, is_card=is_memory_card)
         if memory_card is not None:
             from nullion.approval_decisions import approve_request_with_mode
 

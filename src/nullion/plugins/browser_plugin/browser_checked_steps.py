@@ -66,7 +66,6 @@ class CheckedControls(NavigationControls):
         self.offered = offered
         self.schema = CheckedAction.model_json_schema() if offered else {}
         if offered:
-            self.schema["properties"]["target"]["enum"] = list(offered)
             for name in ("control", "within"):
                 self.schema["properties"].pop(name)  # The first step is always on a listed control.
 

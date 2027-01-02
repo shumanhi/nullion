@@ -543,15 +543,15 @@ class _TurnCompletion:
                     "report_file_conflict": True,
                 },
             }
-        from nullion.research_budget import BROWSER_MODEL, current_budget
+        from nullion.research_budget import BROWSER_MODEL, DOCUMENT_READING, current_budget
 
         self.budget = current_budget()
         if self.budget is not None:
             self.state.setdefault("work_usage", {}).update(self.budget.usage())
             store = self.state.get("runtime_store")
             stages = self.budget.stage_usage()
-            # A task that only used the browser never starts research, but its model calls are recorded too.
-            recorded = self.budget.active or bool((stages.get(BROWSER_MODEL) or {}).get("calls"))
+            # A task that only used the browser or read a file never starts research, but its model calls are recorded too.
+            recorded = self.budget.active or any((stages.get(name) or {}).get("calls") for name in (BROWSER_MODEL, DOCUMENT_READING))
             stages = stages if recorded else {}
             if over := {name: row for name, row in stages.items() if row["over"]}:
                 logger.warning("research stage over its limit conversation_id=%s stages=%s",
@@ -1218,6 +1218,7 @@ class _TurnCompletion:
 
     def _record_outcomes(self):
         if self.workflow is not None and self.workflow.outcomes:
+            from nullion.agent_turn.document_portions import coverage_line
             from nullion.request_outcomes import (
                 pending,
                 read_coverage_footer,
@@ -1258,6 +1259,12 @@ class _TurnCompletion:
                     footer := read_coverage_footer(self.workflow.outcomes, self.state.get("tool_results") or ())
                 ):
                     self.final_text = f"{self.final_text.rstrip()}\n\n{footer}"
+                    if self.response_fulfilled is False:
+                        self.completion_failure_reply = self.final_text
+                if self.final_text and not _state_is_scheduled_task_run(self.state) and (
+                    read := coverage_line(self.workflow, self.state.get("tool_results") or (), self.state.get("tool_registry"))
+                ):
+                    self.final_text = f"{read}\n\n{self.final_text}"
                     if self.response_fulfilled is False:
                         self.completion_failure_reply = self.final_text
             outcomes_satisfied = satisfied(self.workflow.outcomes)
@@ -1738,7 +1745,7 @@ class _TurnCompletion:
 
         flow = self.state.get("tool_flow_context") or {}
         settled = type((flow.get("pending_request") or {}).get("research_stop_option")) is int
-        if (self.state.get("research_resume") or flow.get("browser_action_confirmed") or self._possible_submission_warnings()
+        if (self.state.get("research_resume") or flow.get("browser_action_confirmed") or flow.get("browser_action_repeats") or self._possible_submission_warnings()
                 or (flow.get("selected_request_context") or {}).get("turns") and not settled):
             return True
         specs = [native_tool_metadata(self.tool_registry, row.tool_name) for rows in _changes_so_far(

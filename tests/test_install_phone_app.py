@@ -47,13 +47,15 @@ def test_shell_installer(tmp_path, answers, before, phone, server):
         "BOLD=; DIM=; RESET=; GREEN=; CYAN=; YELLOW=",
         'print_ok() { echo "$*"; }; print_info() { echo "$*"; }; print_err() { echo "$*"; }; print_bold() { echo "$*"; }',
         'prompt_read() { read "$@"; }',
+        "NULLION_LOG_DIR=; GUIDED=false; EXTRAS=true",
+        block(source, "print_detail() {", "# Every way out of setup"),
         block(source, "print_menu_item() {", "\n}\n") + "\n}",
         block(source, "confirm() {", "choose_key_storage() {"),
         block(source, "env_value_from_file() {", "env_value_any() {"),
         block(source, "join_summary_parts() {", "existing_messaging_summary() {"),
         block(source, "existing_messaging_summary() {", "\n}\n") + "\n}",
         block(source, "checkpoint_env_raw() {", "\n}\n") + "\n}",
-        block(source, '\nBOT_TOKEN=""\n', "# ── Check for existing credentials"),
+        block(source, '\nBOT_TOKEN=""\n', "\n}\n\n# ── Check for existing credentials"),
         'grep -q "NULLION_PHONE_ENABLED=true" "$NULLION_ENV_FILE" && echo "SAVED EARLY"',
         "{", *writer, "echo NULLION_LOG_LEVEL=INFO", '} > "$NULLION_ENV_FILE"',
         block(source, 'if [[ "$PHONE_ENABLED" == "true" ]]; then', "\nfi\n") + "\nfi",
@@ -79,10 +81,13 @@ def test_windows_installer(tmp_path, answers, before, phone, server):
         "function Write-Ok { param($Text) Write-Output-Line $Text }; function Write-Info { param($Text) Write-Output-Line $Text }",
         "function Write-Output-Line { param($Text) [Console]::WriteLine($Text) }",
         block(source, "function Write-MenuItem {", "\n}\n") + "\n}",
-        block(source, "function Confirm-PromptDefaultYes {", "\n}\n") + "\n}",
+        "$NULLION_LOG_DIR = ''; $SETUP_LOG = ''",
+        block(source, "\n$GUIDED = $false\n", "$SETUP_LOG = Join-Path"),
+        block(source, "function Write-Detail {", "# The window often closes"),
+        block(source, "function Confirm-PromptDefaultYes {", "function Get-EnvValue {"),
         block(source, "function Get-EnvValue {", "function Format-MaskedSecret {"),
         block(source, "function Join-SummaryParts {", "function Get-ExistingAiProviderSummary {"),
-        block(source, '\n$BOT_TOKEN  ', "# Model provider\n"),
+        block(source, '\n$BOT_TOKEN  ', "\n}\n\n# Model provider\n"),
         'if ((Get-Content -Raw $NULLION_ENV_FILE) -match "NULLION_PHONE_ENABLED=true") { Write-Ok "SAVED EARLY" }',
         '$envLines = @("NULLION_LOG_LEVEL=INFO")', *writer,
         "$envLines | Set-Content -Path $NULLION_ENV_FILE -Encoding UTF8",
@@ -99,5 +104,5 @@ def test_installer_checks_skip_messaging(name):
     script = (ROOT / "scripts" / name).read_text(encoding="utf-8")
     assert ('$KeyStorageAnswer,\n  "5",' if name.endswith("ps1") else 'send "5\\r"\n') in script.replace("\r\n", "\n")
     number = next(line.split('"')[1] for line in (ROOT / "install.sh").read_text(encoding="utf-8").splitlines()
-                  if line.startswith("print_menu_item") and '"Skip" "Set up messaging later' in line)
+                  if line.startswith("print_menu_item") and '"Skip" "Set up chat apps later' in line)
     assert number == "5"

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import html
 import os
 from typing import Any
 
+from nullion.chat_text import without_role_icon
 from nullion.runtime_home import integer_setting
+from nullion.telegram_formatting import format_telegram_text, telegram_plain_text
 
 
 _DEFAULT_CONNECT_TIMEOUT_SECONDS = 20.0
@@ -177,6 +180,52 @@ async def close_telegram_card(token: str, chat_id: str, message_id: str, text: s
     return True
 
 
+class TelegramStatusLine:
+    """The line that says what a running request does: small, gray and without a sound.
+
+    Only Telegram's rich messages have a small text. If Telegram refuses one, the line is an
+    ordinary message and stays one. An unclear failure is not followed by a second message.
+    """
+
+    def __init__(self, message):
+        self.message = message
+        self.rich = True
+
+    async def send(self, text: str):
+        from telegram import Message
+        from telegram.error import BadRequest, EndPointNotFound, InvalidToken
+
+        message = self.message
+        try:
+            return await message.get_bot().do_api_request("sendRichMessage", api_kwargs={
+                "chat_id": message.chat.id, "rich_message": _small_gray_line(text), "disable_notification": True,
+                **({"message_thread_id": message.message_thread_id} if message.is_topic_message else {}),
+            }, return_type=Message)
+        except (BadRequest, EndPointNotFound, InvalidToken):
+            # An own Bot API server that is too old reports the unknown method as one of the last two.
+            self.rich = False
+        formatted, options = format_telegram_text(text)
+        return await message.reply_text(
+            formatted, do_quote=False, disable_web_page_preview=True, disable_notification=True, **options)
+
+    async def edit(self, sent, text: str) -> bool:
+        if self.rich:
+            await sent.edit_text(None, api_kwargs={"rich_message": _small_gray_line(text)})
+        else:
+            formatted, options = format_telegram_text(text)
+            await sent.edit_text(formatted, disable_web_page_preview=True, **options)
+        return True
+
+    async def remove(self, sent) -> None:
+        await sent.delete()
+
+
+def _small_gray_line(text: str) -> dict[str, object]:
+    """A footer is gray and smaller than normal text. The subscript in it is the smallest text Telegram has."""
+    words = html.escape(telegram_plain_text(without_role_icon(text)), quote=False).replace("\n", "<br>")
+    return {"html": f"<footer><sub>{words}</sub></footer>", "skip_entity_detection": True}
+
+
 def build_telegram_polling_bot(token: str):
     """Keep the polling and sending request pools separate, as PTB does."""
     from telegram.ext import ExtBot
@@ -217,6 +266,7 @@ def build_telegram_polling_bot(token: str):
 
 
 __all__ = [
+    "TelegramStatusLine",
     "build_telegram_bot",
     "build_telegram_httpx_request",
     "build_telegram_polling_bot",

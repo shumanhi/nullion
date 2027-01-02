@@ -42,7 +42,7 @@ def one_press(held, *, one_reader):
     lines += [f"At this button: {on_card(text)}" for text in held.get("amounts") or ()] if one_reader else []
     if fields := ", ".join(filter(None, map(on_card, held.get("filled_fields") or ()))):
         lines.append(f"Filled in on the page: {fields}")
-    lines.append("Your yes counts for this one press. Check the total and the cancellation rule on the page first.")
+    lines.append("Your yes counts for this one press." + (" I found no price or cancellation rule on the page. Check it first." if held.get("only_sends") else " Check the total and the cancellation rule on the page first."))
     return (f"The button “{control}” on {site} can buy, book, pay, cancel or send something. Shall I press it?",
             f"Press “{control}”", tuple(dict.fromkeys(lines)))
 

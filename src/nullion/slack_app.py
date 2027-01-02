@@ -15,6 +15,7 @@ import re
 import time
 
 from nullion.approval_resume import ScheduledReportPublication
+from nullion.chat_text import without_role_icon
 from nullion.messaging_turn_graph import publish_approval_review
 from nullion.chat_attachments import FILES_WITHOUT_WORDS, is_supported_chat_file
 from nullion.run_activity import task_planner_feed_enabled
@@ -222,6 +223,12 @@ async def _update_slack_message(client, *, channel: str, ts: str, text: str | No
             raise UnconfirmedDelivery() from exc
         logger.debug("Slack working message update failed", exc_info=True)
         return False
+
+
+def _slack_status_line(text: str) -> dict[str, object]:
+    """What a running request does, in Slack's small gray style. Notifications show the plain text."""
+    return {"text": _format_slack_reply(text), "blocks": [{"type": "context", "elements": [
+        {"type": "mrkdwn", "text": _format_slack_reply(without_role_icon(text))}]}]}
 
 
 # Slack takes longer new messages, but refuses to change one to more than 4,000 characters, links included.
@@ -618,12 +625,12 @@ async def handle_slack_message(service, settings: NullionSettings, *, event: dic
     guarded_say = gate.guard(say, withdraw=withdraw_sent)
     from nullion.request_progress import RequestProgressDelivery
     async def send_progress(text):
-        return await delivery_client.chat_postMessage(channel=working_channel, text=_format_slack_reply(text),
+        return await delivery_client.chat_postMessage(channel=working_channel, **_slack_status_line(text),
             unfurl_links=False, unfurl_media=False, **topic)
     async def edit_progress(sent, text):
         # The notice also tells that this request was stopped, which its own delivery no longer may.
         return await _update_slack_message(client, channel=working_channel,
-            ts=_slack_response_field(sent, 'ts'), text=_format_slack_reply(text))
+            ts=_slack_response_field(sent, 'ts'), **_slack_status_line(text))
     async def remove_progress(sent):
         delete = getattr(client, 'chat_delete', None)
         if callable(delete):

@@ -281,7 +281,7 @@ def test_an_older_installation_is_asked_before_its_secrets_move():
     script = script[:script.index("person_can_answer() {")] + script[script.index("encrypt_env_secrets() {"):]
     harness = f"""set -euo pipefail
 NULLION_ENV_FILE="$1/.env"; VENV_DIR="$1"
-print_err() {{ echo "ERR $*"; }}; print_info() {{ echo "$*"; }}
+print_err() {{ echo "ERR $*"; }}; print_info() {{ echo "$*"; }}; quietly() {{ "$@"; }}
 {script}
 person_can_answer() {{ [[ "$ANSWER" != nobody ]]; }}; confirm() {{ [[ "$ANSWER" == yes ]]; }}
 lend_env_secrets

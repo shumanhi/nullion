@@ -121,6 +121,7 @@ async def test_telegram_update_bypasses_blocked_conversation_admission(tmp_path,
     from nullion.config import load_settings
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.update_notifications import update_text
+    from tests.telegram_status_line import status_line_bot
 
     monkeypatch.setenv('NULLION_HOME', str(tmp_path))
     settings = load_settings(env={
@@ -172,7 +173,8 @@ async def test_telegram_update_bypasses_blocked_conversation_admission(tmp_path,
     monkeypatch.setattr(telegram_app, '_CHECKPOINT_REFRESH_ATTEMPT_AT', {})
     runtime.last_checkpoint_file_signature = None
     message = SimpleNamespace(text='/update', caption=None, message_id=10, chat_id=42,
-        chat=SimpleNamespace(id=42), from_user=SimpleNamespace(id=42), reply_text=first_reply)
+        chat=SimpleNamespace(id=42), from_user=SimpleNamespace(id=42), reply_text=first_reply,
+        is_topic_message=False, get_bot=lambda: status_line_bot(first_reply))
     ingress = SimpleNamespace(update_id=10, message=message)
     async with admission:
         await asyncio.wait_for(service.on_message(ingress, SimpleNamespace(bot=None)), timeout=3)
