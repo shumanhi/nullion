@@ -170,7 +170,7 @@ async def _prepare(url, control, endpoint, principal, policy):
             button = seen["buttons"][0]
             if button["why"] not in {"says_so", "dialog_says_so"} or not button["control"]:
                 raise _NotPressed("button_not_an_order")
-            kept = _Kept(principal, url, page.url, button, seen["boxes"], seen["choices"], _money(seen), target, lease)
+            kept = _Kept(principal, url, page.url, button, seen["boxes"], seen["choices"], money_places(seen), target, lease)
             return kept, {"page_url": page.url, "places": seen["places"], "truncated": seen["truncated"], "button": button,
                           "boxes": seen["boxes"], "choices": seen["choices"], "payment_field_empty": await _payment_field_empty(page)}
         except BaseException:
@@ -178,7 +178,7 @@ async def _prepare(url, control, endpoint, principal, policy):
             raise
 
 
-def _money(seen):
+def money_places(seen):
     """Every place of the page that shows an amount, also one without a currency."""
     from nullion.item_values import _amounts, plain
 
@@ -196,7 +196,7 @@ def _compare(seen, kept, shown, ticked=None, whole=False):
                for row in shown if now.get(row["place"]) != row["text"]]
     if changed:
         raise _NotPressed("shown_changed", changed)
-    if whole and (seen["truncated"] or _money(seen) != kept.amounts):
+    if whole and (seen["truncated"] or money_places(seen) != kept.amounts):
         raise _NotPressed("amounts_changed")
     if seen["choices"] != kept.choices:
         raise _NotPressed("choice_changed")

@@ -153,3 +153,28 @@ def test_the_messaging_service_gets_the_tool_with_the_first_connection(save, mon
     assert refresh() is False
     save(_row(1))
     assert refresh() is True
+
+
+@pytest.mark.parametrize("private", [True, False])
+def test_only_a_private_chat_hears_which_connections_there_are(save, tmp_path, monkeypatch, private):
+    from nullion import chat_operator
+    from nullion.conversation_history_tools import with_conversation_history_tool
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.tools import ToolRegistry
+
+    save(_row(1, "one_connector_provider", display_name="Ledgerly", provider_profile="https://one.example/mcp"))
+    connector_prompt_context.active_connector_provider_context_snapshot()
+    runtime = bootstrap_persistent_runtime(tmp_path / "chat.db")
+    monkeypatch.setattr(chat_operator, "_load_settings_if_available", lambda: None)
+    registry = with_conversation_history_tool(ToolRegistry(), runtime=runtime, conversation_id="telegram:1" if private else "slack:C1:user:U1",
+                                              workspace_id="workspace_admin", personal_data_allowed=private)
+    tools = SimpleNamespace(_delegate=registry, list_specs=registry.list_specs, list_tool_definitions=registry.list_tool_definitions)
+    # The list for a private chat comes first, so a kept text would show here too.
+    other = with_conversation_history_tool(ToolRegistry(), runtime=runtime, conversation_id="telegram:1", workspace_id="workspace_admin")
+    assert "Ledgerly" in chat_operator._chat_capability_inventory_prompt(runtime, tool_registry=other)
+    texts = (chat_operator._chat_capability_inventory_prompt(runtime, tool_registry=tools) or "",
+             connector_prompt_context.possible_app_names_hint("Ledgerly を確認", tools) or "",
+             connector_prompt_context.connected_services_note(tools) or "")
+    assert ["ledgerly" in text.lower() for text in texts] == [private] * 3
+    # A connection that the person names can still be used there.
+    assert [row["display_name"] for row in turn_context_policy._connectors_of_this_person(tools)] == ["Ledgerly"]

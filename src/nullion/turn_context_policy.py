@@ -16,6 +16,7 @@ from urllib.parse import urlparse, urlsplit, urlunsplit
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from nullion import runtime_cache
+from nullion.artifacts import SAVED_FILE_WITH_ITS_FINDINGS
 from nullion.browser_capture_contract import supplied_page_matches
 from nullion.signed_in_pages import acting_browser_tool
 from nullion.personal_sources import SAVED_WITH_NULLION, owner_private_chat, source_guide, source_rules
@@ -556,13 +557,37 @@ _SCOPE_REQUEST_TOOL_SPEC = ToolSpec(
                 "properties": {
                     "question": {"type": "string", "minLength": 1, "maxLength": 500},
                     "continue_label": {"type": "string", "minLength": 1, "maxLength": 180},
+                    "days": {
+                        "type": "array", "maxItems": 10, "items": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"},
+                        "description": (
+                            "Always give this with terms: every calendar day the user agrees to, such as the day of a visit or the "
+                            "first and last day of a stay, as YYYY-MM-DD. Code checks them on the page. Empty if the order has no date."
+                        ),
+                    },
+                    "terms": {
+                        "type": "array", "maxItems": 10,
+                        "description": (
+                            "What the user agrees to, each copied word for word from the open page. Name the place, the "
+                            "person, the time, the total and the cancellation rule if the page shows them. The card "
+                            "then shows the page's text, and one yes covers the whole booking up to its last button."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": {"type": "string", "enum": ["place", "person", "time", "total", "cancellation", "other"]},
+                                "text": {"type": "string", "minLength": 2, "maxLength": 300},
+                            },
+                            "required": ["kind", "text"],
+                            "additionalProperties": False,
+                        },
+                    },
                 },
                 "required": ["question", "continue_label"],
                 "additionalProperties": False,
             },
             "source_artifact_delivery_requested": {
                 "type": "boolean",
-                "description": "True only when the user asks to receive internal evidence files, such as navigation screenshots, or real pictures from the web. For pictures also select browser_image_collect and leave artifact_extensions empty, since a found picture keeps its own format. False when capture is just a tool implementation detail or the user prohibits attachments.",
+                "description": "True only when the user asks to receive an existing file, a finished report as a whole (not only a question about its content), or internal evidence files, such as navigation screenshots, or real pictures from the web. For pictures also select browser_image_collect and leave artifact_extensions empty, since a found picture keeps its own format. False when capture is just a tool implementation detail or the user prohibits attachments.",
             },
             "browser_capture_extent": {
                 "type": "string", "enum": ["auto", "viewport", "full_page"],
@@ -1549,6 +1574,13 @@ def _within_supplied_sources(invocation, evidence, *, captured_media=(), supplie
         return public_source_url(args.get("url")) in supplied
     # Without a typed destination, an interactive action could switch sources.
     return False
+
+
+def _works_on_a_given_file(spec, registered_names):
+    """Whether this tool changes a file that exists, such as pdf_edit, and so never makes the same one again."""
+    from nullion.tools import tool_definition
+
+    return "input_path" in tool_definition(spec, set(registered_names))["input_schema"].get("required", ())
 
 
 def _plans_several_files(arguments):
@@ -3174,6 +3206,7 @@ class ScopedTurnToolRegistry:
             source_formats = set(existing_capture.source_artifact_extensions or ())
             incompatible = [spec.name for spec in specs
                 if spec.name in requested-old_names and not getattr(spec,'source_artifact_only',False)
+                and not _works_on_a_given_file(spec, self._delegate_tool_names())
                 and source_formats.intersection(getattr(spec,'produced_artifact_extensions',()))
                 and not (_plans_several_files(scope_arguments) and set(spec.produced_artifact_extensions).intersection(
                     self._evidence.existing_named_artifact_extensions))]
@@ -3965,8 +3998,6 @@ class ScopedTurnToolRegistry:
             ])),
             scheduler_action,
         )
-        from nullion.tools import tool_definition
-
         # The person wants a file that exists, and the plan has one file as its goal at most. A new one isn't owed then.
         kept_file_creators = tuple(
             name for name in merged_required_tool_names
@@ -3974,8 +4005,7 @@ class ScopedTurnToolRegistry:
             and capabilities.issubset({"conversation_history", "local_files"})
             and not _plans_several_files(invocation.arguments)
             and name in registered_names and not self._delegate.get_spec(name).source_artifact_only
-            # A tool that works on a file, such as pdf_edit, doesn't make the same one again.
-            and "input_path" not in tool_definition(self._delegate.get_spec(name), registered_names)["input_schema"].get("required", ())
+            and not _works_on_a_given_file(self._delegate.get_spec(name), registered_names)
             and set(self._delegate.get_spec(name).produced_artifact_extensions).intersection(
                 self._evidence.existing_named_artifact_extensions)
         )
@@ -4377,6 +4407,8 @@ class ScopedTurnToolRegistry:
                         else (
                         "Tool scope updated. Continue the same user request using the newly available tools."
                         + (source_rules(explicitly_requested_tools.intersection(callable_tool_names)) if owner_private_chat(self) else "")
+                        + (f" {SAVED_FILE_WITH_ITS_FINDINGS}"
+                           if source_delivery_requested and "chat_history_search" in callable_tool_names else "")
                         + (f" {', '.join(kept_file_creators)}: closed, because the named file already exists and is sent as it is. "
                            "If the user wants a new file as well, request the scope again and list both files as artifact goals in that request."
                            if kept_file_creators else "")
@@ -5712,7 +5744,6 @@ def _resolve_page_writer(decision, *, evidence, registry, model_client):
     """Resolve an incompatible source/generation plan before locking in delivery."""
     from nullion.artifact_production import production_tool_names
     from nullion.model_json import structured_tool_payload
-    from nullion.tools import tool_definition
 
     formats = decision.requested_artifact_extensions
     request = evidence.submitted_user_message
@@ -5728,7 +5759,7 @@ def _resolve_page_writer(decision, *, evidence, registry, model_client):
            or getattr(specs.get(name), "source_artifact_extensions", ()) for name in selected):
         return decision
     writers = tuple(name for name in production_tool_names(registry, formats)
-                    if "input_path" not in tool_definition(specs[name], set(specs))["input_schema"].get("required", ()))
+                    if not _works_on_a_given_file(specs[name], specs))
     incompatible = {name for name in selected if getattr(specs.get(name), "produced_artifact_extensions", ())}
     if (not writers or selected.intersection(writers) or len(incompatible) != 1
             or selected - incompatible != {"browser_read_pages"}

@@ -287,3 +287,24 @@ def test_a_stopped_preview_tells_what_is_on_the_screen_and_shows_nothing_more():
         assert not screen
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("menu", [HIDDEN, None])
+def test_a_question_that_the_app_adds_takes_the_numbers_of_the_answer(chat, menu):
+    from nullion.phone_chat import _numbered_choices
+    from nullion.turn_dispatch_choices import last_answer, record_shown_reply
+
+    store, question = chat.runtime.store, "答え\n- 帰り\n\n1. 圧縮する\n2. 分ける\n3. 保存先"
+    chat.begins("files")
+    chat.answers("files", "答え\n\n1. " + HIDDEN[0] + "\n2. " + HIDDEN[1], menu)
+    assert _numbered_choices(chat.runtime, CHAT, "files") == (menu or [])
+    record_shown_reply(store, CHAT, "files", question)
+    shown, _ = conversation_choice_event(store, CHAT, "2")
+    assert shown["assistant_reply"] == question == last_answer(store, CHAT)["assistant_reply"]
+    assert "numbered_choices" not in shown and _numbered_choices(chat.runtime, CHAT, "files") == []
+    # The answer has no third option, the question does.
+    assert selected_conversation_option(store, CHAT, "3").dependency_turn_ids == ("files",)
+    # The next answer has its own list again.
+    chat.begins("next")
+    chat.answers("next", "1. 東京\n2. 大阪", ["東京", "大阪"])
+    assert conversation_choice_event(store, CHAT, "2")[0]["numbered_choices"] == ["東京", "大阪"]

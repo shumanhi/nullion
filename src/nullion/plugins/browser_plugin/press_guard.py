@@ -106,6 +106,9 @@ _MONEY = (r"(?:\p{Sc}|(?<!\p{L})(?:USD|EUR|GBP|CHF|CAD|AUD|JPY|INR|CNY|SEK|NOK|D
           r"\s*\d[\d.,'’]*|\d[\d.,'’]*\s*(?:\p{Sc}|(?:USD|EUR|GBP|CHF|CAD|AUD|JPY|INR|CNY|SEK|NOK|DKK|PLN|CZK|HUF|BRL|MXN|TRY|kr|zł|Kč|Ft|lei)(?!\p{L}))")
 COVERED = ("en", "de", "nl", "fr", "es", "pt", "it", "ca", "ro", "pl", "cs", "sk", "hr", "sl", "hu", "sv", "no", "nb", "nn", "da", "fi",
            "tr", "id", "ms", "vi", "el", "ru", "uk", "bg", "ja", "zh", "ko", "ar", "he", "iw", "hi", "th")
+# Words that agree to something. Such a button is never just a step on the way to the last one.
+_AGREE = (r"agree|consent|zustimm|stimme .*zu|einverstanden|akkoord|d.accord|consen[st]|de acuerdo|acepto|concord|acconsent|zgadzam|souhlas|"
+          r"godkänn|godkjenn|godkend|hyväksy|согласен|согласна|同意|承諾|동의|أوافق|מסכימ|सहमत|ยอมรับ|ยินยอม")
 # Names that developers give to such controls, in any language of the page.
 _NAMED = (r"(?:^|[^a-z])(?:buy|purchase|pay|payment|place-?order|(?:submit|complete|confirm|cancel|send|finish)-?(?:the-?)?"
           r"(?:order|booking|reservation|purchase|payment|appointment)|order-?(?:submit|now|confirm)|book-?(?:now|it|submit)|"
@@ -157,15 +160,15 @@ _JUDGE = CONTROL_DOM + PRESSABLE_TEXT + """
     const found = lastWords.exec(text), count = text.split(' ').length;
     return !!found && text.length <= 40 && (count <= 3 || count <= 6 && found.index === 0);
   });
-  // The prices that a person sees with this control: in its form or dialog, or else in the closest part of the page.
-  const amountsBy = el => {
-    for (let box = composedClosest(el, 'form,dialog,[role="dialog"],[role="alertdialog"]') || el; box; ) {
-      const found = (box.innerText || box.textContent || '').normalize('NFKC').match(money);
-      if (found) return [...new Set(found.map(text => text.replace(/\\s/g, '').replace(/[.,'’]+$/, '')))].slice(0, 60);
-      box = box.parentElement || box.getRootNode()?.host;
-    }
-    return [];
+  const ownParts = 'form,dialog,[role="dialog"],[role="alertdialog"]';
+  const pricesIn = box => (box.innerText || box.textContent || '').normalize('NFKC').match(money);
+  // The part of the page that a person sees with this control: its form or dialog, or else the closest part with a price.
+  const partAround = el => {
+    const own = composedClosest(el, ownParts);
+    for (let box = own || el; box; box = box.parentElement || box.getRootNode()?.host) if (pricesIn(box)) return box;
+    return own || document.body;
   };
+  const amountsBy = el => [...new Set((pricesIn(partAround(el)) || []).map(text => text.replace(/\\s/g, '').replace(/[.,'’]+$/, '')))].slice(0, 60);
   // "Accept" on a cookie notice buys nothing. Only a small box over the page counts, without prices or fields to fill in.
   // Any other word that can commit, such as "Confirm" or "Cancel", counts there as anywhere.
   const cookieNotice = el => {
@@ -571,6 +574,12 @@ def order_page_script(control: str | None, *, element: bool = False) -> str:
           ...controlNodes(document, 'select').flatMap(el => [...el.selectedOptions].map(option => (
               {place: placeOf(el), text: plain(option.text).slice(0, 300), group: (nameOf(el) || groupOf(el)).slice(0, 200), seen: shows(el), selected: true})))];
       return {choices, places: said.filter(row => row.text.length <= 1000).slice(0, most), boxes,
+              // Empty fields, and the texts that stand in the same form, window or part of the page as each button.
+              empty: controlNodes(document, 'input,textarea').filter(el => !el.value && seenNow(el)
+                  && !['checkbox', 'radio', 'submit', 'button', 'image', 'reset'].includes(el.type))
+                  .map(el => ({place: placeOf(el), label: nameOf(el).slice(0, 200)})),
+              last: buttons.map(el => { const box = composedClosest(el, ownParts) || partAround(el), found = mayCommit(el) || {}; return {
+                why: found.why || null, control: label(el).slice(0, 80), amounts: found.amounts || [], place: placeOf(el), places: [...blocks].filter(block => within(box, block)).map(placeOf)}; }),
               truncated: said.length > most || said.some(row => row.text.length > 1000),
               buttons: buttons.map(el => { const found = mayCommit(el) || {}; return {
                 why: found.why || null, control: label(el).slice(0, 80), amounts: found.amounts || []}; })};
@@ -601,11 +610,12 @@ def link_script(address: str) -> str:
 
 def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mapping | None = None, details: bool = False,
                held_url: str | None = None, new_page: bool = False, view: bool = False,
-               to_cart: Mapping | None = None, single: bool = False) -> str:
+               to_cart: Mapping | None = None, single: bool = False, between: Mapping | None = None,
+               watched: int = 0) -> str:
     """Watch the next press on this page. With `script`, only events and requests that the given script makes.
 
     A yes (`allowed`) covers only the press that was held before (`confirmed`): the same site and words, and no
-    price that was not there. With `details`, the page holds personal details, so every button counts.
+    price that was not there. If several buttons have these words, the text of its row has to be the same. With `details`, the page holds personal details, so every button counts.
     `held_url` is the page of a held press, which a script cannot act on. With `new_page`, this runs in a page that
     replaces the watched one, where no yes counts. With `view`, a saved recipe shows another part of the page. Until
     this page is left, its forms, other links, new windows and requests that send are stopped. A GET request and an
@@ -614,14 +624,20 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
     If `confirmed` has `shown`, a list of places on the page with their text, each must still read the same. With
     `single`, the yes covers one click and the form that this click sends. The terms are compared again at the click
     itself, and until the watch ends every later press is held, also one that the page makes. What was held once stays
-    held. `touched` in the verdict says that a part of the press reached the page, which may be enough for some shops.
+    held. With `whole` in `confirmed`, a press that the browser tools make by script counts there like a real one.
+    With `watched`, the watch stays that many seconds for the next press of the same yes, and only such a watch is `live`. `between` is what one yes for a whole booking covers, as booking_yes.py keeps it. Then the last button is still held.
+    Only a button passes that is held for no other reason than its checkout page or the filled details, without a price,
+    words that agree or a frame, and only while its `shown` places read the same.
+    `touched` in the verdict says that a part of the press reached the page, which may be enough for some shops.
     """
-    shown = bool(allowed and confirmed and confirmed.get("shown"))
-    return "(() => {" + _JUDGE + (PLACES if shown else "") + """
+    shown = bool(between or allowed and confirmed and confirmed.get("shown"))
+    return "(() => {" + _JUDGE + PLACES + """
       const single = """ + json.dumps(single) + """;
       const only = """ + json.dumps(script) + """, newPage = """ + json.dumps(new_page) + """, view = """ + json.dumps(view) + """;
       const toCart = """ + json.dumps(dict(to_cart) if to_cart else None) + """;
-      let leading = null;
+      const between = """ + json.dumps({key: between[key] for key in ("url", "shown", "place")} if between else None) + """;
+      const agrees = new RegExp(""" + json.dumps(_AGREE) + """, 'iu');
+      let leading = null, onTheWay = null;
       if (newPage && window.top !== window) return;
       const known = """ + json.dumps(dict(confirmed) if allowed and confirmed else None) + """, heldUrl = """ + json.dumps(held_url) + """;
       const details = """ + json.dumps(details) + """, here = location.href.split('#')[0];
@@ -631,7 +647,9 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
       }
       const key = Symbol.for('nullion.press');
       window[key]?.off();
-      const state = window[key] = {held: null, used: false, touched: false, unsent: false, changed: false, reached: null, newPage, settled: false, off: null, settle: null};
+      // Under one yes for a whole booking, the next press has to know what the page did by itself since this one.
+      const watched = """ + json.dumps(watched) + """ * 1000;
+      const state = window[key] = {live: watched > 0, held: null, used: false, stepped: false, touched: false, unsent: false, changed: false, reached: null, newPage, settled: false, off: null, settle: null};
       const restore = [];
       // Whether a script changed what the page shows, or what is filled in.
       const filled = () => JSON.stringify([...document.querySelectorAll('input,select,textarea')].map(el => [el.value, el.checked]));
@@ -645,14 +663,62 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
       };
       let openURL = '';
       try { openURL = new URL(known?.url || '').origin; } catch {}
-      const sameTerms = found => !!known && openURL === location.origin && (found.control || '') === (known.control || '')
+      const sameText = rows => rows.every(row => {
+        const text = textAt(elementAt(row.place));
+        return (row.clocks ? text?.replace(/\\d{1,2}:\\d{2}(?::\\d{2})?/g, (clock => value => row.clocks.includes(clock++) ? '0:00' : value)(0)) : text) === row.text;
+      });
+      const justAStep = (found, event, at) => {
+        try { return !!between && passes(found, event, at); } catch { return false; }
+      };
+      const passes = (found, event, at) => {
+        const button = composedClosest(at, buttonParts);
+        if (state.held || !button || event.type === 'keydown' || !['checkout_page', 'filled_details'].includes(found?.why)
+            || onTheWay && onTheWay !== button || new URL(between.url).origin !== location.origin
+            || button.form && ['submit', 'image'].includes(button.type) && button.form === elementAt(between.place)?.form
+            || !wordsOn(button).length || unknownLanguage(button) || wordsOn(button).some(text => agrees.test(text)) || pricesIn(button)
+            || !(found.amounts || []).every(text => between.shown.some(row => row.text.replace(/\\s/g, '').includes(text)))
+            || !sameText(between.shown)) return false;
+        onTheWay = button;
+        state.stepped = true;
+        return true;
+      };
+      const ours = event => !!event && (event.isTrusted || !!known?.whole);
+      // Several buttons can carry the same words, such as one for each time. Then the text of its row tells which one was meant.
+      // A place alone does not: once a row is gone, the next one stands there.
+      const sameWords = words => controlNodes(document, buttonParts + ',a[href]').filter((el, _, all) => visiblePopup(el)
+          && label(el).slice(0, 80) === words && !all.some(other => other !== el && other.contains(el)));
+      const rowsAround = (button, others) => {
+        const rows = [];
+        for (let box = composedParent(button); box && !others.some(other => within(box, other)); box = composedParent(box))
+          if (box.nodeType === 1) rows.push(plain(box.innerText));
+        return rows;
+      };
+      const rowOf = (button, words) => {
+        const same = sameWords(words);
+        if (same.length < 2) return null;
+        const rowAt = el => rowsAround(el, same.filter(other => other !== el && !el.contains(other) && !other.contains(el))).at(-1) || '';
+        const text = rowAt(button), alone = text && text !== plain(words) && text.length <= 1000
+            && same.filter(el => rowAt(el) === text).length === 1;
+        return {text: alone ? text : '', count: same.length};
+      };
+      // A yes for one of several buttons. Without a text of its own, its place and their number have to be the same.
+      const sameRow = (found, button) => {
+        const same = sameWords(known.control || ''), others = same.filter(el => el !== button && !el.contains(button) && !button.contains(el));
+        if (!known.row) return same.length < 2;
+        if (!known.row.text) return found.place === known.place && same.length === known.row.count;
+        return rowsAround(button, others).includes(known.row.text)
+            && !others.some(el => rowsAround(el, same.filter(other => other !== el)).includes(known.row.text));
+      };
+      const sameTerms = (found, button) => { try { return coveredBy(found, button); } catch { return false; } };
+      const coveredBy = (found, button) => !!known && openURL === location.origin && (found.control || '') === (known.control || '')
+          && (known.whole ? found.place === known.place : !known.place || sameRow(found, button))
           && (found.amounts || []).every(text => (known.amounts || []).includes(text))
-          && """ + ("known.shown.every(row => textAt(elementAt(row.place)) === row.text)" if shown else "true") + """;
-      const hold = (found, stop, event) => {
+          && """ + ("(!known.shown || sameText(known.shown))" if shown else "true") + """;
+      const hold = (found, stop, event, control) => {
         if (single && state.held && !pressed) { stop?.(); return true; }
         if (!found || state.used && !found.again) return false;
         // A press has several events. For a single one, only its click uses up the yes, and only a real one.
-        if (!found.again && sameTerms(found) && (!single || event?.isTrusted)) {
+        if (!found.again && sameTerms(found, control) && (!single || ours(event))) {
           state.used = !single || event.type === 'click';
           return false;
         }
@@ -732,15 +798,22 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
             && (found.control || '') === (toCart.control || '')
             && (found.amounts || []).every(text => (toCart.amounts || []).includes(text))
             && (leading ||= composedClosest(at, buttonParts + ',a[href]')) === composedClosest(at, buttonParts + ',a[href]')) found = null;
+        if (justAStep(found, event, at)) found = null;
+        const control = composedClosest(at, buttonParts) || composedClosest(at, 'a[href]') || at;
+        if (found && !found.place) {
+          // A page where this cannot be read gives a press that no yes for one of several buttons covers.
+          try { found.row = rowOf(control, found.control || ''); } catch { found.row = {text: '', count: -1}; }
+          try { found.place = placeOf(control); } catch { found.place = 'unknown'; }
+        }
         if (!found) harmless = event;
         if (event.isTrusted && ['pointerdown', 'mousedown'].includes(event.type)) {
           if (event.type === 'pointerdown' || !began.includes(target)) began = found ? [] : event.composedPath();
           ended = null;
         }
         if (event.isTrusted && ['pointerup', 'mouseup'].includes(event.type)) ended = found ? null : event.composedPath();
-        const held = hold(found, () => { event.preventDefault(); event.stopImmediatePropagation(); }, event);
+        const held = hold(found, () => { event.preventDefault(); event.stopImmediatePropagation(); }, event, control);
         if (single && !held && event.isTrusted) state.touched = true;
-        if (single && !held && state.used && !pressed && event.isTrusted && event.type === 'click') {
+        if (single && !held && state.used && !pressed && ours(event) && event.type === 'click') {
           pressed = composedClosest(at, buttonParts) || at;
           running = true;
           setTimeout(() => { running = false; }, 0);
@@ -787,14 +860,15 @@ def arm_script(*, allowed: bool = False, script: bool = False, confirmed: Mappin
         state.settled = true;
         if (view) return;
         while (restore.length > (only ? 1 : 0)) restore.pop()();
-        setTimeout(() => state.off(), 10000);
+        setTimeout(() => state.off(), watched || 10000);
       };
       state.off = () => {
+        state.live = false;
         for (const name of events) window.removeEventListener(name, watch, {capture: true});
         while (restore.length) restore.pop()();
       };
       // A press can try for several seconds. The verdict normally ends the watch right after it.
-      if (newPage && !view) setTimeout(() => state.off(), 60000);
+      if (newPage && !view) setTimeout(() => state.off(), """ + json.dumps(watched * 1000 or 60000) + """);
       return {armed: true, url: location.href};
     })()"""
 
@@ -828,7 +902,7 @@ def verdict_script(*, keep: bool = False) -> str:
       """ + ("state.settle();" if keep else "state.off();") + """
       // A press inside a frame shows only as focus.
       return {held: state.held, unsent: state.unsent, reached: state.reached, gone: state.newPage,
-              changed: state.changed, url: location.href, passed: state.used, touched: state.touched, used: state.used || document.activeElement?.tagName === 'IFRAME'};
+              changed: state.changed, url: location.href, passed: state.used, stepped: state.stepped, touched: state.touched, used: state.used || document.activeElement?.tagName === 'IFRAME'};
     })()"""
 
 

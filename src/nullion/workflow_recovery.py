@@ -699,6 +699,9 @@ class WorkflowCheckpoint:
                         result.response_requirements = {**(result.response_requirements or {}),
                             '_scheduled_report_outcome_alias_paths': new_aliases}
                     for row in declared.get('outcome_updates', []):
+                        if (isinstance(row, Mapping) and row.get('id') is not None
+                                and row['id'] == (result.response_requirements or {}).get('_saved_file_goal')):
+                            continue  # The cited saved file is attached and proven already.
                         try:
                             if isinstance(row, Mapping) and isinstance(row.get('id'), str):
                                 alias_path = alias_paths.get(row['id'])

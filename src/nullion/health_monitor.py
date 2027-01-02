@@ -153,14 +153,17 @@ class HealthMonitor:
                 logger.warning("Health monitor: could not send Doctor notices", exc_info=True)
 
     async def _clean_up(self) -> None:
-        """Remove ended requests and close expired cards. That is only noted in the log, nobody gets a message."""
-        from nullion.approval_resume import clean_up_requests
+        """Close cards of deleted tasks every round. Once an hour also remove ended requests and close expired cards.
 
-        if time.monotonic() < self._next_clean_up:
-            return
-        self._next_clean_up = time.monotonic() + _CLEAN_UP_INTERVAL_SECONDS
+        That is only noted in the log, nobody gets a message.
+        """
+        from nullion.approval_resume import clean_up_requests, close_cards
+
+        hourly = time.monotonic() >= self._next_clean_up
+        if hourly:
+            self._next_clean_up = time.monotonic() + _CLEAN_UP_INTERVAL_SECONDS
         try:
-            await asyncio.to_thread(clean_up_requests, self._runtime)
+            await asyncio.to_thread(clean_up_requests if hourly else close_cards, self._runtime)
         except Exception:
             logger.warning("Health monitor: ended requests were not cleaned up", exc_info=True)
 

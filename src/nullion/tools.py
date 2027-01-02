@@ -23052,7 +23052,7 @@ def register_cron_tools(
                 "Optional mutable fields: name, schedule, task, enabled, workspace_id, delivery_channel, "
                 "delivery_target, html_image_delivery_mode, artifact_delivery_options. "
                 "When changing notification requirements, also set artifact_delivery_options.alert_delivery_mode. "
-                "Use artifact_delivery_options.doctor_monitoring_enabled (bool) and doctor_streak_limit (integer 1–1000) to customize Doctor monitoring. Without an override, the thresholds are 3 failed checks (the first failed check for verified_matches_only, repeated weekly) and 12 verified no-match checks. "
+                "Use artifact_delivery_options.doctor_monitoring_enabled (bool) and doctor_streak_limit (integer 1–1000) to customize Doctor monitoring. Without an override, the thresholds are 3 failed checks (every failed run of a report that runs at most once a day, the first failed check for verified_matches_only, repeated weekly) and 12 verified no-match checks. "
                 "preserve existing delivery options when updating it."
             ),
             risk_level=ToolRiskLevel.MEDIUM,

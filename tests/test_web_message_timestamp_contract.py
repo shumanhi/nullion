@@ -28,8 +28,9 @@ def test_the_web_chat_and_the_phone_app_have_the_same_spacing() -> None:
         ("--message-gap: 11px;", ".msg > * + * { margin-top: 11px; }"),
         ("--message-entry: 19px;", ".msg > .entry, .msg li.entry { margin-top: 19px; }"),
         ("--message-row: 2px;", ".msg li + li { margin-top: 2px; }"),
-        ("--message-pad: 8px 14px;", "padding: 8px 14px;"),
-        ("--answer-pad: 10px 14px;", "min-width: 0; padding: 10px 14px;"),
+        ("--message-pad: 12px 18px;", "padding: 12px 18px;"),
+        ("--answer-pad: 14px 18px;", "min-width: 0; padding: 14px 18px;"),
+        ("float: right; margin: 5px -6px -7px 12px;", "float: right; margin: 5px -6px -7px 12px;"),
         ("flex-direction: column; gap: 11px;", "flex-direction: column; gap: 11px;"),
     ):
         assert web_rule in _web_source() and phone_rule in phone, web_rule

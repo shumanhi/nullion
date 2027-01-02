@@ -161,10 +161,18 @@ REPLACED_BY = "runtime"
 REPLACED_REASON = "Replaced by your changed request. Nothing was run from this card."
 
 
+TASK_DELETED_REASON = "This was already deleted, so there was nothing left to do. Nothing was run from this card."
+
+
+def closing_reason(approval: Any) -> str | None:
+    """Why Nullion closed this card for good. No later answer may run it."""
+    reason = getattr(approval, "decision_reason", None)
+    return reason if (reason in {REPLACED_REASON, TASK_DELETED_REASON} and getattr(approval, "decided_by", None) == REPLACED_BY
+                      and approval_status_value(approval) == ApprovalStatus.DENIED.value) else None
+
+
 def approval_was_replaced(approval: Any) -> bool:
-    return (getattr(approval, "decided_by", None) == REPLACED_BY
-            and getattr(approval, "decision_reason", None) == REPLACED_REASON
-            and approval_status_value(approval) == ApprovalStatus.DENIED.value)
+    return closing_reason(approval) == REPLACED_REASON
 
 
 CHANGING_REASON = "This request is being changed. Use the new card when it appears, or press this one again if the change fails."
@@ -222,9 +230,9 @@ def approve_request_with_mode(
     approval = store.get_approval_request(approval_id)
     if approval is None:
         raise KeyError(approval_id)
-    if approval_was_replaced(approval):
+    if reason := closing_reason(approval):
         # Not even "Allow once" in the decision history may bring the old version back.
-        raise ApprovalDecisionConflict(REPLACED_REASON)
+        raise ApprovalDecisionConflict(reason)
     if approval_status_value(approval) != ApprovalStatus.APPROVED.value and approval_is_being_changed(store, approval_id):
         raise ApprovalBeingChanged(CHANGING_REASON)
     from nullion.approval_resume import active_report_destination_matches

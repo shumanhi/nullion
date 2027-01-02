@@ -281,3 +281,25 @@ def test_a_waiting_alert_run_of_a_deleted_chat_does_not_look_like_nothing_found(
     assert saved_job.last_result == "waiting_for_approval"
     status = tracker_status.tracker_statuses(database, [saved_job], reconcile=False)["alarm"]
     assert (status["last_outcome"], status["no_match_checks_24h"]) == ("waiting_for_approval", 0)
+
+
+def test_the_shown_question_goes_too_also_where_an_earlier_version_deleted_something(database):
+    from nullion.turn_dispatch_choices import record_shown_reply
+
+    runtime = bootstrap_persistent_runtime(database)
+    say(runtime, "ancien", NOW, chat="telegram:0")
+    say(runtime, "parti", NOW)
+    record_shown_reply(runtime.store, "telegram:1", "parti", "答え parti\n\n1. 圧縮する")
+    runtime.checkpoint()
+    delete_messages(database, conversation_ids=["telegram:0"])
+    with sqlite3.connect(database) as conn:
+        made, = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'refuse_deleted_messages'").fetchone()
+        assert ", 'conversation.reply_shown'" in made
+        conn.execute("DROP TRIGGER refuse_deleted_messages")
+        conn.execute(made.replace(", 'conversation.reply_shown'", ""))
+    other = bootstrap_persistent_runtime(database)
+    web_app._delete_chat(runtime, get_chat_store().delete_conversation_permanently, "telegram:1")
+    say(other, "nouveau", NOW + timedelta(minutes=1))
+    other.checkpoint(force=True)
+    assert not saved(database, "答え parti") and saved(database, "nouveau!")
+    assert not other.store.read_conversation_events(("conversation.reply_shown",))

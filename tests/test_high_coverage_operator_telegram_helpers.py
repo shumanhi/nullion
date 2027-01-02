@@ -18749,6 +18749,7 @@ def test_telegram_registered_run_cron_returns_deferred_receipt_with_running_stat
     captured: dict[str, object] = {}
     deliveries: list[dict[str, object]] = []
     status_deliveries: list[dict[str, object]] = []
+    removed: list[str] = []
 
     class StatusBot:
         """Keep the real status renderer, isolating only the external SDK."""
@@ -18764,8 +18765,6 @@ def test_telegram_registered_run_cron_returns_deferred_receipt_with_running_stat
 
         async def send_message(self, chat_id, text, **kwargs):
             status_deliveries.append({"chat_id": chat_id, "text": text, **kwargs})
-            if "✓ Completed" in text:
-                terminal_status_delivered.set()
             return SimpleNamespace(message_id=17)
 
         async def edit_message_text(self, **kwargs):
@@ -18814,6 +18813,13 @@ def test_telegram_registered_run_cron_returns_deferred_receipt_with_running_stat
     import telegram
     monkeypatch.setattr(telegram, "Bot", StatusBot)
 
+    async def remove(token, messages, *, chat_id, group_id, **_):
+        removed.append(chat_id)
+        terminal_status_delivered.set()
+        return True
+
+    monkeypatch.setattr("nullion.telegram_app.remove_telegram_status_message", remove)
+
     telegram_entrypoint._build_runtime_service_from_settings(
         checkpoint_path=tmp_path / "runtime.db",
         service_factory=service_factory,
@@ -18841,7 +18847,8 @@ def test_telegram_registered_run_cron_returns_deferred_receipt_with_running_stat
     assert delivered.wait(2)
     assert deliveries
     assert terminal_status_delivered.wait(2)
-    assert status_deliveries and all(row["chat_id"] == "100001" for row in status_deliveries)
+    assert removed == ["100001"], "The result stands in the chat, so the status goes"
+    assert all(row["chat_id"] == "100001" and "Completed" not in row["text"] for row in status_deliveries)
 
 
 def test_telegram_registered_run_cron_registers_cancellable_conversation_id(

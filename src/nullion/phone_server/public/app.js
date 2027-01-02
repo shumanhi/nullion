@@ -2,6 +2,7 @@ import { Link, forget, isIPad, load, pair, readCode, save } from "/link.js";
 import { contentView, normalSize, pictureView, watchFingers } from "/zoom.js";
 import { alertsChanged, noAlerts } from "/alerts.js";
 import { Uploads, asJpeg } from "/uploads.js";
+import { Recorder, canRecord, minutes } from "/voice.js";
 import { appear, calm, glide, pullMessages, swipeAway } from "/motion.js";
 
 const $ = id => document.getElementById(id);
@@ -262,9 +263,11 @@ function markTime(bubble, at) {
   if (!last?.matches("p, li, .words")) bubble.append(last = el("div", { className: "alone" }));
   last.dataset.time = clock(at);
 }
-function fillUser(bubble, { text = "", artifacts = [], location = false, reply = null }) {
+function fillUser(bubble, { text = "", artifacts = [], location = false, voice = false, reply = null, unsent = null }) {
   bubble.replaceChildren(...(reply ? [quoteView(reply)] : []), ...artifacts.map(fileView),
-    ...(location ? [el("div", { className: "place" }, icon("place"), "Your location")] : []), ...(text ? [el("div", { className: "words", textContent: text })] : []));
+    ...(location ? [el("div", { className: "place" }, icon("place"), "Your location")] : []),
+    ...(voice ? [el("div", { className: "place" }, icon("mic"), typeof voice === "string" ? voice : "Voice message")] : []), ...(text ? [el("div", { className: "words", textContent: text })] : []),
+    ...(unsent ? [unsentView(unsent)] : []));
 }
 function showUser(turn, message, waiting) {
   const bubble = bubbleOf(turn, "user") || el("div");
@@ -593,16 +596,17 @@ function lostFiles() {
 // computer's own list takes its place as soon as it comes, and looks the same when nothing has happened meanwhile.
 const KEEP_RECENT = 30;
 let recent = [], copied = false, early = false;       // early: nothing has come from the computer yet.
-function keepRecent({ messages, approvals, choices }) {
+function keepRecent({ messages, approvals, choices, voice }) {
   const ids = new Set(messages.map(m => m.id));
   recent = [...recent.filter(m => !ids.has(m.id)), ...messages].slice(-KEEP_RECENT);
-  if (pairing) save("recent", { of: pairing.publicKey, chat, messages: recent, approvals, choices, cards: cardsHad && Object.fromEntries(cardsHad) }).catch(() => {});
+  if (pairing) save("recent", { of: pairing.publicKey, chat, messages: recent, approvals, choices, voice, cards: cardsHad && Object.fromEntries(cardsHad) }).catch(() => {});
 }
 async function showRecent() {
   const copy = await load("recent").catch(() => null);
   if (!copy?.messages.length || copy.of !== pairing?.publicKey || chat !== null) return;
   early = true;
   cardsHad = copy.cards ? new Map(Object.entries(copy.cards)) : null;
+  hears(copy.voice);
   showHistory({ chat: copy.chat, messages: copy.messages, more: null, running: [], approvals: copy.approvals || [], choices: copy.choices || [] });
   copied = true;
   if (!copy.cards) cardsHad = null;      // Kept by an earlier version of this page.
@@ -631,8 +635,8 @@ function showHistory(data) {
     else { place(beginning); goesSoon(beginning); }        // Whether it was taken back during a break isn't known.
   }
   showOpen(data);
-  const have = new Set(data.messages.map(m => m.turn));
-  outbox.filter(m => !have.has(m.id)).forEach(m => showUser(m.id, waitingView(m), true));
+  const have = new Set(data.messages.filter(m => m.role === "user").map(m => m.turn));
+  outbox.filter(m => !have.has(m.id)).forEach(m => showUser(m.id, waitingView(m), !m.failed));
   if (!list.querySelector(".msg")) list.replaceChildren(el("div", { className: "empty" }, el("img", { src: "/logo.png", alt: "" }),
     el("h2", { textContent: "What can I do for you?" }), el("p", { textContent: "Ask a question, or send a photo or a file." })));
   showQuestions(list);
@@ -761,14 +765,39 @@ function addAbove(into, messages) {
   if (stay) toBottom(); else reads();
 }
 
-async function keepOutbox() { await save("outbox", { of: pairing?.publicKey, messages: outbox }); }
-const waitingView = m => ({ text: m.text, at: m.at, reply: m.quote, location: Boolean(m.location),
-  artifacts: (m.files || []).map(f => ({ id: f.file, name: f.name, media_type: f.type, size: f.size, waiting: true })) });
+// A voice message isn't kept on the phone. It waits only as long as the app stays open.
+const spoken = new Map();
+// It couldn't be sent or understood. Nothing happens to it until the person says what.
+function unsentView(message) {
+  return el("div", { className: "unsent", role: "status" }, message.failed, el("div", {},
+    el("button", { type: "button", textContent: "Try again", onclick() {
+      delete message.failed;
+      showUser(message.id, waitingView(message), true);
+      link ? uploads.again(message.id) : connect();
+    } }),
+    el("button", { type: "button", textContent: "Throw away", onclick() {
+      outbox = outbox.filter(m => m !== message);
+      message.files.forEach(f => spoken.delete(f.file));
+      link?.send({ t: "drop", files: message.files.map(f => f.file) });       // What had already arrived goes too.
+      bubbleOf(message.id, "user")?.remove();
+      markDays(list);
+    } })));
+}
+async function keepOutbox() { await save("outbox", { of: pairing?.publicKey, messages: outbox.filter(m => !m.voice) }); }
+const waitingView = m => ({ text: m.text, at: m.at, reply: m.quote, location: Boolean(m.location), voice: m.voice && `Voice message · ${minutes(m.seconds)}`, unsent: m.failed && m,
+  artifacts: m.voice ? [] : (m.files || []).map(f => ({ id: f.file, name: f.name, media_type: f.type, size: f.size, waiting: true })) });
 const uploads = new Uploads({
   send: message => Boolean(link?.send(message)),
-  waiting: () => outbox,
+  waiting: () => outbox.filter(m => !m.failed),
+  read: file => spoken.get(file) || load(`file:${file}`),
   progress: (id, share) => { const bubble = bubbleOf(id, "user"); if (bubble && share < 1) bubble.dataset.sending = `Sending ${Math.round(share * 100)}%`; else if (bubble) delete bubble.dataset.sending; },
   failed(message, words) {
+    if (message.voice) {                // Nobody can choose it again like a file, so it stays until the person decides.
+      message.failed = words;
+      const bubble = showUser(message.id, waitingView(message), false);
+      delete bubble.dataset.sending;
+      return;
+    }
     outbox = outbox.filter(m => m !== message);
     keepOutbox();
     const bubble = bubbleOf(message.id, "user");
@@ -797,6 +826,7 @@ async function say(words, files = [], location = null, reply = null) {
 const handlers = {
   history(data) {
     askedOlder = early = false;
+    hears(data.voice);
     showHistory(data);
     recent = [];
     keepRecent(data);
@@ -809,12 +839,16 @@ const handlers = {
     const message = outbox.find(m => m.id === data.id);
     outbox = outbox.filter(m => m !== message);
     keepOutbox();
-    message?.files?.forEach(f => forget(`file:${f.file}`));
+    message?.files?.forEach(f => { spoken.delete(f.file); forget(`file:${f.file}`); });
     const bubble = bubbleOf(data.id, "user");
     bubble?.classList.remove("waiting");
     if (bubble) delete bubble.dataset.sending;
   },
   missing: data => uploads.again(data.id),
+  unheard(data) {
+    const message = outbox.find(m => m.id === data.id);
+    if (message) uploads.failed(message, "Nullion couldn’t turn this into text.");
+  },
   busy: () => { clearTimeout(busy); busy = setTimeout(() => { link?.send({ t: "hello" }); uploads.again(); }, 3000); },
   put: data => uploads.answer(data),
   // Without text, the progress or the beginning of an answer is over.
@@ -870,7 +904,7 @@ function sheet(...content) {
   show($("sheet"));
 }
 // Pages come from the right and what the plus button offers from below. They leave the same way.
-function show(node) { node.classList.remove("leaving"); node.hidden = false; }
+function show(node) { voice.hold(); node.classList.remove("leaving"); node.hidden = false; }
 function hide(node, after) {
   if (node.hidden || node.classList.contains("leaving")) return;
   node.classList.add("leaving");
@@ -1374,6 +1408,7 @@ async function usePairing(code, before = "", ofIcon = false) {
     await Promise.all([forget("recent"), forget("outbox"), ...waitingFiles().map(file => forget(`file:${file}`))]);
     const unsent = outbox.length;
     outbox = [];
+    spoken.clear();
     history.replaceState(null, "", "/");
     openChat();
     if (unsent) note(unsent === 1 ? "1 unsent message was removed." : `${unsent} unsent messages were removed.`);
@@ -1394,6 +1429,7 @@ async function unpaired(words, really = false) {
   if (really) {
     const waiting = waitingFiles();
     outbox = [];
+    spoken.clear();
     await Promise.all([forget("pairing"), forget("outbox"), ...waiting.map(file => forget(`file:${file}`))]);
   }
   if (!readCode(location.hash)) history.replaceState(null, "", "/");
@@ -1432,7 +1468,48 @@ $("copy").onclick = async () => {
   $("pair-status").textContent = "Copied. If the home screen app asks for a code, paste it there.";
 };
 const input = $("input");
-const ready = () => { $("send").disabled = !input.value.trim() && !added.length || Boolean(sharedPlace && sharedPlace.latitude === undefined); };
+// The button on the right sends what is there. While nothing is, it records a voice message, if Nullion can hear one.
+let hearing = false;
+function hears(can) { hearing = Boolean(can) && canRecord(); ready(); }
+const speaks = () => hearing && !voice.state && !input.value.trim() && !added.length && !sharedPlace;
+const ready = () => {
+  const mic = speaks();
+  $("send").disabled = voice.state ? voice.state === "asking" : !mic && (!input.value.trim() && !added.length || Boolean(sharedPlace && sharedPlace.latitude === undefined));
+  $("send").classList.toggle("mic", mic);
+  $("send").ariaLabel = mic ? "Record a voice message" : "Send";
+  $("send").querySelector("use").setAttribute("href", mic ? "#i-mic" : "#i-send");
+};
+const voice = new Recorder(() => {
+  const on = Boolean(voice.state);
+  $("recording").hidden = $("unrecord").hidden = !on;
+  $("attach").hidden = input.hidden = on;
+  $("recording").classList.toggle("held", voice.state !== "on");
+  $("recorded").textContent = voice.state === "asking" ? "" : minutes(voice.seconds);
+  const words = voice.state === "asking" ? "Waiting for the microphone…" : voice.state === "held" ? "Not sent yet" : "Recording";
+  if ($("recording-state").textContent !== words) $("recording-state").textContent = words;
+  ready();
+});
+async function record() {
+  try { await voice.start(); } catch (error) {
+    note(error.name === "NotFoundError" ? "No microphone was found." : error.name === "NotAllowedError"
+      ? "Nullion may not use the microphone. You can allow it in the settings of this phone." : "The microphone can’t be used right now.");
+  }
+}
+async function sendVoice() {
+  const recorded = await voice.finish();
+  if (!recorded) return note("Nothing was recorded.");
+  const { blob, seconds } = recorded, file = crypto.randomUUID();
+  spoken.set(file, await blob.arrayBuffer());
+  const message = { id: `phone:${crypto.randomUUID()}`, text: "", at: Date.now(), voice: true, seconds, ...(replying ? { reply: replying.id, quote: replying } : {}),
+    files: [{ file, name: `voice.${{ "audio/mp4": "m4a", "audio/ogg": "ogg" }[blob.type] || "webm"}`, type: blob.type || "audio/webm", size: blob.size }] };
+  stopReply();
+  outbox.push(message);
+  showUser(message.id, waitingView(message), true);
+  link ? uploads.flush() : connect();
+}
+$("unrecord").onclick = () => voice.cancel();
+document.addEventListener("visibilitychange", () => { if (document.hidden) voice.hold(); });
+addEventListener("pagehide", () => voice.hold());
 input.oninput = () => {
   input.style.height = "auto";
   input.style.height = `${input.scrollHeight}px`;
@@ -1446,6 +1523,8 @@ input.onpaste = event => {
 $("composer").onsubmit = event => {
   event.preventDefault();
   if ($("send").disabled) return;
+  if (voice.state) return sendVoice();
+  if (speaks()) return record();
   say(input.value, added, sharedPlace, replying);
   stopReply();
   input.value = "";

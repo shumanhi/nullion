@@ -1,5 +1,9 @@
 [
   {
+    "version": "v0.14.5",
+    "text": "New: Missed a report? **Ask for it in the chat**, and Nullion sends it again with its main findings."
+  },
+  {
     "version": "v0.14.4",
     "text": "New: If a price or another detail is still missing in a list, **pick the first option** below the answer and Nullion looks it up again."
   },

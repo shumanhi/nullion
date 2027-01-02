@@ -468,8 +468,33 @@ def _select_turn_delivery_paths(state, paths, results, reply, *, allow_partial=F
     return selected, ambiguous, None
 
 
-def _artifact_selection_update(state, paths, final_text, *, messages=None):
-    """One read-only final choice, shared by ordinary and exhausted turns."""
+VERSIONS_UNCLEAR = "I created files, but couldn't determine which versions should be delivered, so I sent none of them."
+
+
+def _written_answer(state, text):
+    """What the model wrote for the person. A line that only picks files is no answer, nor is Nullion's own about a sent file."""
+    from nullion.artifacts import with_files_named_instead_of_sent
+
+    from nullion.response_fulfillment_contract import _DELIVERED_FILE_TEXT
+
+    words = _DELIVERED_FILE_TEXT.sub("", with_files_named_instead_of_sent(str(text or "")))
+    return text if any(char.isalnum() for char in words) else state.get("artifact_selection_answer")
+
+
+def _answer_above_file_note(state, answer, note):
+    """What the model wrote stays above a note about its files. An alert is sent only when it is proven, so there the note stands alone."""
+    from nullion.response_fulfillment_contract import answer_above_file_note
+
+    if (state.get("tool_flow_context") or {}).get("scheduled_alert_delivery_mode") == "verified_matches_only":
+        return note
+    return answer_above_file_note(_written_answer(state, answer), note, state.get("tool_results") or ())
+
+
+def _artifact_selection_update(state, paths, final_text, *, messages=None, answer=None):
+    """One read-only final choice, shared by ordinary and exhausted turns.
+
+    `final_text` may be a line of Nullion's own. `answer` is only what the model wrote, and stays if the choice fails.
+    """
     from nullion.artifact_lifecycle import (
         artifact_candidate_versions,
         filter_delivery_paths,
@@ -524,6 +549,7 @@ def _artifact_selection_update(state, paths, final_text, *, messages=None):
         "artifact_selection_versions": artifact_candidate_versions(state.get("tool_results") or ()),
         "artifact_selection_count": count + 1,
         "artifact_selection_draft_reply": final_text,
+        "artifact_selection_answer": _written_answer(state, answer),
         "completion_requirement_contract_cache": state.get("completion_requirement_contract_cache") or {},
         "tool_registry": _FocusedRecoveryToolRegistry(state.get("tool_registry"), set()),
     }

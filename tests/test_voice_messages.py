@@ -28,6 +28,12 @@ class Registry:
         return ToolResult(call.invocation_id, call.tool_name, self.status, {"text": self.text})
 
 
+@pytest.mark.parametrize("text, words", [
+    ("[BLANK_AUDIO]", None), (" (wind blowing) [Music]\n", None), ("[Music] Turn it off", "[Music] Turn it off"), ("Call Ana (my sister)", "Call Ana (my sister)")])
+def test_sounds_without_words_are_no_request(voice, text, words):
+    assert voice_message_text([voice], registry=Registry(text=text)) == words
+
+
 class Registered(Exception):
     """Ends a request once the app has handed it over."""
 

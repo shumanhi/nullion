@@ -300,3 +300,88 @@ def test_admin_is_told_when_a_failure_notice_may_not_have_arrived(isolated,chann
     notice=doctor_notice(action,settings=None)
     assert notice.push is lost and notice.needs_you
     assert ("couldn't confirm" in notice.happened) is lost
+
+
+@pytest.mark.parametrize('name',['Morning brief','朝のまとめ'])
+def test_each_failed_run_of_a_daily_job_is_told_once_and_short(isolated,name):
+    from nullion.doctor_crons import sync_cron_doctor_action
+    from nullion.runtime import bootstrap_persistent_runtime
+    db=isolated;j=job(name=name,schedule='0 9 * * *',artifact_delivery_options={});sent=[]
+    runtime=bootstrap_persistent_runtime(db)
+    observer=lambda j,f,n,s:sync_cron_doctor_action(runtime,j,f,n,scope=s)
+    for day in range(3):
+        # A little earlier each day, so less than 24 hours pass between two notices.
+        record(db,j,'failure',day*DAY-day)
+        assert [tick(db,j,sent,minute=day*DAY+minute,observe=observer) for minute in (1,2,300)]==[1,0,0]
+    assert [kind for _,kind in sent]==['failure']*3
+    assert all(name in text and 'No repair' not in text for text,_ in sent)
+    assert len(runtime.store.list_doctor_actions())==1
+    record(db,j,'match',3*DAY)
+    assert [tick(db,j,sent,minute=3*DAY+minute,observe=observer) for minute in (1,10,20)]==[1,0,0]
+    assert sent[-1][1]=='recovery' and runtime.store.list_doctor_actions()[0]['status']=='cancelled'
+
+
+@pytest.mark.parametrize('schedule,options,told',[
+    ('0 9,17 * * *',{},[3]),('0 * * * *',{},[3]),('0 9 * * 1-5',{},[1,2,3,4]),('0 9 * * *',{'doctor_streak_limit':2},[2]),
+    # An alert job already tells the first one, and a website that stays closed isn't news every day.
+    ('0 9 * * *',{'alert_delivery_mode':'verified_matches_only'},[1])])
+def test_only_a_job_that_runs_at_most_once_a_day_tells_each_failed_run(isolated,schedule,options,told):
+    db=isolated;j=job(schedule=schedule,artifact_delivery_options=options);sent=[]
+    assert [n for n in range(1,5) if record(db,j,'failure',n*DAY) and tick(db,j,sent,minute=n*DAY+1)]==told
+
+
+@pytest.mark.parametrize('schedule,daily',[('5 7 * * *',True),('0 7 1 * *',True),('0 7 * * 1#1',True),('0 7 * * *',True),
+    ('0,30 7 * * *',False),('0 7-9 * * *',False),('*/30 * * * *',False),('0 7 * * * *',False),('0 7 * * * 0',True),('',False),(None,False),('soon',False)])
+def test_a_daily_schedule_names_one_time_of_day(schedule,daily):
+    from nullion.crons import runs_at_most_daily
+    assert runs_at_most_daily(schedule) is daily
+
+
+def test_an_interrupted_run_that_fails_late_is_told_only_once(isolated):
+    from nullion.tracker_status import _db
+    db=isolated;j=job(schedule='0 9 * * *',artifact_delivery_options={});sent=[]
+    owned_check(db,j,'run',NOW)
+    finish_check(db,j,'run',{'reason':'cron_execution_lease_lost'},now=NOW+timedelta(minutes=1))
+    assert tick(db,j,sent,minute=2)==1
+    finish_check(db,j,'run',{'cron_run_failed':True},now=NOW+timedelta(minutes=5))
+    with _db(db,write=False) as conn:
+        assert conn.execute('SELECT status FROM cron_tracker_runs').fetchone()[0]=='no_output'
+    assert tick(db,j,sent,minute=6)==0 and [kind for _,kind in sent]==['interrupted']
+    record(db,j,'failure',DAY)
+    assert tick(db,j,sent,minute=DAY+1)==1
+
+
+@pytest.mark.parametrize('shown',[True,False])
+def test_a_failed_run_started_by_hand_is_told_only_if_its_end_was_not_shown(isolated,shown,monkeypatch):
+    from nullion import tracker_status
+    db=isolated;j=job(schedule='0 9 * * *',artifact_delivery_options={});sent=[];real=tracker_status._utc;clock=[NOW]
+    monkeypatch.setattr(tracker_status,'_utc',lambda value=None:real(value or clock[0]))
+    ended=tracker_status.run_started_by_hand(db,j)
+    record(db,j,'failure',1)
+    assert tick(db,j,sent,minute=2)==0  # Its end is about to be shown.
+    clock[0]=NOW+timedelta(minutes=3);ended(shown)
+    assert tick(db,j,sent,minute=4)==int(not shown)
+    record(db,j,'failure',DAY)
+    assert tick(db,j,sent,minute=DAY+1)==1
+
+
+def test_a_run_by_hand_that_was_cut_off_silences_nothing_for_long(isolated,monkeypatch):
+    from nullion import tracker_status
+    db=isolated;j=job(schedule='0 9 * * *',artifact_delivery_options={});sent=[];real=tracker_status._utc
+    monkeypatch.setattr(tracker_status,'_utc',lambda value=None:real(value or NOW))
+    tracker_status.run_started_by_hand(db,j)
+    record(db,j,'failure',1)
+    assert tick(db,j,sent,minute=10)==0 and tick(db,j,sent,minute=130)==1
+
+
+def test_a_run_told_under_the_key_of_its_series_is_not_told_again(isolated,monkeypatch):
+    from nullion import tracker_status
+    db=isolated;j=job(schedule='0 9 * * *',artifact_delivery_options={});sent=[]
+    with monkeypatch.context() as before:
+        before.setattr(tracker_status,'_each_failure_told',lambda job,alert:False)
+        for day in range(3):
+            record(db,j,'failure',day*DAY);tick(db,j,sent,minute=day*DAY+1)
+        assert len(sent)==1
+    assert tick(db,j,sent,minute=2*DAY+10)==0
+    record(db,j,'failure',3*DAY)
+    assert tick(db,j,sent,minute=3*DAY+1)==1

@@ -171,3 +171,50 @@ def test_platform_adapters_use_shared_turn_dispatch_tracker() -> None:
     ]:
         source = path.read_text(encoding="utf-8")
         assert "turn_dispatch" in source
+
+
+def test_work_that_an_answer_announces_waits_for_exactly_that_answer():
+    import asyncio
+    import threading
+    import time
+
+    from nullion.turn_dispatch_graph import AsyncTurnDispatchTracker, wait_for_this_answer
+
+    tracker, started, release = AsyncTurnDispatchTracker(), [], asyncio.Event()
+
+    async def request(turn, chat="phone:admin", until=None):
+        registration = await tracker.register(chat, "最初", turn_id=turn)
+        started.append(await asyncio.to_thread(wait_for_this_answer))  # As a tool does.
+        await (until or release).wait()
+        await registration.finish()
+
+    async def scenario():
+        first = asyncio.Event()
+        long_one = asyncio.create_task(request("long"))
+        while len(started) < 1:
+            await asyncio.sleep(0.01)
+        quick = asyncio.create_task(request("quick", until=first))
+        while len(started) < 2:
+            await asyncio.sleep(0.01)
+        over = threading.Event()
+        threading.Thread(target=lambda: (started[1](), over.set()), daemon=True).start()
+        await asyncio.sleep(0.3)
+        assert not over.is_set()
+        first.set()
+        assert await asyncio.to_thread(over.wait, 5), "The long request in the same chat holds nothing up"
+        assert not long_one.done()
+        release.set()
+        await asyncio.gather(long_one, quick)
+        started[0]()
+
+        registration = await tracker.register("phone:admin", "次", turn_id="never")
+        began = time.monotonic()
+        await asyncio.to_thread(wait_for_this_answer(longest=0.3))
+        assert 0.25 < time.monotonic() - began < 3, "An answer that never comes holds nothing up for good"
+        began = time.monotonic()
+        await asyncio.to_thread(wait_for_this_answer(), lambda: time.monotonic() - began > 0.3)
+        assert time.monotonic() - began < 3, "A stop ends the wait"
+        await registration.finish()
+
+    wait_for_this_answer()()  # No request: nothing to wait for.
+    asyncio.run(scenario())

@@ -16,6 +16,7 @@ import time
 from dotenv import dotenv_values
 
 from nullion.phone_libraries import PhoneLibrariesProblem, fetch_libraries, libraries_are_here
+from nullion.phone_store import clear_leftovers
 
 logger = logging.getLogger(__name__)
 _LONGEST_WAIT = 300.0
@@ -31,6 +32,7 @@ class PhoneService:
         self.wanted = threading.Event()
         self._change = threading.Condition()
         self._thread: threading.Thread | None = None
+        clear_leftovers()
 
     @property
     def running(self) -> bool:
@@ -60,6 +62,7 @@ class PhoneService:
                 process.wait(5)
         if thread is not None:
             thread.join(5)
+        clear_leftovers()
 
     def restart(self) -> None:
         self.stop()

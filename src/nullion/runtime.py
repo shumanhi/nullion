@@ -663,7 +663,9 @@ class PersistentRuntime:
             approval, _ = checkpoint_ordinary_approval_decision(
                 self.store, self.checkpoint_path, expected, decide, reconsider_denied=reconsider_denied)
             if approval.status is not ApprovalStatus.APPROVED:
-                raise ApprovalDecisionConflict("This request was already denied.")
+                from nullion.approval_decisions import closing_reason
+
+                raise ApprovalDecisionConflict(closing_reason(approval) or "This request was already denied.")
             return approval
         if reconsider_denied and expected.status is ApprovalStatus.DENIED:
             self.store.add_approval_request(replace(expected, status=ApprovalStatus.PENDING,

@@ -142,7 +142,8 @@ def test_manual_cron_foreground_and_background_share_one_telegram_card(tmp_path,
     from nullion.cron_delivery import CronRunDeliveryCallbacks, start_manual_cron_background_delivery
     from nullion.crons import CronJob
     from nullion.runtime import bootstrap_persistent_runtime
-    from nullion.telegram_app import _send_or_edit_telegram_task_status_message
+    from nullion import telegram_transport
+    from nullion.telegram_app import _send_or_edit_telegram_task_status_message, remove_telegram_status_message
     runtime=bootstrap_persistent_runtime(tmp_path/'cron.db')
     messages,texts,locks={},{},{};network=[];sending=threading.Event();release=threading.Event();finished=threading.Event()
     class Bot:
@@ -154,8 +155,13 @@ def test_manual_cron_foreground_and_background_share_one_telegram_card(tmp_path,
     async def deliver(group,text):
         return await _send_or_edit_telegram_task_status_message(Bot(),messages,chat_id='another-user',group_id=group,text=text,
             runtime=runtime,bot_token='unused',status_texts=texts,status_locks=locks)
+    async def close(token,chat,message,text):
+        network.append(('delete',message,text)) if not text else None
+        return True
+    monkeypatch.setattr(telegram_transport,'close_telegram_card',close)
     def status(group,text,terminal):
-        result=asyncio.run(deliver(group,text))
+        result=asyncio.run(deliver(group,text) if text else remove_telegram_status_message('unused',messages,chat_id='another-user',
+            group_id=group,status_texts=texts,status_locks=locks))
         if terminal:finished.set()
         return result
     callbacks=CronRunDeliveryCallbacks(effective_channel=lambda j:'telegram',delivery_target=lambda j,c:'another-user',
@@ -170,7 +176,7 @@ def test_manual_cron_foreground_and_background_share_one_telegram_card(tmp_path,
     asyncio.run(deliver(receipt['task_group_id'],receipt['progress_status_text']))
     release.set();assert finished.wait(3)
     assert sum(row[0]=='send' for row in network)==1,network
-    assert network[-1][0]=='edit' and 'Completed' in network[-1][2],network
+    assert network[-1]==('delete','12',''),network
     events=runtime.store.list_conversation_events('telegram:another-user')
     assert sum(e.get('event_type')=='cron.delivery.started' for e in events)==1,events
 

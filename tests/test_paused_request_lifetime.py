@@ -290,3 +290,137 @@ def test_doctor_cleans_up_once_an_hour_and_sends_no_message(tmp_path, monkeypatc
     asyncio.run(monitor._run_all_probes())
     assert second not in _saved(tmp_path / "runtime.db")
     assert not runtime.store.list_doctor_actions() and not runtime.store.list_doctor_signals()
+
+
+def _delete_job(path, job_id):
+    with sqlite3.connect(path) as connection:
+        connection.execute("DELETE FROM reminders_crons WHERE item_key=?", (job_id,))
+
+
+def test_the_card_of_a_deleted_task_closes_at_once_and_stays_closed(tmp_path, monkeypatch):
+    from nullion import crons
+    from nullion.approval_decisions import TASK_DELETED_REASON
+    from nullion.approval_resume import close_cards
+    from nullion.scheduled_budget import _current_job
+
+    path = tmp_path / "runtime.db"
+    runtime = bootstrap_persistent_runtime(path)
+    monkeypatch.setattr(crons, "get_cron", lambda key, **_: _current_job(runtime, key))
+    for job_id in ("gone", "here"):
+        _job(path, job_id, datetime.now(UTC) - timedelta(hours=1))
+
+    def deletion_of(job_id):
+        return _pause(runtime, context={"tool_name": "delete_cron", "scheduler_target": {"id": job_id, "name": job_id}})
+
+    def limit_of(job_id):
+        key = _pause(runtime, context={"execution_scope": "scheduled_run", "cron_id": job_id})
+        runtime.store.add_approval_request(replace(
+            runtime.store.get_approval_request(key), request_kind=AGENT_TURN_LIMIT_EXTENSION_REQUEST_KIND))
+        return key
+
+    gone = {deletion_of("gone"), limit_of("gone")}
+    # A card without a saved target was never about a known task. Other approvals of a deleted job's run wait for their answer.
+    kept = {deletion_of("here"), limit_of("here"), _pause(runtime), _pause(runtime, context={
+        "tool_name": "delete_cron", "tool_arguments": {"id": "unknown"}}),
+        _pause(runtime, context={"trigger_flow": {"scheduled_task_run": True, "cron_id": "gone"}})}
+    runtime.checkpoint(force=True)
+    assert close_cards(runtime) == 0
+    _delete_job(path, "gone")
+    assert close_cards(runtime) == len(gone) and close_cards(runtime) == 0
+    assert _saved(path) == kept
+    started = bootstrap_persistent_runtime(path)
+    for key in gone:
+        card = started.store.get_approval_request(key)
+        assert (card.status, card.decision_reason) == (ApprovalStatus.DENIED, TASK_DELETED_REASON)
+        with pytest.raises(ValueError, match="already deleted"):
+            approve_request_with_mode(started, key, mode="once", source="test", allow_redecide_denied=True)
+    assert all(started.store.get_approval_request(key).status is ApprovalStatus.PENDING for key in kept)
+    assert not started.store.list_permission_grants()
+
+
+def test_a_process_that_has_not_seen_the_closed_card_cannot_allow_it(tmp_path, monkeypatch):
+    from nullion import crons
+    from nullion.approval_resume import close_cards
+
+    path = tmp_path / "runtime.db"
+    runtime = bootstrap_persistent_runtime(path)
+    key = _pause(runtime, context={"tool_name": "delete_cron", "scheduler_target": {"id": "gone", "name": "日次"}})
+    other = bootstrap_persistent_runtime(path)
+    monkeypatch.setattr(crons, "get_cron", lambda *_, **__: None)
+    assert close_cards(runtime) == 1
+    with pytest.raises(ValueError, match="already deleted"):
+        approve_request_with_mode(other, key, mode="once", source="test")
+    assert not other.store.list_permission_grants()
+
+
+def test_the_card_of_a_deleted_tracker_closes_but_not_while_it_cannot_be_read(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from nullion import live_tracking_tools
+    from nullion.approval_resume import close_cards
+
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    key = _pause(runtime, context={"tool_name": "delete_live_tracker", "live_tracker_target": {"id": "t1", "name": "Concierto"}})
+    saved = {"t1": {"id": "t1"}}
+
+    def busy(_):
+        raise sqlite3.OperationalError("database is locked")
+    for read, closed in ((saved.get, 0), (busy, 0), ({}.get, 1)):
+        monkeypatch.setattr(live_tracking_tools, "tracker_store_for_registry", lambda _, read=read: SimpleNamespace(get=read))
+        assert close_cards(runtime) == closed
+    assert runtime.store.get_approval_request(key).status is ApprovalStatus.DENIED
+
+
+def test_doctor_looks_for_deleted_tasks_every_round_and_for_the_rest_once_an_hour(monkeypatch):
+    from nullion import approval_resume
+    from nullion.health_monitor import HealthMonitor
+
+    calls = []
+    monkeypatch.setattr(approval_resume, "clean_up_requests", lambda runtime: calls.append("all"))
+    monkeypatch.setattr(approval_resume, "close_cards", lambda runtime: calls.append("deleted"))
+    monitor = HealthMonitor.__new__(HealthMonitor)
+    monitor._runtime, monitor._next_clean_up = object(), 0.0
+    for _ in range(3):
+        asyncio.run(monitor._clean_up())
+    assert calls == ["all", "deleted", "deleted"]
+
+
+@pytest.mark.parametrize("gone", [True, False])
+@pytest.mark.parametrize("press", ["allow_once", "always_allow", "deny"])
+def test_a_tap_in_telegram_on_the_card_of_a_deleted_task_says_so_and_runs_nothing(tmp_path, monkeypatch, gone, press):
+    from types import SimpleNamespace
+
+    from nullion import approval_resume, crons, telegram_app
+
+    path = tmp_path / "runtime.db"
+    runtime = bootstrap_persistent_runtime(path)
+    key = _pause(runtime, context={"tool_name": "delete_cron", "scheduler_target": {"id": "j1", "name": "日次"}})
+    monkeypatch.setattr(crons, "get_cron", lambda *_, **__: None if gone else object())
+    assert approval_resume.close_cards(runtime) == int(gone)
+    shown, answered, continued = [], [], []
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    async def answer(*args, **kwargs):
+        answered.append(kwargs.get("text") or args)
+
+    async def show(message, acknowledgement, reply):
+        shown.append((acknowledgement, reply))
+
+    monkeypatch.setattr(telegram_app, "_run_typing_keepalive", nothing)
+    monkeypatch.setattr(telegram_app, "_deliver_callback_action_result", show)
+    monkeypatch.setattr(telegram_app, "_deliver_reply", nothing)
+    monkeypatch.setattr(telegram_app, "_resume_delivery_channel_for_approval", lambda *_: continued.append(key) or "telegram")
+    monkeypatch.setattr("nullion.admin_settings.telegram_settings_actor", lambda *args, **kwargs: None)
+    settings = SimpleNamespace(telegram=SimpleNamespace(operator_chat_id="100001"))
+    service = telegram_app.ChatOperatorService(runtime=runtime, bot_token="123456:made-up", operator_chat_id="100001", settings=settings)
+    tap = SimpleNamespace(data=telegram_app._build_callback_data(kind="approval", action=press, record_id=key),
+                          from_user=SimpleNamespace(id=100001), answer=answer,
+                          message=SimpleNamespace(message_id=77, chat=SimpleNamespace(id=100001)))
+    asyncio.run(service.on_callback_query(SimpleNamespace(callback_query=tap), None))
+    if gone:
+        assert [title for title, _ in shown] == ["Already deleted"] and answered
+        assert runtime.store.get_approval_request(key).status is ApprovalStatus.DENIED
+    assert bool(continued) is (not gone and press != "deny")
+    assert not gone or not runtime.store.list_permission_grants()

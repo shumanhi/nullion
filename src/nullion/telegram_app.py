@@ -68,7 +68,7 @@ from nullion.messaging_adapters import (
     retry_messaging_delivery_operation,
     sanitize_external_inline_markup,
     save_messaging_attachment,
-    telegram_attachment_upload_limit_bytes,
+    chat_upload_limit_bytes,
     split_reply_for_platform,
 )
 from nullion.messaging_delivery_contract import (
@@ -1974,7 +1974,7 @@ async def _deliver_reply(
         principal_id=principal_id, request_id=request_id, delivery_contract=delivery_contract,
         artifact_paths=artifact_paths, tool_results=tool_results, allow_attachments=allow_attachments,
         exact_artifact_paths=exact_artifact_paths, verified_artifact_digests=verified_artifact_digests,
-        max_attachment_bytes=telegram_attachment_upload_limit_bytes(), delivered_message_id=confirmed_message_id,
+        max_attachment_bytes=chat_upload_limit_bytes("telegram"), delivered_message_id=confirmed_message_id,
         separate_caption=lambda value: _telegram_attachment_caption_kwargs(value)[2],
         send_error_policy=telegram_send_error_replay_safety,
         receipt_transform=acknowledgements.project, send_text=send_text, send_attachments=send_attachments)
@@ -2404,6 +2404,28 @@ async def _send_or_edit_telegram_task_status_message(
         # visible makes background jobs look like an unfinished chat response.
         await _stop_typing_keepalive(typing_tasks.pop(key, None))
     return delivered_status
+
+
+async def remove_telegram_status_message(
+    bot_token: str, status_messages: dict, *, chat_id: str, group_id: str, status_texts: dict | None, status_locks: dict | None,
+) -> bool:
+    """Take a status back because its result stands in the chat. Return False if it still shows."""
+    from nullion.telegram_transport import close_telegram_card
+
+    key = (chat_id, group_id)
+    lock = (status_locks if status_locks is not None else {}).setdefault(key, threading.Lock())
+    while not lock.acquire(blocking=False):
+        await asyncio.sleep(0.01)
+    try:
+        shown = status_messages.get(key)
+        for message in shown.handles if isinstance(shown, PlatformStatusMessageParts) else [shown]:
+            if message is not None:
+                await close_telegram_card(bot_token, chat_id, str(message), "")
+        status_messages.pop(key, None)
+        (status_texts or {}).pop(key, None)
+        return True
+    finally:
+        lock.release()
 
 
 def _cancel_telegram_status_typing_for_group(
@@ -3589,12 +3611,12 @@ def _execute_decision_action(
                 approval = service.runtime.store.restore_missing_approval(record_id, saved)
         if approval is None:
             raise ApprovalDecisionConflict("This approval is no longer available. Check pending approvals.")
-        from nullion.approval_decisions import REPLACED_REASON, approval_was_replaced
+        from nullion.approval_decisions import approval_was_replaced, closing_reason
         from nullion.approval_resume import approval_resume_claimed, scheduled_destination_matches
         from nullion.agent_turn_limits import is_bound_hard_limit
 
-        if approval_was_replaced(approval):
-            return ("Replaced", REPLACED_REASON)
+        if reason := closing_reason(approval):
+            return ("Replaced" if approval_was_replaced(approval) else "Already deleted", reason)
 
         from nullion.member_approvals import approval_member, continue_other_members, tell_member_denied
 
@@ -5919,7 +5941,10 @@ class ChatOperatorService:
             )
             if message is None or skip_message_edit:
                 return
-            should_resume_approval = acknowledgement not in {"Already handled", "Replaced"} and kind == "approval" and action in {
+            from nullion.approval_decisions import closing_reason
+
+            closed = kind == "approval" and closing_reason(self.runtime.store.get_approval_request(record_id))
+            should_resume_approval = acknowledgement != "Already handled" and not closed and kind == "approval" and action in {
                 "approve",
                 "allow_session",
                 "allow_once",

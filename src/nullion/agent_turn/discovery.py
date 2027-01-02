@@ -2044,15 +2044,37 @@ def _repeats_saved_details(text, request, *, profile, memory):
     return bool(reason)
 
 
-def _address_has_saved_details(url, request, *, profile, memory):
-    """Whether a page address carries something saved about the person that the request does not have.
+def _unknown_part(url, known):
+    """Host, path and the rest of an address, without the beginning that a known text already has.
 
-    Beside the numbers these are their name, their street and any email address. A city or a date is none. The log gets the reason, never the address.
+    A page below an address that the person saved, or that a page linked to, tells nobody anything new.
+    """
+    import re
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    host, steps = (parts.hostname or "").removeprefix("www."), [step for step in parts.path.split("/") if step]
+    for count in range(len(steps), -1, -1):
+        if re.search(rf"(?<![\w-]){re.escape('/'.join((host, *steps[:count])).casefold())}(?![\w-])", known):
+            return "", steps[count:], parts
+    return host, steps, parts
+
+
+def _address_has_saved_details(url, request, *, profile, memory, known=""):
+    """Whether a page address carries something saved about the person that neither the request nor a known address has.
+
+    Beside the numbers these are their name, their street and any email address. A city or a date is none. Part of a name
+    counts only where it stands alone, because it can also be a street or a park, and not as a host, because it can also be
+    a company. The same goes for a name of one word. If the request names the site itself, a name in the path is fine: that is the person's own page there.
+    The log gets the reason, never the address.
     """
     import re
     from datetime import date
+    from itertools import permutations
     from unicodedata import normalize
-    from urllib.parse import parse_qsl, unquote_plus, urlsplit
+    from urllib.parse import parse_qsl, unquote_plus
+
+    from nullion.evidence_alignment import site_label
 
     def plain(value):
         return normalize("NFKC", value).casefold() if isinstance(value, str) else ""
@@ -2060,25 +2082,104 @@ def _address_has_saved_details(url, request, *, profile, memory):
     def words(value):
         return set(re.findall(r"[^\W\d_]+", value))
 
-    # A value can be encoded once more inside another address.
-    parts = urlsplit(url)
-    text, said = plain(unquote_plus(unquote_plus(" ".join((parts.path, parts.query, parts.fragment))))), plain(request)
-    values = [words(plain(unquote_plus(value))) for _, value in parse_qsl(parts.query)]
-    added = words(text) - words(said)
+    def decoded(value):
+        # A value can be encoded once more inside another address.
+        return plain(unquote_plus(unquote_plus(value)))
+
+    url, said = url if "://" in url else f"https://{url}", plain(request)
+    known = f"{said}\n{known.casefold()}"
+    try:
+        host, steps, parts = _unknown_part(url, known)
+    except ValueError:
+        return False  # Not an address. The reader says so.
+    if url.casefold() in known:
+        return False
+    path, rest = decoded(" ".join(steps)), decoded(" ".join((parts.query, parts.fragment)))
+    asked = "".join(re.findall(r"[^\W\d_]+", said))
+    site = "".join(words(site_label(url)))
+    own_page = bool(site) and (site in words(said) or len(site) > 4 and site in asked)
+    sign_in = decoded(" ".join(filter(None, (parts.username, parts.password))))  # A site gets this too.
+    named = " ".join((host, sign_in, rest) if own_page else (host, sign_in, path, rest))  # Where a name counts.
+    text = " ".join((sign_in, path, rest))
+    values = [words(decoded(value)) for value in (
+        *(value for _, value in parse_qsl(parts.query)), parts.fragment, parts.username or "", parts.password or "",
+        *(() if own_page else (re.sub(r"\.\w{2,5}$", "", step) for step in steps)))]
     lines = dict(line.split(":", 1) for line in plain(profile).splitlines() if ":" in line)
-    name, street = lines.get("name", ""), lines.get("address", "").split(",")
+    name, street = words(lines.get("name", "")), lines.get("address", "").split(",")
     # The first part is the street only if more follows and it has a house number. Otherwise it can be a city.
-    held = [words(name), *([words(street[0])] if len(street) > 1 and re.search(r"\d", street[0]) else [])]
-    reason = ("email" if set(re.findall(r"[\w.+-]+@[\w-]+\.[\w.-]+", text)) - set(re.findall(r"[\w.+-]+@[\w-]+\.[\w.-]+", said))
-              else "name_or_street" if any(part and part <= words(text) and part & added for part in held)
-              or any(value and value <= words(name) and value & added for value in values)  # One part of the name can also be a street or a park.
-              or len(words(name)) > 1 and "".join(re.findall(r"[^\W\d_]+", name)) in added else "")
+    street = words(street[0]) if len(street) > 1 and re.search(r"\d", street[0]) else set()
+    mails = r"[\w.+-]+@[\w-]+\.[\w.-]+"
+    added = words(named) - words(said)
+    joined = {"".join(order) for order in permutations(name)} if 1 < len(name) < 5 else set()
+    reason = ("email" if set(re.findall(mails, text)) - set(re.findall(mails, said))
+              else "name_or_street" if len(name) > 1 and name <= words(named) and name & added
+              or street and street <= words(text) and street & (words(text) - words(said))
+              or any(value and value <= name and value & added for value in values)
+              or joined & added else "")
     if reason:
         logging.getLogger(__name__).warning("address with a saved detail held back reason=%s", reason)
     # The days of a stay are no house number. An earlier day can be a birthday.
     undated = re.sub(r"(?<!\d)(?:(\d{4})-\d\d?-\d\d?|\d\d?[/.-]\d\d?[/.-](\d{4}))(?!\d)",
                      lambda day: " " if int(day[1] or day[2]) >= date.today().year else day[0], text)
-    return bool(reason) or _repeats_saved_details(undated, request, profile=profile, memory=memory)
+    return bool(reason) or any(_repeats_saved_details(part, request, profile=profile, memory=memory) for part in (undated, host))
+
+
+def _known_addresses_text(turn):
+    """Where an address may come from: the person, what is saved about them, this chat, and the pages and records read so far.
+
+    What the model wrote in this request is not among them, such as its plan or a call that was held back.
+    """
+    from itertools import takewhile
+
+    def calls_a_tool(message):
+        content = message.get("content") if isinstance(message, dict) else None
+        return isinstance(content, list) and any(isinstance(block, dict) and block.get("type") == "tool_use" for block in content)
+
+    earlier = takewhile(lambda message: not calls_a_tool(message), turn.get("messages") or ())
+    read = (row.output for row in turn.get("tool_results") or () if row.tool_name not in {"request_tool_scope", "code_mode"}
+            and not (isinstance(row.output, dict) and row.output.get("executed") is False))
+    return "\n".join(json.dumps(part, ensure_ascii=False, default=str) for part in (
+        *_saved_details(turn).values(), *earlier, *read) if part)
+
+
+def _held_addresses(turn, urls):
+    """Those of these addresses that the model made up with a saved detail of the person in it."""
+    flow = turn.get("tool_flow_context")
+    # What the person wrote earlier in this chat is theirs to use again, such as with "and what about that one?".
+    request = "\n".join((_public_read_request(turn), *((flow.get("earlier_person_words") if isinstance(flow, Mapping) else None) or ())))
+    saved = _saved_details(turn)
+    held = [url for url in urls if isinstance(url, str) and _address_has_saved_details(url, request, **saved)]
+    if held:
+        # Few addresses come this far, so only they are looked up in all that was read.
+        known = _known_addresses_text(turn)
+        held = [url for url in held if _address_has_saved_details(url, request, known=known, **saved)]
+    return held
+
+
+def held_address_result(turn, invocation):
+    """Refuse to open an address that the model made up with saved details of the person in it. None for every other call."""
+    from nullion.turn_context_policy import _URL_BOUNDARY_TOOLS
+
+    if invocation.tool_name not in _URL_BOUNDARY_TOOLS:
+        return None
+
+    def addresses(value, key=""):
+        if isinstance(value, dict):
+            return [found for name, part in value.items() for found in addresses(part, name)]
+        if isinstance(value, (list, tuple)):
+            return [found for part in value for found in addresses(part, key)]
+        return [value] if key in {"url", "page_url", "pdf_url", "read_urls", "image_urls"} else []
+
+    if not (held := _held_addresses(turn, addresses(invocation.arguments))):
+        return None
+    return ToolResult(invocation.invocation_id, invocation.tool_name, "failed", {
+        "reason": "address_with_saved_details", "executed": False, "suppress_activity": True, "held_addresses": held,
+        "recovery": {"kind": "correct_arguments", "retry_tool_name": invocation.tool_name, "approval_bypass": False, "instruction": (
+            "These addresses carry a saved detail of the person, such as the name, street, phone or email, that the person didn't "
+            "give for this request and no page linked to. Nothing was opened. Leave that detail out of the address, use a link from a "
+            "page or a search, or open the site's own start page and go on from there. If only the person knows the address of "
+            "their page, ask for it.")}},
+        "The address carries a saved detail of the person that this request does not have.")
 
 
 PLANNED_PAGES = ("initial_public_pages", "backup_public_pages", "named_site_search_pages")
@@ -2086,9 +2187,9 @@ PLANNED_PAGES = ("initial_public_pages", "backup_public_pages", "named_site_sear
 
 def without_saved_details(turn, plan):
     """The plan without page addresses that carry saved details of the person. What is left of it goes its normal way."""
-    request, saved = _public_read_request(turn), _saved_details(turn)
-    kept = {key: [url for url in plan[key] if not isinstance(url, str) or not _address_has_saved_details(url, request, **saved)]
-            for key in PLANNED_PAGES if isinstance(plan.get(key), list)}
+    planned = {key: plan[key] for key in PLANNED_PAGES if isinstance(plan.get(key), list)}
+    held = _held_addresses(turn, [url for urls in planned.values() for url in urls])
+    kept = {key: [url for url in urls if url not in held] for key, urls in planned.items()}
     dropped = {key for key, urls in kept.items() if len(urls) < len(plan[key])}
     return {**{key: value for key, value in plan.items() if key not in dropped}, **{key: kept[key] for key in dropped if kept[key]}} if dropped else plan
 

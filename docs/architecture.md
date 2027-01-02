@@ -313,6 +313,12 @@ and reads the reply.
 - The main text of a page writes a table without its columns. If the table itself gives the thing another price in its own
   column, `denies` refuses the neighbor's price in the main text too. A quote can take a former price or a saving together
   with the price beside them, if the saving taken from the former price is just that price (`former`).
+- In a list without links, words between an item's first price and a later one can be another item's name, so the later price
+  stays in doubt. If the page marks the item's name as a heading, the next heading ends the item (`Page.headings`). Up to there,
+  a line that only repeats a price from above names nothing new, and neither does one with a new price if the later price is
+  what a saving leaves of a former one that stands there twice. A line with words and no price still leaves it in doubt.
+- If a cited page doesn't show a price, the record of the answer says whether another page that was read shows it. It never holds
+  the writer's words, because it outlives a deleted chat.
 - `_ItemCheck.prove` in `page_answer.py` alone decides between three cases:
   - Proven: the fact is shown.
   - Unclear: the page gives it, but not whose it is, for example because a menu entry or the venue's link stands between
@@ -537,7 +543,7 @@ Only these options are numbered then, so a number as a reply means one of them. 
 not on its page, that outcome stays open. The answer is still delivered, with one line that says so. A price in the answer
 that no page shows is named. The writer names an open part in its answer
 and copies that sentence into `still_open`. If the answer lacks it, `_prose_reply` adds it. Only required outcomes count. `writer.prose_pages` turns this on.
-After a visit to a website, `PageEvidence.left_open_message` gives the writer the points that the visit could not settle, as its words and not as page text. A list gets them too, for example when the visit had to search for another number of people.
+After a visit to a website, `PageEvidence.left_open_message` gives the writer the points that the visit could not settle, as its words and not as page text. A list gets them too, for example when the visit had to search for another number of people. A point that only repeats the doubt of a row in view is left out (`_WorkerRows.said`): the row shows it where it stands.
 This also holds for given addresses: once all of them are read, the writer is the only next step, and its form can still ask for what they leave open.
 The packet of excerpts and the general form in
 `llama_research_writer.py` serve turns that read no page, such as mail, scheduled reports, file deliveries and required actions.
@@ -800,9 +806,14 @@ could not record is not seen.
 A deletion asks once. Deleting a live tracker always shows a card. Deleting a scheduled task or a calendar event shows
 one unless a lasting permission or the approval settings allow it, and forgetting memories shows one for several at once
 or after other sources were read. `deletion_card_guidance` tells the model which of the first three show a card for this
-person now. It doesn't ask in text before a card, and asks once in text where there is none. `approved_action_message`
+person now. It doesn't ask in text before a card, and asks once in text where there is none. "Delete this" can mean a job that
+one of the last messages created, changed, listed or started, or whose result just came. `approved_action_message`
 writes the one message after a yes, for every chat: what was done to what, and one line. A yes for a tracker, a task or
-a memory that is already gone says so and deletes nothing.
+a memory that is already gone says so and deletes nothing. If a scheduled task or tracker is deleted in another way while its
+card waits, the card closes by itself without a message (`close_cards`, with `deletion_target_is_gone` as the one check): at once
+after a deletion in the web app, otherwise within Doctor's next round of 30 seconds. So does the Continue or Stop card of a
+deleted job. Closing counts as a No, so the rest of the waiting request ends with it, such as a report asked for in the same
+message. `closing_reason` keeps such a card closed, in every chat and process.
 
 One-time tool consent binds the native request identity, principal and arguments.
 The decision and its grant are persisted together. A durable execution claim
@@ -1024,8 +1035,10 @@ just to issue a redundant `done` action.
   Its text proves no fact of a web answer, a report or a job.
 - **Where its text goes:** to the model, and to the writer of a web answer, which doesn't see the conversation (`skill_guidance`).
   Long numbers from an own skill, such as a phone or an account, are kept out of search words like those from memory (`_saved_details`).
-  A page address in a plan is dropped before it can be opened if it carries such a number, or a name, street or email address of the person that the request does not have
-  (`without_saved_details`). The plan then goes on with its searches.
+  The same goes for a page address that the model made up, with such a number or with the name, street or email address of the person.
+  What the person wrote in this chat counts as given. In a plan it is dropped, and the plan goes on with its searches (`without_saved_details`). In any later step the call comes back
+  without opening anything (`held_address_result`). `_address_has_saved_details` decides both. Pages of the person open as always: an
+  address that they gave, saved or saw in this chat, one that a page linked to, a page below one of these, and the person's page on a site that they name.
 - **Limit:** this guidance isn't counted in the writer's size limit. It can be up to 20,000 characters for each file that was read.
 
 ### History that stays in the database
@@ -1142,6 +1155,13 @@ Settings lists the running model first (`_put_running_model_first`), so saving a
 A new default in Settings ends an older default for all chats. If the provider refuses the running model, the chat and Doctor say so by name.
 So a choice made in one place answers the next question everywhere, and nothing needs a restart. A running question, its tools and its
 helpers keep the connection it started with (`keep_model_while_running`).
+
+### Tool schemas with a rule at their root
+
+Anthropic and some OpenAI models refuse a whole request when one tool has `oneOf`, `anyOf`, `allOf`, `enum`, `const` or `not` at the
+root of its schema. A tool may still have one. `_root_rules_in_description` in `model_clients.py` moves it into the description just
+before sending, for Anthropic, OpenAI with a key and every Chat Completions provider. The ChatGPT sign-in accepts these rules and gets
+them unchanged. The tool keeps its own schema and checks its arguments itself, since a provider never guarantees that they match.
 
 ### Saving keys and sign-ins
 
@@ -1295,6 +1315,12 @@ and the same one goes out once a day (`_told_today`). So a weaker model can cost
 What was finished is never replaced on its way to an app either. A request that only looked at files sends its answer as it is
 (`_local_discovery_results_reply` in `chat_operator.py`, for every app). The names of the found files stand in only for a missing answer or
 one of Nullion's own fixed texts. A found file that the answer wanted to send is named in it, as not attached.
+A plan for a message without files never costs the answer either (`name_files_outside_plan` in `artifacts.py`, for the run, the chat and every app).
+Only the attachment lines go, and a reply of nothing but files says what was found and not sent.
+A question about files that are too large or too many, and a note that the right version is unclear, go below the answer
+(`answer_above_file_note` in `response_fulfillment_contract.py`). In the sent text, a question with numbers takes the answer's own menu and numbers
+away, because a number can mean only one menu. Only the sender asks, once it knows the app and its limits.
+An alert is sent only when it is proven, so there the note stands alone.
 
 The same holds for every other text that Nullion can write after the run: the output of a command, the text of a page, a list of
 search results or mails, "Created the requested ...", "Done — attached ..." and a missing file. `_own_words` in `chat_operator.py`
@@ -1351,7 +1377,9 @@ not. A proven match elsewhere is still sent. Otherwise the run is a failed check
 runtime stops after the same failed read twice has no step left to close its goal, so the notice names the pages that failed twice. The same holds if the run also hands in an empty
 answer. A page that opens but shows a robot check, a sign-in or a refusal is recorded as read. The delivery decision sees the
 opened pages themselves and must leave such a run unconfirmed. Doctor's own rule decides how often: once when the failures start, a
-reminder after a week, and again only after a check that worked in between.
+reminder after a week, and again only after a check that worked in between. A report job that runs at most once a day
+(`runs_at_most_daily`) gets one notice for each failed run instead. A run that somebody was already told about gets
+none (`_run_already_told`): it was called interrupted first, or it was started by hand and its end was shown.
 
 Web terminal history saves carry a typed terminal-reply kind and runtime turn
 identity. Runtime import and browser persistence reconcile that one logical reply
@@ -1536,7 +1564,9 @@ to show a table replaced an answer, a list at the end of that answer takes no
 number. The newest list wins, by arrival and not by the start of its request. A
 table question gives the number up to a later list that has it, and to any reply
 to a request that began after the question; a quoted reply or a file format
-still reaches it (`number_belongs_to_later_reply`).
+still reaches it (`number_belongs_to_later_reply`). A question that an app adds
+below an answer, such as the one about too many files, takes the numbers of that
+answer too (`record_shown_reply`, in every app that asks).
 
 Native approval pauses execution, not presentation of completed deliverables.
 The shared chat handoff retains current-turn tool receipts and selected files
@@ -1642,7 +1672,8 @@ as always, with all its checks, and then calls `AppDeliveries.share` with what i
   own version, and no sender keeps its own list of apps.
   This also holds for a job somebody starts by hand. The chat it was started in gets its result first, also if the job
   normally reports to another app. A private Discord chat gets it with the other apps, because it only names the person
-  and not where to send. Only its status while it runs stays in that chat.
+  and not where to send. A quick job waits with its result until the answer that announces it is out
+  (`wait_for_this_answer`), for two minutes at most. A stop ends that wait.
 - **Only the person's own apps.** `apps_of_person` decides. A group, a channel and another person never get a copy. Members
   have no web chat. An app that was disconnected meanwhile gets nothing.
 - **Once.** The state changes to `sending` before a send. After a restart or an unclear answer it is `unconfirmed` and is
@@ -1659,6 +1690,13 @@ as always, with all its checks, and then calls `AppDeliveries.share` with what i
 - **Answers.** A tracker's question counts only in the chat of the tracker, so its copies say where to answer. A card
   answered in one app is closed in the others: the web app reads its state, and `close_answered_cards` edits Telegram's.
   A tapped card is forgotten only after Telegram has changed it. Whether a card is still open is read from the database.
+- **Running jobs.** A job started by hand shows in every app that it runs, and its result takes the place of that line.
+  The `runs` table is the state: the job's program renews its row every few seconds and removes it at the end, so a
+  crash ends it too. The web app and the phone app read it (`running_in`), a phone also for jobs started on it. Telegram
+  gets a message, which `close_answered_cards` deletes. Slack and Discord get only the result. The setting for task
+  cards switches the line off in all of them. Without a result, the closing line goes to every app as a notice.
+  A result counts as soon as it stands in the chat, also if its records have to wait for a busy database
+  (`web_cron_publication.SHOWN`). Writing these later shows or shares nothing again.
 - **Alerts.** `delivery_alert` tells open pages about each result in a web chat, also when another chat is open, and only
   once that chat has it. The phone app has its own alerts.
   `GET /api/deliveries/arrived?after=` returns what came while they were away.
@@ -1724,6 +1762,16 @@ it up in their own Cloudflare account (`phone_own_server.py`). A shared one for 
   reached, new connections are told so and direct ones go on. Attempts that are turned away still are requests at
   Cloudflare, and this limit doesn't cover them. A person's own server has no such total. It serves one room only.
 
+- **Voice messages.** `voice.js` records after a tap, at most five minutes, and turns the microphone off when the app is
+  left or another page opens. The sound is only in memory. It goes to the computer like a file. `phone_voice.py` takes only
+  MP4, WebM or Ogg, at most 8 MB and five minutes, one message at a time, and gives it to `voice_messages.py`, which turns it
+  into words. With a speech provider set up, the sound goes to that provider; otherwise it stays on the computer. Nullion
+  keeps only the words. The phone hears `got` once they are saved, and keeps the sound until then. Copies that a crash left
+  behind (`phone-sounds`) go when the phone app starts, and those older than an hour whenever Nullion starts or the phone app
+  is switched off. If sending or the transcription fails, the message stays in the phone's memory with "Try again" and
+  "Throw away" (`unheard`), which also deletes what had already arrived (`drop`). Parts whose message never came go once
+  they are older than a day: regularly while the phone app runs, otherwise when it is switched off or Nullion starts. The button is there only if the computer says that it can hear (`voice`):
+  that takes ffmpeg and a working transcription.
 - **Text.** `inline` in `app.js` turns signs such as `_` and `**` into elements, never into HTML. `emphasize` in
   `web_app.py` follows the same rules for the web app, after the text was escaped.
   Web addresses, phone numbers (`tel:`) and mail addresses (`mailto:`, without a prepared text) can be links, nothing else.
@@ -1778,7 +1826,8 @@ message, links, files, the waiting request and earlier results as reference, and
 selects its tools and the evidence policy itself. That also holds for a named file that exists, a quoted report of a job
 and media inside a requested file. Finding the file is reference only: an existing file counts as the file to send when the
 scope of the main model asks for it (`source_artifact_delivery_requested`). If that plan also requires a tool that makes
-the same format from nothing, that tool stays closed unless the plan has an artifact goal for each of the two files. The result of the
+the same format from nothing, that tool stays closed unless the plan has an artifact goal for each of the two files. A tool that
+requires an `input_path`, such as `pdf_edit`, changes that file and makes no second one, so it stays open. The result of the
 scope request says so. Only file formats named beside
 a link or file, or several at once, are settled first, because the turn must
 deliver every requested format; that wait is in the timing record
@@ -1800,6 +1849,9 @@ Historical observations retain their timestamp and original receipt. Browser
 compaction can omit rows while preserving their native indexes and exact
 citation references. File verification binds a selected final attachment to
 its native producer or to the authorized saved file version.
+A file that a saved turn sent, of any format and from any turn such as a job's result, counts as that version if it was not
+written again since (`_with_versions_sent_then`). That goes by the file's time, so a copy that keeps an old time is not noticed. When the person asks for it and the model cites its path for the file goal,
+`bind_cited_saved_file` attaches it, wherever the model read the path. From the plan on, the model is told to give the findings of the answer that the file came with.
 In a chat, facts are settled before the file is written, so that it is written once. While a planned fact and the file are both open
 and something was read, `_check_before_writing` leaves the file tools out of the offer, for three model calls at most and never after
 a reply that brought no result. The tools stay in scope, so a program may still write. Jobs keep their own order.
@@ -1875,7 +1927,8 @@ The first planning step hears which services the person connected
 (`connected_services_note`): their names and the names of their tools, but
 nothing else a server says about itself. It holds at most 12 services of this
 person and 800 characters of tool names. Nobody sees the services of someone
-else, and a shared channel gets no note. It needs no model call, and a changed
+else. `connectors_to_name` decides what any text for the model may name unasked, and that is nothing in a chat that others
+can read. A connection that the person names there can still be used. It needs no model call, and a changed
 list counts from the next message on. Limits apply after the choice by person,
 never before.
 
@@ -2435,7 +2488,9 @@ The writer still gets whole pages, with page numbers that count for one answer o
 that only uses saved pages, or that compares and calculates with them, has the same writer. It marks
 what it can't match to a page and never drops the answer for it. Values that a program returns in Code Mode are Nullion's own output, not a copy of a source. They have an ID in the same list and
 the same search (`OWN_OUTPUT`), stand after every source in a small room of their own, and are marked as own output.
-They can prove a goal of kind `computation`, never a fact; `apply_scope` decides that. A value that only repeats one read is not listed twice.
+They can prove a goal of kind `computation`, never a fact; `apply_scope` decides that. A few short steps on numbers
+from the request itself are planned with `required=false` and need no program. Required or not, such a goal keeps a receipt from
+ending the request (`asks_for_a_calculation`), because no receipt shows the result. A value that only repeats one read is not listed twice.
 
 ## Notebook of a request
 

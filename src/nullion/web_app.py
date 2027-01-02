@@ -970,7 +970,7 @@ _HTML = r"""<!DOCTYPE html>
 <style>
   :root {
     /* The spacing of the chat. The phone app (phone_server/public/app.css) has the same values. */
-    --message-line: 1.3; --message-gap: 11px; --message-entry: 19px; --message-row: 2px; --message-pad: 8px 14px; --answer-pad: 10px 14px;
+    --message-line: 1.3; --message-gap: 11px; --message-entry: 19px; --message-row: 2px; --message-pad: 12px 18px; --answer-pad: 14px 18px;
     --select-chevron: url("data:image/svg+xml,%3Csvg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%237b879d' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
     --accent2: var(--accent-text);
     --inset-highlight: 0 0 transparent;
@@ -1919,7 +1919,7 @@ _HTML = r"""<!DOCTYPE html>
   .msg.bot + .msg.bot .avatar { display: none; }
   .bubble { display: flow-root; line-height: var(--message-line); max-width: 100%; white-space: pre-wrap; word-break: break-word; }
   /* The time stands in the lower right corner, beside the last words if there is room. */
-  .message-time { display: flex; flex-direction: row-reverse; align-items: center; float: right; margin: 5px -2px -3px 12px; color: var(--muted); font-size: 11.5px; font-style: normal; line-height: 16px; user-select: none; }
+  .message-time { display: flex; flex-direction: row-reverse; align-items: center; float: right; margin: 5px -6px -7px 12px; color: var(--muted); font-size: 11.5px; font-style: normal; line-height: 16px; user-select: none; }
   .bubble br:has(+ .message-time) { display: none; }
   .bubble :is(ul, ol, pre, blockquote, .message-table-wrap) + .message-time { margin-top: 0; }
   .msg.user .bubble {
@@ -6056,7 +6056,7 @@ function updateTaskStatusCard(data) {
     const selector = `.bubble[data-task-group-id="${window.CSS && CSS.escape ? CSS.escape(groupId) : groupId.replace(/"/g, '\\"')}"]`;
     bubble = document.querySelector(selector);
   }
-  if (!bubble) bubble = turnId ? ensureBotBubble(turnId) : createBotBubble();
+  if (!bubble) bubble = turnId ? ensureBotBubble(turnId) : createBotBubble(false);
   const existingGroupId = String(bubble.dataset.taskGroupId || '');
   const keepGroupActivity = existingGroupId === groupId;
   const activity = keepGroupActivity && activityEnabledForTaskStatus(data) ? detachRunActivity(bubble) : null;
@@ -6081,6 +6081,7 @@ function updateTaskStatusCard(data) {
   bubble.dataset.taskGroupId = groupId;
   bubble.dataset.taskConversationId = data.conversation_id || conversationId;
   bubble.dataset.rawText = text;
+  bubble.dataset.taskStatusText = text;
   delete bubble.dataset.statusText;
   bubble.innerHTML = renderTaskStatusText(text, card);
   restoreRunActivity(bubble, activity);
@@ -6088,6 +6089,21 @@ function updateTaskStatusCard(data) {
   _taskStatusBubbles.set(groupId, bubble);
   if (turnId) _botTurnBubbles.set(turnId, bubble);
   scrollMessagesToBottom();
+}
+
+// The result stands in the chat, so nothing has to say any more that the work goes on.
+function removeTaskStatusCard(groupId) {
+  const bubble = _taskStatusBubbles.get(groupId), turnId = _turnIdByTaskGroup.get(groupId);
+  _taskStatusBubbles.delete(groupId);
+  _turnIdByTaskGroup.delete(groupId);
+  if (!bubble) return;
+  if (bubble.dataset.rawText !== bubble.dataset.taskStatusText) {
+    bubble.classList.remove('task-status-bubble');  // An answer was written here since. It stays.
+    return;
+  }
+  if (turnId && _botTurnBubbles.get(turnId) === bubble) _botTurnBubbles.delete(turnId);
+  if (botMsgEl === bubble) { botMsgEl = null; botMsgRaw = ''; }
+  (bubble.closest('.msg.bot') || bubble).remove();
 }
 
 function activityEnabledForTurn(turnId = null) {
@@ -6816,6 +6832,12 @@ async function connect() {
         if (!data.turn_id || !_finishedTurnIds.has(data.turn_id)) setBotPreview(data.text || '', data.turn_id || null);
       } else if (data.type === 'task_status') {
         if (data.conversation_id && data.conversation_id !== conversationId) return;
+        if (!String(data.text || '').trim()) {
+          if (data.terminal) removeTaskStatusCard(String(data.group_id || ''));
+          return;
+        }
+        const sameStatus = _taskStatusBubbles.get(String(data.group_id || ''));
+        if (!data.terminal && !data.planner_card && sameStatus?.isConnected && sameStatus.dataset.rawText === data.text.trim()) return;
         const showTaskActivity = activityEnabledForTaskStatus(data);
         if (data.status_kind === 'task_summary') {
           updateTaskStatusCard(data);
@@ -15052,7 +15074,7 @@ function cronHealthDetails(job) {
       <label for="cron-doctor-${job.id}"><input id="cron-doctor-${job.id}" type="checkbox" ${monitoring ? 'checked' : ''}> Doctor watches this job</label>
       <label for="cron-limit-${job.id}">Tell me after this many in a row</label>
       <input id="cron-limit-${job.id}" type="number" min="1" max="1000" value="${limit === '' ? '' : Number(limit)}" class="small-number">
-      <p>Without a number: ${status.is_tracker ? 'a notice after the first failed check, repeated weekly while it keeps failing, or after 12 successful checks with no match' : 'one notice after 3 failed checks'}.</p>
+      <p>Without a number: ${status.each_failure_told ? 'one notice for each failed run, or after 12 successful checks with no match if you turned that on' : status.is_tracker ? 'a notice after the first failed check, repeated weekly while it keeps failing, or after 12 successful checks with no match' : 'one notice after 3 failed checks'}.</p>
       <button class="btn-sm" onclick="saveCronDoctorSettings('${job.id}')">Save</button>
       <span id="cron-doctor-message-${job.id}" role="status"></span>
     </details>`;
@@ -19454,10 +19476,10 @@ def create_app(runtime, orchestrator, registry):
         if expected_paths is None and (candidate_paths := getattr(result, "artifact_paths", None)):
             expected_paths = filter_source_artifact_paths(candidate_paths, tool_results)
         if expected_paths and not artifacts:
-            reply_text = (
-                "The file was created, but I could not attach it to this chat. "
-                "No download is available yet."
-            )
+            from nullion.response_fulfillment_contract import answer_with_missing_file
+
+            missing = "The file was created, but I could not attach it to this chat. No download is available yet."
+            reply_text = answer_with_missing_file(reply_text, tool_results, default=missing) or missing
         if artifacts:
             artifact_text_candidate_paths = list(
                 dict.fromkeys(
@@ -20060,7 +20082,8 @@ def create_app(runtime, orchestrator, registry):
                 logger.debug("Could not send live scheduled Web publication", exc_info=True)
 
     from nullion.app_deliveries import (
-        DELIVERED, OPEN, UNKNOWN, SharedResult, app_deliveries_for, app_name, save_in_web_chat, share_cron_result,
+        DELIVERED, OPEN, UNKNOWN, SharedResult, app_deliveries_for, app_name, save_in_web_chat, share_cron_progress,
+        share_cron_result,
     )
 
     def _alert_open_pages(arrival: dict) -> None:
@@ -20402,10 +20425,10 @@ def create_app(runtime, orchestrator, registry):
         target = str(target or "").strip()
         group_id = str(group_id or "").strip()
         status_text = str(status_text or "").strip()
-        if not target.startswith("web:") or not group_id or not status_text:
+        if not target.startswith("web:") or not group_id or not (status_text or terminal):
             return False
         rendered_status = status_text
-        if _manual_cron_task_card_store is not None:
+        if status_text and _manual_cron_task_card_store is not None:
             try:
                 rendered = _manual_cron_task_card_store.update(
                     target_id=target,
@@ -20441,7 +20464,7 @@ def create_app(runtime, orchestrator, registry):
                 _manual_cron_task_card_store.clear(target_id=target, group_id=group_id)
             except Exception:
                 logger.debug("Could not clear web manual cron status state", exc_info=True)
-        return False
+        return not status_text  # Then the page takes the status away.
 
     try:
         from nullion.tools import register_cron_tools
@@ -20548,6 +20571,7 @@ def create_app(runtime, orchestrator, registry):
                         publish_web_delivery=_publish_cron_web_delivery,
                         load_current_job=load_current_cron_job,
                         share_result=partial(share_cron_result, app_deliveries),
+                        share_progress=partial(share_cron_progress, app_deliveries),
                     ),
                     origin_conversation_id=(
                         principal_id
@@ -20814,6 +20838,9 @@ def create_app(runtime, orchestrator, registry):
         if deleted is None:
             return JSONResponse({"ok": False, "error": "Live tracker not found"}, status_code=404)
         _live_engine.wake()
+        from nullion.approval_resume import close_cards
+
+        close_cards(runtime)
         return JSONResponse({"ok": True})
 
     # ── Cron REST endpoints ────────────────────────────────────────────────────
@@ -20946,10 +20973,12 @@ def create_app(runtime, orchestrator, registry):
 
     @app.delete("/api/crons/{cron_id}")
     async def delete_cron_endpoint(cron_id: str):
+        from nullion.approval_resume import close_cards
         from nullion.crons import remove_cron
         removed = await run_cron_mutation(remove_cron, cron_id)
         if not removed:
             return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
+        await asyncio.to_thread(close_cards, runtime)
         return JSONResponse({"ok": True})
 
     # ── Chat history endpoints ─────────────────────────────────────────────────
@@ -25886,6 +25915,26 @@ def create_app(runtime, orchestrator, registry):
 
         app_deliveries.close_answered_cards(settled_cards(runtime), partial(edit_card, app_deliveries))
 
+    running_elsewhere: dict[str, str] = {}  # A job started in another app, and the web chat that shows it.
+
+    def _show_running_jobs() -> None:
+        """Said again and again, so that a page opened later shows it too."""
+        from nullion.app_deliveries import WEB, newest_web_chat
+
+        app_deliveries.show_runs()
+        loop, runs = _WEB_DELIVERY_LOOP, app_deliveries.running_in(WEB)
+        if loop is None or loop.is_closed():
+            return
+        for run_id in [*runs, *(run_id for run_id in running_elsewhere if run_id not in runs)]:
+            conversation = running_elsewhere.get(run_id) or newest_web_chat()
+            asyncio.run_coroutine_threadsafe(_broadcast_web_background_message(
+                conversation, runs.get(run_id, ""), group_id=run_id, is_status=True, status_kind="task_summary",
+                include_activity=False, terminal=run_id not in runs), loop)
+            if run_id in runs:
+                running_elsewhere[run_id] = conversation
+            else:
+                del running_elsewhere[run_id]
+
     async def _start_app_deliveries() -> None:
         await asyncio.to_thread(app_deliveries.recover)
         await asyncio.to_thread(app_deliveries.web_runs)
@@ -25893,6 +25942,7 @@ def create_app(runtime, orchestrator, registry):
             (_bring_to_web, 1, "bring results to the web chat"),
             (partial(app_deliveries.deliver_due, web=False), 2, "bring results to the other apps"),
             (_close_answered_cards, 5, "close answered cards"),
+            (_show_running_jobs, 2, "show running jobs"),
             (app_deliveries.web_runs, 20, "say that the web app runs"),
             (app_deliveries.clean_up, 6 * 3600, "remove old delivery records"),
         )]
@@ -26363,7 +26413,7 @@ def create_app(runtime, orchestrator, registry):
             if planner_command.requested:
                 if not planner_command.prompt:
                     return JSONResponse({"type": "message", "text": "Usage: /planner <message>"})
-                result = await loop.run_in_executor(None, lambda: _shared_platform_chat_turn(allow_mini_agents=True))
+                result = await asyncio.to_thread(lambda: _shared_platform_chat_turn(allow_mini_agents=True))
                 if registration is not None and await registration.is_superseded():
                     return JSONResponse({"type": "message", "text": registration.publication_gate.stopped_status,
                                          "superseded": True, "artifacts": []})
@@ -26377,7 +26427,7 @@ def create_app(runtime, orchestrator, registry):
                 return JSONResponse({**_http_platform_chat_message_payload(result),
                                  "choices": _open_choices(runtime, str(conv_id), payload.get("turn_id"))})
 
-            result = await loop.run_in_executor(None, lambda: _shared_platform_chat_turn(allow_mini_agents=False))
+            result = await asyncio.to_thread(lambda: _shared_platform_chat_turn(allow_mini_agents=False))
             if registration is not None and await registration.is_superseded():
                 return JSONResponse({"type": "message", "text": registration.publication_gate.stopped_status,
                                          "superseded": True, "artifacts": []})
@@ -26708,8 +26758,7 @@ def create_app(runtime, orchestrator, registry):
                     return
                 try:
                     await send_activity_event({"id": "queued", "label": "Started run", "status": "done"})
-                    result = await loop.run_in_executor(
-                        None,
+                    result = await asyncio.to_thread(
                             lambda: _shared_web_platform_chat_result_payload(
                                 _run_shared_web_platform_chat_turn(
                                     conversation_id=str(conv_id),
@@ -26810,8 +26859,7 @@ def create_app(runtime, orchestrator, registry):
             # complete result payload, including native artifact descriptors.
             try:
                 await send_activity_event({"id": "queued", "label": "Started run", "status": "done"})
-                result = await loop.run_in_executor(
-                    None,
+                result = await asyncio.to_thread(
                     lambda: _shared_web_platform_chat_result_payload(
                         _run_shared_web_platform_chat_turn(
                             conversation_id=str(conv_id),

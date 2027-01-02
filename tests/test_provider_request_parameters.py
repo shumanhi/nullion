@@ -1,20 +1,26 @@
 """Requests must use the parameters each provider documents today."""
 
+from copy import deepcopy
 import json
 from types import SimpleNamespace
 
 import httpx
+import httpx2
 import pytest
+from anthropic import Anthropic
 from openai import BadRequestError, OpenAI
 
 from nullion.config import load_settings, provider_environment
 from nullion.model_clients import (
     AnthropicMessagesModelClient,
+    CodexResponsesModelClient,
     ModelClientConfigurationError,
     OpenAIChatCompletionsModelClient,
     build_model_client_from_settings,
     clone_model_client_with_model,
 )
+from nullion.personal_tasks import _SPECS
+from nullion.tools import _default_tool_schemas
 
 TOOLS = [{"name": "lookup", "description": "Look up", "input_schema": {"type": "object", "properties": {}}}]
 ASK = [{"role": "user", "content": "hello"}]
@@ -367,3 +373,80 @@ async def test_pool_without_a_shared_client_uses_the_configured_provider(monkeyp
     client = await SharedResources.get_client()
     SharedResources.reset()
     assert (client.provider, client.model, client.client.base_url.host) == ("custom", "local", "127.0.0.1")
+
+
+ROOT_RULES = {"oneOf", "anyOf", "allOf", "enum", "const", "not"}
+
+
+def _tools_with_root_rules():
+    """Every built-in tool, a personal task and the shapes that an added connection can bring."""
+    foreign = {
+        "only_rules": {"oneOf": [{"required": ["a"]}, {"required": ["b"]}]},
+        "all_rules": {"type": "object", "properties": {"a": {"anyOf": [{"type": "string"}, {"type": "null"}]}},
+                      "allOf": [{"required": ["a"]}], "not": {"required": ["b"]}},
+    }
+    task = _SPECS["personal_task_save"].input_schema
+    return [{"name": name, "description": f"About {name}", "input_schema": schema}
+            for name, schema in {**_default_tool_schemas(), "personal_task_save": task, **foreign}.items()]
+
+
+def _refusal(schemas, message):
+    """Refuse like the real service: one such root refuses the whole request."""
+    if any(ROOT_RULES & schema.keys() or schema.get("type") != "object" for schema in schemas):
+        return {"type": "error", "error": {
+            "type": "invalid_request_error", "message": message, "code": "invalid_function_parameters"}}
+    return None
+
+
+def _sent_by(service, tools):
+    sent = []
+    if service == "anthropic":
+        def respond(request):
+            sent.extend((tool["name"], tool["description"], tool["input_schema"]) for tool in json.loads(request.content)["tools"])
+            refusal = _refusal([row[2] for row in sent],
+                "tools.7.custom.input_schema: input_schema does not support oneOf, allOf, or anyOf at the top level")
+            return httpx2.Response(400 if refusal else 200, json=refusal or {
+                "id": "m", "type": "message", "role": "assistant", "model": "claude-opus-4-6", "stop_reason": "end_turn",
+                "stop_sequence": None, "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input_tokens": 1, "output_tokens": 1}})
+        sdk = Anthropic(api_key="sk-test", max_retries=0, http_client=httpx2.Client(transport=httpx2.MockTransport(respond)))
+        client = AnthropicMessagesModelClient(client=sdk, model="claude-opus-4-6")
+    else:
+        def respond(_request, body):
+            rows = [tool.get("function", tool) for tool in body["tools"]]
+            sent.extend((row["name"], row["description"], row["parameters"]) for row in rows)
+            if refusal := _refusal([row[2] for row in sent], "schema must have type 'object' and not have 'oneOf'"):
+                return httpx.Response(400, json=refusal)
+            return _response({"type": "message", "id": "m", "role": "assistant", "status": "completed", "content": [
+                {"type": "output_text", "text": "ok", "annotations": []}]}) if service == "openai" else _chat_reply()
+        client, _ = _client(respond, provider=service, model="gpt-4o",
+                            base_url=None if service == "openai" else "https://openrouter.ai/api/v1")
+    result = client.create(messages=ASK, tools=tools)
+    assert result["content"] == [{"type": "text", "text": "ok"}]
+    return {name: (description, schema) for name, description, schema in sent}
+
+
+@pytest.mark.parametrize("service", ["anthropic", "openai", "openrouter"])
+def test_a_rule_at_the_root_of_a_tool_never_refuses_the_request(service):
+    tools = _tools_with_root_rules()
+    before = deepcopy(tools)
+    sent = _sent_by(service, tools)
+    assert tools == before and sent.keys() == {tool["name"] for tool in tools}
+    moved = 0
+    for tool in tools:
+        description, schema = sent[tool["name"]]
+        rules = {key: value for key, value in tool["input_schema"].items() if key in ROOT_RULES}
+        if not rules:
+            assert (description, schema) == (tool["description"], tool["input_schema"])
+            continue
+        moved += 1
+        assert description.startswith(tool["description"])
+        assert json.loads(description.split("JSON Schema rule: ")[1]) == rules
+        assert {"type": "object", **tool["input_schema"]} == {**schema, **rules}
+    assert moved >= 8
+
+
+def test_the_chatgpt_sign_in_keeps_the_schema_it_accepts():
+    tools = _tools_with_root_rules()
+    assert {tool["name"]: tool["parameters"] for tool in CodexResponsesModelClient._to_tools(tools)} == {
+        tool["name"]: tool["input_schema"] for tool in tools}

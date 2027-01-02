@@ -1273,7 +1273,7 @@ def test_existing_saved_artifact_requires_original_bytes_in_owned_history(tmp_pa
         "workspace_id": "w", "matches": [{"workspace_id": "w", "turn_id": "parent", "conversation_id": "c",
             "artifact_refs": [{
             "path": str(item), "availability": "available",
-            "version": {"producer_invocation_id": "original", "sha256": digest},
+            "version": {"sha256": digest},
         }]}],
     })
     rows = apply_scope({}, {"required_outcomes": [
@@ -2072,7 +2072,7 @@ def test_file_selection_reuses_only_the_unique_original_for_the_declared_format(
     monkeypatch.setattr(turn_tool_step, "_artifact_verification_roots", lambda state, results: (tmp_path,))
     record = {"turn_id": "parent", "conversation_id": "c", "workspace_id": "w", "artifact_refs": [{
         "path": str(file), "availability": "available",
-        "version": {"producer_invocation_id": "original", "sha256": digest},
+        "version": {"sha256": digest},
     }]}
     history = ToolResult("history", "chat_history_search", "completed", {
         "workspace_id": "w", "matches": [record], "structured_matches": [deepcopy(record)],

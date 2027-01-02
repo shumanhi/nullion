@@ -95,7 +95,7 @@ button.icon { width: 44px; padding: 0; display: grid; place-items: center; borde
 .day { align-self: center; color: var(--muted); font-size: .8em; font-weight: 600; }
 .more { align-self: center; color: var(--muted); font-size: .85em; }
 .msg { flex: none; max-width: 100%; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
-.msg.user { align-self: flex-end; max-width: calc(100% - var(--beside)); padding: 8px 14px; border-radius: var(--round); white-space: pre-wrap; }
+.msg.user { align-self: flex-end; max-width: calc(100% - var(--beside)); padding: 12px 18px; border-radius: var(--round); white-space: pre-wrap; }
 .msg.user.waiting { opacity: .6; }
 .msg[data-sending]::after { content: attr(data-sending); display: block; margin-top: 4px; opacity: .8; font-size: .85em; }
 /* The robot sits on the corner of an answer, clear of its text, once per run of answers. Only a screen reader hears the name. */
@@ -106,7 +106,7 @@ button.icon { width: 44px; padding: 0; display: grid; place-items: center; borde
 .msg.bot + .msg.bot::after { display: none; }
 /* The person's messages are blue, the answers have the color of the cards. What lies in an answer stands out a little from it. */
 .msg.user { background: linear-gradient(150deg, var(--user-message), var(--user-end)); color: var(--on-user); }
-.msg.bot:not(.approval) { --surface3: rgb(17 23 37 / .07); align-self: flex-start; min-width: 0; padding: 10px 14px; border-radius: var(--round); background: var(--surface); }
+.msg.bot:not(.approval) { --surface3: rgb(17 23 37 / .07); align-self: flex-start; min-width: 0; padding: 14px 18px; border-radius: var(--round); background: var(--surface); }
 :root[data-theme="dark"] .msg.bot:not(.approval) { --surface3: rgb(255 255 255 / .1); }
 .msg.bot:not(.approval) > * { --surface: #f1f4fa; --surface2: #e4e9f3; }
 :root[data-theme="dark"] .msg.bot:not(.approval) > * { --surface: #232a38; --surface2: #2c3546; }
@@ -122,7 +122,7 @@ button.icon { width: 44px; padding: 0; display: grid; place-items: center; borde
 [data-time] { display: flow-root; }
 li[data-time] { display: list-item; }
 :is(ul, ol):has(> [data-time]) { display: flow-root; }
-[data-time]::after { content: attr(data-time); float: right; margin: 5px -2px -3px 12px; color: var(--muted); font-size: 11.5px; font-weight: 400; line-height: 16px; white-space: nowrap; }
+[data-time]::after { content: attr(data-time); float: right; margin: 5px -6px -7px 12px; color: var(--muted); font-size: 11.5px; font-weight: 400; line-height: 16px; white-space: nowrap; }
 .user [data-time]::after { color: inherit; opacity: .8; }
 .msg > .alone { margin-top: 0; }
 
@@ -173,12 +173,15 @@ tr:last-child td { border-bottom: 0; }
 .msg.user .file { max-width: 100%; border-radius: 10px; background: var(--surface); color: var(--text); }
 .msg.user .place { display: flex; align-items: center; gap: 6px; font-size: .93em; }
 .place .ni { width: 18px; height: 18px; }
+.unsent { margin-top: 6px; font-size: .93em; }
+.unsent div { display: flex; flex-wrap: wrap; gap: 8px; margin: 9px 0 3px; }
+.unsent button { min-height: 40px; padding: 0 15px; border: 1px solid rgb(255 255 255 / .35); border-radius: 20px; background: rgb(255 255 255 / .14); color: inherit; font-size: inherit; font-weight: 600; }
 /* The numbered options of an answer, as small as they can be: short ones side by side. The button reaches over its whole
    option and half the space around it, and a link in the option stays above it. */
 .msg ol.choices { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 11px; margin-right: -8px; padding: 0; list-style: none; }
 .msg .choices li { position: relative; max-width: 100%; min-height: 32px; margin: 0; padding: 6px 9px 6px 27px; border: 1px solid var(--option-line); border-radius: 16px; background: var(--option); font-size: .84em; line-height: 18px; }
 .msg .choices li:has(p, ul, ol, br, table) { flex-basis: 100%; font-size: .93em; line-height: 1.4; }
-.choices[data-time]::after { margin: 0 6px -3px auto; align-self: end; }
+.choices[data-time]::after { margin: 0 2px -7px auto; align-self: end; }
 .choices li { transition: transform .2s cubic-bezier(.2, .8, .2, 1), background-color .2s; }
 .choices li:active { background: var(--press); transform: scale(.985); transition-duration: .06s; }
 .choices li > button:active { transform: none; }
@@ -230,6 +233,12 @@ tr:last-child td { border-bottom: 0; }
 #input { display: block; width: 100%; max-height: 140px; padding: 10px 16px; border: 0; background: none; line-height: 24px; resize: none; }
 ::placeholder { color: var(--muted); opacity: 1; }
 #send:not(:disabled) { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+#send.mic:not(:disabled) { border-color: var(--rim); background: var(--glass); color: var(--text); }
+#recording:not([hidden]) { min-height: 44px; display: flex; align-items: center; gap: 10px; padding: 0 16px; font-size: var(--field-size); }
+#recording i { width: 10px; height: 10px; flex: none; border-radius: 50%; background: var(--red); animation: pulse 1.1s ease-in-out infinite; }
+#recording.held i { background: var(--muted); animation: none; }
+#recorded { font-variant-numeric: tabular-nums; font-weight: 600; }
+#recording-state { min-width: 0; color: var(--muted); }
 #send:disabled { color: var(--muted); opacity: 1; }
 .chips { display: flex; gap: 8px; overflow-x: auto; padding: 8px 8px 0; border-radius: 22px 22px 0 0; }
 .chip { position: relative; flex: none; height: 60px; display: flex; align-items: center; gap: 8px; max-width: 210px; padding: 0 38px 0 12px; border-radius: 12px; background: var(--surface); font-size: 14px; }

@@ -43,6 +43,7 @@ and you can be anywhere.
 - **Get a tap on the shoulder.** An alert tells you when Nullion has found something or
   has a question, even when the app is closed.
 - **Open what it made.** Finished reports and files open right on your phone.
+- **Just say it.** Tap the microphone and send a voice message.
 - **It's free.** The app costs nothing, and there's no paid version. It runs with your own
   free Cloudflare account.
 - **It's secure.** Your chats are encrypted between your phone and your computer.
@@ -98,8 +99,8 @@ reach every app you use.
 With v0.14.3, you can reply to one message, and links lead to the item itself more often.
 
 Everything else is in the release notes for [v0.14.0](docs/releases/v0.14.0.md),
-[v0.14.1](docs/releases/v0.14.1.md), [v0.14.2](docs/releases/v0.14.2.md), [v0.14.3](docs/releases/v0.14.3.md) and
-[v0.14.4](docs/releases/v0.14.4.md).
+[v0.14.1](docs/releases/v0.14.1.md), [v0.14.2](docs/releases/v0.14.2.md), [v0.14.3](docs/releases/v0.14.3.md),
+[v0.14.4](docs/releases/v0.14.4.md) and [v0.14.5](docs/releases/v0.14.5.md).
 
 ## Watch it work, in a browser you share
 
@@ -302,7 +303,7 @@ that's private. Found a security problem? Please don't post it there. The
 
 ## Updates and help
 
-See the [release notes](docs/releases/v0.14.4.md) for what's new and what to
+See the [release notes](docs/releases/v0.14.5.md) for what's new and what to
 check after an update.
 
 Update an installed copy to the latest release:

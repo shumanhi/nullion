@@ -27,6 +27,7 @@
   <symbol id="i-select" viewBox="0 0 24 24"><path d="M9 5h2a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H9M15 5h-2a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h2M8.500 9H4v6h4.500M15.500 9H20v6h-4.500"/></symbol>
   <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
   <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M5.500 11.500 12 5l6.500 6.500"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.500 11.500a6.500 6.500 0 0 0 13 0M12 18v3"/></symbol>
   <symbol id="i-camera" viewBox="0 0 24 24"><path d="M4.500 7.500h3L9 5h6l1.500 2.500h3a1.500 1.500 0 0 1 1.500 1.500v9a1.500 1.500 0 0 1-1.500 1.500h-15A1.500 1.500 0 0 1 3 18V9a1.500 1.500 0 0 1 1.500-1.500z"/><circle cx="12" cy="13" r="3.500"/></symbol>
   <symbol id="i-photos" viewBox="0 0 24 24"><rect x="3.500" y="4.500" width="17" height="15" rx="2.500"/><circle cx="8.500" cy="9.500" r="1.500"/><path d="m4 17 4.500-4 3 2.500 4-4 4.500 4"/></symbol>
   <symbol id="i-file" viewBox="0 0 24 24"><path d="M13.500 3.500H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9zM13.500 3.500V9H19"/></symbol>
@@ -83,9 +84,11 @@
     <div id="commands" class="commands" role="group" aria-label="Commands" hidden></div>
     <div class="line">
       <button type="button" id="attach" class="round" aria-label="Add a photo, file or location"><svg class="ni"><use href="#i-plus"/></svg></button>
+      <button type="button" id="unrecord" class="round" aria-label="Throw the recording away" hidden><svg class="ni"><use href="#i-trash"/></svg></button>
       <div class="field">
         <div id="reply" class="reply" hidden><button type="button" id="reply-to" class="question"></button><button type="button" id="no-reply" aria-label="Don’t reply to this message"><svg class="ni"><use href="#i-close"/></svg></button></div>
         <div id="chips" class="chips" hidden></div>
+        <div id="recording" role="status" hidden><i></i><span id="recorded" role="timer" aria-live="off"></span><span id="recording-state"></span></div>
         <textarea id="input" rows="1" placeholder="Message Nullion" aria-label="Message"></textarea>
       </div>
       <button id="send" class="round" aria-label="Send" disabled><svg class="ni"><use href="#i-send"/></svg></button>

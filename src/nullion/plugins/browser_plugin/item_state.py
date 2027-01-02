@@ -27,5 +27,10 @@ def item_state(row):
     return CONFIRMED if row.get("native_entity_index") is not None or row.get("native_entity_indices") else NO_ITEM
 
 
+def unconfirmed_note(label, item):
+    """The open point of a visit for a detail that the page does not tie to its item."""
+    return f"Not confirmed on the page: {label}" + (f" ({item})" if item else "")
+
+
 def with_item_state(rows):
     return [{**row, "item_state": item_state(row)} for row in rows]

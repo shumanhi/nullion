@@ -636,6 +636,29 @@ def test_the_saved_file_and_a_new_version_can_both_be_asked_for(tmp_path):
     assert 'pdf_create' in fresh.output['required_tool_names']
 
 
+@pytest.mark.parametrize('required', [True, False])
+@pytest.mark.parametrize('existing', [(), ('.pdf',)])
+@pytest.mark.parametrize('capabilities', [['local_files'], ['conversation_history'], []])
+def test_a_saved_file_can_be_changed_before_it_is_sent(tmp_path, capabilities, existing, required):
+    from nullion.tools import create_plugin_tool_registry
+    base=register_workspace_plugin(create_plugin_tool_registry(workspace_root=tmp_path),workspace_root=tmp_path)
+    prompt='Envíame cedar.pdf sin la última página.'
+    first,registry=ScopedTurnToolRegistry(base,evidence=TurnToolEvidence(
+        current_user_message=prompt,existing_named_artifact_extensions=existing)).apply_scope_request(
+        ToolInvocation('scope','request_tool_scope','web:existing',{'capabilities':['local_files'],'tool_names':['file_read'],
+            'required_tool_names':['file_read'],'artifact_extensions':['.pdf'],'source_artifact_delivery_requested':True,
+            'source_artifact_request_evidence':prompt}))
+    assert first.status == 'completed' and not registry.can_invoke_tool('pdf_edit')
+    def request(name):
+        return registry.apply_scope_request(ToolInvocation('more','request_tool_scope','web:existing',{
+            'capabilities':capabilities,'tool_names':[name],'required_tool_names':[name] if required else [],'artifact_extensions':['.pdf']}))
+    edit,opened=request('pdf_edit')
+    assert edit.status == 'completed' and opened.can_invoke_tool('pdf_edit') and not opened.can_invoke_tool('pdf_create')
+    # A tool that makes a new file is still no way to send the saved one.
+    new,same=request('pdf_create')
+    assert new.output['reason'] == 'source_artifact_generation_conflict' and same is registry
+
+
 def test_temporary_memory_requires_user_evidence_and_never_promotes(tmp_path):
     import json
     from datetime import UTC, datetime, timedelta

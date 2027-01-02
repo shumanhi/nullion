@@ -13,7 +13,7 @@ import threading
 import time
 import weakref
 from dataclasses import replace
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -4793,6 +4793,10 @@ class BrowserTools:
         self._sessions_by_scope: dict[str, set[str]] = {}
         self._paused_leases: dict[str, tuple[str, threading.Timer]] = {}
         self._spent_confirmations: set[str] = set()
+        # The button that was pressed under a yes, or may have been. Until the person looked, another press can order twice.
+        self._pressed_confirmations: dict[str, str] = {}
+        # What one yes for a whole booking covers, by its lease. See booking_yes.
+        self._agreements: dict[str, object] = {}
         # The last press per tab that waits for a yes, and the addresses of held links.
         self._held_presses: dict[str, dict] = {}
         # What was pressed or filled in since a tab loaded its page: (address before it, target or None).
@@ -5645,7 +5649,49 @@ class BrowserTools:
         expiry.start()
         return lease_id
 
+    def read_agreement(self, session_id: str, terms, days=None) -> tuple:
+        """What one yes for the whole booking in this tab would cover, and the terms that its page does not show."""
+        from nullion.plugins.browser_plugin.booking_yes import agree, has_clock, ticking
+
+        page, url, _ = self._read_order_page(session_id)
+        if not page:
+            return None, []
+        clocks = {}
+        if has_clock(page):
+            # Only a second look tells a clock that runs from the time of a booking.
+            before = page
+            time.sleep(1.2)
+            page, url, _ = self._read_order_page(session_id)
+            if not page:
+                return None, []
+            clocks = ticking(before, page)
+        return agree(session_id, page, url, self._held_presses.get(session_id), terms, clocks, days)
+
+    def _read_order_page(self, session_id):
+        from nullion.plugins.browser_plugin.press_guard import order_page_script
+
+        try:
+            read = _run(self._backend.run_js(session_id, "({page: " + order_page_script(None) + ", url: location.href, "
+                "watch: (state => state ? {live: state.live, held: !!state.held} : {live: false})(window[Symbol.for('nullion.press')])})"), timeout_seconds=5)
+            return read["page"], read["url"], read["watch"]
+        except Exception:
+            logger.debug("Could not read the page of an order", exc_info=True)
+            return None, None, None
+
+    def keep_agreement(self, lease_id: str, session_id: str, agreed) -> None:
+        with self._cleanup_lock:
+            for lease, kept in tuple(self._agreements.items()):
+                if kept.until is not None and kept.until <= time.monotonic():
+                    # Without what it covers, it would count as a yes for any one press.
+                    self._spent_confirmations.add(lease)
+                    self._agreements.pop(lease)
+            self._agreements[lease_id] = agreed
+        # The yes is for the last button, also if another one was held last.
+        self._held_presses[session_id] = dict(agreed.press)
+
     def adopt_paused_sessions(self, lease_id: str, *, browser_scope: str, destination_scope: str) -> bool:
+        from nullion.plugins.browser_plugin.booking_yes import YES_SECONDS
+
         with self._cleanup_lock, self._active_session_lock:
             lease = self._paused_leases.get(lease_id)
             sessions = self._sessions_by_scope.get(lease_id)
@@ -5655,6 +5701,8 @@ class BrowserTools:
             self._sessions_by_scope.pop(lease_id)
             self._paused_leases.pop(lease_id)
             lease[1].cancel()
+            if (agreed := self._agreements.get(lease_id)) is not None:
+                agreed.until = time.monotonic() + YES_SECONDS
             key = f"browser_session_scope:{browser_scope}"
             active = self._active_sessions_by_principal.get(key)
             if active and active[0] in sessions:
@@ -5695,6 +5743,7 @@ class BrowserTools:
                 lease = self._paused_leases.pop(scope_id, None)
                 if lease:
                     lease[1].cancel()
+                    self._agreements.pop(scope_id, None)
                 session_ids = set(self._sessions_by_scope.pop(str(scope_id), set()))
                 sessions_still_in_use = {
                     session_id
@@ -6032,8 +6081,7 @@ class BrowserTools:
             **_browser_failure_output(error), "reason": "page_check_failed", "executed": False,
             "failure_scope": "invocation", "session_id": session_id})
 
-    @staticmethod
-    def _held_press(invocation, session_id, **seen):
+    def _held_press(self, invocation, session_id, **seen):
         """The press was not made. In a chat the person can confirm it, in a saved job nobody can."""
         if _flow_context_is_scheduled_task_run(invocation.flow_context):
             return _fail(invocation, "This press can buy, book, pay, cancel or send something. A job never does that.", {
@@ -6041,6 +6089,9 @@ class BrowserTools:
                 "failure_scope": "invocation", "session_id": session_id, **seen,
                 "next_step": "Do not press it in another way. Finish everything else of the job. Say in the message "
                              "what was not done and that the person can have it done in the chat."})
+        confirmation = (invocation.flow_context or {}).get("browser_action_confirmed")
+        if confirmation in self._pressed_confirmations:
+            seen["already_pressed"] = self._pressed_confirmations[confirmation]
         return _fail(invocation, "This press can buy, book, pay, cancel or send something, so the person confirms it first.", {
             "reason": "tool_precondition_unmet", "failure_reason": "confirmation_required",
             "executed": False, "session_id": session_id, **seen,
@@ -6048,8 +6099,8 @@ class BrowserTools:
                          "required_tool_names": ["request_tool_scope"],
                          "instruction": "Check that every needed field is filled. If any are missing, ask for all of "
                                         "them with browser_details_question in request_tool_scope. Otherwise use its "
-                                        "browser_action_confirmation: the exact next action and its terms, such as the "
-                                        "time, the price and what is due now. Do not press the button in another way."},
+                                        "browser_action_confirmation: the exact next action, its days, and in terms the page's own "
+                                        "text for the place, the person, the time, the total and the cancellation rule. Do not press the button in another way."},
         })
 
     def _open_confirmation(self, invocation):
@@ -6061,13 +6112,49 @@ class BrowserTools:
         with self._cleanup_lock:
             return None if confirmation in self._spent_confirmations else confirmation
 
-    def _watched_press(self, invocation, session_id, act, *, script=False, details=(), view=False, target=None):
+    def _press_within_agreement(self, invocation, session_id, agreed, press):
+        """Press under one yes for the whole booking. Each press is compared with the card first.
+
+        The first try lets only a button on the way pass, so it is known which of the two kinds a press was, also
+        when the page is replaced. If the last button is held there, it is compared and pressed once. That always ends the yes.
+        """
+        from nullion.plugins.browser_plugin.booking_yes import REASONS, changed
+
+        def ended(reason, result=None):
+            self._field_will_change(invocation)
+            result = result or press()
+            if result.output.get("executed") is False:
+                result.output["confirmation_ended"] = REASONS.get(reason, reason)
+            return result
+
+        if reason := changed(agreed, *self._read_order_page(session_id), last=False):
+            return ended(reason)
+        agreed.watched = True
+        result = press(between={"shown": agreed.shown, **{key: agreed.press[key] for key in ("url", "place")}})
+        if result.output.get("failure_reason") != "confirmation_required":
+            agreed.between += result.output.pop("passed_on_the_way", False)
+            return result
+        held = self._held_presses.get(session_id) or {}
+        if any(held.get(key) != agreed.press[key] for key in ("place", "control", "why")):
+            return ended("Another button was pressed that needs its own confirmation.", result)
+        agreed.watched = False  # What the watch held now is this very press.
+        if reason := changed(agreed, *self._read_order_page(session_id), last=True):
+            return ended(reason, result)
+        try:
+            return press(confirmed={**agreed.press, "shown": agreed.shown, "whole": True})
+        finally:
+            self._field_will_change(invocation)
+
+    def _watched_press(self, invocation, session_id, act, *, script=False, details=(), view=False, target=None,
+                       between=None, confirmed=None):
         """Run one action while the page watches what it really presses. See press_guard.
 
         `details` names the personal details that the page holds. A press that can send them needs a yes too.
         `view` is a press from a saved recipe that only shows another part of the page. It has no confirmation.
         `target` returns how a fresh page can repeat the press, from its result.
+        `between` and `confirmed` come from a yes for a whole booking, for a button on the way and for the last one.
         """
+        from nullion.plugins.browser_plugin.booking_yes import YES_SECONDS
         from nullion.plugins.browser_plugin.press_guard import arm_script, verdict_script
         from nullion.tools import begin_tool_action
 
@@ -6081,14 +6168,22 @@ class BrowserTools:
             finally:
                 self._remember_press(session_id, None, result)
         confirmation = None if script or view else self._open_confirmation(invocation)
-        held_before = self._held_presses.get(session_id)
+        agreed = self._agreements.get(confirmation)
+        if agreed is not None and agreed.session != session_id:
+            agreed = confirmation = None
+        if agreed is not None and between is None and confirmed is None:
+            return self._press_within_agreement(invocation, session_id, agreed, partial(
+                self._watched_press, invocation, session_id, act, details=details, target=target))
+        watched = YES_SECONDS if between else 0
+        held_before = confirmed or self._held_presses.get(session_id)
         stop_watching = None
         try:
             if (watch := getattr(self._backend, "watch_new_pages", None)) is not None:
                 # The page can change between this check and the press.
-                stop_watching = _run(watch(session_id, arm_script(script=script, details=bool(details), new_page=True, view=view)), timeout_seconds=5)
+                stop_watching = _run(watch(session_id, arm_script(script=script, details=bool(details), new_page=True, view=view, watched=watched)), timeout_seconds=5)
             armed = _run(run_js(session_id, arm_script(
-                allowed=bool(confirmation), script=script, confirmed=held_before, details=bool(details),
+                allowed=bool(confirmation) and between is None, between=between, watched=watched,
+                single=bool(confirmed), script=script, confirmed=held_before, details=bool(details),
                 held_url=(held_before or {}).get("url"), view=view)), timeout_seconds=5)
             if not isinstance(armed, dict) or not (armed.get("armed") or armed.get("refused")):
                 raise RuntimeError("The page did not answer the check.")
@@ -6108,14 +6203,17 @@ class BrowserTools:
             result = act()
         finally:
             try:
-                seen = _run(run_js(session_id, verdict_script(keep=script or view)), timeout_seconds=5) or {}
+                seen = _run(run_js(session_id, verdict_script(keep=script or view or bool(confirmed or between))), timeout_seconds=5) or {}
             except Exception:
                 logger.debug("The page changed while it was watched", exc_info=True)
                 seen = {"gone": True}
             self._stop_watching(stop_watching)
+            # `held` alone says that the press was stopped. On the way, the last button was never let through.
+            if confirmation and between is None and any(seen.get(key) for key in ("used", "passed", "touched", "gone")):
+                self._pressed_confirmations[confirmation] = str((held_before or {}).get("control") or "")
             # Without a clear answer the confirmation counts as used, so nothing is ever sent twice on one yes.
             # A held press ends it as well: the person said yes to something else.
-            if confirmation and (seen.get("used") or seen.get("gone") or seen.get("held")):
+            if confirmation and between is None and (seen.get("used") or seen.get("gone") or seen.get("held")):
                 self._field_will_change(invocation)
                 self._held_presses.pop(session_id, None)
                 self._held_links.pop(self._link_key(invocation, (held_before or {}).get("href")), None)
@@ -6126,7 +6224,17 @@ class BrowserTools:
             elif not isinstance(seen.get("held"), dict):
                 self._remember_press(session_id, armed.get("url"), result, None if confirmation else target)
         held = seen.get("held")
+        if (confirmed or between) and isinstance(held, dict) and any(seen.get(key) for key in ("passed", "touched", "stepped", "gone")):
+            # Part of the press reached the page, or the page was replaced. So nothing may say that it was not made.
+            result.output["further_press_held"] = (
+                "The button may have been pressed already. Another press after it was held. Check the site's own "
+                "confirmation. Do not press again before the person confirms it.")
+            self._pressed_confirmations.setdefault(confirmation, str(held.get("control") or ""))
+            held = None
+            self._field_will_change(invocation)
         if not isinstance(held, dict):
+            if between is not None and (seen.get("stepped") or seen.get("gone")):
+                result.output["passed_on_the_way"] = True
             if view and result.status == "completed" and (seen.get("gone") or seen.get("url") != armed.get("url")):
                 return _fail(invocation, "This press opens another page, so it is not repeated.", {
                     "reason": "press_left_the_view", "failure_reason": "source_replay_required", "session_id": session_id})
@@ -6167,18 +6275,20 @@ class BrowserTools:
     def _held_address(self, invocation, *urls):
         """Opening the address of a held link would be the same press in another way, also in another tab.
 
-        A yes opens it only if this link was the last press that this tab held.
+        A yes opens it only if this link was the last press that this tab held. A yes for a whole booking never does.
         """
         key = next((key for key in (self._link_key(invocation, url) for url in urls) if key in self._held_links), None)
         if key is None:
             return None
         held, session_id = self._held_links[key], self._session_id(invocation)
         last = self._held_presses.get(session_id) or {}
-        if self._open_confirmation(invocation):
+        if confirmation := self._open_confirmation(invocation):
+            whole = confirmation in self._agreements
             self._field_will_change(invocation)
-            if len(urls) == 1 and self._link_key(invocation, last.get("href")) == key:
+            if not whole and len(urls) == 1 and self._link_key(invocation, last.get("href")) == key:
                 self._held_presses.pop(session_id, None)
                 self._held_links.pop(key, None)
+                self._pressed_confirmations[invocation.flow_context["browser_action_confirmed"]] = str(held.get("control") or "")
                 return None
         self._held_presses[session_id] = held
         return self._held_press(invocation, session_id, page_url=held.get("url"),
@@ -6216,6 +6326,7 @@ class BrowserTools:
         if confirmation := (invocation.flow_context or {}).get("browser_action_confirmed"):
             with self._cleanup_lock:
                 self._spent_confirmations.add(confirmation)
+                self._agreements.pop(confirmation, None)
 
     def _perform_browser_action(self, invocation, session_id, perform, *arguments, view=False):
         details = self._details_on_page(invocation, session_id, perform, arguments)

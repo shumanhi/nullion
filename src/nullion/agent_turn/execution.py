@@ -114,6 +114,7 @@ from nullion.agent_turn.reports import (
 )
 from nullion.agent_turn.resources import (
     _adopt_browser_confirmation,
+    _held_press_confirmation,
     _prepared_browser_confirmation,
     _restore_live_observation_preparations,
 )
@@ -414,7 +415,8 @@ class _ToolBatch:
         self.state["completed_invocation_signatures"] = self.read_signatures
 
     def outcomes_pending(self) -> bool:
-        from nullion.request_outcomes import pending
+        """Whether the model still owes work or an answer, so that no receipt may end the request."""
+        from nullion.request_outcomes import asks_for_a_calculation, pending
         from nullion.workflow_recovery import observe_state
 
         checkpoint = self.state.get("workflow_checkpoint")
@@ -431,7 +433,8 @@ class _ToolBatch:
                 id(self.registry),
                 getattr(checkpoint, "revision", None),
             )
-            self._pending = bool(pending(checkpoint.outcomes))
+            self._pending = bool(pending(checkpoint.outcomes)) or asks_for_a_calculation(
+                {key: row for key, row in checkpoint.outcomes.items() if row["status"] == "pending"})
         return self._pending
 
     def cancellation(self, *, executed=None):
@@ -1621,6 +1624,16 @@ def _apply_proposed_scope(batch: _ToolBatch, call: _ToolCall, apply_scope_reques
         from nullion.workflow_recovery import observe_state, persist_state
 
         outcome_state = {**batch.state, "tool_results": batch.results}
+        if call.result.status == "completed" and not _state_is_scheduled_task_run(batch.state):
+            from nullion.agent_turn.tool_step import _SAVED_FILE_SELECTED, bind_cited_saved_file
+
+            goal, saved, sent_at = bind_cited_saved_file(outcome_state, checkpoint, call.invocation.arguments)
+            if saved:
+                batch.artifacts = list(dict.fromkeys([*batch.artifacts, *saved]))
+                call.result.output["message"] = " ".join(filter(None, (
+                    call.result.output.get("message"), _SAVED_FILE_SELECTED, sent_at and f"It was sent at {sent_at}.")))
+                call.result.response_requirements = {
+                    **(call.result.response_requirements or {}), "_saved_file_goal": goal}
         if (checkpoint := observe_state(outcome_state)) is not None:
             batch.state["workflow_checkpoint"] = checkpoint
             persist_state(outcome_state)
@@ -1650,8 +1663,11 @@ def _apply_proposed_scope(batch: _ToolBatch, call: _ToolCall, apply_scope_reques
                 call.invocation.arguments.get("browser_action_confirmation"),
             )
         ):
-            menu, pending = confirmation
-            return batch.clarify(menu, pending=pending)
+            if not isinstance(confirmation, str):
+                menu, pending = confirmation
+                return batch.clarify(menu, pending=pending)
+            batch.append(call.call_id, confirmation)
+            return None
         question = call.invocation.arguments.get("browser_details_question")
         if (getattr(decision, "allow_web_tools", False) and isinstance(question, str) and question.strip()
                 and not _state_is_scheduled_task_run(batch.state) and _has_pending_action(batch.state)):
@@ -1920,6 +1936,10 @@ def _begin_invocation(batch: _ToolBatch, call: _ToolCall):
             conversation_id=batch.state.get("conversation_id"),
             exact_approval_resume=call.exact_delete_resume,
         )
+    if guarded_result is None and not call.exact_approval_resume:
+        from nullion.agent_turn.discovery import held_address_result
+
+        guarded_result = held_address_result({**batch.state, "tool_results": batch.results}, call.invocation)
     if guarded_result is None:
         guarded_result = _browser_active_workflow_reset_guard_result(call.invocation, batch.results)
     call.guarded_result = guarded_result
@@ -2611,6 +2631,11 @@ def _record_repeated_tool_failure(batch: _ToolBatch, call: _ToolCall):
                     batch.failure_fingerprints = {}
                 return None
             if repeated_count >= failure_limit:
+                held = _held_press_confirmation(batch.state, batch.registry, call.result)
+                if held and not isinstance(held, str):
+                    # A press that waits for the person did not fail. The model only did not ask.
+                    menu, pending = held
+                    return batch.clarify(menu, pending=pending)
                 if call.safe_read_failure and (blank_session or _has_retained_read_evidence(
                     batch.state, batch.results, batch.registry
                 ) or _terminal_tool_failure_text(call.result) and _can_answer_without(batch)):
@@ -2632,7 +2657,7 @@ def _record_repeated_tool_failure(batch: _ToolBatch, call: _ToolCall):
                     if repair_kind == "revise_plan":
                         changes["terminal_recovery_code"] = "preflight_revision_stalled"
                     return batch.failed(
-                        _repeated_tool_failure_message(result=call.result, repeated_count=repeated_count),
+                        held or _repeated_tool_failure_message(result=call.result, repeated_count=repeated_count),
                         changes=changes,
                     )
     return call

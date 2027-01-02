@@ -283,8 +283,9 @@ class _Mark(NamedTuple):
 class Values:
     """The prices and ratings of one text, each with the name it stands with. Computed once for all submitted items."""
 
-    def __init__(self, text, names, *, cards=(), title='', address=''):
+    def __init__(self, text, names, *, cards=(), headings=(), title='', address=''):
         self.text, self.names, self.address, self.title, self.linked = text, names, address, title, bool(cards)
+        self.headings = headings
         prices, end, low = [], 0, None
         for match in _MONEY.finditer(text.plain):
             value, start = _money(match), match.start()
@@ -550,8 +551,8 @@ class Values:
             # The first price and the first rating under the name on its own page are its own, whatever button stands between.
             return not (mark and mark.name and mark not in own)
         if mark in own:
-            # Without links the next name is unknown. Words between two values can be one.
-            return bool(mark.url or self._price_first or own_page and self.linked) or self._one_block(under[kind, mark.at][0], at)
+            # Without links or headings the next name is unknown. Words between two values can be one.
+            return bool(mark.url or self._price_first or own_page and self.linked) or self._one_block(under[kind, mark.at][0], at, headed=kind == 'price' and not own_page and self._under_heading(mark, at))
         if not own_page or mark and mark.name:
             return False
         if mark is None:
@@ -566,14 +567,37 @@ class Values:
         index = bisect_left(places, header)
         return places[index:index + 1]
 
-    def _one_block(self, first, at):
-        """Whether no other name can stand between two values."""
+    def _under_heading(self, mark, at):
+        """Whether the page itself puts a value under this name: it is a heading, and the next heading stands below the value."""
+        index = bisect_right(self.headings, mark.at, key=lambda row: row[0]) - 1
+        return 0 <= index < len(self.headings) - 1 and mark.at < self.headings[index][1] and self.headings[index][2] and at < self.headings[index + 1][0]
+
+    def _one_block(self, first, at, headed=False):
+        """Whether no other name can stand between two values.
+
+        Under the item's own heading, a line names nothing new if it only repeats prices from above, or if the value is
+        what a saving leaves of a former price that stands there twice. A line with words and no price can be a name.
+        """
         if at <= first:
             return True
         same_line, *lines = self.text.raw[self.text.places[first]:self.text.places[at]].split('\n')
         if not lines and re.search(r'[\t|,;]|[.!?]\s', _MONEY.sub(' ', same_line)):
             return False
-        return not any(re.search(r'[^\W\d_]{2}', _MONEY.sub(' ', plain(line))) for line in lines)
+        above, left = _amounts(plain(same_line)), headed and self._is_left(first, at)
+        for line in map(plain, lines):
+            prices = _amounts(line)
+            if re.search(r'[^\W\d_]{2}', _MONEY.sub(' ', line)) and not (
+                    headed and prices and (left or all(_among(price, above) for price in prices))):
+                return False
+            above |= prices
+        return True
+
+    def _is_left(self, first, at):
+        """Whether a price is what remains of a former one after a saving. Shops write the former one twice, crossed out and in words."""
+        rows = [(place, *row) for place, row in self.kinds['price'] if first <= place <= at and len(row) == 1]
+        between = Counter(price for place, price in rows if place < at)
+        return any(place == at and one == two == unit and high - less == now and between[one, high] > 1
+                   for place, (unit, now) in rows for one, high in between for two, less in between)
 
     def matching(self, name, kind, value, said):
         """The places that show a value, and those of them that are this item's. In page order."""

@@ -1389,6 +1389,8 @@ class PageEvidence:
             status = "partial"
         # The item stays. The reader learns which of its details the page did not confirm.
         # A page headed with the item's name can still show other items, so that is said and proves nothing more.
+        from .item_state import unconfirmed_note
+
         headed: dict[tuple, list[str]] = {}
         for row in self._unconfirmed:
             if url := row.get("on_own_page"):
@@ -1396,7 +1398,7 @@ class PageEvidence:
                             if item.get("semantic_role") == "entity" and item["source_url"] == url)
                 headed.setdefault((row["owner"], alone), []).append(row["label"])
         unknowns = list(dict.fromkeys([*self.unknowns, *(
-            f"Not confirmed on the page: {row['label']}" + (f" ({row['owner']})" if row["owner"] else "")
+            unconfirmed_note(row["label"], row["owner"])
             for row in self._unconfirmed if not row.get("on_own_page")), *(
             (f'Read on the page whose main heading is "{name}", where no row ties them to it: ' if alone else
              f'Shown on the page headed "{name}", but the page does not mark that it belongs to {name}: ')

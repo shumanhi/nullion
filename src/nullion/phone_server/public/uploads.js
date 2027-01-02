@@ -1,6 +1,4 @@
 // Messages on their way to the computer, one after the other. Files go first, in parts, and go on where they stopped.
-import { load } from "/link.js";
-
 const PART = 192 * 1024, ANSWER_SECONDS = 40;
 const text = bytes => {
   let out = "";
@@ -9,8 +7,8 @@ const text = bytes => {
 };
 
 export class Uploads {
-  constructor({ send, waiting, progress, failed }) {
-    Object.assign(this, { send, waiting, progress, failed, sent: new Set(), answers: new Map(), running: false });
+  constructor({ send, waiting, read, progress, failed }) {
+    Object.assign(this, { send, waiting, read, progress, failed, sent: new Set(), answers: new Map(), running: false });
   }
   // After a new connection everything that is still waiting goes out again, or only one message.
   again(id = null) {
@@ -50,7 +48,7 @@ export class Uploads {
     const all = message.files.reduce((sum, file) => sum + file.size, 0);
     let before = 0;
     for (const { file, size } of message.files) {
-      const data = await load(`file:${file}`).catch(() => null);
+      const data = await Promise.resolve(this.read(file)).catch(() => null);
       if (!data) { this.failed(message, "Not sent. The file is no longer on this phone."); return false; }
       const bytes = new Uint8Array(data);
       let have = await this.put(message, file, size, 0, new Uint8Array());      // How much is there already?

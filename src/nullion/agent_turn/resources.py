@@ -119,8 +119,11 @@ def _return_to_browser_page(state):
     state["messages"].append({"role": "system", "content": [{"type": "text", "text": notice}]})
 
 
-def _prepared_browser_confirmation(state, tool_registry, tool_results, choice):
-    """Pause between a verified form edit and a separately authorized submission."""
+def _prepared_browser_confirmation(state, tool_registry, tool_results, choice, *, lines=()):
+    """Pause between a verified form edit and a separately authorized submission.
+
+    Returns the card and what waits for its answer. If the page does not show a named term, a text says so instead. `lines` stand on a card for one press.
+    """
     if not isinstance(choice, Mapping):
         return None
     question, label = choice.get("question"), choice.get("continue_label")
@@ -157,6 +160,17 @@ def _prepared_browser_confirmation(state, tool_registry, tool_results, choice):
         flow.get("resumed_browser_page") if flow.get("browser_session_id") == session_id else None)
     if not page_url:
         return None
+    from nullion.users import chat_has_one_reader
+
+    agreed, missing = None, []
+    if terms := [row for row in choice.get("terms") or () if isinstance(row, Mapping) and isinstance(row.get("text"), str)
+                 and isinstance(row.get("kind"), str)]:
+        # Others would read what is filled in and chosen. So there one yes covers one press, and the card names no details.
+        if chat_has_one_reader(state.get("conversation_id")):
+            agreed, missing = browser.read_agreement(session_id, terms, choice.get("days"))
+    if missing:
+        return ("There is no card yet. The page does not show these texts: " + "; ".join(missing) + ". Read the page and name each "
+                "term in the page's own words. Leave out what the page does not say.")
     lease_id = browser.retain_paused_sessions(
         source_scope=state["cleanup_scope"],
         browser_scope=scope,
@@ -165,15 +179,46 @@ def _prepared_browser_confirmation(state, tool_registry, tool_results, choice):
     )
     if not lease_id:
         return None
-    from nullion.chat_text import UserMessage
+    from nullion.chat_text import ReplySection, UserMessage
     from nullion.redaction import redact_text
 
+    if agreed is not None:
+        browser.keep_agreement(lease_id, session_id, agreed)
+        lines = agreed.lines
+    if (pressed := preparation.output.get("already_pressed")) and pressed == preparation.output.get("control"):
+        from nullion.plugins.browser_plugin.press_card import on_card
+
+        # The model may ask for the same press again. The person decides, and knows that it can order twice.
+        lines = (f"I already pressed “{on_card(pressed)}” once after your yes. Check whether it went through first.", *lines)
     return UserMessage(
-        paragraphs=(redact_text(question.strip()),), choices=(redact_text(label.strip()), "Stop")
+        paragraphs=(redact_text(question.strip()),),
+        sections=(ReplySection(items=tuple(map(redact_text, lines)), unordered=True),) if lines else (),
+        choices=(redact_text(label.strip()), "Stop")
     ), {
         "original_request": _completion_review_original_request(state),
         "browser_confirmation": {"lease_id": lease_id, "scope": scope, "session_id": session_id, "url": page_url},
     }
+
+
+def _held_press_confirmation(state, tool_registry, result):
+    """The card for a press that was tried again although it waits for the person. None for any other result.
+
+    If a press already went out under a yes, a text says so instead.
+    """
+    from nullion.plugins.browser_plugin.press_card import one_press, pressed_already
+    from nullion.users import chat_has_one_reader
+
+    held = result.output if isinstance(result.output, Mapping) else {}
+    if held.get("failure_reason") != "confirmation_required":
+        return None
+    one_reader = chat_has_one_reader(state.get("conversation_id"))
+    if "already_pressed" in held:
+        return pressed_already(held, one_reader=one_reader)
+    if not (card := one_press(held, one_reader=one_reader)):
+        return None
+    question, label, lines = card
+    return _prepared_browser_confirmation(
+        state, tool_registry, [result], {"question": question, "continue_label": label}, lines=lines)
 
 
 def _adopt_browser_confirmation(state, tool_registry, invocation):
@@ -207,7 +252,7 @@ def _adopt_browser_confirmation(state, tool_registry, invocation):
             resumed_browser_page=confirmation["url"],
         )
         if confirmation.get("approved") is True:
-            # One press in this tab. The browser tools spend it.
+            # One press in this tab, or the whole booking that the card showed. The browser tools spend it.
             flow["browser_action_confirmed"] = confirmation["lease_id"]
         message = (
             "The exact prepared tab is still open. Inspect its current controls before acting. Keep the "

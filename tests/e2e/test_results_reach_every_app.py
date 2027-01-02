@@ -223,15 +223,7 @@ def app_is_running(runtime):
     return other.web_is_there()
 
 
-def test_the_phone_that_starts_a_job_shows_first_that_it_runs_and_then_the_result(tmp_path, monkeypatch, telegram_server, nullion_app):
-    import asyncio
-
-    from nullion import crons, messaging_runtime, phone_chat
-    from nullion.agent_orchestrator import AgentOrchestrator
-    from nullion.chat_store import get_chat_store
-    from nullion.config import load_settings
-    from nullion.phone_store import PhoneStore
-    from tests.e2e.test_web_surface_contracts import _UvicornThread, _free_port
+def model_that_starts_a_job(in_the_job=lambda: None):
     from tests.workflow_provider_protocol import workflow_provider_reply
 
     class Model:
@@ -240,6 +232,7 @@ def test_the_phone_that_starts_a_job_shows_first_that_it_runs_and_then_the_resul
                 return reply
             said = str(kwargs.get("messages"))
             if "Preise prüfen" in said and "Starte" not in said:
+                in_the_job()
                 return {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Two prices fell."}]}
             step, name, given = ("t1", "request_tool_scope", {"capabilities": ["scheduler_run"], "scheduler_action": "run",
                                                               "tool_names": ["run_cron"]})
@@ -249,6 +242,21 @@ def test_the_phone_that_starts_a_job_shows_first_that_it_runs_and_then_the_resul
                 step, name, given = "t2", "run_cron", {"id": "job-1"}
             return {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": step, "name": name, "input": given}]}
 
+    return Model
+
+
+@pytest.mark.parametrize("the_answer_takes, the_job_takes", [(0, 0), (1.5, 0), (0, 1.5)])
+def test_the_phone_that_starts_a_job_shows_first_that_it_runs_and_then_the_result(the_answer_takes, the_job_takes, tmp_path, monkeypatch, telegram_server, nullion_app):
+    import asyncio
+
+    from nullion import crons, messaging_runtime, phone_chat
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.chat_store import get_chat_store
+    from nullion.config import load_settings
+    from nullion.phone_store import PhoneStore
+    from tests.e2e.test_web_surface_contracts import _UvicornThread, _free_port
+
+    Model = model_that_starts_a_job(lambda: time.sleep(the_job_takes))
     monkeypatch.setenv("NULLION_PHONE_ENABLED", "true")
     monkeypatch.setenv("NULLION_MEMORY_ENABLED", "false")
     app, _, _ = nullion_app
@@ -264,6 +272,14 @@ def test_the_phone_that_starts_a_job_shows_first_that_it_runs_and_then_the_resul
     def in_the_chat():
         return [m["text"] for m in get_chat_store().load_messages("phone:admin:chat:made-up") if m["role"] != "user"]
 
+    send = phone_chat.execute_platform_reply_delivery
+
+    async def send_slowly(*args, **options):
+        if options.get("request_id") == "phone:made-up":
+            await asyncio.sleep(the_answer_takes)
+        return await send(*args, **options)
+
+    monkeypatch.setattr(phone_chat, "execute_platform_reply_delivery", send_slowly)
     with _UvicornThread(app, _free_port()):
         asyncio.run(phone_chat.handle_phone_message(
             service, load_settings(), phone, user_id="admin", request="phone:made-up", text="Starte den Job job-1",
@@ -274,3 +290,148 @@ def test_the_phone_that_starts_a_job_shows_first_that_it_runs_and_then_the_resul
     assert "Preise" in started and "Two prices fell." not in started and "Two prices fell." in result
     [(chat, text, _)] = telegram_server["messages"]
     assert chat == "4242" and "Two prices fell." in text, "Telegram gets only the result"
+
+
+def test_a_job_started_in_telegram_runs_on_the_open_page_until_its_result_is_there(tmp_path, telegram_server, nullion_app):
+    from playwright.sync_api import expect
+    from nullion.app_deliveries import app_deliveries_for
+    from nullion.chat_store import get_chat_store
+    from tests.e2e.test_web_surface_contracts import _UvicornThread, _free_port, _open_page
+
+    app, runtime, _ = nullion_app
+    get_chat_store().save_message("web:used", "user", "Hello")
+    deliveries = app_deliveries_for(runtime)
+    with _UvicornThread(app, _free_port()) as server:
+        playwright, browser, page, errors = _open_page(server.base_url)
+        try:
+            page.wait_for_timeout(1000)
+            assert share(runtime, "first")
+            page.locator("#arrived-note").get_by_role("button", name="Open").click(timeout=10000)
+            shown = page.locator(".task-status-bubble", has_text="Running: Preise")
+            deliveries.run_goes_on("run-9", workspace_id="workspace_admin", came_from="telegram:4242", text="Running: Preise")
+            expect(shown).to_have_count(1, timeout=10000)
+            page.wait_for_timeout(5000)
+            expect(shown).to_have_count(1)
+            assert share(runtime, "run-9")
+            deliveries.run_ended("run-9")
+            expect(page.locator("#messages .msg.bot .bubble", has_text="Two prices fell.")).to_have_count(2, timeout=10000)
+            expect(shown).to_have_count(0, timeout=10000)
+            page.evaluate("""() => {
+                updateTaskStatusCard({group_id: 'g', turn_id: 't', status_kind: 'task_summary', text: 'Running: Preise'});
+                finalizeBotMsg('The written answer.', false, 't');
+                removeTaskStatusCard('g');
+            }""")
+            expect(page.locator("#messages .msg.bot .bubble", has_text="The written answer.")).to_have_count(1)
+            assert not errors
+        finally:
+            browser.close()
+            playwright.stop()
+
+
+@pytest.mark.parametrize("way", ["http", "websocket"])
+def test_the_web_chat_gets_the_result_only_after_its_own_answer(way, tmp_path, monkeypatch, telegram_server):
+    import asyncio
+
+    from starlette.testclient import TestClient
+
+    from nullion import chat_store, crons
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.tools import ToolRegistry
+    from nullion.turn_dispatch_graph import AsyncTurnDispatchTracker
+    from nullion.web_app import create_app
+
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NULLION_MEMORY_ENABLED", "false")
+    monkeypatch.setattr(crons, "_RUNTIME_DB_PATH", tmp_path / "runtime.db")
+    chat_store._store = None
+    chat, early = "web:operator", []
+
+    def results():
+        return [m["text"] for m in chat_store.get_chat_store().load_messages(chat) if "Two prices fell." in m["text"]]
+
+    finish = AsyncTurnDispatchTracker.finish
+
+    async def finish_slowly(tracker, *request):
+        await asyncio.sleep(1.5)
+        early.append(results())
+        await finish(tracker, *request)
+
+    monkeypatch.setattr(AsyncTurnDispatchTracker, "finish", finish_slowly)
+
+    crons.save_crons([crons.CronJob(id="job-1", name="Preise", schedule="0 9 * * *", task="Preise prüfen",
+                                    workspace_id="workspace_admin", delivery_channel="web", delivery_target=chat)])
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    model = model_that_starts_a_job()()
+    app = create_app(runtime, AgentOrchestrator(model_client=model), ToolRegistry(filesystem_allowed_roots=[tmp_path]))
+    question = {"conversation_id": chat, "text": "Starte den Job job-1", "turn_id": "turn-made-up"}
+    with TestClient(app) as client:
+        if way == "http":
+            assert client.post("/api/chat", json=question).status_code == 200
+        else:
+            with client.websocket_connect("/ws/chat") as socket:
+                socket.send_json(question)
+                while socket.receive_json().get("type") != "done":
+                    pass
+        assert eventually(results, seconds=30)
+    assert early and not any(early), "The result was there before the answer"
+
+
+def test_a_busy_database_after_saving_leaves_no_waiting_card_and_sends_nothing_twice(tmp_path, monkeypatch, telegram_server):
+    import sqlite3
+    import threading
+
+    from starlette.testclient import TestClient
+
+    from nullion import chat_store, crons
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.runtime import bootstrap_persistent_runtime
+    from nullion.tools import ToolRegistry
+    from nullion.web_app import create_app
+    from nullion.web_cron_publication import _path
+
+    monkeypatch.setenv("NULLION_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("NULLION_MEMORY_ENABLED", "false")
+    monkeypatch.setenv("NULLION_TASK_PLANNER_FEED_MODE", "task")
+    monkeypatch.setenv("NULLION_TELEGRAM_BOT_TOKEN", "made-up")
+    monkeypatch.setenv("NULLION_TELEGRAM_OPERATOR_CHAT_ID", "4242")
+    monkeypatch.setattr(crons, "_RUNTIME_DB_PATH", tmp_path / "runtime.db")
+    chat_store._store = None
+    chat, held = "web:operator", []
+    save = chat_store.ChatStore.save_background_publication
+
+    def save_while_a_checkpoint_begins(store, *args, **facts):
+        receipt = save(store, *args, **facts)
+        if not held:
+            writer = sqlite3.connect(tmp_path / "runtime.db", check_same_thread=False, timeout=10)
+            writer.execute("BEGIN IMMEDIATE")
+            held.append(writer)
+            threading.Timer(3, lambda: (writer.rollback(), writer.close())).start()
+        return receipt
+
+    monkeypatch.setattr(chat_store.ChatStore, "save_background_publication", save_while_a_checkpoint_begins)
+    crons.save_crons([crons.CronJob(id="job-1", name="Preise", schedule="0 9 * * *", task="Preise prüfen",
+                                    workspace_id="workspace_admin", delivery_channel="web", delivery_target=chat)])
+    runtime = bootstrap_persistent_runtime(tmp_path / "runtime.db")
+    app = create_app(runtime, AgentOrchestrator(model_client=model_that_starts_a_job()()),
+                     ToolRegistry(filesystem_allowed_roots=[tmp_path]))
+
+    def records():
+        with sqlite3.connect(_path(tmp_path / "runtime.db")) as db:
+            return [status for (status,) in db.execute("SELECT json_extract(payload,'$.status') FROM delivery_outbox")]
+
+    events = []
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/chat") as socket:
+            socket.send_json({"conversation_id": chat, "text": "Starte den Job job-1", "turn_id": "turn-made-up"})
+            while not (events and events[-1].get("type") == "task_status" and events[-1].get("terminal")):
+                events.append(socket.receive_json())
+        assert held and eventually(lambda: records() == ["published"], seconds=20), records()
+        assert eventually(lambda: telegram_server["messages"], seconds=20)
+        time.sleep(3)
+    assert "Two prices fell." in str([event for event in events if event.get("type") == "background_message"])
+    assert events[-1]["text"] == "", events[-1]
+    results = [m for m in chat_store.get_chat_store().load_messages(chat) if "Two prices fell." in m["text"]]
+    assert len(results) == 1
+    assert sum("Two prices fell." in text for _, text, _ in telegram_server["messages"]) == 1
+    assert crons.get_cron("job-1").last_result in {"ok", "partial_success"}

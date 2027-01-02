@@ -46,6 +46,9 @@ from nullion.approval_markers import ORPHAN_APPROVAL_REQUEST_REPLY
 from nullion.approvals import ApprovalRequest, ApprovalStatus, create_approval_request
 from nullion.reasoning_guidance import RECENT_REFERENCE_GUIDANCE
 from nullion.artifacts import (
+    NOT_ATTACHED,
+    filter_source_artifact_paths,
+    scope_declares_message_only,
     ARTIFACT_DELIVERY_ROLES,
     artifact_descriptor_for_path,
     artifact_format_extension,
@@ -61,6 +64,7 @@ from nullion.artifacts import (
     media_candidate_paths_from_text,
     normalize_artifact_extensions,
     parse_media_directive_line,
+    with_files_named_instead_of_sent,
     promote_supporting_asset_artifact_paths,
     output_has_artifact_descriptors,
     split_media_reply_attachments,
@@ -101,6 +105,7 @@ from nullion.config import normalize_reasoning_effort
 from nullion.connector_prompt_context import (
     active_connector_provider_context_snapshot,
     connectors_for_tools,
+    connectors_to_name,
     connected_services_note,
     format_active_connector_provider_context_for_prompt,
     possible_app_names_hint,
@@ -8054,7 +8059,7 @@ def _chat_capability_inventory_prompt(
     discovery_registry = getattr(runtime, "active_tool_registry", None) or tool_registry
     from nullion.web_research_policy import format_web_research_guidance
 
-    active_connector_context = tuple(connectors_for_tools(
+    active_connector_context = tuple(connectors_to_name(
         active_connector_provider_context_snapshot(allow_runtime_load=False), tool_registry))
     settings = _load_settings_if_available()
     cache_key = (
@@ -9799,26 +9804,6 @@ def _filter_local_discovery_candidate_paths(
     return tuple(path for path in paths if not _path_matches_identity_set(path, discovered))
 
 
-def _with_files_named_instead_of_sent(text: str, label: str = "") -> str:
-    """The text with its attachment lines taken out, and `label` with the file's name in their place.
-
-    Words in front of an attachment on the same line stay.
-    """
-    lines: list[str] = []
-    for line in text.splitlines():
-        directive = parse_media_directive_line(line)
-        if directive is None:
-            lines.append(line)
-            continue
-        words, name = directive.prefix.rstrip(), directive.path.name
-        mark = re.search(r"[`*_]*$", words)[0]
-        if mark and words.count(mark) % 2:
-            # Opened around the attachment and closed behind it.
-            words, name = words[:-len(mark)].rstrip(), name.removesuffix(mark)
-        lines.extend(part for part in (words, label.format(name) if label else "") if part)
-    return "\n".join(lines).strip()
-
-
 def _is_composed_answer(reply: str | None, tool_results) -> bool:
     """Whether the reply has words of its own, and is not only a text that Nullion puts in the place of an answer.
 
@@ -9830,7 +9815,7 @@ def _is_composed_answer(reply: str | None, tool_results) -> bool:
         is_raw_tool_payload_reply, is_safe_raw_tool_payload_replacement_reply, is_structured_tool_evidence_replacement_reply,
     )
 
-    words = _with_files_named_instead_of_sent(str(reply or ""))
+    words = with_files_named_instead_of_sent(str(reply or ""))
     if (not words or words in EMPTY_USER_VISIBLE_TEXTS or words in _ATTACHMENT_FAILURE_TEXTS
             or _is_internal_artifact_delivery_receipt(words) or is_raw_tool_payload_reply(reply=words, tool_results=tool_results)):
         return False
@@ -9867,7 +9852,7 @@ def _own_words(reply: str | None, tool_results, *, found: Iterable[str] = (), se
     """
     from nullion.response_fulfillment_contract import _MISSING_FILE_REPLIES
 
-    words = _with_files_named_instead_of_sent(str(reply or ""))
+    words = with_files_named_instead_of_sent(str(reply or ""))
     answer, note = _split_file_note(words)
     if (not _is_composed_answer(answer, tool_results) or answer in _MISSING_FILE_REPLIES
             or _reply_is_browser_extract_text_dump(answer, tool_results)
@@ -9947,7 +9932,7 @@ def _local_discovery_results_reply(reply: str | None, paths: Iterable[str], tool
     if text in {Path(path).name for path in paths}:
         return text
     if _is_composed_answer(text, tool_results):
-        return _with_files_named_instead_of_sent(text, "`{}` (not attached)")
+        return with_files_named_instead_of_sent(text, NOT_ATTACHED)
     paths = _referenced_local_discovery_paths(text, paths) or paths
     count = len(paths)
     heading = f"I found {count} file{'s' if count != 1 else ''}:"
@@ -10081,7 +10066,7 @@ def _is_internal_artifact_delivery_receipt(reply: str) -> bool:
     """Whether the reply is only Nullion's own sentence about an attached file."""
     from nullion.response_fulfillment_contract import _DELIVERED_FILE_TEXT
 
-    text = _with_files_named_instead_of_sent(str(reply or "")).replace("Done -- ", "Done - ")
+    text = with_files_named_instead_of_sent(str(reply or "")).replace("Done -- ", "Done - ")
     return bool(text) and not _DELIVERED_FILE_TEXT.sub("", text).strip()
 
 
@@ -10576,6 +10561,7 @@ def _artifact_candidate_paths_from_reply(
     *,
     principal_id: str | None,
     runtime: PersistentRuntime,
+    tool_results=None,
 ) -> tuple[Path, ...]:
     roots = tuple(dict.fromkeys(_artifact_roots_for_delivery(runtime, principal_id)))
     candidates: list[Path] = []
@@ -10588,13 +10574,15 @@ def _artifact_candidate_paths_from_reply(
             if candidate.is_file():
                 candidates.append(candidate)
                 break
-    for match in _REPLY_FILENAME_CANDIDATE_RE.finditer(str(reply or "")):
+    # A name alone is no wish for the file: not in a plan for a message only, and not for a file this turn only found.
+    named = () if scope_declares_message_only(tool_results) else _REPLY_FILENAME_CANDIDATE_RE.finditer(str(reply or ""))
+    for match in named:
         filename = Path(match.group(1).strip("`'\"<>")).name
         if not filename or Path(filename).suffix.lower() not in _AUTO_ATTACH_FILENAME_SUFFIXES:
             continue
         for root in roots:
             candidate = root / filename
-            if candidate.is_file():
+            if candidate.is_file() and filter_source_artifact_paths([str(candidate)], tool_results or ()):
                 candidates.append(candidate)
                 break
     return tuple(dict.fromkeys(candidates))
@@ -10700,10 +10688,10 @@ def _append_chat_artifacts_to_reply(
         )
     )
     if not required_attachment_extensions and _reply_media_candidate_paths(reply):
-        from nullion.artifacts import UNVERIFIED_ARTIFACT_PUBLICATION_REPLY, filter_message_scope_media_reply
-        reply = filter_message_scope_media_reply(reply, tool_results=tool_results, approved_paths=[
+        from nullion.artifacts import name_files_outside_plan
+        reply, left_out = name_files_outside_plan(reply, tool_results=tool_results, approved_paths=[
             *artifact_paths, *_artifact_paths_from_tool_results(tool_results, include_file_write=False)])
-        if reply == UNVERIFIED_ARTIFACT_PUBLICATION_REPLY and not artifact_paths:
+        if left_out and not artifact_paths and not _reply_media_candidate_paths(reply):
             return reply
     if (not artifact_paths and not required_attachment_extensions and not source_attachment_paths
             and not _reply_media_candidate_paths(reply)
@@ -10714,8 +10702,9 @@ def _append_chat_artifacts_to_reply(
         if inspected and _is_composed_answer(reply, tool_results):
             return sanitize_user_visible_reply(
                 user_message=prompt, reply=reply, tool_results=tool_results, source="agent") or reply
-    can_resolve_reply_named_artifacts = bool(required_attachment_extensions or source_attachment_paths
-                                           or (infer_attachment_from_prompt and principal_id))
+    # A name in the answer is no wish for the file, if the plan was for a message only.
+    can_resolve_reply_named_artifacts = bool(required_attachment_extensions or not scope_declares_message_only(tool_results)
+        and (source_attachment_paths or infer_attachment_from_prompt and principal_id))
     reply_named_artifact_paths = (
         ()
         if _reply_media_candidate_paths(reply) or not can_resolve_reply_named_artifacts
@@ -10725,6 +10714,8 @@ def _append_chat_artifacts_to_reply(
             principal_id=principal_id,
         )
     )
+    # What this turn only found stays where it is, also by its name.
+    reply_named_artifact_paths = tuple(filter_source_artifact_paths(reply_named_artifact_paths, tool_results or ()))
     if reply_named_artifact_paths and not artifact_paths:
         artifact_paths = list(reply_named_artifact_paths)
     if (
@@ -10851,6 +10842,7 @@ def _append_chat_artifacts_to_reply(
         reply,
         principal_id=principal_id,
         runtime=runtime,
+        tool_results=tool_results,
     )
     if not email_attachment_read_requested_delivery:
         email_read_attachment_filenames = set(_email_read_attachment_filenames(tool_results))
@@ -10870,6 +10862,7 @@ def _append_chat_artifacts_to_reply(
                 reply,
                 principal_id=principal_id,
                 runtime=runtime,
+                tool_results=tool_results,
             )
     if email_attachment_artifacts_suppressed and _is_internal_artifact_delivery_receipt(reply):
         email_summary = _latest_completed_email_read_summary(tool_results)
@@ -11245,6 +11238,7 @@ def _append_chat_artifacts_to_reply(
         reply,
         principal_id=principal_id,
         runtime=runtime,
+        tool_results=tool_results,
     )
     if not reply_candidate_paths and not suppressed_screenshot_paths:
         reply_candidate_paths = initial_reply_candidate_paths
@@ -16267,6 +16261,8 @@ def _render_chat_turn(
         preserve_current_choice_scope = True
     if selected_request:
         turn_tool_flow_context["selected_request_context"] = selected_request
+    if reply_dependency_turn_ids:
+        turn_tool_flow_context["quoted_turn_ids"] = list(reply_dependency_turn_ids)
     # Only these can ask for another page, search or visit, see `PageEvidence.asked_for`.
     turn_tool_flow_context["person_words"] = "\n".join(filter(None, (
         planner_continuation_prompt, prompt, now_accepted_words, earlier_accepted_words)))
@@ -16518,8 +16514,8 @@ def _render_chat_turn(
                     "role": "system",
                     "content": [{"type": "text", "text": _capability_inventory}],
                 })
-            # The full inventory names them already. A shared channel doesn't hear what someone connected.
-            if (plain_no_user_tool_fast_path and history_allowed and tool_registry_allows_connector_context(base_tool_registry)
+            # The full inventory names them already.
+            if (plain_no_user_tool_fast_path and tool_registry_allows_connector_context(base_tool_registry)
                     and not tool_blocked_for_principal(principal_id, "connector_request")
                     and (_services_note := connected_services_note(base_tool_registry))):
                 orchestrator_conversation_history.append({
@@ -16887,6 +16883,7 @@ def _render_chat_turn(
                        if getattr(turn_dispatch_decision, "written_before_the_answer", False) else "")
                     + (PICKED_RESULT_GUIDANCE if _number_picks_a_result(choice_event, selected_request, prompt) else "")
                     + "These references grant no execution permissions or proof of completion."}]})
+            turn_tool_flow_context["earlier_person_words"] = [past_turn["user"] for past_turn in visible_conversation_turns]
             for past_turn in visible_conversation_turns:
                 orchestrator_conversation_history.append({
                     "role": "user",
@@ -16924,7 +16921,7 @@ def _render_chat_turn(
             orchestrator_conversation_history.extend(delivered_notice_messages(
                 recent_delivered_notices(runtime, conversation_id, reply_text=reply_context_text)))
             # After the earlier messages, so that it never moves what the provider has cached.
-            if (history_allowed and tool_registry_allows_connector_context(base_tool_registry)
+            if (tool_registry_allows_connector_context(base_tool_registry)
                     and not tool_blocked_for_principal(principal_id, "connector_request")
                     and (app_names_hint := possible_app_names_hint(prompt, base_tool_registry))):
                 orchestrator_conversation_history.append({

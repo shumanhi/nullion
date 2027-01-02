@@ -2033,6 +2033,7 @@ def _run_platform_chat_request(runtime: object, request: PlatformChatRequest) ->
         delivery_text,
         principal_id=file_owner,
         tool_results=stored_tool_results,
+        sends=False,
         delivery_contract=delivery_contract_for_turn(
                 request.text,
                 reply=delivery_text,
@@ -2094,7 +2095,7 @@ def _run_platform_chat_request(runtime: object, request: PlatformChatRequest) ->
     attachment_paths = filter_delivery_paths(attachment_paths, stored_tool_results)
     from nullion.artifact_lifecycle import artifact_terminal_failure_reply
     failure_notice = artifact_terminal_failure_reply(stored_tool_results, user_message=request.text)
-    if not attachment_paths and failure_notice and not delivery.pending_attachment_count:
+    if not attachment_paths and failure_notice:
         # A caption for files that were held back is no answer.
         response_text = failure_notice if delivery.attachments else answer_with_missing_file(
             delivery.text, stored_tool_results, user_message=request.text)
@@ -2114,6 +2115,17 @@ def _run_platform_chat_request(runtime: object, request: PlatformChatRequest) ->
         response_text = render_user_message(append_activity_trace_to_reply(response_text or "", tool_results=stored_tool_results,
             enabled=request.append_activity_trace and activity_trace_enabled_for_chat(
                 runtime, chat_id=request.chat_id or request.conversation_id)))
+    if attachment_paths and request.turn_id and not suspended_for_approval and request.platform in {"slack", "telegram", "discord", "phone"}:
+        from nullion.messaging_adapters import chat_upload_limit_bytes
+
+        # The sender asks about too many or too large files. The same preparation tells what it will show.
+        shown = prepare_reply_for_platform_delivery(response_text or "", principal_id=file_owner, artifact_paths=attachment_paths,
+            allow_attachments=True, max_attachment_bytes=chat_upload_limit_bytes(request.platform), tool_results=stored_tool_results)
+        if shown.pending_attachment_count:
+            from nullion.chat_operator import _conversation_id_for_chat
+            from nullion.turn_dispatch_choices import record_shown_reply
+            # Under the same name as the saved answer.
+            record_shown_reply(runtime.store, _conversation_id_for_chat(principal_id), request.turn_id, shown.text)
     log_if_slow("prepare_message", prepare_started)
     return PlatformChatResponse(
         text=response_text,

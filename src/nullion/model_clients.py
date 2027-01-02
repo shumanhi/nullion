@@ -717,6 +717,29 @@ def _in_pieces(client, endpoint, request, assemble, *, extra, failures, model, t
                             timeout=timeout, abandoned=lambda: getattr(reader, "closed", False))
 
 
+_ROOT_RULES = ("oneOf", "anyOf", "allOf", "enum", "const", "not")
+
+
+def _root_rules_in_description(tool: dict[str, Any]) -> dict[str, Any]:
+    """Anthropic and some OpenAI models refuse the whole request for one of these at a schema's root.
+
+    Nested ones are accepted. The description keeps the rule for the model, and the tool still
+    checks its own arguments. The given tool is not changed, because tools check against it.
+    """
+    schema = tool.get("input_schema")
+    rules = {key: schema[key] for key in _ROOT_RULES if key in schema} if isinstance(schema, dict) else {}
+    if not rules:
+        return tool
+    description = tool.get("description")
+    text = description if isinstance(description, str) else ""
+    return {
+        **tool,
+        "description": f"{text}\n\nThe arguments must also match this JSON Schema rule: "
+                       f"{json.dumps(rules, ensure_ascii=False, separators=(',', ':'))}".strip(),
+        "input_schema": {"type": "object", **{key: value for key, value in schema.items() if key not in rules}},
+    }
+
+
 def _prompt_profile(provider, model, system, tools, *, account=None):
     """Measure the provider projection. Only usage returned by the provider proves a cache hit."""
     bound = _prompt_context.get()
@@ -1227,6 +1250,7 @@ class OpenAIChatCompletionsModelClient(ModelHealthSource):
             name = tool.get("name")
             if not isinstance(name, str) or not name:
                 continue
+            tool = _root_rules_in_description(tool)
             description = tool.get("description")
             input_schema = tool.get("input_schema")
             if not isinstance(input_schema, dict):
@@ -1367,7 +1391,7 @@ class OpenAIChatCompletionsModelClient(ModelHealthSource):
         rules = list(filter(None, (
             self._serialize_text_content(row.get("content")).strip()
             for row in rows if row.get("role") in {"system", "developer"})))
-        converted = CodexResponsesModelClient._to_tools(tools)
+        converted = CodexResponsesModelClient._to_tools([_root_rules_in_description(tool) for tool in tools if isinstance(tool, dict)])
         steady = _SteadyRequest(self.provider or "openai", self.model, rules, CodexResponsesModelClient._to_input(
             [row for row in rows if row.get("role") not in {"system", "developer"}]), converted,
             plain_rules="\n\n".join(rules))
@@ -1574,6 +1598,7 @@ class AnthropicMessagesModelClient(ModelHealthSource):
             name = tool.get("name")
             if not isinstance(name, str) or not name:
                 continue
+            tool = _root_rules_in_description(tool)
             input_schema = tool.get("input_schema")
             if not isinstance(input_schema, dict):
                 input_schema = {"type": "object", "properties": {}}

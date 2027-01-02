@@ -56,12 +56,31 @@ def health_notifications_enabled(job: object) -> bool:
     return notifications_enabled(job)
 
 
-def _streak_limit(job: object, *, failure: bool = False, alert: bool = False) -> int:
-    from nullion.doctor_crons import ALERT_FAILURE_STREAK_LIMIT, FAILURE_STREAK_LIMIT, STREAK_LIMIT
+def _own_streak_limit(job: object) -> int | None:
+    value = (getattr(job, "artifact_delivery_options", {}) or {}).get("doctor_streak_limit")
+    return value if type(value) is int and 1 <= value <= 1000 else None
 
-    default = (ALERT_FAILURE_STREAK_LIMIT if alert else FAILURE_STREAK_LIMIT) if failure else STREAK_LIMIT
-    value = (getattr(job, "artifact_delivery_options", {}) or {}).get("doctor_streak_limit", default)
-    return value if type(value) is int and 1 <= value <= 1000 else default
+
+def _each_failure_told(job: object, *, alert: bool) -> bool:
+    """Whether every failed run is told: the job runs at most once a day and nobody chose another number.
+
+    An alert job already tells its first failed check, and a website that stays closed isn't news every day.
+    """
+    from nullion.crons import runs_at_most_daily
+
+    return not alert and _own_streak_limit(job) is None and runs_at_most_daily(getattr(job, "schedule", None))
+
+
+def _streak_limit(job: object, *, failure: bool = False, alert: bool = False) -> int:
+    from nullion.doctor_crons import (ALERT_FAILURE_STREAK_LIMIT, DAILY_FAILURE_STREAK_LIMIT, FAILURE_STREAK_LIMIT,
+                                      STREAK_LIMIT)
+
+    if (own := _own_streak_limit(job)) is not None:
+        return own
+    if not failure:
+        return STREAK_LIMIT
+    return (ALERT_FAILURE_STREAK_LIMIT if alert else
+            DAILY_FAILURE_STREAK_LIMIT if _each_failure_told(job, alert=alert) else FAILURE_STREAK_LIMIT)
 
 
 def _route_scope(route: tuple[str, str, str]) -> str:
@@ -238,7 +257,11 @@ def _queue_failure_recovery(conn, scope, state, outcome, now):
             (prefix, f"{scope}:recipient;", -len(suffix), suffix),
         )
         failure_keys.update(row["notice_key"] for row in failures)
-    for failure_key in failure_keys:
+    # Each told run of a daily job has a key of its own. The job works again only once, after the last one that arrived.
+    last = {}
+    for failure_key in sorted(failure_keys, key=lambda key: (bool(_notice_receipt(conn, key).get("sent_at")), key)):
+        last[failure_key.partition(":doctor:failure:")[0]] = failure_key
+    for failure_key in last.values():
         recovery_key = failure_key.replace(":doctor:failure:", ":doctor:recovery:", 1)
         conn.execute("INSERT OR IGNORE INTO cron_tracker_notices VALUES (?,?)", (recovery_key, json.dumps({
             "failure_notice_key": failure_key,
@@ -437,7 +460,8 @@ def _status_snapshot(job, now, state, counts, running):
             "health_notifications_enabled": health_notifications_enabled(job),
             "doctor_streak_limit": _streak_limit(job),
             "doctor_failure_streak_limit": failure_limit,
-            "state": health, "last_attempt_at": last_attempt,
+            "each_failure_told": _each_failure_told(job, alert=alert),
+            "state": health, "last_attempt_at": last_attempt, "last_finished_at": state.get("last_finished_at"),
             "last_success_at": state.get("last_success_at"),
             "next_check_at": getattr(job, "next_run", None) if getattr(job, "enabled", False) else None,
             "successful_checks_24h": sum(counts.get(s, 0) for s in SUCCESS),
@@ -531,14 +555,47 @@ def _claim(conn: sqlite3.Connection, key: str, now: datetime, *, repeat: bool = 
     return True
 
 
-def _notified_today(conn, notice_prefix, now):
-    """A job that often switches between failing and working gets one early notice a day."""
+# A run started by hand that is still without its end after this time was cut off.
+_BY_HAND_LIMIT = timedelta(hours=2)
+
+
+def run_started_by_hand(path: Path, job: object) -> Callable[[bool], None]:
+    """Whoever starts a job by hand sees its end, so that run needs no notice. Returns what to call at the end: was it shown?"""
+    key = f"{_scope(job)}:by-hand"
+
+    def note(**payload):
+        with _db(path) as conn:
+            conn.execute("INSERT INTO cron_tracker_notices VALUES (?,?) ON CONFLICT(notice_key) DO UPDATE SET payload=excluded.payload",
+                         (key, json.dumps(payload)))
+
+    note(running_since=_utc().isoformat())
+    return lambda shown: note(**({"sent_at": _utc().isoformat()} if shown else {}))
+
+
+def _run_already_told(conn, scope, route, notice_prefix, status, now):
+    """Whether someone was told about the latest failed run in another way, or is about to be."""
+    by_hand = _notice_receipt(conn, f"{scope}:by-hand")
+    if (since := _date(by_hand.get("running_since"))) and now - since < _BY_HAND_LIMIT:
+        return True
+    finished = _date(status["last_finished_at"])
+    if finished is None:
+        return False
+    if (_last_notified(by_hand) or finished) > finished or _notified_since(conn, notice_prefix, finished):
+        return True
+    # It was called interrupted, and then its worker did come back with a failure.
+    run = conn.execute("SELECT run_id FROM cron_tracker_runs WHERE scope=? AND started_at=? ORDER BY finished_at DESC LIMIT 1",
+                       (scope, status["last_attempt_at"])).fetchone()
+    return run is not None and _last_notified(
+        _notice_receipt(conn, f"{scope}:{_route_scope(route)}:interrupted:{run['run_id']}")) is not None
+
+
+def _notified_since(conn, notice_prefix, since):
     prefix = f"{notice_prefix}:failure:"
     return conn.execute(
         """SELECT 1 FROM cron_tracker_notices WHERE notice_key >= ? AND notice_key < ?
            AND max(coalesce(json_extract(payload, '$.sent_at'), ''),
                    coalesce(json_extract(payload, '$.attempted_at'), '')) > ? LIMIT 1""",
-        (prefix, f"{notice_prefix}:failure;", (now - DAY).isoformat()),
+        (prefix, f"{notice_prefix}:failure;", since.isoformat()),
     ).fetchone() is not None
 
 
@@ -588,7 +645,7 @@ def dispatch_tracker_updates(path: Path | None, jobs: Iterable[object], *,
     exactly-once receipt.
     """
     from nullion.crons import cron_display_fields
-    from nullion.doctor_crons import cron_notice, cron_recovery_notice, scheduled_check_summary
+    from nullion.doctor_crons import FAILURE_STREAK_LIMIT, cron_notice, cron_recovery_notice, scheduled_check_summary
     from nullion.web_cron_publication import web_cron_publication_pending
 
     def notice_for(job, status):
@@ -664,8 +721,12 @@ def dispatch_tracker_updates(path: Path | None, jobs: Iterable[object], *,
                 elif notice and health_notifications_enabled(job):
                     key = f"{notice_prefix}:{notice.kind}:{notice.episode}"
                     failure = notice.kind == "failure"
-                    early = failure and status["consecutive_failures"] < _streak_limit(job, failure=True)
-                    if early and _notified_today(conn, notice_prefix, now):
+                    early = (failure and not status["each_failure_told"]
+                             and status["consecutive_failures"] < (_own_streak_limit(job) or FAILURE_STREAK_LIMIT))
+                    # A job that often switches between failing and working gets one early notice a day.
+                    if early and _notified_since(conn, notice_prefix, now - DAY):
+                        continue
+                    if failure and _run_already_told(conn, scope, route, notice_prefix, status, now):
                         continue
                     # A reminder follows a check that failed again, not the passing of time alone.
                     checked = _date(status["last_attempt_at"])

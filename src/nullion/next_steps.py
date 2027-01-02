@@ -194,15 +194,21 @@ def offer_next_steps(reply, menu, results):
         return reply, ()
 
 
+def split_menu(answer, before=''):
+    """(the answer without the menu that it ends with, that menu with its question). `before` is other text that counts as answer."""
+    options = written_options(f'{before}\n\n{answer}')
+    if not options:
+        return answer, ''
+    above = answer.rpartition(f'1. {options[0]}')[0].rstrip()
+    start = max(above.rfind('\n\n') if '\n\n' in above else above.rfind('\n'), 0)
+    return answer[:start].rstrip(), answer[start:].strip()
+
+
 def add_above_menu(answer, note):
     """The answer with a note below it. A menu that the answer ends with stays last, with its question."""
     from nullion.chat_text import UserMessage, render_user_message
 
-    menu = ''
-    if options := written_options(f'{note}\n\n{answer}'):  # The note is an answer too, so the reply may be only a menu.
-        above = answer.rpartition(f'1. {options[0]}')[0].rstrip()
-        start = max(above.rfind('\n\n') if '\n\n' in above else above.rfind('\n'), 0)
-        answer, menu = answer[:start].rstrip(), answer[start:].strip()
+    answer, menu = split_menu(answer, note)  # The note is an answer too, so the reply may be only a menu.
     return render_user_message(UserMessage(paragraphs=tuple(filter(None, (answer, note, menu)))))
 
 

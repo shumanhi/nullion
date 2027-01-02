@@ -82,6 +82,8 @@ from nullion.agent_turn.reports import (
     _sourced_artifact_requires_outcome_review,
 )
 from nullion.agent_turn.selection import (
+    VERSIONS_UNCLEAR,
+    _answer_above_file_note,
     _ARTIFACT_DELIVERY_SELECTION_TOOL,
     _artifact_selection_update,
     _pending_artifact_outcomes_for_selection,
@@ -95,7 +97,7 @@ from nullion.agent_turn.selection import (
 )
 from nullion.agent_turn.state import _agent_turn_was_cancelled, _AgentTurnGraphState
 from nullion.agent_turn.tool_step import _bind_current_artifact_outcome
-from nullion.artifacts import artifact_format_extension
+from nullion.artifacts import SAVED_FILE_WITH_ITS_FINDINGS, artifact_format_extension
 from nullion.response_fulfillment_contract import (
     evaluate_response_fulfillment,
     operation_failure_reply,
@@ -488,22 +490,23 @@ def _resolve_artifact_delivery_selection(state):
                 "completion_requirement_contract_cache": state.get("completion_requirement_contract_cache") or {},
             }
     if not selected or not unchanged:
-        failure = (
+        note = (
             (
                 "The generated table failed format validation after one repair attempt, so I couldn't deliver the complete package."
                 if state.get("artifact_repair_attempt_count")
                 else "The generated table failed format validation, so I couldn't deliver the complete package."
             )
             if repair_facts
-            else "I created files, but couldn't determine which versions should be delivered."
+            else VERSIONS_UNCLEAR
         )
         record_delivery_manifest(
             state.get("tool_results"),
             [],
             candidate_paths=state.get("artifacts") or paths,
-            failure_message=failure,
+            failure_message=note,
             selection_diagnostic=selection_diagnostic,
         )
+        failure = _answer_above_file_note(state, None, note)
         return {
             **_complete_agent_turn(
                 {**state, "artifacts": [], "response_presentation": {"artifact_terminal": True}},
@@ -549,11 +552,12 @@ def _resolve_artifact_delivery_selection(state):
             "self_contained": "self-contained HTML",
             "embedded": "HTML with embedded images",
         }
-        draft = (
+        note = (
             "I prepared part of the requested files. I could not verify "
             + " and ".join(labels[variant] for variant in sorted(missing_variants))
             + "."
         )
+        draft = _answer_above_file_note(state, None, note)
     reply_content = [{"type": "text", "text": _selected_artifact_reply(draft, selected, state.get("tool_results") or ())}]
     bindings = {}
     if valid and unchanged and not missing_variants:
@@ -612,8 +616,8 @@ def _agent_turn_finalize_node(state: _AgentTurnGraphState) -> dict[str, object]:
         delta["message_only_reply_repair"] = "attempted"
     state.update(delta)
     if repair and state.get("stop_reason") == "tool_use":
-        from nullion.artifacts import UNVERIFIED_ARTIFACT_PUBLICATION_REPLY as failure
-
+        # It called a tool instead of writing. The first draft is still an answer.
+        failure = state["message_only_reply_draft"]
         return {
             **delta,
             **_complete_agent_turn(
@@ -733,6 +737,9 @@ class _ReplyDraft:
             if isinstance(block, dict) and block.get("type") == "text"
         ]
         self.final_text = "".join(part for part in final_parts if isinstance(part, str)).strip() or None
+        if self.final_text is None and self.state.get("message_only_reply_repair") and not _silent_alert_run(
+                self.state, self.state.get("tool_results") or []):
+            self.final_text = self.state["message_only_reply_draft"]
         if self.state.get("scheduled_verified_delivery"):
             return _complete_verified_scheduled_summary(self.state, self.final_text)
         if repair := _pdf_page_repair_update(self.state, before_delivery=True):
@@ -965,7 +972,8 @@ class _ReplyDraft:
                                 + ", ".join(Path(path).name for path in held)
                                 + ". An existing file is sent only when the person asks to receive it. If their current message "
                                 "asks for that, call request_tool_scope with source_artifact_delivery_requested=true and their "
-                                "exact words as source_artifact_request_evidence, then answer with the MEDIA line. Otherwise "
+                                "exact words as source_artifact_request_evidence, then answer with the MEDIA line. "
+                                + SAVED_FILE_WITH_ITS_FINDINGS + " Otherwise "
                                 "answer again without a MEDIA line for these files: name each one and where it is, and don't "
                                 "say it was sent. Keep the MEDIA lines of files you made for this request.",
                             }
@@ -975,15 +983,14 @@ class _ReplyDraft:
             )
             return {"messages": self.messages, "found_file_nudged": True}
         from nullion.artifacts import (
-            UNVERIFIED_ARTIFACT_PUBLICATION_REPLY,
-            filter_message_scope_media_reply,
             media_candidate_paths_from_text,
+            name_files_outside_plan,
         )
 
         if media_candidate_paths_from_text(self.final_text or "") and not _turn_has_artifact_delivery_contract(
             self.state
         ):
-            self.final_text = filter_message_scope_media_reply(
+            self.final_text, left_out = name_files_outside_plan(
                 self.final_text,
                 tool_results=self.tool_results,
                 approved_paths=[
@@ -991,7 +998,7 @@ class _ReplyDraft:
                     *(path for row in self.tool_results for path in _artifact_paths_from_tool_result(row)),
                 ],
             )
-            if self.final_text == UNVERIFIED_ARTIFACT_PUBLICATION_REPLY and not self.artifacts:
+            if left_out and not self.artifacts and not media_candidate_paths_from_text(self.final_text):
                 completed_work = any(
                     row.tool_name != "request_tool_scope" and normalize_tool_status(row.status) == "completed"
                     for row in self.tool_results
@@ -1021,6 +1028,7 @@ class _ReplyDraft:
                     return {
                         "messages": self.messages,
                         "message_only_reply_repair": "pending",
+                        "message_only_reply_draft": self.final_text,
                         "tool_registry": _FocusedRecoveryToolRegistry(
                             self.state["tool_registry"], set(), fixed_scope=True
                         ),
@@ -1054,7 +1062,7 @@ class _ReplyDraft:
                 _ARTIFACT_PRODUCER_TOOLS
             )
         ):
-            from nullion.artifacts import text_references_file_path
+            from nullion.artifacts import reply_without_files, text_references_file_path
 
             lookup_paths = [
                 path
@@ -1098,6 +1106,8 @@ class _ReplyDraft:
                     if result.tool_name == "chat_history_search" and isinstance(result.output, dict):
                         result.output["lookup_selection_unresolved"] = True
                 failure = "I found possible files for this request, but could not confirm the matching document."
+                answer, _ = reply_without_files(self.final_text or "", lambda path: True)
+                failure = "\n\n".join(part for part in (answer.strip(), failure) if part)
                 return _complete_agent_turn(
                     self.state, final_text=failure, response_fulfilled=False, completion_failure_reply=failure
                 )
@@ -1669,14 +1679,15 @@ class _ReplyDraft:
                     ]
                 )
                 return _artifact_selection_update(
-                    self.state, self.artifacts, self.final_text, messages=self.messages
+                    self.state, self.artifacts, self.final_text, messages=self.messages, answer=self.final_text
                 )
-            failure = "I created files, but couldn't determine which versions should be delivered."
+            note = VERSIONS_UNCLEAR
             from nullion.artifact_lifecycle import record_delivery_manifest
 
             record_delivery_manifest(
-                self.tool_results, [], candidate_paths=self.all_artifact_candidates, failure_message=failure
+                self.tool_results, [], candidate_paths=self.all_artifact_candidates, failure_message=note
             )
+            failure = _answer_above_file_note(self.state, self.final_text, note)
             return _complete_agent_turn(
                 {
                     **self.state,
@@ -1726,7 +1737,7 @@ class _ReplyDraft:
                     # Distinct formats can resolve file selection automatically,
                     # but still need a typed binding for outstanding deliverables.
                     return _artifact_selection_update(
-                        self.state, self.artifacts, self.final_text, messages=self.messages
+                        self.state, self.artifacts, self.final_text, messages=self.messages, answer=self.final_text
                     )
                 # A discarded working copy must not leave a failure attached to
                 # independently verified final files. Native scope and producer
@@ -1762,7 +1773,7 @@ class _ReplyDraft:
                         ]
                     )
                     return {"messages": self.messages, "artifact_selection_validation_nudged": True}
-                failure = selected_verification.reply
+                failure = _answer_above_file_note(self.state, self.final_text, selected_verification.reply)
                 from nullion.artifact_lifecycle import record_delivery_manifest
 
                 deliverable_paths = []

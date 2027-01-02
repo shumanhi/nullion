@@ -159,14 +159,17 @@ def wait_until_it_runs(address: str, *, seconds: float = _START_SECONDS) -> bool
     return False
 
 
-def _policies() -> dict[str, str]:
+_PROTECTION = ("Content-Security-Policy", "Permissions-Policy")
+
+
+def _policies() -> dict[str, dict[str, str]]:
     """The protection of the app page and of the frame for HTML files, as _headers says it."""
     policies, place = {}, ""
     for line in (SERVER_FILES / "public" / "_headers").read_text(encoding="utf-8").splitlines():
         if line.startswith("/"):
             place = line.strip().replace("*", "")
-        elif line.strip().startswith("Content-Security-Policy:"):
-            policies[place] = line.split(":", 1)[1].strip()
+        elif (name := line.strip().split(":", 1)[0]) in _PROTECTION:
+            policies.setdefault(place, {})[name] = line.split(":", 1)[1].strip()
     return policies
 
 
@@ -176,6 +179,7 @@ def page_is_unchanged(address: str) -> bool | None:
         with httpx.Client(base_url=address, timeout=10) as http:
             return all(http.get(name.removesuffix("index.html").removesuffix(".html")).raise_for_status().content == content
                        for name, content in page_files().items()) and all(
-                http.get(place).headers.get("Content-Security-Policy") == policy for place, policy in _policies().items())
+                policy.items() <= {name: headers.get(name) for name in _PROTECTION}.items()
+                for place, policy in _policies().items() for headers in (http.get(place).headers,))
     except httpx.HTTPError:
         return None

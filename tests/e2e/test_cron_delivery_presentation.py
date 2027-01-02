@@ -134,6 +134,8 @@ def test_cron_renders_report_envelope_before_adding_the_scheduled_heading(tmp_pa
 
             def status_update(group_id, text, terminal, *, planner_card):
                 typed_statuses.append((planner_card, terminal))
+                if planner_card is None:
+                    return True  # Taken away.
                 rendered = store.update(target_id="42", group_id=group_id, status_kind="task_summary",
                     text=text, planner_card=planner_card, terminal=terminal)
                 return callbacks.send_platform_delivery(job, "telegram", "42", rendered, exact_artifact_paths=())
@@ -147,10 +149,9 @@ def test_cron_renders_report_envelope_before_adding_the_scheduled_heading(tmp_pa
             assert done.wait(timeout=5)
             (running, initial_terminal), (finished, final_terminal) = typed_statuses
             assert not initial_terminal and final_terminal
-            assert running.rows[0].task_id == finished.rows[0].task_id == "cron-run"
-            assert finished.rows[0].glyph == "✓"
-            status, payload, completion = _wire_responses(wire)
-            assert "Running:" in status["text"] and "Completed:" in completion["text"]
+            assert running.rows[0].task_id == "cron-run" and finished is None
+            status, payload = _wire_responses(wire)
+            assert "Running:" in status["text"]
         else:
             result = run_cron_delivery_workflow(_job(), label="Scheduled task", callbacks=callbacks)
             assert result["cron_delivery_status"] == "sent"

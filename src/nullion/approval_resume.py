@@ -812,22 +812,49 @@ def approval_expired(store, approval) -> bool:
     return newest < datetime.now(UTC) - _CARD_LIFETIME
 
 
-def _job_ran_again(runtime, held, approval) -> bool:
-    """A Continue or Stop card belongs to one run, so a newer run replaces it.
+_NO_LIMIT_CARD = object()
 
-    Every other approval of a job still waits for its answer: a newer run doesn't always ask again.
-    """
+
+def _job_of_limit_card(runtime, approval):
+    """The saved job behind a Continue or Stop card of a run, or None if that job was deleted."""
     from nullion.agent_turn_limits import is_agent_turn_limit_extension_request, is_scheduled_limit_request
     from nullion.scheduled_budget import _current_job
 
     cron_id = (approval.context or {}).get("cron_id")
     if (not cron_id or not is_scheduled_limit_request(approval) or not is_agent_turn_limit_extension_request(approval)
             or _claim_database(runtime.checkpoint_path) != Path(runtime.checkpoint_path)):
-        return False
-    job = _current_job(runtime, cron_id)
-    if job is not None and job.last_result == "running":
-        return False  # At its own limit this run renews the same card without a new message.
-    return job is None or bool(job.last_run) and _utc(datetime.fromisoformat(job.last_run)) > _utc(held.created_at)
+        return _NO_LIMIT_CARD
+    return _current_job(runtime, cron_id)
+
+
+def _job_ran_again(runtime, held, approval) -> bool:
+    """A Continue or Stop card belongs to one run, so a newer run replaces it.
+
+    Every other approval of a job still waits for its answer: a newer run doesn't always ask again.
+    """
+    job = _job_of_limit_card(runtime, approval)
+    if job is _NO_LIMIT_CARD or job is None or job.last_result == "running":
+        return False  # At its own limit a run that is at work renews the same card without a new message.
+    return bool(job.last_run) and _utc(datetime.fromisoformat(job.last_run)) > _utc(held.created_at)
+
+
+def deletion_target_is_gone(approval, registry=None) -> bool:
+    """Whether the scheduled task or live tracker that this card would delete was deleted after the card came.
+
+    The card names a target only if it was saved then, so an unknown ID never counts as deleted.
+    """
+    context = getattr(approval, "context", None) or {}
+    job, tracker = (target.get("id") if isinstance(target := context.get(key), Mapping) else None
+                    for key in ("scheduler_target", "live_tracker_target"))
+    if job:
+        from nullion.crons import get_cron
+
+        return get_cron(str(job), refresh_next_runs=False) is None
+    if tracker:
+        from nullion.live_tracking_tools import tracker_store_for_registry
+
+        return tracker_store_for_registry(registry).get(str(tracker)) is None
+    return False
 
 
 def _task_is_over(store, held) -> bool:
@@ -840,6 +867,8 @@ def _task_is_over(store, held) -> bool:
 
 
 def _reason_to_close(runtime, approval) -> str | None:
+    if reason := _deleted_reason(runtime, approval):
+        return reason
     held = runtime.store.get_suspended_turn(approval.approval_id)
     if approval_expired(runtime.store, approval):
         return EXPIRED_REASON
@@ -848,6 +877,33 @@ def _reason_to_close(runtime, approval) -> str | None:
     if held.task_id:
         return "The task of this card has ended." if _task_is_over(runtime.store, held) else None
     return "A newer run of this task replaced this card." if _job_ran_again(runtime, held, approval) else None
+
+
+def _deleted_reason(runtime, approval) -> str | None:
+    from nullion.approval_decisions import TASK_DELETED_REASON
+
+    gone = deletion_target_is_gone(approval, runtime.active_tool_registry) or _job_of_limit_card(runtime, approval) is None
+    return TASK_DELETED_REASON if gone else None
+
+
+def close_cards(runtime, reason_to_close=_deleted_reason) -> int:
+    """Close each open card that has a reason, by default one whose task or tracker was deleted in another way.
+
+    A card closes with the same No that a person gives, so a decision made in another process wins.
+    """
+    from nullion.approvals import ApprovalStatus
+
+    closed = 0
+    for approval in runtime.store.list_approval_requests():
+        if approval.status is not ApprovalStatus.PENDING:
+            continue
+        try:
+            if reason := reason_to_close(runtime, approval):
+                runtime.deny_approval_request(approval.approval_id, actor="runtime", reason=reason)
+                closed += 1
+        except Exception:
+            logging.getLogger(__name__).warning("An approval card could not be closed", exc_info=True)
+    return closed
 
 
 def request_is_over(store, held) -> bool:
@@ -876,23 +932,10 @@ def _remove_left_progress(store) -> None:
 
 
 def clean_up_requests(runtime) -> tuple[int, int]:
-    """Doctor's regular clean-up. Return how many cards it closed and how many saved requests it removed.
-
-    An open card closes with the same No that a person gives, so a decision made in another process wins.
-    """
-    from nullion.approvals import ApprovalStatus
-
-    store, closed, removed = runtime.store, 0, 0
+    """Doctor's regular clean-up. Return how many cards it closed and how many saved requests it removed."""
+    store, removed = runtime.store, 0
     log = logging.getLogger(__name__)
-    for approval in store.list_approval_requests():
-        if approval.status is not ApprovalStatus.PENDING:
-            continue
-        try:
-            if reason := _reason_to_close(runtime, approval):
-                runtime.deny_approval_request(approval.approval_id, actor="runtime", reason=reason)
-                closed += 1
-        except Exception:
-            log.warning("An old approval card could not be closed", exc_info=True)
+    closed = close_cards(runtime, _reason_to_close)
     for held in store.list_suspended_turns():
         try:
             if request_is_over(store, held):

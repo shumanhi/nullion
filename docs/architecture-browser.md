@@ -63,8 +63,32 @@ A press that can send filled contact or payment details needs a confirmation
 first. `browser_tools.py` holds the press back until the user confirms it on a
 card with its numbered choice, not in words. One confirmation covers one press,
 and any later edit or choice ends it. It counts only for the press that was
-held: the same tab, site and button words, and no price that was not there. So
-the model tries the final press first, and the card follows. The check
+held: the same tab, site and button words, and no price that was not there. If
+several buttons have these words, the row of the button has to have the same text. If
+rows have no text of their own, its place and the number of these buttons have to be the same. A
+row that counts something, such as "2 left", asks again when that changes. So
+the model tries the final press first, and the card follows. If the model presses again instead of asking, code
+makes the card for this one press from what the guard saw (`press_card.py`), without another model call. Once a press went out under a yes in this request, or
+may have, there is no such card, because another yes could order twice. The person is told to check the page first.
+A card that the model itself asks for then says so too, if the button has the same words.
+
+One yes can also cover a whole booking or purchase (`booking_yes.py`). The model then points at the terms, and code finds
+each on the page and puts the page's own text on the card, with everything that is filled in, ticked or chosen, every other amount and the other texts beside
+the last button. They stand there without formatting, each place with all its words, because cutting parts out could change an amount. If others can read the chat, one yes covers one press and the card names no details. A text
+that the page does not show gives no card. The model also names the days of the order (`days`). If none of the texts of the card names one,
+the card says that the day could not be checked, and whether only the page's address names it. Then that address has to go on naming it. Dates in digits count only with a year. The yes belongs to one button at its place on the page, in one tab on one site. Before each press code reads
+the page again. The yes ends if an amount, a text of the card, a choice, a box or the button is different, if the page asks for
+a new detail, or if the form or window of the last button shows a text that was not there or lacks one, a clock excepted. On
+the way only buttons pass that `press_guard.py` holds for no other reason than the checkout page or the filled details, such
+as "Continue as guest": none that agrees, names a price, sits in a frame, sends the form of the last button or is pressed by key, and at most `MOST_BETWEEN`. The
+first try of each press never lets the last button pass, so code knows which kind it was. The page stays watched afterwards. If it presses a held button by itself, or is replaced
+unwatched, the yes ends. The last press ends the yes in
+any case, and so do an edit, `YES_SECONDS` and a stop. It never opens the address of a held link, in no tab. If the last button or its page is not clear, one yes covers one press.
+Limits: a day also counts if another text of the card names it, such as the last day to cancel. A new condition outside that form or window and without an amount is not noticed. A step that orders although its
+button does not say so is seen only if its form or a click of the page says it. Texts are compared by their place, so a page
+that inserts a line asks again. After a button on the way, a press of the person in that same tab is held too, for `YES_SECONDS`.
+
+The check
 reads field types and autocomplete hints, never labels or values. A page
 without such a filled field is covered by the next check.
 

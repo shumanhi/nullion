@@ -703,15 +703,13 @@ def _manual_cron_has_foreground_work(receipt, results, invocation_metadata):
 def _mixed_manual_cron_receipt(state, results):
     if not any(row.tool_name == "run_cron" for row in results):
         return None
-    from nullion.request_outcomes import accepted_manual_cron_handoff
+    from nullion.request_outcomes import accepted_manual_cron_handoff, asks_for_a_calculation
 
     receipt = accepted_manual_cron_handoff(results)
     if receipt is None:
         return None
-    # A calculation leaves no receipt of a source, so its goal tells that the message asked for more than the start.
     checkpoint = state.get("workflow_checkpoint")
-    calculates = checkpoint is not None and any(
-        row["required"] and row["kind"] == "computation" for row in checkpoint.outcomes.values())
+    calculates = checkpoint is not None and asks_for_a_calculation(checkpoint.outcomes)
     if calculates or _manual_cron_has_foreground_work(receipt, results, state.get("invocation_metadata") or {}):
         return receipt
     return None

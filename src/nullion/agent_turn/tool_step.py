@@ -44,7 +44,7 @@ from nullion.agent_turn.reports import _selected_artifact_tool_results
 from nullion.agent_turn.selection import _select_turn_delivery_paths
 from nullion.agent_turn.state import _agent_turn_was_cancelled, _AgentTurnGraphState
 from nullion.agent_turn.telemetry import _notify_long_running_tool_loop
-from nullion.artifacts import artifact_format_extension
+from nullion.artifacts import SAVED_FILE_WITH_ITS_FINDINGS, artifact_format_extension
 from nullion.response_fulfillment_contract import evaluate_response_fulfillment
 from nullion.tools import ToolSideEffectClass, normalize_tool_status
 
@@ -140,6 +140,7 @@ def _agent_turn_tools_node(state: _AgentTurnGraphState) -> dict[str, object]:
         # Terminal shortcuts already observed and finalized their checkpoint.
         return update
     candidate_state = {**state, **update, "tool_results": tool_results}
+    from nullion.request_outcomes import asks_for_a_calculation
     from nullion.workflow_recovery import observe_state, persist_state
 
     workflow = observe_state(candidate_state)
@@ -154,11 +155,15 @@ def _agent_turn_tools_node(state: _AgentTurnGraphState) -> dict[str, object]:
         if step.get("pending_tool_batch") or "result" in step:
             return {**update, "workflow_checkpoint": workflow}
         candidate_state.update(step)
+    # No receipt shows the result of a calculation, so the model writes that answer.
+    calculates = workflow is not None and asks_for_a_calculation(workflow.outcomes)
     terminal = (
-        _complete_verified_tracker_setup(candidate_state, workflow)
-        or _complete_verified_manual_cron_handoff(candidate_state, workflow, new_results)
-        or _complete_verified_cron_edit(candidate_state, workflow, new_results)
-        or _complete_native_read_presentation(candidate_state, workflow)
+        not calculates and (
+            _complete_verified_tracker_setup(candidate_state, workflow)
+            or _complete_verified_manual_cron_handoff(candidate_state, workflow, new_results)
+            or _complete_verified_cron_edit(candidate_state, workflow, new_results)
+            or _complete_native_read_presentation(candidate_state, workflow)
+        )
         or (initial and _resumed_program_receipt(candidate_state, new_results))
     )
     if terminal:
@@ -170,6 +175,67 @@ def _agent_turn_tools_node(state: _AgentTurnGraphState) -> dict[str, object]:
         return update
 
     return _continue_after_batch(state, candidate_state, update, workflow, messages, new_results)
+
+
+_SAVED_FILE_SELECTED = (
+    "The runtime selected the saved file and verified its original bytes. It is attached to your reply, and its artifact outcome is "
+    "already verified. " + SAVED_FILE_WITH_ITS_FINDINGS + " Include the answer to any "
+    "separately requested facts. Use the saved native evidence when it already answers them. Only submit outcome updates "
+    "for facts that still need verification. Do not regenerate or reread the file just to verify its identity."
+)
+
+
+def _saved_file_scope(results):
+    """The latest plan that says whether the person wants an existing file."""
+    return next(
+        (
+            row.output
+            for row in reversed(results)
+            if row.tool_name == "request_tool_scope"
+            and row.status == "completed"
+            and isinstance(row.output, dict)
+            and "source_artifact_delivery_requested" in row.output
+        ),
+        {},
+    )
+
+
+def _wants_saved_file_as_is(scope, path):
+    """Whether the plan asks for this existing file, and neither for a change nor for another format."""
+    formats = scope.get("artifact_extensions") or ()
+    return (
+        scope.get("source_artifact_delivery_requested") is True
+        and not (_ARTIFACT_PRODUCER_TOOLS | {"file_patch", "archive_create", "terminal_exec"}).intersection(
+            scope.get("explicit_tool_names") or ())
+        and (not formats or artifact_format_extension(path) in formats)
+    )
+
+
+def bind_cited_saved_file(state, workflow, arguments):
+    """Attach the saved file that the model cites for the open file goal. Returns the goal, the file and when it was sent.
+
+    The model copies the path from the history result or from the program that ran the lookup, so the path counts. A file
+    that was written again since the cited turn is not the one it means.
+    """
+    from nullion.artifacts import history_artifact_reference_paths
+    from nullion.request_outcomes import cites_replaced_file, pending_single_artifact
+
+    if workflow is None or not (goal := pending_single_artifact(workflow.outcomes)):
+        return None, [], ""
+    updates = arguments.get("outcome_updates")
+    cited = [value.get("path") if isinstance(value := ref.get("value"), Mapping) else value
+             for row in (updates if isinstance(updates, list) else ())
+             if isinstance(row, Mapping) and row.get("id") == goal and row.get("status") == "verified"
+             for ref in (row.get("evidence") if isinstance(row.get("evidence"), list) else ())
+             if isinstance(ref, Mapping) and not cites_replaced_file(ref, state.get("tool_results") or ())]
+    saved = [path for path in history_artifact_reference_paths(state.get("tool_results")) if path in cited]
+    if len(saved) != 1 or not _wants_saved_file_as_is(_saved_file_scope(state["tool_results"]), saved[0]):
+        return None, [], ""
+    paths = _bind_linked_history_artifact(state, workflow, f"MEDIA:{saved[0]}")
+    turns = {row["turn_id"]: row.get("created_at") for result in state["tool_results"] if result.tool_name == "chat_history_search"
+             and (chosen := (result.response_requirements or {}).get("_linked_artifact_reuse"))
+             for section in ("matches", "structured_matches") for row in result.output.get(section) or () if row.get("turn_id") == chosen["parent_turn_id"]}
+    return goal, paths, next(iter(turns.values()), "")
 
 
 def _reconcile_artifacts(candidate_state, workflow, new_results, messages, update):
@@ -187,11 +253,7 @@ def _reconcile_artifacts(candidate_state, workflow, new_results, messages, updat
                     "content": [
                         {
                             "type": "text",
-                            "text": "The runtime matched and selected the original attachment from the linked turn. "
-                            "It verified the original bytes. Keep the attachment and include the answer to any "
-                            "separately requested facts in your reply. Use the saved native evidence when it "
-                            "already answers them. The artifact outcome is already verified. Only submit outcome updates "
-                            "for facts that still need verification. Do not regenerate or reread the file just to verify its identity.",
+                            "text": _SAVED_FILE_SELECTED,
                         }
                     ],
                 },
@@ -465,27 +527,19 @@ def _bind_linked_history_artifact(state, workflow, reply=None):
     registry = state["tool_registry"]
     # An independent recall may select an exact file from an authorized
     # workspace history lookup. A reply-linked request remains parent-bound.
-    source_scope = next(
-        (
-            row.output
-            for row in reversed(results)
-            if row.tool_name == "request_tool_scope"
-            and row.status == "completed"
-            and isinstance(row.output, dict)
-            and "source_artifact_delivery_requested" in row.output
-        ),
-        {},
-    )
+    source_scope = _saved_file_scope(results)
     if source_scope.get("linked_artifact_source") == "parent_turn":
         parent = _selected_history_parent(state)
         if parent is None:
             return []
-    if not parent and (
-        not selected
-        or source_scope.get("source_artifact_delivery_requested") is not True
-        or source_scope.get("read_only_source_delivery") is not True
-    ):
+    elif selected and _wants_saved_file_as_is(source_scope, str(selected[0])):
+        # The person asked for a saved file and the model named it. It may come from any turn,
+        # such as a job's result, which arrives after the message that this one follows.
+        parent = None
+    elif not parent:
         return []
+    # A quoted message decides which turn is meant.
+    turns = (state.get("tool_flow_context") or {}).get("quoted_turn_ids") or ([parent] if parent else ())
     if _scope_required_tool_names(registry, results).intersection(_ARTIFACT_PRODUCER_TOOLS):
         return []
     if not selected:
@@ -512,8 +566,8 @@ def _bind_linked_history_artifact(state, workflow, reply=None):
             continue
         for section in ("matches", "structured_matches"):
             for index, record in enumerate(result.output.get(section) or ()):
-                if parent and (
-                    record.get("turn_id") != parent or record.get("conversation_id") != state["conversation_id"]
+                if turns and (
+                    record.get("turn_id") not in turns or record.get("conversation_id") != state["conversation_id"]
                 ):
                     continue
                 for ref_index, artifact in enumerate(record.get("artifact_refs") or ()):
@@ -531,10 +585,8 @@ def _bind_linked_history_artifact(state, workflow, reply=None):
                     }
                     binding = _history_artifact_binding(result, ref, authorized_selection=True)
                     if binding:
-                        version = artifact["version"]
-                        receipts.setdefault(
-                            (path, version["producer_invocation_id"], binding["sha256"]), (result, ref, record)
-                        )
+                        # The same file can be in several turns, such as one result sent to several apps.
+                        receipts.setdefault((path, binding["sha256"]), (result, ref, record))
     if len(receipts) != 1:
         return []
     result, ref, record = next(iter(receipts.values()))

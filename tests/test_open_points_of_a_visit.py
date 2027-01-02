@@ -115,6 +115,37 @@ def test_a_doubted_detail_has_its_own_mark_and_the_rest_reads_without_a_doubt():
     assert '(Ausgabe, not confirmed for Nord)' in a_list and '-U1' not in a_list
 
 
+@pytest.mark.parametrize('name', ['Nord', '北館'])
+@pytest.mark.parametrize('itemized', [False, True])
+def test_the_doubt_of_a_row_is_said_at_the_row_and_not_again_as_a_point_about_its_item(itemized, name):
+    from nullion.plugins.browser_plugin.item_state import unconfirmed_note
+
+    visit = _doubtful_visit()
+    visit.output['observations'][0].update(value=name, quote=name)
+    visit.output['observations'][3]['not_confirmed_for'] = name
+    repeated, refused, other = (unconfirmed_note(*row) for row in (('Ausgabe', name), ('Gebühr', name), ('Ausgabe', 'Hafen')))
+    visit.output['unknowns'] = [OPEN, repeated, refused, other]
+    packet = _packet(visit, itemized=itemized)
+    assert (f'(Ausgabe, not confirmed for {name})' if itemized else f'(Ausgabe, seen with {name}) [P1-U1]') in packet
+    assert repeated not in packet and all(point in packet for point in (OPEN, refused, other))
+    # A row that is not in view says nothing, so its point stays.
+    del visit.output['observations'][3]
+    assert repeated in _packet(visit, itemized=itemized)
+
+
+@pytest.mark.parametrize('rows, stays', [(3, False), (400, True)])
+def test_the_point_of_a_row_that_was_cut_from_the_page_stays(rows, stays):
+    from nullion.plugins.browser_plugin.item_state import unconfirmed_note
+
+    visit, point = _doubtful_visit(), unconfirmed_note('Ausgabe', 'Nord')
+    nord, hafen, stock, doubt, *_ = visit.output['observations']
+    filler = [{**stock, 'value': (said := f'Im Regal {number} Exemplare ' + 'und mehr ' * 20), 'quote': said} for number in range(rows)]
+    visit.output.update(unknowns=[point], observations=[{**row, 'native_observation_index': index}
+                                                        for index, row in enumerate([nord, hafen, *filler, doubt])])
+    pages = PageEvidence([visit], limit=20_000)
+    assert ('not confirmed for Nord' in pages.message()) is not stays and (point in pages.left_open_message()) is stays
+
+
 @pytest.mark.parametrize('mark, quote, settled, marked, noted', [
     ('P1', 'Im Regal 3 Exemplare', True, False, False), ('P1', 'Großdruck verfügbar', False, False, True),
     ('P1-U1', 'Großdruck verfügbar', False, True, False), ('P1-u1', 'Großdruck verfügbar', False, True, False),

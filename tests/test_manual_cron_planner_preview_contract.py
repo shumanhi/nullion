@@ -5,6 +5,8 @@ import json
 import time
 from types import SimpleNamespace
 
+import pytest
+
 
 class _StructuredPlannerModel:
     def __init__(self) -> None:
@@ -74,12 +76,15 @@ class _TimeoutPlannerModel:
 
 
 class _CronRunOrchestrator:
-    def __init__(self, model_client) -> None:  # noqa: ANN001
+    def __init__(self, model_client, *, fails: bool = False) -> None:  # noqa: ANN001
         self.model_client = model_client
         self.calls: list[dict[str, object]] = []
+        self.fails = fails
 
     def run_turn(self, **kwargs):  # noqa: ANN003
         self.calls.append(kwargs)
+        if self.fails:
+            raise RuntimeError("The made-up source is down")
         return SimpleNamespace(
             suspended_for_approval=False,
             approval_id=None,
@@ -90,7 +95,8 @@ class _CronRunOrchestrator:
         )
 
 
-def test_web_manual_cron_run_emits_real_planner_preview_status(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("the_job_fails", [False, True])
+def test_web_manual_cron_run_emits_real_planner_preview_status(the_job_fails, tmp_path, monkeypatch) -> None:
     from nullion import chat_store, cron_planner_status, crons, web_app
     from nullion.runtime import bootstrap_persistent_runtime
     from nullion.tools import ToolInvocation, ToolRegistry
@@ -119,7 +125,11 @@ def test_web_manual_cron_run_emits_real_planner_preview_status(tmp_path, monkeyp
 
     class FakeWebSocket:
         async def send_text(self, text: str) -> None:
-            gateway_payloads.append(json.loads(text))
+            payload = json.loads(text)
+            if payload.get("type") == "task_status" and payload.get("terminal"):
+                in_the_chat = chat_store.get_chat_store().load_messages("web:conversation-preview")
+                payload["result_is_there"] = any("Planner-backed cron report ready." in m["text"] for m in in_the_chat)
+            gateway_payloads.append(payload)
 
     def run_threadsafe(coro, loop):  # noqa: ANN001
         _ = loop
@@ -127,7 +137,7 @@ def test_web_manual_cron_run_emits_real_planner_preview_status(tmp_path, monkeyp
         return SimpleNamespace(result=lambda: None)
 
     planner_model = _StructuredPlannerModel()
-    orchestrator = _CronRunOrchestrator(planner_model)
+    orchestrator = _CronRunOrchestrator(planner_model, fails=the_job_fails)
     registry = ToolRegistry()
     monkeypatch.setattr(web_app, "_WEB_GATEWAY_CLIENTS", {FakeWebSocket()})
     monkeypatch.setattr(web_app, "_WEB_DELIVERY_LOOP", SimpleNamespace(is_closed=lambda: False))
@@ -162,23 +172,26 @@ def test_web_manual_cron_run_emits_real_planner_preview_status(tmp_path, monkeyp
             for payload in gateway_payloads
             if payload.get("type") == "task_status" and payload.get("group_id")
         ]
-        kinds = [str(payload.get("status_kind") or "") for payload in status_payloads]
-        if kinds.count("task_summary") >= 2:
+        if any(payload["terminal"] for payload in status_payloads):
             break
         time.sleep(0.01)
     kinds = [str(payload.get("status_kind") or "") for payload in status_payloads]
     assert kinds.count("task_summary") >= 2
     assert all(payload.get("conversation_id") == "web:conversation-preview" for payload in status_payloads)
-    summaries = [str(payload.get("text") or "") for payload in status_payloads if payload.get("status_kind") == "task_summary"]
+    summaries = [str(payload.get("text") or "") for payload in status_payloads if payload.get("text")]
 
     assert any(text.startswith("**SCHEDULED TASK") for text in summaries)
     assert all("Planning execution" not in text for text in summaries)
     assert any("For: Planner preview cron" in text for text in summaries)
     running = next(payload["planner_card"] for payload in status_payloads if not payload["terminal"])
-    terminal = next(payload["planner_card"] for payload in status_payloads if payload["terminal"])
+    [terminal] = [payload for payload in status_payloads if payload["terminal"]]
     assert running["subject"] == "Planner preview cron"
-    assert running["rows"] and terminal["rows"][0]["task_id"] == "cron-run"
-    assert terminal["rows"][0]["glyph"] == "✓"
+    assert running["rows"]
+    if the_job_fails:
+        assert terminal["planner_card"]["rows"][0]["task_id"] == "cron-run" and "! Failed" in terminal["text"], terminal
+    else:
+        # The page takes the card away, because the result stands there.
+        assert terminal["text"] == "" and not terminal.get("planner_card") and terminal["result_is_there"], terminal
     assert result.output["planner_card"]["rows"][0]["task_id"] == running["rows"][0]["task_id"]
 
 

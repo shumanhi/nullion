@@ -329,7 +329,7 @@ def test_doctor_keeps_delivered_partial_visible_without_sending_a_generic_alert(
             finish_check(db, job, run_id, {'cron_delivery_failed': True},
                          now=when + timedelta(seconds=1))
             assert app.state.tracker_status_tick(load_crons(refresh_next_runs=False),
-                                                when + timedelta(seconds=2)) == (index == 2)
+                                                when + timedelta(seconds=2)) == 1  # A daily report tells each failed run.
         notice = get_chat_store().load_messages('web:fixture', limit=50)[-1]['text']
         assert 'The result could not be delivered.' in notice
 

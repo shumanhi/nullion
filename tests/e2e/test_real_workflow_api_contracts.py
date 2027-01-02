@@ -1951,7 +1951,9 @@ def test_manual_cron_raw_connector_block_does_not_surface_connector_details(
     assert "Review your account notice" not in serialized
 
 
+@pytest.mark.parametrize("the_job_fails", [False, True])
 def test_telegram_registered_run_cron_uses_originating_chat_and_planner_without_outer_wrapper(
+    the_job_fails: bool,
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -1981,7 +1983,7 @@ def test_telegram_registered_run_cron_uses_originating_chat_and_planner_without_
     captured: dict[str, object] = {"deliveries": [], "send_targets": []}
     completed = threading.Event()
     sent = threading.Event()
-    terminal_status_sent = threading.Event()
+    closing_status_sent, status_taken_away = threading.Event(), threading.Event()
 
     class FakePlannerPreview:
         group_id = "grp-telegram-origin-preview"
@@ -2039,6 +2041,8 @@ def test_telegram_registered_run_cron_uses_originating_chat_and_planner_without_
         def run_turn(self, **kwargs):  # noqa: ANN003
             captured["run_turn"] = kwargs
             completed.set()
+            if the_job_fails:
+                raise RuntimeError("The made-up source is down")
             return SimpleNamespace(
                 final_text="Telegram origin report finished.",
                 tool_results=[],
@@ -2065,9 +2069,17 @@ def test_telegram_registered_run_cron_uses_originating_chat_and_planner_without_
         sent.set()
         return True
 
-    async def fake_status_delivery(*_args, **_kwargs):  # noqa: ANN002, ANN003
+    async def fake_status_delivery(*_args, text, **_kwargs):  # noqa: ANN002, ANN003
+        captured["last_status"] = text
+        if "Running" not in text:
+            closing_status_sent.set()
+        return True
+
+    async def fake_status_removal(*_args, **_kwargs):  # noqa: ANN002, ANN003
+        # The status may only go once the result stands in the chat.
+        captured["removals"] = captured.get("removals", 0) + 1
         if sent.is_set():
-            terminal_status_sent.set()
+            status_taken_away.set()
         return True
 
     monkeypatch.setattr(telegram_entrypoint, "_terminal_executor_backend_from_settings", lambda settings: object())
@@ -2080,6 +2092,7 @@ def test_telegram_registered_run_cron_uses_originating_chat_and_planner_without_
     monkeypatch.setattr(telegram_entrypoint, "default_browser_backend_for_web_research", lambda settings: None)
     monkeypatch.setattr(telegram_entrypoint, "_send_operator_telegram_delivery", fake_send_operator_telegram_delivery)
     monkeypatch.setattr(telegram_app, "_send_or_edit_telegram_task_status_message", fake_status_delivery)
+    monkeypatch.setattr(telegram_app, "remove_telegram_status_message", fake_status_removal)
 
     telegram_entrypoint._build_runtime_service_from_settings(
         checkpoint_path=tmp_path / "runtime.db",
@@ -2105,9 +2118,14 @@ def test_telegram_registered_run_cron_uses_originating_chat_and_planner_without_
     assert captured["run_turn"]["conversation_id"] == "telegram:100001"
     assert captured["run_turn"]["principal_id"] == "telegram:100001"
     assert captured["deliveries"] == []
+    if the_job_fails:
+        assert closing_status_sent.wait(2) and "! Failed" in captured["last_status"], captured.get("last_status")
+        assert "removals" not in captured and not sent.is_set()
+        return
     assert sent.wait(2)
     assert captured["send_targets"] == ["100001"]
-    assert terminal_status_sent.wait(2)
+    assert status_taken_away.wait(2), "The result stands in the chat, so the status goes"
+    assert not closing_status_sent.is_set()
 
 
 def test_telegram_cron_hides_connector_tool_when_scope_decision_denies(
@@ -2141,7 +2159,7 @@ def test_telegram_cron_hides_connector_tool_when_scope_decision_denies(
     captured: dict[str, object] = {"deliveries": [], "send_targets": []}
     completed = threading.Event()
     sent = threading.Event()
-    terminal_status_sent = threading.Event()
+    status_taken_away = threading.Event()
     empty_schema = {"type": "object", "properties": {}}
 
     def _complete(invocation: ToolInvocation) -> ToolResult:
@@ -2229,8 +2247,12 @@ def test_telegram_cron_hides_connector_tool_when_scope_decision_denies(
         return True
 
     async def fake_status_delivery(*_args, **_kwargs):  # noqa: ANN002, ANN003
+        return True
+
+    async def fake_status_removal(*_args, **_kwargs):  # noqa: ANN002, ANN003
+        # The status may only go once the result stands in the chat.
         if sent.is_set():
-            terminal_status_sent.set()
+            status_taken_away.set()
         return True
 
     monkeypatch.setattr(telegram_entrypoint, "_terminal_executor_backend_from_settings", lambda settings: object())
@@ -2243,6 +2265,7 @@ def test_telegram_cron_hides_connector_tool_when_scope_decision_denies(
     monkeypatch.setattr(telegram_entrypoint, "default_browser_backend_for_web_research", lambda settings: None)
     monkeypatch.setattr(telegram_entrypoint, "_send_operator_telegram_delivery", fake_send_operator_telegram_delivery)
     monkeypatch.setattr(telegram_app, "_send_or_edit_telegram_task_status_message", fake_status_delivery)
+    monkeypatch.setattr(telegram_app, "remove_telegram_status_message", fake_status_removal)
 
     telegram_entrypoint._build_runtime_service_from_settings(
         checkpoint_path=tmp_path / "runtime.db",
@@ -2267,7 +2290,7 @@ def test_telegram_cron_hides_connector_tool_when_scope_decision_denies(
     # A completed model call is not terminal delivery. Keep the transport
     # boundary fakes installed until the actual background run has finished.
     assert sent.wait(2)
-    assert terminal_status_sent.wait(2)
+    assert status_taken_away.wait(2)
     assert captured["send_targets"] == ["100001"]
     deadline = time.monotonic() + 2
     while True:

@@ -67,6 +67,7 @@ class PhoneApp:
         self.link = None
         self.looking: dict[str, float] = {}     # Phones whose app is open and in front, with the last sign of it.
         self.known_cards: set[str] = set()
+        self.running: dict[str, dict[str, str]] = {}    # Per person: the jobs started in another app that they see now.
         self.answered = asyncio.Event()
         self.sending: dict[str, asyncio.Lock] = {}
         self.taking: dict[str, asyncio.Lock] = {}
@@ -96,8 +97,13 @@ class PhoneApp:
         event = await asyncio.to_thread(history, self.service.runtime, self.store, user_id, ids)
         if phone is not None:
             self.link.send(phone, event)
+            if ids is None:
+                for run, words in self.running.get(user_id, {}).items():
+                    self.link.send(phone, {"t": "status", "turn": f"task:{run}", "text": words})
             return
         await self.show(user_id, event)
+        if ids is None:
+            await self._show_running(user_id, again=True)
         texts = [message["text"] for message in event["messages"] if message["role"] != "user"] if ids is not None else []
         cards = {card["approval"]: card["title"] for card in event["approvals"]}
         new = [approval for approval in cards if approval not in self.known_cards]
@@ -106,6 +112,14 @@ class PhoneApp:
             await self._alert(user_id, cards[new[-1]], new[-1])
         elif texts:
             await self._alert(user_id, texts[-1])
+
+    async def _show_running(self, user_id: str, *, again: bool = False) -> None:
+        """Show the jobs started in another app, until they end. The phone then takes the line away by itself."""
+        runs = await asyncio.to_thread(app_deliveries_for(self.service.runtime).running_in, f"phone:{user_id}")
+        before, self.running[user_id] = self.running.get(user_id, {}), runs
+        for run in {**before, **runs}:
+            if again or before.get(run) != runs.get(run):
+                await self.show(user_id, {"t": "status", "turn": f"task:{run}", "text": runs.get(run, "")})
 
     async def _alert(self, user_id: str, text: str, request: str | None = None) -> None:
         """Tell the phones that don't have the app open."""
@@ -158,6 +172,8 @@ class PhoneApp:
                 if changes:
                     last = changes[-1]["id"]
                 known = await asyncio.to_thread(self.store.phones)
+                for user_id in {phone.user_id for phone in known}:
+                    await self._show_running(user_id)
                 if any(phone.phone not in allowed for phone in known):       # A new one, or somebody is allowed again.
                     allowed = {phone.phone for phone in await asyncio.to_thread(self._allowed_phones)}
                 for phone in set(self.link.channels) - ({phone.phone for phone in known} & allowed):
@@ -211,6 +227,8 @@ class PhoneApp:
             await self._say(phone, user_id, message)
         elif kind == "put":
             await self._take_part(phone, message)
+        elif kind == "drop" and isinstance(files := message.get("files"), list) and len(files) <= _MAX_FILES:
+            await asyncio.to_thread(self.store.drop_uploads, phone, files)        # The person threw a recording away.
         elif kind in {"page", "chats", "search", "new", "delete"}:
             await self._look_back(phone, user_id, kind, message)
         elif kind == "decide":
@@ -228,6 +246,9 @@ class PhoneApp:
         text, location = text.strip(), SharedLocation.from_payload(message.get("location"))
         if not text and not files or len({str(file.get("file")) for file in files if isinstance(file, dict)}) != len(files):
             return
+        voice = message.get("voice") is True
+        if voice and (text or location is not None or len(files) != 1):
+            return
         uploads = await asyncio.to_thread(self._uploads, phone, files)
         if uploads is None and not await asyncio.to_thread(self.store.known, request):
             self.link.send(phone, {"t": "missing", "id": request})      # Then the phone sends them again.
@@ -235,7 +256,7 @@ class PhoneApp:
         reply = message.get("reply") if type(message.get("reply")) is int else None
         picked = (await asyncio.to_thread(paused_choice, self.service.runtime, self.store, user_id, int(text))
                   if text.isdecimal() and len(text) == 1 and not files and location is None and reply is None else None)
-        await self._handle(phone, user_id, request, picked or text, shown_text=text, uploads=uploads or (), location=location, reply=reply,
+        await self._handle(phone, user_id, request, picked or text, shown_text=text, uploads=uploads or (), location=location, reply=reply, voice=voice and bool(uploads),
                            sent=[file["file"] for file in files] if uploads else ())
 
     def _uploads(self, phone: str, files: list) -> tuple[Upload, ...] | None:
@@ -295,7 +316,7 @@ class PhoneApp:
             self.link.send(phone, {"t": "chats", "chats": chats})
 
     async def _handle(self, phone: str, user_id: str, request: str, text: str, *, shown_text: str, uploads=(),
-                      location: SharedLocation | None = None, reply: int | None = None, sent=()) -> None:
+                      location: SharedLocation | None = None, reply: int | None = None, voice: bool = False, sent=()) -> None:
         loop = asyncio.get_running_loop()
 
         def accepted():
@@ -304,9 +325,13 @@ class PhoneApp:
             self.store.drop_uploads(phone, sent)
             self.link.let_go()
 
+        def unheard():
+            self.store.drop_uploads(phone, sent)         # The phone has it, and sends it again if the person wants that.
+            self.link.send(phone, {"t": "unheard", "id": request})
+
         await handle_phone_message(
             self.service, self.settings, self.store, user_id=user_id, request=request, text=text, shown_text=shown_text,
-            uploads=uploads, location=location, reply=reply, accepted=accepted, show=lambda event: asyncio.run_coroutine_threadsafe(self.show(user_id, event), loop))
+            uploads=uploads, location=location, reply=reply, voice=voice, accepted=accepted, unheard=unheard, show=lambda event: asyncio.run_coroutine_threadsafe(self.show(user_id, event), loop))
         self.answered.set()                  # The answer is saved. watch() shows it now instead of at its next look.
         await self.show_chat(user_id, ())
 

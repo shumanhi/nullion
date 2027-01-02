@@ -331,6 +331,13 @@ def connectors_for_tools(providers: Iterable[Mapping[str, object]], registry: ob
             and workspace != NO_ACCESS_WORKSPACE_ID]
 
 
+def connectors_to_name(providers: Iterable[Mapping[str, object]], registry: object) -> list[dict[str, object]]:
+    """The connections that a text for the model may name before anyone asks for one."""
+    from nullion.conversation_history_tools import others_can_read_this_chat
+
+    return [] if others_can_read_this_chat(registry) else connectors_for_tools(providers, registry)
+
+
 def _refresh_provider_context_in_background() -> None:
     if not _PROVIDER_CONTEXT_REFRESH.acquire(blocking=False):
         return
@@ -359,7 +366,7 @@ CONNECTED_SERVICE_USE = (
 
 
 def _connected_services(registry: object) -> list[Mapping[str, object]]:
-    return [row for row in connectors_for_tools(active_connector_provider_context_snapshot(allow_runtime_load=False), registry)
+    return [row for row in connectors_to_name(active_connector_provider_context_snapshot(allow_runtime_load=False), registry)
             if row.get("app_inventory_kind") == "connected_service"]
 
 
@@ -416,7 +423,7 @@ def connected_service(connection: object | None) -> dict[str, str] | None:
 def possible_app_names_hint(text: object, registry: object) -> str | None:
     """Tell the main model which words may name a supported app, instead of asking another model first."""
     names = mentioned_connector_app_ids(
-        text, connectors_for_tools(_ACTIVE_CONNECTOR_APP_ID_MEMORY_CACHE or (), registry), single_words=True)
+        text, connectors_to_name(_ACTIVE_CONNECTOR_APP_ID_MEMORY_CACHE or (), registry), single_words=True)
     if not names:
         return None
     return (
@@ -513,6 +520,7 @@ __all__ = [
     "cache_active_connector_app_ids",
     "cached_active_connector_app_id_providers",
     "connectors_for_tools",
+    "connectors_to_name",
     "format_active_connector_provider_context_for_prompt",
     "identifier_stands_alone",
     "mentioned_connector_app_ids",

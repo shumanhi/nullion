@@ -756,7 +756,7 @@ def _build_runtime_service_from_settings(
         target = str(target or "").strip()
         group_id = str(group_id or "").strip()
         status_text = str(status_text or "").strip()
-        if not target or not group_id or not status_text:
+        if not target or not group_id or not (status_text or terminal):
             return False
         current_settings = _current_service_settings()
         bot_token = str(current_settings.telegram.bot_token or "").strip()
@@ -769,6 +769,7 @@ def _build_runtime_service_from_settings(
                 _schedule_or_run_telegram_status_delivery,
                 _telegram_allows_status_streaming,
                 activity_trace_enabled_for_chat,
+                remove_telegram_status_message,
             )
         except Exception:
             logger.debug("Could not import Telegram status delivery helpers", exc_info=True)
@@ -786,6 +787,14 @@ def _build_runtime_service_from_settings(
             task_card_store = getattr(service, "_task_card_store", None)
             if task_card_store is None:
                 task_card_store = PlatformTaskCardStore(platform_activity_capabilities("telegram"))
+            if not status_text:
+                removed = _schedule_or_run_telegram_status_delivery(lambda _loop_bound_state: remove_telegram_status_message(
+                    bot_token, getattr(service, "_status_messages", {}), chat_id=target, group_id=group_id,
+                    status_texts=getattr(service, "_status_texts", None), status_locks=getattr(service, "_status_locks", None)),
+                    confirm=True)
+                if removed:
+                    task_card_store.clear(target_id=target, group_id=group_id)
+                return removed
             rendered_status = task_card_store.update(
                 target_id=target,
                 group_id=group_id,
@@ -874,7 +883,7 @@ def _build_runtime_service_from_settings(
 
     def _cron_callbacks_for_run(*, label, effective_channel, delivery_target, budget_resume=None):
         from functools import partial
-        from nullion.app_deliveries import app_deliveries_for, share_cron_result
+        from nullion.app_deliveries import app_deliveries_for, share_cron_progress, share_cron_result
         from nullion.cron_delivery import CronRunDeliveryCallbacks, cron_delivery_block_reason, manual_cron_silent_delivery_text
         from nullion.cron_scheduler_state import load_job
         from nullion.tracker_status import health_store_path
@@ -912,6 +921,7 @@ def _build_runtime_service_from_settings(
                 performance_enabled=lambda conversation_id: performance_display_enabled_for_chat(
                     runtime, chat_id=conversation_id),
                 share_result=partial(share_cron_result, app_deliveries_for(runtime)),
+                share_progress=partial(share_cron_progress, app_deliveries_for(runtime)),
                 health_store_path=stored_jobs,
                 load_current_job=partial(load_job, stored_jobs) if stored_jobs is not None else None,
             )

@@ -367,6 +367,19 @@ def _audio_transcriber_input_path(source_path: str, *, scratch_parent: Path) -> 
     return str(wav_path), temp_dir
 
 
+def audio_transcription_ready() -> bool:
+    """Whether _local_audio_transcribe has something to work with, in the order in which it chooses."""
+    if os.environ.get("NULLION_AUDIO_TRANSCRIBE_COMMAND", "").strip():
+        return True
+    selection = _media_model_selection(
+        "NULLION_AUDIO_TRANSCRIBE_PROVIDER", "NULLION_AUDIO_TRANSCRIBE_MODEL", "NULLION_AUDIO_TRANSCRIBE_ENABLED")
+    if selection is None:
+        return bool(_which_local_tool("whisper-cli"))
+    provider = selection[0].lower()
+    return (provider in {"openai", "groq", "custom"} and bool(_provider_key_for_media(provider))
+            and (provider != "custom" or bool(os.environ.get("NULLION_MEDIA_CUSTOM_BASE_URL", "").strip())))
+
+
 def _local_audio_transcribe(path: str, language: str | None) -> dict[str, object]:
     template = os.environ.get("NULLION_AUDIO_TRANSCRIBE_COMMAND", "").strip()
     source_path = str(Path(path).expanduser())
@@ -1855,4 +1868,4 @@ def resolve_plugin_provider_kwargs(*, plugin_name: str, provider_name: str) -> d
     raise ValueError(f"unsupported plugin provider resolution: {plugin_name}")
 
 
-__all__ = ["plugin_provider_available", "resolve_plugin_provider_kwargs"]
+__all__ = ["audio_transcription_ready", "plugin_provider_available", "resolve_plugin_provider_kwargs"]
