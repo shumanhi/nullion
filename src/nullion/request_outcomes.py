@@ -476,7 +476,8 @@ def scope_properties(*, validate_update_tokens=True, planner=False):
                 'source_link for a source read, listed_link for destination URLs copied from the link index. '
                 'Do not reopen a source to copy a link. Verify destination facts separately. Use item fields only for per-item links and source title references. '
                 'read_coverage for requested browser or local file read counts or full account listings, '
-                'computation for calculations, inline_draft for text '
+                'computation for calculations, with required=false for a few short steps on numbers that the request itself gives, which the '
+                'final answer then states without a program. inline_draft for text '
                 'explicitly drafted for review before approval. Ordinary explanations and summaries belong in the final '
                 'answer, including alongside a file. Use artifact for a requested file (one portable archive for linked HTML and assets). '
                 'action for a change or send. A manual saved run needs action for dispatch, scheduled_delivery '
@@ -2671,10 +2672,22 @@ def _history_artifact_binding(result, ref, *, authorized_selection=False):
                          'conversation_id': record.get('conversation_id'), 'workspace_id': workspace}:
             return None
     version = artifact.get('version')
-    if not isinstance(version, Mapping) or not version.get('producer_invocation_id'):
+    if not isinstance(version, Mapping):
         return None
     binding = {'invocation_id': result.invocation_id, 'path': artifact['path'], 'sha256': version.get('sha256')}
     return binding if valid_selected_artifact_binding(binding) else None
+
+
+def cites_replaced_file(ref, results):
+    """Whether the citation names a file in a saved turn that did not send it as it is now."""
+    result = next((row for row in results if row.invocation_id == ref.get('invocation_id')), None)
+    if result is None or result.tool_name != 'chat_history_search':
+        return False
+    try:
+        cited = _pointer(result.output, str(ref.get('json_pointer') or '').removesuffix('/path'))
+    except (TypeError, ValueError, KeyError, IndexError):
+        return False
+    return isinstance(cited, Mapping) and 'availability' in cited and not cited.get('version')
 
 
 class _SelectedArtifactBinding(BaseModel):
@@ -2817,6 +2830,11 @@ def pending_destination_ids(outcomes):
     return tuple(key for key, row in outcomes.items()
                  if row.get('required') and row.get('status') == 'pending'
                  and (row.get('kind') == 'source_link' or row.get('itemized')))
+
+
+def asks_for_a_calculation(outcomes):
+    """A calculation leaves no receipt of a source. Its goal tells that the answer owes a result, also if no proof is required."""
+    return any(row['kind'] == 'computation' for row in outcomes.values())
 
 
 def satisfied(outcomes):

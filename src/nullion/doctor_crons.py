@@ -6,6 +6,8 @@ import json
 
 STREAK_LIMIT = 12
 FAILURE_STREAK_LIMIT = 3
+# A job that runs at most once a day would stay broken for days, so each failed run of it is told.
+DAILY_FAILURE_STREAK_LIMIT = 1
 # An alert job is silent when all is well, so its first failed check must be told.
 ALERT_FAILURE_STREAK_LIMIT = 1
 
@@ -71,7 +73,8 @@ def cron_notice(job, facts: dict, *, label: str, schedule: str, last_success: st
     timing = scheduled_check_summary(facts, next_check)
     if (failed >= facts.get('doctor_failure_streak_limit', limit)
             and facts.get('last_delivery_succeeded') is not True and facts.get('state') != 'running'):
-        kind='failure';episode=facts.get('failure_since')
+        each_run = facts.get('each_failure_told') is True
+        kind='failure';episode=facts.get('last_attempt_at') if each_run else facts.get('failure_since')
         issue = facts.get('last_issue')
         review_unavailable = issue in {'review_timeout', 'review_unavailable'}
         summary = (f'"{label}" could not finish its last check.' if failed == 1 else
@@ -80,7 +83,7 @@ def cron_notice(job, facts: dict, *, label: str, schedule: str, last_success: st
             if review_unavailable else
             '' if issue in {'partial_delivered', 'file_not_created', 'file_not_verified', 'file_stage_unknown'} else
             'No repair has been confirmed. Review its source access, permissions, and task settings if the problem continues.')
-        if facts.get('state') == 'running' and not review_unavailable:
+        if each_run or facts.get('state') == 'running' and not review_unavailable:
             advice = ''
         text=render_user_message(UserMessage(kind='error',
             summary=summary,
@@ -161,12 +164,14 @@ def sync_cron_doctor_action(runtime, job, facts: dict, notice: CronNotice | None
                 runtime.cancel_doctor_action(action['action_id'],reason=reason)
                 changed=True
     if notice and notice.kind=='failure':
-        identity='cron-'+hashlib.sha256((scope+notice.episode).encode()).hexdigest()[:24]
+        # A streak is one incident, also if each of its runs is told.
+        episode=str(facts.get('failure_since') or notice.episode)
+        identity='cron-'+hashlib.sha256((scope+episode).encode()).hexdigest()[:24]
         if runtime.store.get_doctor_action(identity) is None:
             record=asdict(create_doctor_action(action_id=identity,recommendation_code='cron_verification_failed',
-                summary=notice.message,severity='warning',owner='doctor',source_reason=json.dumps({'cron_id':job.id,'cron_scope':scope,'workspace_id':job.workspace_id,'episode':notice.episode})))
+                summary=notice.message,severity='warning',owner='doctor',source_reason=json.dumps({'cron_id':job.id,'cron_scope':scope,'workspace_id':job.workspace_id,'episode':episode})))
             record.update(action_type='review_scheduled_task',details={'cron_id':job.id,'cron_scope':scope,
-                'workspace_id':job.workspace_id,'episode':notice.episode,'consecutive_failures':facts['consecutive_failures']})
+                'workspace_id':job.workspace_id,'episode':episode,'consecutive_failures':facts['consecutive_failures']})
             runtime.store.add_doctor_action(record)
             changed=True
         saved=runtime.store.get_doctor_action(identity)

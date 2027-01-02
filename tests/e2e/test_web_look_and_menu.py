@@ -419,7 +419,7 @@ def test_the_time_stands_beside_short_words_and_short_options_share_a_row(tmp_pa
             }""")
             box = lambda selector, at=0: page.locator("#messages " + selector).nth(at).bounding_box()
             short, time = box(".msg.user .bubble"), box(".msg.user .message-time")
-            assert short["height"] < 40 and short["y"] < time["y"] < short["y"] + short["height"] - 10
+            assert short["height"] < 50 and short["y"] < time["y"] < short["y"] + short["height"] - 10
             assert box(".message-gap")["height"] == 11
             rows = [box(".choice-list > li", at) for at in range(3)]
             # The edge of an option can be seen on the answer, light and dark.

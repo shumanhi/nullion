@@ -2090,6 +2090,11 @@ def telegram_attachment_upload_limit_bytes() -> int:
     return max(1, value)
 
 
+def chat_upload_limit_bytes(platform: str) -> int | None:
+    """Above this size a chat reply in this app asks before it sends a file."""
+    return telegram_attachment_upload_limit_bytes() if platform == "telegram" else None
+
+
 def _large_attachment_confirmation_text(
     attachments: tuple[Path, ...],
     *,
@@ -2103,10 +2108,8 @@ def _large_attachment_confirmation_text(
             continue
         if size > max_attachment_bytes:
             oversized.append((path, size))
-    preview = "\n".join(
-        f"{index + 1}. `{path.name}` ({_format_bytes_label(size)})"
-        for index, (path, size) in enumerate(oversized[:5])
-    )
+    # Only the options below have numbers, so that each number means one thing.
+    preview = "\n".join(f"- `{path.name}` ({_format_bytes_label(size)})" for path, size in oversized[:5])
     if len(oversized) > 5:
         preview += f"\n...and {len(oversized) - 5} more oversized file{'s' if len(oversized) != 6 else ''}."
     limit_label = _format_bytes_label(max_attachment_bytes)
@@ -2140,24 +2143,6 @@ def _attachments_over_limit(
     return tuple(oversized)
 
 
-def _hold_large_attachments_for_confirmation(
-    attachments: tuple[Path, ...],
-    *,
-    max_attachment_bytes: int | None,
-) -> PlatformDelivery | None:
-    oversized = _attachments_over_limit(attachments, max_attachment_bytes=max_attachment_bytes)
-    if not oversized or max_attachment_bytes is None:
-        return None
-    return PlatformDelivery(
-        text=_sanitize_platform_visible_text(
-            _large_attachment_confirmation_text(attachments, max_attachment_bytes=max_attachment_bytes)
-        ),
-        attachments=(),
-        media_directive_count=len(attachments),
-        pending_attachment_count=len(oversized),
-    )
-
-
 def prepare_reply_for_platform_delivery(
     reply: str | UserMessage | None,
     *,
@@ -2168,7 +2153,9 @@ def prepare_reply_for_platform_delivery(
     exact_artifact_paths: tuple[str, ...] | None = None,
     max_attachment_bytes: int | None = None,
     tool_results=None,
+    sends: bool = True,
 ) -> PlatformDelivery:
+    """`sends`: what comes back goes to the app. A chat turn is prepared before that too, and only the sender asks about its files."""
     def sanitize_visible(text, **kwargs):
         return _sanitize_platform_visible_text(text, tool_results=tool_results, **kwargs)
 
@@ -2176,6 +2163,22 @@ def prepare_reply_for_platform_delivery(
         from nullion.response_fulfillment_contract import answer_with_missing_file
         return sanitize_visible(answer_with_missing_file(
             sanitize_visible(answer) if answer else None, tool_results, default=_ATTACHMENT_UNAVAILABLE_REPLY))
+
+    def ask_about_files(files, written, *, directives=None):
+        """The question about files that are too large or too many, below the written answer. None if they can simply go."""
+        from nullion.response_fulfillment_contract import answer_above_file_note
+        if not sends:
+            return None
+        large, limit = _attachments_over_limit(files, max_attachment_bytes=max_attachment_bytes), _max_automatic_attachment_batch()
+        if large:
+            question = _large_attachment_confirmation_text(files, max_attachment_bytes=max_attachment_bytes)
+        elif len(files) > limit:
+            question = _attachment_batch_confirmation_text(files, batch_limit=limit)
+        else:
+            return None
+        answer = sanitize_visible(written) if written else None
+        return PlatformDelivery(text=answer_above_file_note(answer, sanitize_visible(question), tool_results, asks=True), attachments=(),
+            media_directive_count=len(files) if large else directives or len(files), pending_attachment_count=len(large or files))
 
     if reply is None:
         return PlatformDelivery(text=None, attachments=())
@@ -2186,12 +2189,12 @@ def prepare_reply_for_platform_delivery(
     if (exact_artifact_paths is None and tool_results
             and not (delivery_contract and delivery_contract.required_attachment_extensions)
             and media_candidate_paths_from_text(text)):
-        from nullion.artifacts import UNVERIFIED_ARTIFACT_PUBLICATION_REPLY, filter_message_scope_media_reply
+        from nullion.artifacts import name_files_outside_plan
         from nullion.response_fulfillment_contract import artifact_paths_from_tool_results
-        text = filter_message_scope_media_reply(text, tool_results=tool_results,
+        text, left_out = name_files_outside_plan(text, tool_results=tool_results,
             approved_paths=[*(artifact_paths or ()), *artifact_paths_from_tool_results(tool_results)])
-        if text == UNVERIFIED_ARTIFACT_PUBLICATION_REPLY and not artifact_paths:
-            return PlatformDelivery(text=text, attachments=())
+        if left_out and not artifact_paths and not media_candidate_paths_from_text(text):
+            return PlatformDelivery(text=sanitize_visible(text), attachments=())
     from nullion.artifacts import files_made_by_run, filter_source_artifact_paths, parse_media_directive_line
     results = _as_tool_results(tool_results)
 
@@ -2213,13 +2216,8 @@ def prepare_reply_for_platform_delivery(
                 or set(_expand_linked_html_assets(candidates)) != set(candidates)):
             return PlatformDelivery(text=unavailable_attachment_reply(caption), attachments=(),
                 media_directive_count=len(candidates), unavailable_attachment_count=len(candidates))
-        oversized = _hold_large_attachments_for_confirmation(candidates, max_attachment_bytes=max_attachment_bytes)
-        if oversized is not None:
-            return oversized
-        limit = _max_automatic_attachment_batch()
-        if len(candidates) > limit:
-            return PlatformDelivery(text=sanitize_visible(_attachment_batch_confirmation_text(candidates, batch_limit=limit)),
-                attachments=(), media_directive_count=len(candidates), pending_attachment_count=len(candidates))
+        if (question := ask_about_files(candidates, caption)) is not None:
+            return question
         return PlatformDelivery(text=sanitize_visible(caption), attachments=candidates,
             media_directive_count=len(candidates))
     if delivery_contract is None:
@@ -2249,24 +2247,8 @@ def prepare_reply_for_platform_delivery(
                 )
             )
         )
-        oversized_delivery = _hold_large_attachments_for_confirmation(
-            attachments,
-            max_attachment_bytes=max_attachment_bytes,
-        )
-        if oversized_delivery is not None:
-            return oversized_delivery
-        automatic_batch_limit = _max_automatic_attachment_batch()
-        if len(attachments) > automatic_batch_limit:
-            confirmation_text = _attachment_batch_confirmation_text(
-                attachments,
-                batch_limit=automatic_batch_limit,
-            )
-            return PlatformDelivery(
-                text=sanitize_visible(confirmation_text),
-                attachments=(),
-                media_directive_count=len(attachments),
-                pending_attachment_count=len(attachments),
-            )
+        if (question := ask_about_files(attachments, split_reply_for_platform_delivery(text, principal_id=principal_id)[0])) is not None:
+            return question
         if attachments:
             base_text = _caption_without_unattached_filename_lines(
                 sanitize_visible(
@@ -2298,7 +2280,6 @@ def prepare_reply_for_platform_delivery(
             required_extensions=delivery_contract.required_attachment_extensions,
         )
     )
-    automatic_batch_limit = _max_automatic_attachment_batch()
     own_files = _files_of_run(tool_results) if raw_media_candidate_paths else frozenset()
     caption, attachments = split_reply_for_platform_delivery(text, principal_id=principal_id, own_files=own_files)
     attachments = may_go(attachments)
@@ -2359,28 +2340,13 @@ def prepare_reply_for_platform_delivery(
         added_linked_assets = tuple(path for path in expanded_plain_attachments if path not in plain_attachments)
         plain_attachments = tuple(dict.fromkeys((*_collapse_mixed_image_sidecars(plain_attachments), *added_linked_assets)))
         if plain_attachments:
-            oversized_delivery = _hold_large_attachments_for_confirmation(
-                plain_attachments,
-                max_attachment_bytes=max_attachment_bytes,
-            )
-            if oversized_delivery is not None:
-                return oversized_delivery
-            if len(plain_attachments) > automatic_batch_limit:
-                confirmation_text = _attachment_batch_confirmation_text(
-                    plain_attachments,
-                    batch_limit=automatic_batch_limit,
-                )
-                return PlatformDelivery(
-                    text=sanitize_visible(confirmation_text),
-                    attachments=(),
-                    media_directive_count=len(plain_attachments),
-                    pending_attachment_count=len(plain_attachments),
-                )
             visible_text = _caption_without_attached_paths(
                 text,
                 plain_attachments,
                 candidate_path_texts=tuple(str(path) for path in plain_candidates),
             )
+            if (question := ask_about_files(plain_attachments, visible_text)) is not None:
+                return question
             visible_text = _caption_without_unattached_filename_lines(
                 visible_text,
                 attachments=plain_attachments,
@@ -2413,23 +2379,8 @@ def prepare_reply_for_platform_delivery(
     collapsed_attachments = tuple(dict.fromkeys((*collapsed_attachments, *added_linked_assets)))
     suppressed_sidecar_count = max(0, len(attachments) - len(collapsed_attachments))
     attachments = collapsed_attachments
-    oversized_delivery = _hold_large_attachments_for_confirmation(
-        attachments,
-        max_attachment_bytes=max_attachment_bytes,
-    )
-    if oversized_delivery is not None:
-        return oversized_delivery
-    if len(attachments) > automatic_batch_limit:
-        confirmation_text = _attachment_batch_confirmation_text(
-            attachments,
-            batch_limit=automatic_batch_limit,
-        )
-        return PlatformDelivery(
-            text=sanitize_visible(confirmation_text),
-            attachments=(),
-            media_directive_count=raw_media_directive_count,
-            pending_attachment_count=len(attachments),
-        )
+    if (question := ask_about_files(attachments, caption, directives=raw_media_directive_count)) is not None:
+        return question
     expected_media_candidates = _attachments_matching_contract(
         tuple(
             _resolve_messaging_attachment_path(path, principal_id=principal_id)

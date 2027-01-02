@@ -164,6 +164,43 @@ def test_a_file_of_the_started_job_is_not_missed_in_the_answer(monkeypatch, surf
     assert response.text.startswith(answer) and (response.text != answer) is own_file
 
 
+@pytest.mark.parametrize('calculation,ends', [
+    (None, True), (('pending', True), False), (('pending', False), False), (('verified', False), False)])
+def test_no_receipt_ends_a_request_that_also_asks_for_a_calculation(monkeypatch, calculation, ends):
+    # A short sum needs no program as proof, but its result still belongs in the answer.
+    from nullion import workflow_recovery
+    from nullion.agent_turn import tool_step
+
+    outcomes = {'start': {'kind': 'action', 'status': 'verified', 'required': True}}
+    if calculation:
+        outcomes['suma'] = {'kind': 'computation', 'status': calculation[0], 'required': calculation[1]}
+    workflow = SimpleNamespace(outcomes=outcomes, revision=1)
+    for name in ('_complete_verified_tracker_setup', '_complete_verified_cron_edit', '_complete_native_read_presentation'):
+        monkeypatch.setattr(tool_step, name, lambda *_: None)
+    monkeypatch.setattr(tool_step, '_complete_verified_manual_cron_handoff', lambda *_: {'result': 'receipt'})
+    monkeypatch.setattr(tool_step, '_execute_agent_turn_tool_uses', lambda *_: {'tool_results': []})
+    for name in ('_prepare_fresh_batch', '_bind_deferred_setup_action', '_reconcile_artifacts', '_planned_linked_history_read',
+                 '_planned_change_lookup', '_research_transition'):
+        monkeypatch.setattr(tool_step, name, (lambda state: state) if name == '_prepare_fresh_batch' else lambda *_, **__: {})
+    monkeypatch.setattr(tool_step, '_continue_after_batch', lambda *_: {'goes_on': True})
+    monkeypatch.setattr(workflow_recovery, 'observe_state', lambda *_: workflow)
+    update = tool_step._agent_turn_tools_node({'messages': [], 'content': []})
+    assert ('result' in update) is ends and ('goes_on' in update) is not ends
+
+
+@pytest.mark.parametrize('kind,status,required,owes', [
+    ('computation', 'pending', True, True), ('computation', 'pending', False, True), ('computation', 'verified', False, False),
+    ('fact', 'pending', False, False), ('fact', 'pending', True, True), ('artifact', 'verified', True, False)])
+def test_a_batch_knows_that_the_model_still_owes_a_result(monkeypatch, kind, status, required, owes):
+    from nullion import workflow_recovery
+    from nullion.agent_turn.execution import _ToolBatch
+
+    monkeypatch.setattr(workflow_recovery, 'observe_state', lambda *_: None)
+    checkpoint = SimpleNamespace(outcomes={'a': {'kind': kind, 'status': status, 'required': required}}, revision=1)
+    batch = SimpleNamespace(state={'workflow_checkpoint': checkpoint}, results=[], registry=None, _observed_receipts=None, _pending=None)
+    assert _ToolBatch.outcomes_pending(batch) is owes
+
+
 @pytest.mark.parametrize('kind,status,offered', [
     ('computation', 'pending', True), ('computation', 'verified', False), ('fact', 'pending', False), (None, None, False)])
 def test_a_calculation_beside_a_job_start_can_be_done(monkeypatch, kind, status, offered):
@@ -188,7 +225,8 @@ def test_a_calculation_beside_a_job_start_can_be_done(monkeypatch, kind, status,
 @pytest.mark.parametrize('answer,kinds,added', [
     ('17 × 3 = 51.', ('action', 'computation'), True), ('**weekly Report** läuft. 17 × 3 = 51.', ('action', 'computation'), False),
     ('', ('computation',), False), ('Läuft.', ('action', 'scheduled_delivery'), False), ('Läuft.', (), False)])
-def test_the_answer_names_the_job_that_was_started_beside_a_calculation(answer, kinds, added):
+@pytest.mark.parametrize('required', [True, False])
+def test_the_answer_names_the_job_that_was_started_beside_a_calculation(answer, kinds, added, required):
     from nullion.agent_turn.completion import _TurnCompletion
     from nullion.agent_turn.receipts import _mixed_manual_cron_receipt
 
@@ -201,7 +239,7 @@ def test_the_answer_names_the_job_that_was_started_beside_a_calculation(answer, 
     results = [ToolResult('scope', 'request_tool_scope', 'completed', {}), started,
                ToolResult('program', 'code_mode', 'completed', {'value': 51})]
     receipt = _mixed_manual_cron_receipt({'workflow_checkpoint': SimpleNamespace(outcomes={
-        str(index): {'kind': kind, 'status': 'verified', 'required': True} for index, kind in enumerate(kinds)})}, results)
+        str(index): {'kind': kind, 'status': 'verified', 'required': required} for index, kind in enumerate(kinds)})}, results)
     assert (receipt is started) is ('computation' in kinds)
     step = SimpleNamespace(final_text=answer, completion_failure_reply=None)
     for _ in range(2 if receipt else 0):

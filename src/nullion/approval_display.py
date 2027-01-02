@@ -420,12 +420,11 @@ _DONE_AFTER_A_YES = {
 
 def _task_deleted_elsewhere(result: Any, approval: Any) -> str | None:
     """The name on the card, if its scheduled task was deleted before this yes could do it."""
-    target = (getattr(approval, "context", None) or {}).get("scheduler_target")
-    if result.tool_name != "delete_cron" or not isinstance(target, dict) or not target.get("id"):
-        return None
-    from nullion.crons import get_cron
+    from nullion.approval_resume import deletion_target_is_gone
 
-    return None if get_cron(str(target["id"]), refresh_next_runs=False) else str(target.get("name") or "")
+    if result.tool_name != "delete_cron" or not deletion_target_is_gone(approval):
+        return None
+    return str(approval.context["scheduler_target"].get("name") or "")
 
 
 def approved_action_message(result: Any, approval: Any = None) -> str | None:

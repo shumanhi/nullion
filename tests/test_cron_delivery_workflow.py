@@ -3894,10 +3894,11 @@ def test_manual_cron_background_delivery_pushes_running_and_terminal_status() ->
     updates: list[tuple[str, str, bool]] = []
     terminal_seen = threading.Event()
 
-    def _status_update(group_id: str, text: str, terminal: bool) -> None:
+    def _status_update(group_id: str, text: str, terminal: bool) -> bool:
         updates.append((group_id, text, terminal))
-        if terminal:
+        if terminal and text:
             terminal_seen.set()
+        return bool(text)
 
     def _runner(cron_job, *, label, callbacks):  # noqa: ANN001
         _ = (cron_job, label, callbacks)
@@ -3930,7 +3931,8 @@ def test_manual_cron_background_delivery_pushes_running_and_terminal_status() ->
     assert any("Running: Manual scheduled task run started." in text for text in running_updates)
     assert len(set(running_updates)) >= 2
     assert updates[-1][2] is True
-    assert "✓ Completed: Manual scheduled task run finished." in updates[-1][1]
+    assert updates[-2][1] == "", "The result stands in the chat, so the status goes"
+    assert "✓ Completed: Manual scheduled task run finished." in updates[-1][1], "Unless it could not be taken away"
 
 
 def test_manual_cron_background_delivery_returns_receipt_before_workflow_starts() -> None:
@@ -4335,6 +4337,45 @@ def test_cron_run_delivery_workflow_cancellation_does_not_deliver_result() -> No
     assert result["execution_outcome"]["status"] == "cancelled"
     assert sent == []
     assert events == ["cron.delivery.started", "cron.delivery.cancelled"]
+
+
+@pytest.mark.parametrize("channel", ["phone", "web"])
+def test_a_job_stopped_while_it_waits_for_its_announcement_delivers_nothing(channel) -> None:
+    import asyncio
+
+    from nullion.cron_delivery import cancel_manual_cron_background_runs
+    from nullion.turn_dispatch_graph import AsyncTurnDispatchTracker
+
+    sent, ran, over, outcome = [], threading.Event(), threading.Event(), {}
+    callbacks = CronRunDeliveryCallbacks(
+        effective_channel=lambda job: channel,
+        delivery_target=lambda job, channel: "web:operator" if channel == "web" else "admin",
+        run_agent_turn=lambda job, conv_id: ran.set() or {"text": "結果"},
+        record_event=lambda *args, **kwargs: None,
+        block_reason=lambda result, text, artifacts: None,
+        save_web_delivery=lambda *args: sent.append(args) is None,
+        send_platform_delivery=lambda *args: sent.append(args) is None,
+    )
+
+    def run(job, *, cancellation_checker, **options):
+        try:
+            outcome.update(run_cron_delivery_workflow(job, cancellation_checker=cancellation_checker, **options))
+            return outcome
+        finally:
+            over.set()
+
+    async def scenario():
+        registration = await AsyncTurnDispatchTracker().register("chat-of-this-test", "始めて", turn_id="one")
+        await asyncio.to_thread(start_manual_cron_background_delivery, Job(), label="Manual", callbacks=callbacks,
+                                origin_conversation_id="chat-of-this-test", workflow_runner=run, background_start_grace_seconds=0)
+        assert await asyncio.to_thread(ran.wait, 5)
+        assert not await asyncio.to_thread(over.wait, 0.4) and not sent
+        assert cancel_manual_cron_background_runs("chat-of-this-test")
+        assert await asyncio.to_thread(over.wait, 5), "A stop ends the wait, although the answer is still open"
+        await registration.finish()
+
+    asyncio.run(scenario())
+    assert outcome["cron_run_cancelled"] is True and not sent
 
 
 def test_cron_run_delivery_workflow_retries_messaging_delivery_once() -> None:

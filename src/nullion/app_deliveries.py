@@ -48,6 +48,7 @@ _IS_BEING_SENT = 3600  # After so long a started message counts as broken off.
 _IS_HELD = 600  # For so long only the process that stored a message may send it.
 _CARD_IS_TAPPED = 60
 _WEB_IS_THERE = 90
+_STILL_RUNS = 120  # Its program says so every few seconds. Without that it broke off.
 _DISCORD_UPLOAD_LIMIT = 10 * 1024 * 1024
 _SEALED_FOLDER = ".app-deliveries"
 
@@ -62,6 +63,8 @@ CREATE INDEX IF NOT EXISTS app_states_open ON app_states (state, retry_at) WHERE
 CREATE TABLE IF NOT EXISTS cards (kind TEXT NOT NULL, record_id TEXT NOT NULL, app TEXT NOT NULL, message_id TEXT NOT NULL,
     created_at REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (kind, record_id, app, message_id));
+CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, app TEXT NOT NULL, payload TEXT NOT NULL,
+    seen_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS web_process (id INTEGER PRIMARY KEY CHECK (id=1), seen_at REAL NOT NULL);
 """
 _IS_OPEN = "EXISTS (SELECT 1 FROM app_states a WHERE a.result_id=results.id AND a.state IN ('pending','text_only','sending'))"
@@ -175,36 +178,37 @@ class AppDeliveries:
     # Storing
 
     def share(self, result: SharedResult, *, came_from: str, state: str, settled: Mapping[str, str] | None = None,
-              conversation_id: str | None = None) -> bool:
+              conversation_id: str | None = None, always: bool = False) -> bool:
         """Store a result for the other apps of its person and return whether one of them has it or surely gets it.
 
         ``came_from`` is the app that was tried first and ``state`` what became of it. ``settled`` names further apps
         that were already tried. With an open first app and nobody else, nothing is stored: the caller still decides.
+        With ``always`` the caller sends nothing itself, so every open app gets it from here, the first one too.
         """
         if self.path is None or not result.text.strip():
             return False
         try:
-            return self._share(result, app_of_chat(came_from), state, dict(settled or {}), conversation_id)
+            return self._share(result, app_of_chat(came_from), state, dict(settled or {}), conversation_id, always)
         except Exception:
             # The first app keeps its own way. A copy must never break it.
             logger.warning("Could not store a result for the other apps", exc_info=True)
             return False
 
-    def _share(self, result, came_from, state, settled, conversation_id) -> bool:
+    def _share(self, result, came_from, state, settled, conversation_id, always=False) -> bool:
         settings = self.load_settings()
         states = {app: "pending" for app in apps_of_person(result.workspace_id, settings, came_from=came_from)}
         others = [app for app in states if app != came_from and app not in settled]
         states.update({app: _FIRST_STATE[was] for app, was in settled.items()})
         states[came_from] = _FIRST_STATE[state]
         already = DELIVERED in settled.values()
-        if not others and not already and state in (OPEN, UNKNOWN):
+        if not others and not already and not always and state in (OPEN, UNKNOWN):
             return False
         waiting = [app for app, value in states.items() if value in _WAITING]
         if not waiting and WEB not in states:
             return False
         # Saving in the web app needs no other server, so it surely arrives while the web app runs.
         surely = already or (WEB in others and self.web_is_there())
-        ask_now = not surely and state not in (DELIVERED, DEFERRED) and bool(others)
+        ask_now = not surely and not always and state not in (DELIVERED, DEFERRED) and bool(others)
         now = time.time()
         payload = {"text": result.text, "kind": result.kind, "facts": dict(result.facts), "came_from": came_from,
                    "principal_id": result.principal_id, "files": self._describe(result, waiting)}
@@ -416,6 +420,7 @@ class AppDeliveries:
         if self.path is None or not self.path.exists() or self.web_is_there():
             return
         self.deliver_due(web=False)
+        self.show_runs()
         self.close_answered_cards(settled_cards(self.runtime), partial(edit_card, self))
         self.clean_up()
 
@@ -634,6 +639,76 @@ class AppDeliveries:
         except Exception:
             logger.warning("Could not note what became of a card", exc_info=True)
 
+    # Jobs somebody started by hand, while they run
+    def run_goes_on(self, run_id: str, *, workspace_id: str, came_from: str, text: str) -> None:
+        """Say it again every few seconds. The app it was started from shows it itself, all others look here."""
+        if self.path is None:
+            return
+        try:
+            with self._connect() as db:
+                db.execute("INSERT INTO runs(id,workspace_id,app,payload,seen_at) VALUES (?,?,?,?,?) "
+                           "ON CONFLICT(id) DO UPDATE SET seen_at=excluded.seen_at",
+                           (run_id, workspace_id, app_of_chat(came_from), self._seal({"text": text}), time.time()))
+        except Exception:
+            logger.warning("Could not note that a job runs", exc_info=True)
+
+    def run_ended(self, run_id: str) -> None:
+        if self.path is None or not self.path.exists():
+            return
+        try:
+            with self._connect() as db:
+                db.execute("DELETE FROM runs WHERE id=?", (run_id,))
+        except Exception:
+            logger.warning("Could not note that a job ended", exc_info=True)
+
+    def is_running(self, run_id: str) -> bool:
+        with self._connect() as db:
+            return db.execute("SELECT 1 FROM runs WHERE id=? AND seen_at>?", (run_id, time.time() - _STILL_RUNS)).fetchone() is not None
+
+    def _runs(self) -> list[tuple[str, str, tuple[str, ...]]]:
+        """Each running job with its text and the apps that look here for it. A phone shows its own jobs this way too."""
+        from nullion.run_activity import task_planner_feed_enabled
+
+        # The setting for such cards holds for every app.
+        if self.path is None or not self.path.exists() or not task_planner_feed_enabled():
+            return []
+        with self._connect() as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute("SELECT * FROM runs WHERE seen_at>? ORDER BY rowid", (time.time() - _STILL_RUNS,)).fetchall()
+        settings = self.load_settings() if rows else None
+        return [(row["id"], payload["text"],
+                 tuple(app for app in apps_of_person(row["workspace_id"], settings, came_from=row["app"])
+                       if app != row["app"] or app.startswith("phone:")))
+                for row in rows if (payload := self._load(row)) is not None]
+
+    def running_in(self, app: str) -> dict[str, str]:
+        """What an app that reads its state by itself shows now: the web app and the phone app."""
+        return {run_id: text for run_id, text, apps in self._runs() if app in apps}
+
+    def show_runs(self) -> None:
+        """Tell Telegram. It is the only chat app where a sent message can be taken back here, by ``close_answered_cards``."""
+        from nullion.users import MessagingDeliveryTarget
+        from nullion.workspace_notifications import deliver_text_to_target
+
+        for run_id, text, apps in self._runs():
+            for app in (app for app in apps if app.startswith("telegram:")):
+                with self._connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if db.execute("SELECT 1 FROM cards WHERE kind='run' AND record_id=? AND app=?", (run_id, app)).fetchone():
+                        continue
+                    # Noted before it is sent. A message about work in progress is never sent twice.
+                    db.execute("INSERT INTO cards(kind,record_id,app,message_id,created_at) VALUES ('run',?,?,'',?)",
+                               (run_id, app, time.time()))
+                target = MessagingDeliveryTarget(channel="telegram", target_id=app.partition(":")[2], principal_id=ADMIN,
+                                                 workspace_id="", user_id="", display_name="")
+                try:
+                    deliver_text_to_target(
+                        target, text, settings=self.load_settings(), exact_artifact_paths=(),
+                        receipt_callback=lambda receipt, run_id=run_id, app=app: self.remember_card(
+                            "run", run_id, app, getattr(receipt, "message_id", None)))
+                except Exception:
+                    logger.warning("Could not show a running job in %s", app_name(app), exc_info=True)
+
     def close_answered_cards(self, outcome: Callable[[str, str], str | None], edit: Callable[[str, str, str], bool]) -> None:
         """Close shown cards whose question is settled. ``outcome`` returns the closing line, or None while it is open."""
         if self.path is None or not self.path.exists():
@@ -677,6 +752,7 @@ class AppDeliveries:
             db.execute("DELETE FROM app_states WHERE result_id IN (SELECT id FROM results WHERE created_at<?)", (before,))
             db.execute("DELETE FROM results WHERE created_at<?", (before,))
             db.execute("DELETE FROM cards WHERE created_at<?", (before,))
+            db.execute("DELETE FROM runs WHERE seen_at<?", (now - 24 * 3600,))
 
 
 def app_deliveries_for(runtime) -> AppDeliveries:
@@ -715,6 +791,26 @@ def share_cron_result(deliveries: AppDeliveries, job, result_id: str, text: str,
         logger.warning("Could not prepare a report for the other apps", exc_info=True)
         return False
     return deliveries.share(shared, came_from=conversation_id, state=outcome, conversation_id=conversation_id)
+
+
+def share_cron_progress(deliveries: AppDeliveries, job, run_id: str, *, conversation_id: str, text: str = "",
+                        ended: bool = False, note: str = "", shown: bool = False) -> bool:
+    """Show in the person's other apps that a job runs, until ``ended``. ``note`` says how it ended if no result came.
+    ``shown`` means that the chat it was started in shows that already. A web page does, if it shows such cards at all.
+    Returns whether the ``note`` was taken over for delivery."""
+    from nullion.run_activity import task_planner_feed_enabled
+
+    workspace = str(getattr(job, "workspace_id", "") or "workspace_admin")
+    if not ended:
+        deliveries.run_goes_on(run_id, workspace_id=workspace, came_from=conversation_id, text=text)
+        return False
+    taken = False
+    if note:
+        taken = deliveries.share(SharedResult(id=f"run:{run_id}", workspace_id=workspace, kind="notice", text=note),
+                         came_from=conversation_id, always=True,
+                         state=DELIVERED if shown or app_of_chat(conversation_id) == WEB and task_planner_feed_enabled() else OPEN)
+    deliveries.run_ended(run_id)
+    return bool(taken)
 
 
 def newest_web_chat() -> str:
@@ -773,6 +869,8 @@ def settled_cards(runtime) -> Callable[[str, str], str | None]:
     path = runtime.checkpoint_path
 
     def outcome(kind: str, record_id: str) -> str | None:
+        if kind == "run":
+            return None if app_deliveries_for(runtime).is_running(record_id) else ""  # Nothing stays of it.
         if kind == "approval":
             approval = read_approval_checkpoint(path, record_id).get_approval_request(record_id)
             if approval is None:
@@ -793,7 +891,7 @@ def settled_cards(runtime) -> Callable[[str, str], str | None]:
 def edit_card(deliveries: AppDeliveries, app: str, message_id: str, text: str) -> bool:
     channel, _, chat = app.partition(":")
     token = getattr(getattr(deliveries.load_settings(), channel, None), "bot_token", None)
-    if channel != "telegram" or not token:
+    if channel != "telegram" or not token or not message_id:
         return True
     from nullion.telegram_transport import close_telegram_card
     from nullion.workspace_notifications import _run_delivery

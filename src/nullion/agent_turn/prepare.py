@@ -1918,7 +1918,8 @@ def _apply_model_instructions(turn: _ModelRequest, source: _SourceContext, promp
             "memory supply, in one Code Mode program when it is available. Never guess a detail. If any are missing, ask "
             "for all of them at once with browser_details_question in request_tool_scope. Leave marketing options off. When the form is complete, make "
             "the final press once. It is held and names the button and the prices. Then call request_tool_scope with "
-            "browser_action_confirmation. The yes covers only that button at those prices."
+            "browser_action_confirmation and name the terms in it, each copied from the page. The yes covers that button. On "
+            "the way to it, it also covers buttons such as continuing without an account."
         )
     elif turn.results and source.scope and "browser_run_task" in (source.scope.get("required_tool_names") or ()):
         prompt.options["system"] += (

@@ -24,7 +24,7 @@ This docs folder is written for a mixed audience:
 - For commands and setup, use [Commands](commands.md) and
   [Configuration](configuration.md).
 - For time-sensitive monitoring, use [Live tracking](live-tracking.md).
-- For release highlights, see the [v0.14.4 release notes](releases/v0.14.4.md).
+- For release highlights, see the [v0.14.5 release notes](releases/v0.14.5.md).
 - For contributors, use [Architecture](architecture.md) and
   [Testing](e2e-testing.md).
 

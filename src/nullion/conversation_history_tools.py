@@ -227,14 +227,22 @@ def _event_discovery_only(event: dict[str, object]) -> bool:
     return bool(names) and names.issubset({"file_search", "workspace_summary"})
 
 
-def _event_artifact_candidate_paths(event: dict[str, object]) -> list[Path]:
-    from nullion.artifacts import artifact_paths_from_output_descriptors, media_candidate_paths_from_text
+def _event_sent_paths(event: dict[str, object]) -> list[Path]:
+    """The files that this turn sent, not those that it only made or named."""
+    from nullion.artifacts import media_candidate_paths_from_text
 
     paths = media_candidate_paths_from_text(str(event.get("assistant_reply") or ""))
     for key in ("artifact_paths", "delivered_artifact_paths"):
         values = event.get(key)
         if isinstance(values, (list, tuple)):
             paths.extend(Path(value) for value in values if isinstance(value, str) and value)
+    return paths
+
+
+def _event_artifact_candidate_paths(event: dict[str, object]) -> list[Path]:
+    from nullion.artifacts import artifact_paths_from_output_descriptors
+
+    paths = _event_sent_paths(event)
     results = event.get("tool_results")
     for result in results if isinstance(results, list) else ():
         if not isinstance(result, dict) or result.get("status") != "completed":
@@ -245,29 +253,25 @@ def _event_artifact_candidate_paths(event: dict[str, object]) -> list[Path]:
     return list(dict.fromkeys(paths))
 
 
-def _historical_artifact_version(event, path):
-    """Use the original producer's digest, never a digest reconstructed later."""
-    if str(path) not in (event.get("artifact_paths") or ()):
-        return None
-    for result in reversed(event.get("tool_results") or ()):
-        if not isinstance(result, dict) or result.get("status") != "completed":
+def _with_versions_sent_then(event, refs):
+    """Add the digest of each file that this turn sent and that was not written since, whoever sent it and in whatever format."""
+    from nullion.artifacts import file_digest
+
+    sent, saved_at = set(), _parse_created_at(event.get("created_at"))
+    for path in _event_sent_paths(event) if refs else ():
+        try:
+            sent.add(str(path.expanduser().resolve()))
+        except (OSError, RuntimeError, ValueError):
             continue
-        output = result.get("output")
-        if not isinstance(output, dict) or output.get("artifact_path") != str(path):
+    for ref in refs:
+        try:
+            path = Path(ref["path"])
+            if (ref["availability"] == "available" and ref["path"] in sent
+                    and datetime.fromtimestamp(path.stat().st_mtime, UTC) <= saved_at):
+                ref["version"] = {"sha256": file_digest(path)}
+        except OSError:
             continue
-        receipt = output.get("action_receipt")
-        producer = result.get("invocation_id")
-        digest = output.get("pdf_sha256")
-        if (result.get("tool_name") in {"pdf_create", "pdf_edit"}
-                and isinstance(receipt, dict) and receipt.get("type") == "action_receipt"
-                and receipt.get("action") == result["tool_name"] and receipt.get("object_id") == str(path)
-                and isinstance(producer, str) and producer and output.get("artifact_producer_receipt_id") == producer
-                and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
-            return {"producer_invocation_id": producer, "sha256": digest}
-        # A later producer for this path supersedes earlier bytes.
-        if isinstance(receipt, dict):
-            return None
-    return None
+    return refs
 
 
 def _event_artifact_refs(event: dict[str, object]) -> list[dict[str, object]]:
@@ -296,8 +300,7 @@ def _event_artifact_refs(event: dict[str, object]) -> list[dict[str, object]]:
             descriptor = artifact_descriptor_for_path(path, artifact_root=roots.artifacts)
             availability = "available" if descriptor else "unverified" if path.exists() else "missing"
             refs.append({"type": "artifact", "name": path.name, "path": str(path),
-                         "extension": path.suffix.lower(), "availability": availability,
-                         **({"version": version} if (version := _historical_artifact_version(event, path)) else {})})
+                         "extension": path.suffix.lower(), "availability": availability})
         except (OSError, RuntimeError, ValueError):
             continue
     # Document references must survive a long run's internal image captures.
@@ -428,7 +431,7 @@ def _event_record(event: dict[str, object], *, index: int) -> dict[str, object]:
     if isinstance(context, str) and context.strip():
         record["context"] = context.strip()
     structured_refs = _structured_references_from_event(event)
-    artifact_refs = _event_artifact_refs(event)
+    artifact_refs = _with_versions_sent_then(event, _event_artifact_refs(event))
     if artifact_refs:
         record["artifact_refs"] = artifact_refs
         structured_refs.extend(artifact_refs)
@@ -1346,6 +1349,18 @@ class ConversationHistoryToolRegistry(ToolRegistryOverlay):
             )
         return self._delegate.invoke(invocation)
 
+
+
+def chat_tools(registry: object) -> ConversationHistoryToolRegistry | None:
+    """The layer that knows whose chat these tools serve. None outside a chat, such as in a scheduled job."""
+    while registry is not None and not isinstance(registry, ConversationHistoryToolRegistry):
+        registry = getattr(registry, "_delegate", None)
+    return registry
+
+
+def others_can_read_this_chat(registry: object) -> bool:
+    """Whether these tools serve a chat that other people can read, or whose owner is not proven."""
+    return (tools := chat_tools(registry)) is not None and bool(tools._blocked_tools)
 
 
 def with_conversation_history_tool(

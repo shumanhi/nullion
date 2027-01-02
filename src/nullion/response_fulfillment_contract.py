@@ -2285,11 +2285,15 @@ _MISSING_FILE_REPLIES = (
 
 # Nullion's own sentences about a file it was going to attach, exactly as the attachment replies build them.
 _DELIVERED_FILE_TEXT = re.compile(
-    r"^Done [—-] attached the requested artifact package:(?:\n\n(?:- .+(?:\n|$))*)?"
-    r"|^Done [—-] attached the requested artifacts: [^\n]+\.\nFiles: .+"
-    r"|^Done — fetched the URL and attached the requested file\."
-    r"|^Done [—-] attached the requested (?:[^.\n]|\.\w+ file)+\."
-    r"|^Created the requested (?:[^:.\n]|\.\w+ file)+:(?:(?:\n- `[^`\n]+`)+|[ \t]*$)(?:\n\nStill missing the requested [^\n]+\.)?", re.MULTILINE)
+    r"^(?:[^\w\s`*>#-]+ )?(?:"  # The chat may have put its emoji in front.
+    # A list of names counts only directly below such a caption. Elsewhere it can be part of an answer.
+    r"(?:Done [—-] a|A)ttached the requested (?:file|artifact)s?\.(?:\n+Attached files?:\n?(?:\n- [^\n]{1,48}(?=\n|$)){1,3})?"
+    r"|Done [—-] attached the requested artifact package:(?:\n\n(?:- .+(?:\n|$))*)?"
+    r"|Done [—-] attached the requested artifacts: [^\n]+\.\nFiles: .+"
+    r"|Done — fetched the URL and attached the requested file\."
+    r"|Done [—-] attached the requested (?:[^.\n]|\.\w+ file)+\."
+    r"|Created the requested (?:[^:.\n]|\.\w+ file)+:(?:(?:\n- `[^`\n]+`)+|[ \t]*$)(?:\n\nStill missing the requested [^\n]+\.)?"
+    r"|Attached \d+ files?\.(?=\s|$))", re.MULTILINE)
 
 
 def _is_only_a_file_note(answer, receipts) -> bool:
@@ -2304,7 +2308,6 @@ def answer_with_missing_file(answer, tool_results, *, default="", user_message=N
     """Keep an answer whose file cannot be delivered, with what happened to the file below it once."""
     from nullion.artifact_lifecycle import artifact_terminal_failure_reply, terminal_failure_is_reply
     from nullion.artifacts import split_media_reply_attachments
-    from nullion.chat_text import UserMessage, render_user_message
     from nullion.request_delivery_requirements import is_reviewed_partial_reply, reviewed_request_delivery_requirements
 
     answer = str(answer or "").strip()
@@ -2316,26 +2319,39 @@ def answer_with_missing_file(answer, tool_results, *, default="", user_message=N
     if is_reviewed_partial_reply(tool_results, answer):
         return answer
     reason = recorded or artifact_delivery_failure_reply(tool_results, default=default)
-    if reason:
-        from nullion.response_sanitizer import BROKEN_REPLY, _coerce_tool_results, is_raw_tool_payload_reply
-        # Neither raw tool text, its notice nor Nullion's own line about the attached file is an answer.
-        answer = split_media_reply_attachments(answer, is_safe_attachment_path=lambda _: False)[0] or ""
-        receipts = _coerce_tool_results(tool_results)
-        answer = "" if answer == BROKEN_REPLY or is_raw_tool_payload_reply(reply=answer, tool_results=receipts) else (
-            _DELIVERED_FILE_TEXT.sub("", answer).strip())
-    if not any(char.isalnum() for char in answer):
-        return reason or answer or None
-    if not reason:
-        return answer
+    return answer_above_file_note(answer, reason, tool_results) if reason else answer or None
+
+
+def answer_above_file_note(answer, note, tool_results, *, asks=False) -> str:
+    """The written answer with what Nullion says about its files below it, or only that. The one place that puts them together.
+
+    `asks`: the note is a question with numbers of its own. A number can mean only one menu, so the answer gives up its own.
+    """
+    from nullion.artifacts import split_media_reply_attachments
+    from nullion.chat_text import UserMessage, render_user_message
+    from nullion.request_delivery_requirements import is_reviewed_partial_reply
+    from nullion.response_sanitizer import BROKEN_REPLY, _coerce_tool_results, is_raw_tool_payload_reply
+
+    # Neither raw tool text, its notice nor Nullion's own line about the attached file is an answer.
+    answer = split_media_reply_attachments(str(answer or "").strip(), is_safe_attachment_path=lambda _: False)[0] or ""
+    receipts = _coerce_tool_results(tool_results)
+    answer = "" if answer == BROKEN_REPLY or is_raw_tool_payload_reply(reply=answer, tool_results=receipts) else (
+        _DELIVERED_FILE_TEXT.sub("", answer).strip())
+    if not any(char.isalnum() for char in answer) or is_reviewed_partial_reply(tool_results, note):
+        return note
     # Fulfillment may have closed the answer with its own reason for the same file.
-    given = {reason, *_MISSING_FILE_REPLIES, _failed_artifact_producer_setup_reply(tool_results), _missing_dependency_reply(tool_results)}
+    given = {note, *_MISSING_FILE_REPLIES, _failed_artifact_producer_setup_reply(tool_results), _missing_dependency_reply(tool_results)}
     body, _, last = answer.rpartition("\n\n")
     closed = " ".join(last.split()) in {" ".join(text.split()) for text in given if text}
     if _is_only_a_file_note(body if closed else answer, receipts):
-        return last if closed and last not in _MISSING_FILE_REPLIES else reason
-    if closed:
+        return last if closed and last not in _MISSING_FILE_REPLIES and not asks else note
+    if asks:
+        from nullion.markdown_tables import reserve_choice_numbers
+        from nullion.next_steps import split_menu
+        answer = reserve_choice_numbers(split_menu(body if closed else answer)[0])
+    elif closed:
         return answer
-    return render_user_message(UserMessage(paragraphs=(answer,), footer=reason))
+    return render_user_message(UserMessage(paragraphs=(answer,), footer=note)) if answer else note
 
 
 def _artifact_generation_not_started(results) -> bool:

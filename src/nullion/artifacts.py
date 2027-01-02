@@ -138,6 +138,13 @@ def history_artifact_reference_paths(tool_results) -> list[str]:
     return list(dict.fromkeys(paths))
 
 
+# Said with the plan too, since many models attach the file without naming it for its goal first.
+SAVED_FILE_WITH_ITS_FINDINGS = (
+    "When you send a saved file again, also give the main findings from the saved answer that it came with, and from when they are. "
+    "Naming only the topic is not enough. If that answer has no findings, or the user wants only the file, just say which file it is. "
+    "Add nothing that the saved answer does not say."
+)
+
 FOUND_FILES_KEY = "found_files_not_sent"
 
 
@@ -246,20 +253,9 @@ def hold_back_found_files(reply: str | None, artifacts, *, user_message: str, to
     if not held:
         return reply, artifacts, []
     marked[-1].output[FOUND_FILES_KEY] = sorted(held)
-    if scope_declares_message_only(tool_results):
-        # This plan already rules out every file that the request didn't make.
-        return reply, [path for path in artifacts if identity(path) not in held], []
-    lines, dropped = [], []
-    for line in (reply or "").splitlines():
-        directive = parse_media_directive_line(line)
-        if directive is None or identity(str(directive.path)) not in held:
-            lines.append(line)
-            continue
-        dropped.append(identity(str(directive.path)))
-        if directive.path.name not in (reply or "").replace(line, ""):
-            lines.append(f"`{directive.path.name}`")
+    text, dropped = reply_without_files(reply, lambda path: identity(str(path)) in held)
     kept = [path for path in artifacts if identity(path) not in held]
-    return ("\n".join(lines).strip() if dropped else reply), kept, list(dict.fromkeys(dropped))
+    return text, kept, list(dict.fromkeys(identity(str(path)) for path in dropped))
 
 
 def register_selected_existing_source_artifacts(*, reply: str, user_message: str, tool_results, artifact_roots,
@@ -724,9 +720,6 @@ def output_has_artifact_descriptors(output: object) -> bool:
 
 
 
-UNVERIFIED_ARTIFACT_PUBLICATION_REPLY = "I can’t verify that this request was completed."
-
-
 def scope_declares_message_only(tool_results: Iterable[object] | None) -> bool:
     """A validated message scope cannot be expanded by authored file paths."""
     from nullion.tools import normalize_tool_status
@@ -744,24 +737,64 @@ def scope_declares_message_only(tool_results: Iterable[object] | None) -> bool:
     return False
 
 
-def filter_message_scope_media_reply(reply: str, *, tool_results, approved_paths: Iterable[str]) -> str:
-    """Retain only authored media selected from the turn's artifact receipts."""
-    if not scope_declares_message_only(tool_results) or not media_candidate_paths_from_text(reply):
-        return reply
-    approved = {Path(path).expanduser().resolve() for path in filter_source_artifact_paths(approved_paths, tool_results)}
-    kept, matched, rejected = [], False, False
-    for line in reply.splitlines():
+NOT_ATTACHED = "`{}` (not attached)"
+
+
+def with_files_named_instead_of_sent(text: str, label: str = "", *, only=None) -> str:
+    """The text with its attachment lines taken out, and `label` with the file's name in their place.
+
+    `only` says which files, all of them without it. Words in front of an attachment on the same line stay.
+    """
+    lines: list[str] = []
+    for line in text.splitlines():
         directive = parse_media_directive_line(line)
-        if directive is None:
-            kept.append(line)
-        elif directive.path.expanduser().resolve() in approved:
-            matched = True
-            kept.append(line)
-        else:
-            rejected = True
-    if rejected:
-        return "\n".join(kept).strip() if matched else UNVERIFIED_ARTIFACT_PUBLICATION_REPLY
-    return reply
+        if directive is None or only is not None and not only(directive.path):
+            lines.append(line)
+            continue
+        words, name = directive.prefix.rstrip(), directive.path.name
+        mark = re.search(r"[`*_]*$", words)[0]
+        if mark and words.count(mark) % 2:
+            # Opened around the attachment and closed behind it.
+            words, name = words[:-len(mark)].rstrip(), name.removesuffix(mark)
+        lines.extend(part for part in (words, label.format(name) if label else "") if part)
+    return "\n".join(lines).strip()
+
+
+def reply_without_files(reply: str, outside) -> tuple[str, list[Path]]:
+    """The reply with the files that `outside` picks named as not attached, and those files. The one place for these words.
+
+    The note stands even if the answer names the file, because that can read as if it was sent.
+    """
+    from nullion.response_fulfillment_contract import _DELIVERED_FILE_TEXT
+
+    left_out = list(dict.fromkeys(directive.path for line in (reply or "").splitlines()
+                                  if (directive := parse_media_directive_line(line)) is not None and outside(directive.path)))
+    if not left_out:
+        return reply, []
+    several = len(left_out) > 3
+    text = with_files_named_instead_of_sent(reply, "" if several else NOT_ATTACHED, only=outside)
+    words = with_files_named_instead_of_sent(reply)
+    if not media_candidate_paths_from_text(text):
+        # Nothing is sent, so Nullion's own line about a delivered file is wrong.
+        text, words = (_DELIVERED_FILE_TEXT.sub("", part).strip() for part in (text, words))
+    if any(char.isalnum() for char in words):
+        return (f"{text}\n\n{len(left_out)} files were not attached." if several else text), left_out
+    names = f"{len(left_out)} files" if several else ", ".join(f"`{path.name}`" for path in left_out)
+    note = f"I found {names}, but didn't attach {'it' if len(left_out) == 1 else 'them'}."
+    sent = "\n".join(line for line in reply.splitlines()
+                     if (directive := parse_media_directive_line(line)) is not None and not outside(directive.path))
+    return f"{note}\n\n{sent}".strip(), left_out
+
+
+def name_files_outside_plan(reply: str, *, tool_results, approved_paths: Iterable[str]) -> tuple[str, list[Path]]:
+    """The answer with every file that a message-only plan doesn't cover named instead of sent, and those files.
+
+    The answer itself always stays.
+    """
+    if not scope_declares_message_only(tool_results) or not media_candidate_paths_from_text(reply):
+        return reply, []
+    approved = {Path(path).expanduser().resolve() for path in filter_source_artifact_paths(approved_paths, tool_results)}
+    return reply_without_files(reply, lambda path: path.expanduser().resolve() not in approved)
 
 
 def filter_source_artifact_paths(paths: Iterable[str], tool_results: Iterable[object]) -> list[str]:

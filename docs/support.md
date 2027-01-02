@@ -418,8 +418,8 @@ restart can invalidate a prepared tab even though its tracker record survives.
 ### Doctor reported repeated empty checks
 
 Doctor treats checks without a match and failed checks separately. An alert-only
-job that can't finish a check gets a notice at the first failure, other jobs after
-three failed runs in a row. A notice after 12 successful checks without a match is
+job that can't finish a check gets a notice at the first failure, a report job that runs at
+most once a day for each failed run, and other jobs after three failed runs in a row. A notice after 12 successful checks without a match is
 sent only if you turn it on for that job. Configure monitoring and the
 streak threshold per cron. No daily tracker-summary schedule is required.
 

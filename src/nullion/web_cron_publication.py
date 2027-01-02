@@ -34,6 +34,8 @@ from nullion.sqlite_connections import sqlite_connection
 
 logger = logging.getLogger(__name__)
 _RETRY_SECONDS = 1.0
+# The value of `cron_web_publication_pending` for a result that stands in the chat while only its records are still open.
+SHOWN = "shown"
 _RESULT_FIELDS = frozenset({
     "execution_outcome", "response_fulfilled", "response_presentation",
     "cron_report_failed", "cron_report_partial", "cron_run_failed", "cron_delivery_failed",
@@ -218,6 +220,8 @@ class WebCronPublication:
             else:
                 payload = self._prepared_payload(record)
             status = self._settle(run_id, payload)
+            if status != "deferred" and payload.get("records_open"):
+                result["cron_web_publication_pending"] = SHOWN
             if status == "saved":
                 result.pop("cron_pending_file_updates", None)
             return status
@@ -336,7 +340,10 @@ class WebCronPublication:
                     self.outbox.put(run_id, {"status": "rejected"})
                     return "failed"
             self._retry(run_id)
-            return "deferred"
+            if receipt is None:
+                return "deferred"
+            # It stands in the chat, so the person has it. Only the records still have to follow.
+            payload["records_open"] = True
         return "failed_published" if receipt.failed else "saved"
 
     def _current_job(self, job: CronJob) -> CronJob | None:

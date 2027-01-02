@@ -17,6 +17,7 @@ from .conversation_runtime import ConversationTurnDisposition
 
 CHOICE_EVENT = "conversation.dispatch_choice"
 CONTINUED_EVENT = "conversation.request_continued"
+SHOWN_EVENT = "conversation.reply_shown"
 _CONTINUED_LOCK = Lock()
 
 
@@ -644,11 +645,21 @@ def conversation_choice_event(store, conversation_id, message):
             if identity and _eligible(store, conversation_id, identity) else (None, 0))
 
 
+def record_shown_reply(store, conversation_id, turn_id, text):
+    """Save what the person gets if the app adds a question of its own to the saved answer. A number then means that question."""
+    store.add_conversation_event({"event_type": SHOWN_EVENT, "conversation_id": conversation_id, "turn_id": turn_id,
+                                  "shown_text": text, "created_at": datetime.now(timezone.utc).isoformat()})
+
+
 def _as_shown(store, conversation_id, turn):
     """This reply with the text and the choices that the person really got."""
     from nullion.table_delivery import text_shown_instead
 
     shown = text_shown_instead(store, conversation_id, turn.get("turn_id"))
+    if shown is None:
+        # Only the newest: it comes from an index, and a search for older ones would walk through the chat on each message.
+        shown = next((row.get("shown_text") for row in _events(store, conversation_id, SHOWN_EVENT, 1)
+                      if turn.get("turn_id") and row.get("turn_id") == turn["turn_id"]), None)
     if shown is None:
         return turn
     return {**{key: value for key, value in turn.items() if key not in {"numbered_choices", "choice_settings"}},

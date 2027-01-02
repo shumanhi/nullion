@@ -248,7 +248,8 @@ the failure reason. Evidence is never silently truncated to produce a match.
 A cron configured to alert only on matches continues to use the recurring
 scheduler. Its Doctor monitoring is separate from live-tracker error handling.
 Doctor sends one notice when an alert-only job can't finish a check, already at
-the first failure, because such a job is silent when all is well. Other jobs get
+the first failure, because such a job is silent when all is well. A report job that runs
+at most once a day gets one notice for each failed run. Other jobs get
 a notice after three failed runs in a row. When the job works again, Doctor says so.
 Under **Scheduled**, open **Details** of a job and choose **Tell me when it fails** to
 configure Doctor monitoring and the streak threshold. Without your own

@@ -45,6 +45,47 @@ def test_guard_receives_verified_creation_context_in_any_language(jobs, prompt):
         user_message=prompt, model_client=Model(), runtime_store=store, conversation_id='telegram:202') is None
 
 
+@pytest.mark.parametrize('tool,output', [
+    ('run_cron', {'id': 'watch-a', 'message': 'Started.', 'action_receipt': {'object_id': 'watch-a'}}),
+    ('run_cron', {'ids': ['watch-a', 'other'], 'started_results': [{'id': 'watch-a'}, {'id': 'other'}], 'action_receipt': {'object_type': 'cron'}}),
+    ('run_cron', {'action_receipt': {'object_id': 'watch-a'}, 'started_results': 'none'}), ('toggle_cron', {'id': 'watch-a', 'action_receipt': None})])
+def test_a_job_that_was_just_started_or_changed_can_be_meant(jobs, tool, output):
+    # Without its ID the person was asked which task they meant, and then saw the card that asks the same again.
+    store = RuntimeStore(); history(store, tool=tool, output=output)
+    assert _recent_scheduler_context(store, 'telegram:202', 'telegram:202')[0]['scheduler_object_ids'] == ['watch-a']
+    failed = RuntimeStore(); history(failed, tool=tool, output=output, status='failed')
+    assert _recent_scheduler_context(failed, 'telegram:202', 'telegram:202')[0]['scheduler_object_ids'] == []
+
+
+@pytest.mark.parametrize('sent,meant', [('watch-a', True), ('unknown', False), ('other', False), ('', False)])
+@pytest.mark.parametrize('prompt', ['Delete this.', 'これを削除して', 'Borra esto'])
+def test_the_result_message_of_a_run_still_names_its_job(jobs, sent, meant, prompt):
+    """The order of messages in a real try: created, started, the result as a message of its own, then the deletion."""
+    from nullion.cron_delivery import record_cron_delivery_chat_turn
+
+    store = RuntimeStore()
+    history(store, output={'id': 'watch-a', 'action_receipt': {'object_id': 'watch-a', 'action': 'created'}})
+    history(store, tool='run_cron', output={'id': 'watch-a', 'action_receipt': {'object_id': 'watch-a', 'action': 'started'}},
+            request='Run it now.', reply='Manual run started. The result comes to this chat.')
+    # The real producer writes the result, so a change of its fields shows here.
+    record_cron_delivery_chat_turn(store, SimpleNamespace(id=sent, name='Sensor watcher', workspace_id='workspace_admin'),
+        conversation_id='telegram:202', delivery_channel='telegram', delivery_target='202', delivered_text='hello', publication_id='run-1')
+    seen = []
+    class Model:
+        def create(self, **kw):
+            turns = json.loads(kw['messages'][0]['content'][0]['text'])['recent_conversation']
+            seen.append(turns)
+            # Like the real model: a newest message about nothing known is another subject.
+            known = 'watch-a' in turns[-1]['scheduler_object_ids']
+            return {'content': json.dumps({'authorized': known, 'target_id': 'watch-a', 'user_evidence': prompt,
+                'target_context_ref': turns[-1]['ref'], 'reason': 'authorized' if known else 'ambiguous_target'})}
+    result = scheduler_deletion_guard_result(ToolInvocation('cancel', 'delete_cron', 'telegram:202', {'id': 'watch-a'}),
+        user_message=prompt, model_client=Model(), runtime_store=store, conversation_id='telegram:202')
+    assert (result is None) is meant
+    assert len(seen[0]) == 3 and [turn['user_request'] for turn in seen[0]][-1] == ''
+    assert [(turn.get('sent_by'), turn.get('task_name')) for turn in seen[0]] == [(None, None)] * 2 + [('scheduled_task', 'Sensor watcher')]
+
+
 @pytest.mark.parametrize('context_ref', ['invented', 'recent:1', 1, ['recent:0']])
 def test_unverified_history_reference_cannot_authorize(jobs, context_ref):
     store = RuntimeStore(); history(store)

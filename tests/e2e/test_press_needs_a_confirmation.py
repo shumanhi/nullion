@@ -269,7 +269,7 @@ def shop(tmp_path, monkeypatch):
     made.close()
 
 
-TOOLS = ["browser_snapshot", "browser_click_element", "browser_run_js", "browser_click"]
+TOOLS = ["browser_snapshot", "browser_click_element", "browser_run_js", "browser_click", "browser_wait_for"]
 SCOPE = ("request_tool_scope", {
     "capabilities": ["web"], "tool_names": TOOLS, "required_tool_names": TOOLS[:2],
     "required_outcomes": [{"id": "buy", "description": "Kabel kaufen", "kind": "action"}]})
@@ -292,6 +292,29 @@ def test_a_one_click_purchase_waits_for_the_card_and_happens_once(shop):
         assert shop.bookings == [["one click"]]
 
 
+def test_a_model_that_presses_again_instead_of_asking_still_gives_the_card(shop):
+    from fastapi.testclient import TestClient
+
+    with TestClient(shop.app) as client:
+        card = shop.say(client, "Kauf das Kabel.", [SCOPE, ("browser_snapshot", {"url": shop.url}), PRESS, PRESS])
+        assert shop.bookings == [] and "1." in card and "Kaufen" in card and "4.20" in card, card
+        assert [row["output"]["failure_reason"] for row in shop.results("browser_click_element")] == ["confirmation_required"] * 2
+        # Once the press went out, two more tries give no second card: another yes could order twice.
+        text = shop.say(client, "1", [SCOPE, PRESS, PRESS, PRESS])
+        assert shop.bookings == [["one click"]] and "already pressed “Kaufen” once" in text and "1." not in text, text
+
+
+def test_a_price_that_changes_gives_a_card_also_if_the_model_only_presses_again(shop, monkeypatch):
+    from fastapi.testclient import TestClient
+    from tests.e2e import test_booking_goes_on_after_a_question as site
+
+    with TestClient(shop.app) as client:
+        shop.say(client, "Kauf das Kabel.", [SCOPE, ("browser_snapshot", {"url": shop.url}), PRESS, CARD])
+        monkeypatch.setattr(site, "PAGE", SHOP.replace(b"4.20", b"9.90"))
+        card = shop.say(client, "1", [SCOPE, ("browser_snapshot", {"url": shop.url}), PRESS, PRESS])
+        assert shop.bookings == [] and "1." in card and "9.90" in card, card
+
+
 def test_a_price_that_changes_after_the_card_needs_a_new_yes(shop, monkeypatch):
     from fastapi.testclient import TestClient
     from tests.e2e import test_booking_goes_on_after_a_question as site
@@ -305,6 +328,161 @@ def test_a_price_that_changes_after_the_card_needs_a_new_yes(shop, monkeypatch):
         assert "9.90" in held[0]["output"]["amounts"][0] and "1." in again
         shop.say(client, "1", [SCOPE, PRESS, "Gekauft, BK-42."])
         assert shop.bookings == [["one click"]]
+
+
+# A checkout that asks how to go on once the person has said yes. What the site answers to /state changes the page.
+SALON = """<main><h1>Lantern Cuts</h1><form onsubmit="return false"><p>Haircut with Mo</p><p>Sat, Jan 9 at 1:00 PM</p>
+<div>Total <b>$45.00</b></div><p>Free cancellation up to 24 hours before.</p><p>Held for <span id="clock">9:59</span></p>
+<label>Name <input autocomplete="name" value="Ana Test"></label><label>Phone <input type="tel" value="555 0100"></label>
+<p id="more"></p><button id="book" type="button">Book appointment</button><p id="receipt"></p></form></main>
+<div id="window" role="dialog"></div><script>
+let left = 599; setInterval(() => { left--; clock.textContent = Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0'); }, 1000);
+const poll = setInterval(() => fetch('/state').then(reply => reply.text()).then(text => {
+  const change = text.split('@' + '@')[1];
+  if (change) { clearInterval(poll); new Function(change)(); document.querySelector('h1').dataset.ready = 1; } }), 300);
+document.querySelector('#window').addEventListener('click', event => {
+  if (event.target.matches('button')) { document.querySelector('#window').innerHTML = ''; fetch('/book', {method: 'POST', body: '["guest"]'}); } });
+document.querySelector('#book').onclick = () => fetch('/book', {method: 'POST', body: '["booked"]'}).then(() => {
+  receipt.textContent = 'BK-42'; });
+</script>"""
+TERMS = [{"kind": "place", "text": "Lantern Cuts"}, {"kind": "time", "text": "Sat, Jan 9 at 1:00 PM"},
+         {"kind": "total", "text": "$45.00"}, {"kind": "cancellation", "text": "Free cancellation up to 24 hours before."}]
+BOOK = ("browser_click_element", {"role": "button", "name": "Book appointment"})
+# With another tool, because a second held press with the same tool already brings the card.
+BOOK_TOO = ("browser_click", {"selector": "#book"})
+
+
+def window(button="Continue as guest", more=""):
+    return f"document.querySelector('#window').innerHTML = `<h2>Sign in</h2><label>Email <input></label>{more}<button>{button}</button>`;"
+
+
+def booking_card(terms=TERMS):
+    return CARD[0], {**CARD[1], "browser_action_confirmation": {
+        "question": "Shall I book it?", "continue_label": "Book the haircut", "terms": terms, "days": ["2027-01-09", "2027-01-10"]}}
+
+
+def wait_a_moment():
+    time.sleep(1)
+    return {}
+
+
+LATER = ("browser_snapshot", wait_a_moment)
+
+
+def step(name="Continue as guest"):
+    return "browser_click_element", {"role": "button", "name": name}
+
+
+@pytest.mark.parametrize("change,presses,expected", [
+    # As on December 29: a window asks how to go on. One question is enough.
+    (window(), [step(), BOOK, BOOK], [["guest"], ["booked"]]),
+    ("", [BOOK, BOOK], [["booked"]]),
+    # A price in that window, another total, another time.
+    (window(more="<p>Guest fee $5.00</p>"), [step(), BOOK_TOO], []),
+    (window() + "document.querySelector('b').textContent = '$55.00';", [step(), BOOK_TOO], []),
+    ("document.querySelector('form p + p').textContent = 'Sat, Jan 9 at 2:00 PM';", [BOOK], []),
+    # A condition without a price, a detail that was not asked for, a box that is ticked already.
+    ("more.textContent = 'Late arrivals lose their booking.';", [BOOK], []),
+    ("more.innerHTML = '<label>Birthday <input></label>';", [BOOK], []),
+    ("more.innerHTML = '<label><input type=checkbox checked> Newsletter</label>';", [BOOK], []),
+    # Buttons that are never just a step, and a last button that reads differently.
+    (window("I agree and continue"), [step("I agree and continue"), BOOK_TOO], []),
+    (window("Add cover for $9"), [step("Add cover for $9"), BOOK_TOO], []),
+    # Another button with the same words and price, and a page that presses its last button itself a little later.
+    ("""document.querySelector('#book').insertAdjacentHTML('beforebegin', '<button type="button">Book appointment</button>');""", [
+        ("browser_click", {"selector": "form button:first-of-type"})], []),
+    (window() + "document.querySelector('#window').addEventListener('click', () => setTimeout(() => document.querySelector('#book').click(), 500));", [
+        step(), LATER, BOOK], [["guest"]]),
+    # A button on the way that would send the form of the last button.
+    ("more.innerHTML = '<button>Continue</button>';", [step("Continue")], []),
+    ("document.querySelector('#book').textContent = 'Book appointment and join';", [
+        ("browser_click_element", {"role": "button", "name": "Book appointment and join"})], []),
+])
+def test_one_yes_covers_a_whole_booking_until_something_changes(shop, monkeypatch, change, presses, expected):
+    from fastapi.testclient import TestClient
+    from tests.e2e import test_booking_goes_on_after_a_question as site
+
+    monkeypatch.setattr(site, "PAGE", SALON.encode())
+    with TestClient(shop.app) as client:
+        card = shop.say(client, "Book the haircut.", [SCOPE, ("browser_snapshot", {"url": shop.url}), BOOK, booking_card()])
+        for shown in ("Lantern Cuts", "Sat, Jan 9 at 1:00 PM", "$45.00", "Free cancellation", "Ana Test", "555 0100", "Book appointment", "1."):
+            assert shown in card, card
+        assert "couldn't check Sun, Jan 10, 2027" in card and "Jan 9, 2027" not in card, card  # The page shows only the other day.
+        assert shop.bookings == []
+        monkeypatch.setattr(site, "PAGE", (SALON + f"<template>@@{change or 'void 0'}@@</template>").encode())
+        booked = ["booked"] in expected
+        end = "Booked, BK-42." if booked else booking_card([{"kind": "place", "text": "Lantern Cuts"}])
+        reply = shop.say(client, "1", [SCOPE, ("browser_wait_for", {"selector": "h1[data-ready]"}), *presses, end])
+        assert shop.bookings == expected, (shop.bookings, shop.results("browser_click_element"))
+        rows = [row["output"] for row in shop.results("browser_click_element")]
+        if BOOK_TOO in presses:  # The yes is used up, so the last button is held as well.
+            assert shop.results("browser_click")[0]["output"]["failure_reason"] == "confirmation_required"
+        if booked:
+            assert rows[-1]["failure_reason"] == "confirmation_required"  # The last button works once.
+        else:
+            held = [*rows, *(row["output"] for row in shop.results("browser_click"))][len(expected)]
+            assert held["failure_reason"] == "confirmation_required" and held["confirmation_ended"], rows
+            assert "1." in reply, reply
+
+
+@pytest.mark.parametrize("before,after,press,done", [
+    # The held button is the first one. Another time is never covered, also if its row moved up to the same place.
+    (["19:00", "20:00"], ["19:00", "20:00"], 1, False), (["19:00", "20:00"], ["19:00", "20:00"], 0, True),
+    (["19:00", "20:00"], ["20:00"], 0, False), (["19:00", "20:00", "21:00"], ["20:00", "21:00"], 0, False),
+    (["19:00", "20:00"], ["19:00"], 0, True), (["19:00", "20:00", "21:00"], ["21:00", "19:00"], 1, True),
+    (["19:00"], ["19:00"], 0, True), (["19:00"], ["19:00", "20:00"], 0, False),
+    # Rows that read the same, or say nothing.
+    (["Table", "Table"], ["Table", "Table"], 0, True), (["Table", "Table"], ["Table", "Table"], 1, False),
+    (["Table", "Table", "Table"], ["Table", "Table"], 0, False), (["", ""], ["", ""], 1, False), (["", ""], ["", ""], 0, True), (["", ""], [""], 0, False),
+])
+def test_a_yes_for_one_of_several_equal_buttons_is_only_for_that_one(before, after, press, done):
+    """Every button has the same words and the same price."""
+    from nullion.plugins.browser_plugin.press_guard import arm_script, verdict_script
+
+    def rows(texts):
+        return "".join(f"<div><p>{row}</p><button>Reserve</button></div>" for row in texts)
+
+    async def step(page):
+        await page.evaluate("document.addEventListener('click', event => sent.push('pressed'))")
+        await page.evaluate(arm_script())
+        await page.locator("button").first.click(force=True)
+        held = (await page.evaluate(verdict_script()))["held"]
+        assert held["place"] and await page.evaluate("sent") == []
+        await page.evaluate("html => { document.querySelector('#rows').innerHTML = html; }", rows(after))
+        await page.evaluate(arm_script(allowed=True, confirmed=held))
+        await page.locator("button").nth(press).click(force=True)
+        return bool((await page.evaluate(verdict_script()))["held"]), await page.evaluate("sent")
+    held, sent = asyncio.run(on_page(f'<p>$20.00 each</p><main id="rows">{rows(before)}</main>', "/item", step))
+    assert (held, bool(sent)) == (not done, done), (held, sent)
+
+
+def test_a_script_ends_the_watch_of_a_yes():
+    """After it nobody knows what the page did by itself, so the next press needs a new yes."""
+    from nullion.plugins.browser_plugin.press_guard import arm_script
+
+    async def step(page):
+        live = []
+        for script in (arm_script(between={"url": page.url, "place": "x", "shown": []}, watched=300), arm_script(script=True)):
+            assert (await page.evaluate(script))["armed"]
+            live.append(await page.evaluate("window[Symbol.for('nullion.press')].live"))
+        return live
+    assert asyncio.run(on_page('<button id="x">Next</button>', "/item", step)) == [True, False]
+
+
+def test_a_term_that_the_page_does_not_show_gives_no_card(shop, monkeypatch):
+    from fastapi.testclient import TestClient
+    from tests.e2e import test_booking_goes_on_after_a_question as site
+
+    monkeypatch.setattr(site, "PAGE", SALON.encode())
+    with TestClient(shop.app) as client:
+        card = shop.say(client, "Book the haircut.", [
+            SCOPE, ("browser_snapshot", {"url": shop.url}), BOOK,
+            booking_card([{"kind": "total", "text": "$40.00"}]), booking_card([{"kind": "place", "text": "Lantern Cuts"}])])
+        assert any("does not show these texts: $40.00" in seen for seen in shop.seen)
+        assert "No total was named here" in card and "$45.00" in card and shop.bookings == []
+        # "Stop" books nothing, and a later press asks again.
+        shop.say(client, "2", [])
+        assert shop.bookings == []
 
 
 def test_a_press_that_lands_on_the_next_page_is_held_there(shop, monkeypatch):

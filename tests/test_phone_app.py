@@ -326,6 +326,7 @@ def test_a_restart_ends_what_was_running(runtime, store):
     from nullion.phone_chat import INTERRUPTED, close_interrupted_requests, history
 
     store.begin("phone:1", "admin")
+    store.saved("phone:1")
     assert history(runtime, store, "admin")["running"] == ["phone:1"]
     close_interrupted_requests(store)
     assert history(runtime, store, "admin")["running"] == [] and chat("admin") == [("bot", INTERRUPTED)]
@@ -569,7 +570,7 @@ def test_a_new_chat_puts_the_old_one_away_and_both_belong_to_the_person(runtime,
     new = store.current_chat("member_ana")
     assert new.startswith("phone:member_ana:chat:") and get_chat_store().get_conversation("phone:member_ana")["status"] == "archived"
     assert app.link.got("member_ana-2", "history")[-1] | {"approvals": []} == {
-        "t": "history", "chat": new, "messages": [], "more": None, "approvals": [], "running": [], "choices": [], "can_reply": True}
+        "t": "history", "chat": new, "messages": [], "more": None, "approvals": [], "running": [], "choices": [], "can_reply": True, "voice": False}
     assert users.member_principal(new) == "user:member_ana" and not users.is_owner_chat(new, SETTINGS)
     ana(t="say", id="phone:2", text="Green boats")
     assert [m["text"] for m in history(runtime, store, "member_ana")["messages"]] == ["Green boats", "All done."]
@@ -823,3 +824,23 @@ def test_the_app_has_the_colors_of_the_web_app():
                   "--option", "--code-bg", "--round")
         shared = {name: value for name, value in colors(ours).items() if not name.startswith(layers)}
         assert shared and shared.items() <= colors(theirs).items()
+
+
+def test_a_job_started_in_another_app_shows_as_running_until_it_ends(runtime, store, monkeypatch):
+    from nullion.app_deliveries import app_deliveries_for
+
+    app, deliveries = phone_app(runtime, store), app_deliveries_for(runtime)
+    monkeypatch.setattr(type(deliveries), "running_in", lambda self, of: dict(running) if of == "phone:admin" else {})
+    running = {"run-1": "Running: Preise"}
+
+    async def look():
+        for user_id in ("admin", "admin", "member_ana"):
+            await app._show_running(user_id)
+        assert app.link.got("admin", "status") == [{"t": "status", "turn": "task:run-1", "text": "Running: Preise"}]
+        await app.show_chat("admin", phone="key-admin")
+        assert len(app.link.got("admin", "status")) == 2, "The app was opened again"
+        running.clear()
+        await app._show_running("admin")
+        assert app.link.got("admin", "status")[-1]["text"] == "" and not app.link.got("member_ana", "status")
+
+    asyncio.run(look())

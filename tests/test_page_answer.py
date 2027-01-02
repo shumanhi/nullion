@@ -1100,6 +1100,57 @@ def test_a_former_price_and_its_saving_belong_to_the_price_beside_them(now, savi
         assert shown(found, 'Preis') == f'{said} ({EARBUDS})'
 
 
+LUNE, SOLEIL = 'Hôtel Lune', 'Hôtel Soleil'
+
+
+def rate_card(name, night, was, total):
+    return f'{name}\n${night} nightly\n${was}\nThe previous price was ${was}, see details of the standard rate.\n${total} total\nWe have 1 left'
+
+
+TWO_CARDS = f'{rate_card(LUNE, 93, 163, 144)}\n{rate_card(SOLEIL, 80, 150, 120)}'
+JAPANESE_CARDS = '月の宿\n¥9,300 1泊\n¥16,300\n以前の料金は¥16,300でした。詳細を見る\n¥14,400 合計\n残り1室\n山の宿\n¥8,000'
+
+
+@pytest.mark.parametrize('text,headings,name,price,kept', [
+    (TWO_CARDS, (LUNE, SOLEIL), LUNE, '$144', True),
+    (JAPANESE_CARDS, ('月の宿', '山の宿'), '月の宿', '¥14,400', True),
+    # The next card, a page without headings, and a last card whose end is unknown.
+    (TWO_CARDS, (LUNE, SOLEIL), LUNE, '$120', False),
+    (TWO_CARDS, (), LUNE, '$144', False),
+    (TWO_CARDS, (LUNE, SOLEIL), SOLEIL, '$120', False),
+    (JAPANESE_CARDS, ('月の宿', '山の宿'), '月の宿', '¥8,000', False),
+    # A new price with words leaves it in doubt, unless the later price is what the saving leaves of the former one.
+    (f'{LUNE}\n$19 off\n$93 nightly\n$163\nThe previous price was $163, see details.\n$144 total\n{SOLEIL}\n$80', (LUNE, SOLEIL), LUNE, '$144', True),
+    ('月の宿\n¥1,900 割引\n¥9,300 1泊料金\n¥16,300\n以前の料金は¥16,300でした。\n¥14,400 合計\n山の宿\n¥8,000', ('月の宿', '山の宿'), '月の宿', '¥14,400', True),
+    ('月の宿\n¥1,900 割引\n¥9,300 1泊料金\n¥16,300\n¥14,400 合計\n山の宿\n¥8,000', ('月の宿', '山の宿'), '月の宿', '¥14,400', False),
+    (f'{LUNE}\n$19 off\n$93 nightly\n$163\n$145 total\n{SOLEIL}\n$80', (LUNE, SOLEIL), LUNE, '$145', False),
+    (f'{LUNE}\n$93\nBreakfast $12\n$9\n{SOLEIL}\n$80', (LUNE, SOLEIL), LUNE, '$9', False),
+    (f'{LUNE}\n$93\nSuite $150 $140\n{SOLEIL}\n$80', (LUNE, SOLEIL), LUNE, '$140', False),
+    (f'{LUNE}\n$93\n$163\nvorher $163, Suite $150\n$140\n{SOLEIL}\n$80', (LUNE, SOLEIL), LUNE, '$140', False),
+    (f'{LUNE}\n$100\nFrühstück $20\nSauna\n$80\n{SOLEIL}\n$70', (LUNE, SOLEIL), LUNE, '$80', False),
+    (f'{LUNE}\n$100\nFrühstück $20\n$80\n{SOLEIL}\n$70', (LUNE, SOLEIL), LUNE, '$80', False),
+    # Another thing in the same card, with and without a heading of its own.
+    (f'{LUNE}\n$93\nPasst dazu: Frühstück\n$9\n{SOLEIL}\n$80', (LUNE, SOLEIL), LUNE, '$9', False),
+    (f'{LUNE}\n$93\nFrühstück $12\nSauna\n$9\n{SOLEIL}\n$80', (LUNE, SOLEIL), LUNE, '$9', False),
+    (f'{LUNE}\n$93\n$20 Frühstück\n$9\n{SOLEIL}\n$80', (LUNE, 'Frühstück', SOLEIL), LUNE, '$9', False),
+    # A heading without lines of its own, and a name that also stands alone somewhere else.
+    (TWO_CARDS, (LUNE, 'Zimmer', SOLEIL), LUNE, '$144', False),
+    (f'{TWO_CARDS}\n{LUNE}\nKontakt', (LUNE, SOLEIL), LUNE, '$144', False)])
+def test_a_later_price_in_a_card_is_the_items_if_the_pages_headings_enclose_it(text, headings, name, price, kept):
+    pages = read(page(text, title='Liste', headings=[{'level': 3, 'text': heading} for heading in headings]))
+    found = answer(plan(NOTE, PRICE), [item(name, ('price', price, 'P1', price), ('note', name, 'P1', name))], pages)
+    assert any(shown(entry, 'Preis') for entry in found) == kept
+
+
+@pytest.mark.parametrize('price,where', [('$29', 'price_on_another_page'), ('$31', 'price_on_no_page')])
+def test_a_price_that_the_cited_page_lacks_is_recorded_without_its_words(price, where):
+    stats = {}
+    pages = read(page(f'{LUNE}\n$144 total', title=LUNE), page(f'{LUNE}\n$29 due', url=SITE + 'b', title=LUNE))
+    answer(plan(NOTE, PRICE), [item(LUNE, ('price', f'{price} due', 'P1', '$144 total'), ('note', LUNE, 'P1', LUNE))], pages, stats=stats)
+    assert stats['unsupported_entries'][where] == 1
+    assert price not in str(stats)
+
+
 def test_two_neighbors_that_happen_to_differ_by_the_own_price_lend_nothing():
     pages = read(page('Trail Runner\n$100\nWool Socks\n$20\nLeather Bag\n$120', title='Shoes'))
     found = answer(plan(NOTE, PRICE), [item('Trail Runner', ('price', '$120', 'P1', 'Leather Bag\n$120'), ('note', 'Shoe', 'P1', 'Trail Runner'))], pages)

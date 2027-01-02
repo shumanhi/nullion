@@ -1228,6 +1228,7 @@ class _WorkerRows:
     notes: dict[str, str] = dataclass_field(default_factory=dict)  # Whom the row is not confirmed for.
     general: set[str] = dataclass_field(default_factory=set)  # Rows about the whole page, such as the chosen date.
     doubts: dict[str, int] = dataclass_field(default_factory=dict)  # A number for each text whose row nothing ties to an item.
+    said: dict[str, str] = dataclass_field(default_factory=dict)  # The visit's open point that only repeats the doubt in the head of this row.
 
 
 @dataclass(eq=False)
@@ -1292,6 +1293,15 @@ class Page:
         turns = chain.from_iterable(zip_longest(*(islice(places, PASSAGES_SHOWN) for places in found)))
         return [{'start': start, 'end': end} for start, end in dict.fromkeys(filter(None, turns))]
 
+    def whole_parts(self):
+        """The fields that the writer gets whole, in the order in which the page's room is given out."""
+        used = 0
+        for pointer, text in self.parts:
+            if not self.names_itself(pointer):
+                used += len(text)
+                if used <= self.shown:
+                    yield pointer
+
     def names_itself(self, pointer):
         """Titles and page data stand in the head of a page, not in its text."""
         return bool(pointer.rpartition('/')[2] in _TITLE_FIELDS and self.title_pointer) or '/structured_metadata/' in pointer
@@ -1313,7 +1323,7 @@ class Page:
         known = self.__dict__.setdefault('_values', {})
         if (pointer, names) not in known:
             main = text is self.texts[0][1]
-            known[pointer, names] = Values(text, names, cards=self.cards if main else (), title=self.title, address=self.url)
+            known[pointer, names] = Values(text, names, cards=self.cards if main else (), headings=self.headings if main else (), title=self.title, address=self.url)
         return known[pointer, names]
 
     @cached_property
@@ -1345,6 +1355,31 @@ class Page:
         entry = urlsplit(links[0]).hostname == urlsplit(self.url).hostname and any(
             isinstance(link, dict) and link.get('url') == links[0] and link.get('heading_link') for link in self.document.get('links') or ())
         return not coverage.get('entries_truncated' if entry and 'entries_truncated' in coverage else 'truncated')
+
+    @cached_property
+    def headings(self):
+        """(start, end, whether it stands there only once) of every heading that the page marks, in page order.
+
+        Each needs lines of its own in the text. If one has none, the borders are unknown and there are no headings.
+        """
+        if not self.texts:
+            return ()
+        text, found, end = self.texts[0][1], [], 0
+
+        def alone(at, name):
+            first, last = text.span(at, at + len(name))
+            return not text.raw[text.raw.rfind('\n', 0, first) + 1:first].strip() and not text.raw[last:].partition('\n')[0].strip()
+
+        for row in self.document.get('headings') or ():
+            if not (name := plain(str(row.get('text') or '')).strip() if isinstance(row, dict) else ''):
+                continue
+            places = [match.start() for match in re.finditer(re.escape(name), text.plain) if alone(match.start(), name)]
+            at = next((at for at in places if at >= end), None)
+            if at is None:
+                return ()
+            end = at + len(name)
+            found.append((at, end, len(places) == 1))
+        return tuple(found)
 
     @cached_property
     def cards(self):
@@ -1544,7 +1579,7 @@ def _worker_pages(result):
     """What a browser worker read, one page per address: each row with its item, exactly as the page shows it.
 
     The worker's own name for a row is shown beside it, but it's no text of the page and can't be quoted."""
-    from nullion.plugins.browser_plugin.item_state import CONFIRMED, DOUBTED
+    from nullion.plugins.browser_plugin.item_state import CONFIRMED, DOUBTED, unconfirmed_note
     from nullion.search_coverage import public_source_url
     from nullion.source_observation_contract import _capture_bindings, observation_relationships
 
@@ -1592,6 +1627,8 @@ def _worker_pages(result):
                 doubt = f', the page does not show what this belongs to, neither {note} nor anything else' if note and row.get('semantic_role') == 'context' \
                     else f', not confirmed for {note}' if note else ''
                 worker.heads[pointer] = f"({label}{of}{doubt})"
+                if note:
+                    worker.said[pointer] = unconfirmed_note(row.get('label'), note)
             if doubted and not known:
                 about = ', '.join(filter(None, [' '.join(str(row.get('label') or '').split()), note and f'seen with {note}']))
                 worker.seen[pointer] = f'({about}) ' if about else ''
@@ -1769,8 +1806,6 @@ class PageEvidence:
         usable = [row for row in results if source_completed(row) and eligible_public_source_receipt(row)
                   and row.tool_name != 'web_search'
                   and (retained or not (row.response_requirements or {}).get('_retained_observation'))]
-        # What a visit to a website could not settle, in its own words.
-        self.left_open = partial_source_report_disclosures(usable)
         order = {row.invocation_id: index for index, row in enumerate(results)}
         opened = {row.invocation_id: or_else(lambda: set(observed_source_urls(row.output, tool_name=row.tool_name)), set(),
                                              what=f'A result of {row.tool_name}') for row in usable}
@@ -1818,6 +1853,10 @@ class PageEvidence:
             page.more_links = len(named) - len(page.links)
         if addresses:
             self._fit_addresses(limit)
+        # A doubted row shows its doubt where it stands. Said again without its page, it reads as if it were about the same detail elsewhere too.
+        # The point of a row that has no room stays.
+        said = {(page.invocation_id, page.worker.said.get(pointer)) for page in self.pages if page.worker for pointer in page.whole_parts()}
+        self.left_open = partial_source_report_disclosures(usable, said)
         self.by_id = {page.id: page for page in self.pages}
         led = {row.invocation_id: moved for row in usable if isinstance(row.output, dict)
                and isinstance(moved := row.output.get('read_on_another_site'), dict)}
@@ -2161,6 +2200,11 @@ class PageEvidence:
             return found
         written = as_on_the_page(quote, [text.raw for _, text in page.texts])
         return self._places(page, written) if written and written != quote else []
+
+    def shows_prices(self, said):
+        """Whether one text of any page that was read shows every price of these words."""
+        prices = _amounts(plain(said))
+        return any(all(_among(price, text.amounts) for price in prices) for page in self.pages for _, text in page.texts)
 
     def _places(self, page, quote):
         """Where a page shows a quote: (pointer, text, plain span). A quote cut with dots or joined from rows needs all its pieces."""
@@ -3680,6 +3724,9 @@ def _project_item(row, evidence, native, outcomes, slots, today, zone, landed, s
             continue
         # A pick or a summary compares items, so it can name the price of another one too.
         proof = check.prove({**fact, 'verdict': specs[fact['field']].get('presentation') == 'synthesis'}, allowed)
+        if 'price_not_on_page' in (proof, getattr(proof, 'doubt', None)):
+            # These records outlive a deleted chat. So they say where the price was, and not what the writer wrote.
+            stats['price_on_another_page' if evidence.shows_prices(fact['text']) else 'price_on_no_page'] += 1
         if isinstance(proof, str):
             issues.setdefault(fact['field'], proof)
             refused.setdefault(fact['field'], []).append(fact['text'])

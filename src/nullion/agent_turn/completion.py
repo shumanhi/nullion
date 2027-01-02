@@ -41,6 +41,8 @@ from nullion.agent_turn.policy import (
 from nullion.agent_turn.receipts import _mixed_manual_cron_receipt
 from nullion.agent_turn.resources import _browser_resource, _keep_browser_page
 from nullion.agent_turn.selection import (
+    VERSIONS_UNCLEAR,
+    _answer_above_file_note,
     _artifact_selection_update,
     _introduced_files,
     _select_turn_delivery_paths,
@@ -380,6 +382,7 @@ class _TurnCompletion:
         self._prepare_content()
         if self.composes_first:
             self._bring_back_held_answer()
+        self._bring_back_unrepaired_draft()
         self._hold_back_found_files()
         self._apply_producer_status()
         self._apply_action_receipts()
@@ -464,6 +467,14 @@ class _TurnCompletion:
                       "response_presentation": {key: value for key, value in presentation.items() if key not in dropped}}
         if self.composes_first:
             self.state["completion_interruption"] = dict.fromkeys(self.state["completion_interruption"], False)
+
+    def _bring_back_unrepaired_draft(self):
+        """The one call that should word an answer without its files failed. The answer from before, without them, stands."""
+        if self.state.get("message_only_reply_repair") == "pending" and not self.suspended_for_approval and (
+                self.model_timed_out or self.model_response_failed or self.reached_iteration_limit):
+            self.final_text = self.completion_failure_reply = self.state["message_only_reply_draft"]
+            self.native_failure_reply = None
+            self.response_fulfilled = False
 
     def _hold_back_found_files(self):
         """A turn that ends early skips the normal finish. A file it only found still stays where it is."""
@@ -1058,7 +1069,8 @@ class _TurnCompletion:
                 # Stopping production does not discard completed files. One final
                 # read-only choice may select them; it cannot reopen production.
                 selection = _artifact_selection_update(
-                    self.state, self.state["artifacts"], "The prepared files are ready for delivery."
+                    self.state, self.state["artifacts"], "The prepared files are ready for delivery.",
+                    answer=self.final_text,
                 )
                 return {
                     **self.state,
@@ -1071,9 +1083,11 @@ class _TurnCompletion:
             if ambiguous or _agent_turn_was_cancelled(self.state):
                 selected = []
                 if ambiguous and not self.suspended_for_approval:
-                    self.final_text = self.completion_failure_reply = (
-                        "I created files, but couldn't confirm which final versions to deliver."
-                    )
+                    # After a failed model call the text is about that failure. An answer from before it comes first.
+                    failed = self.model_timed_out or self.model_response_failed
+                    answer = failed and self.state.get("artifact_selection_answer") or self.final_text
+                    self.final_text = self.completion_failure_reply = _answer_above_file_note(
+                        self.state, answer, VERSIONS_UNCLEAR)
                     self.response_fulfilled = False
             self.state = {**self.state, "artifacts": selected}
             record_delivery_manifest(

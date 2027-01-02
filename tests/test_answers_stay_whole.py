@@ -207,3 +207,20 @@ def test_a_field_of_a_connector_result_never_replaces_the_answer(field, nested):
 ])
 def test_a_page_read_in_the_browser_changes_no_spaces_in_the_answer(answer):
     assert sanitize_user_visible_reply(user_message='q', reply=answer, tool_results=EVIDENCE['page']) == answer
+
+
+@pytest.mark.parametrize("reply,raw", [
+    ({"matches": ["/Users/a/uno.pdf", "/Users/a/dos.pdf"], "search_contents": False}, True), ({"matches": ["/Users/a/dos.pdf"]}, True),
+    ({"detail": {"mode": "名前"}, "truncated": False}, True), ({"truncated": False}, False), ({"matches": []}, False),
+    ({"matches": ["uno.pdf"]}, False), ({"archivos": ["/Users/a/uno.pdf"]}, False), ({"matches": ["/Users/a/uno.pdf"], "total": 2}, False)])
+def test_a_piece_of_what_a_tool_returned_is_no_answer(reply, raw):
+    import json
+
+    from nullion.response_sanitizer import is_raw_tool_payload_reply
+    from nullion.tools import ToolResult
+
+    found = ToolResult("find", "file_search", "completed", {
+        "matches": ["/Users/a/uno.pdf", "/Users/a/dos.pdf"], "search_contents": False, "truncated": False, "detail": {"mode": "名前"}})
+    for text in (json.dumps(reply), f"```json\n{json.dumps(reply)}\n```"):
+        assert is_raw_tool_payload_reply(reply=text, tool_results=[found]) is raw
+        assert is_raw_tool_payload_reply(reply=f"Uno: {text}", tool_results=[found]) is False

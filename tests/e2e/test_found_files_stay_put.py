@@ -4,6 +4,7 @@ Real search, file writer, chat, SQLite, job runner and Telegram upload. Only the
 """
 import asyncio
 import os
+import re
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -83,7 +84,7 @@ def _world(tmp_path, monkeypatch, conversation, scenario, style, files, evidence
     return runtime, registry, Model(), new
 
 
-def _send(runtime, registry, model, prompt, conversation, platform):
+def _send(runtime, registry, model, prompt, conversation, platform, turn_id=None, reply_context=None):
     from nullion.agent_orchestrator import AgentOrchestrator
 
     runtime.active_tool_registry, runtime.model_client = registry, model
@@ -101,7 +102,8 @@ def _send(runtime, registry, model, prompt, conversation, platform):
     from nullion.messaging_turn_graph import PlatformChatRequest, run_platform_chat_request
 
     response = run_platform_chat_request(runtime, PlatformChatRequest(
-        text=prompt, conversation_id=conversation, platform=platform, chat_id=chat_id,
+        text=prompt, conversation_id=conversation, platform=platform, chat_id=chat_id, turn_id=turn_id, request_id=turn_id,
+        reply_context=reply_context,
         settings=NullionSettings(telegram=TelegramSettings(bot_token='123456:abcdefghijklmnopqrstuvwxyz',
                                                           operator_chat_id='90210', chat_enabled=True)),
         agent_orchestrator=orchestrator, allow_mini_agents=False, append_activity_trace=False))
@@ -226,3 +228,165 @@ def test_a_job_sends_its_report_and_not_what_it_found(tmp_path, monkeypatch, lan
         job, conversation, label='Scheduled task', orchestrator=AgentOrchestrator(model_client=model), runtime=runtime,
         tool_registry=registry, settings=SimpleNamespace(enabled_skill_packs=()), record_event=lambda *args, **extra: None)
     assert [Path(path).name for path in cron_delivery_artifact_paths_from_result(result)] == [new.name], result
+
+
+@pytest.mark.parametrize('language', ['de', 'ja'])
+def test_an_answer_stays_above_the_question_about_a_large_file(tmp_path, monkeypatch, language):
+    monkeypatch.setenv('NULLION_TELEGRAM_ATTACHMENT_UPLOAD_LIMIT_BYTES', '5')
+    runtime, registry, model, _ = _world(tmp_path, monkeypatch, 'telegram:90210', 'make', 'name', [OLD], None)
+    visible, sent = _send(runtime, registry, model, MAKE[language], 'telegram:90210', 'telegram')
+    assert sent == {} and 'Neu' in visible and 'upload limit' in visible, visible
+    assert visible.index('Neu') < visible.index('upload limit')
+
+
+def _write_three_files(model, new, answer):
+    create, names = model.create, [new] + [new.with_name(f'neu-{number}.csv') for number in (2, 3)]
+
+    def three_files(**kwargs):
+        reply = create(**kwargs)
+        for block in list(reply['content']):
+            if 'MEDIA:' in str(block.get('text')):
+                block['text'] = f'{answer}\n\n' + '\n'.join(f'**Teil {path.stem}**\nMEDIA:{path}' for path in names)
+            if block.get('name') == 'file_write':
+                reply['content'] += [{**block, 'id': path.stem, 'input': {**block['input'], 'path': str(path)}} for path in names[1:]]
+        return reply
+
+    model.create = three_files
+
+
+@pytest.mark.parametrize('activity', [False, True])
+@pytest.mark.parametrize('limit', ['5', '5000'])
+@pytest.mark.parametrize('language', ['de', 'ja'])
+def test_many_files_are_asked_about_once_below_the_answer(tmp_path, monkeypatch, language, limit, activity):
+    monkeypatch.setenv('NULLION_TELEGRAM_ATTACHMENT_UPLOAD_LIMIT_BYTES', limit)
+    monkeypatch.setenv('NULLION_MAX_AUTOMATIC_ATTACHMENT_BATCH', '2')
+    runtime, registry, model, new = _world(tmp_path, monkeypatch, 'telegram:90210', 'make', 'name', [OLD], None)
+    _write_three_files(model, new, 'Antwort.')
+    if activity:
+        from nullion import run_activity
+        monkeypatch.setattr(run_activity, 'append_activity_trace_to_reply', lambda reply, **_: f'{reply}\n\nSpur')
+    visible, sent = _send(runtime, registry, model, MAKE[language], 'telegram:90210', 'telegram')
+    assert sent == {} and visible.count('I prepared') == 1, visible
+    assert visible.index('Antwort') < visible.index('I prepared'), visible
+    assert ('upload limit' in visible) == (limit == '5') and ('Spur' in visible) == activity, visible
+
+
+@pytest.mark.parametrize('language', ['de', 'ja'])
+def test_an_answer_stays_if_the_right_version_is_unclear(tmp_path, monkeypatch, language):
+    from tests.e2e.test_quoted_reply_review_and_cleanup import call
+
+    runtime, registry, model, new = _world(tmp_path, monkeypatch, 'telegram:90210', 'make', 'name', [OLD], None)
+    create = model.create
+
+    def two_versions(**kwargs):
+        if 'select_artifact_delivery' in {row['name'] for row in kwargs.get('tools') or ()}:
+            return call('select_artifact_delivery', {'status': 'unclear', 'selected_ids': [], 'reason': 'x', 'required_html_variants': []})
+        reply = create(**kwargs)
+        for block in list(reply['content']):
+            if 'MEDIA:' in str(block.get('text')):  # The answer doesn't say which of the two it means.
+                block['text'] = '\n'.join(line for line in block['text'].splitlines() if not line.startswith('MEDIA:'))
+            if block.get('name') == 'file_write':
+                reply['content'].append({**block, 'id': 'second', 'input': {**block['input'], 'path': str(new.with_name('neu-2.csv'))}})
+        return reply
+
+    model.create = two_versions
+    visible, sent = _send(runtime, registry, model, MAKE[language], 'telegram:90210', 'telegram')
+    assert sent == {} and 'Neu' in visible and 'which versions' in visible, visible
+
+
+@pytest.mark.parametrize('platform, conversation, limit, asked', [
+    ('telegram', 'telegram:90210', '5', 'compressed archive'), ('telegram', 'telegram:90210', '5000', 'neu.csv'),
+    ('slack', 'slack:C0123456789', '5000', 'neu.csv')])
+@pytest.mark.parametrize('language, answer', [
+    ('de', 'Was soll ich als Nächstes tun?\n\n1. Bonn anrufen\n2. Berlin anrufen'), ('ja', '次はどうしますか？\n\n1. Bonn に電話\n2. 大阪に電話')])
+def test_a_number_answers_the_question_about_files_and_not_the_answer_above_it(
+        tmp_path, monkeypatch, platform, conversation, limit, asked, language, answer):
+    monkeypatch.setenv('NULLION_TELEGRAM_ATTACHMENT_UPLOAD_LIMIT_BYTES', limit)
+    monkeypatch.setenv('NULLION_MAX_AUTOMATIC_ATTACHMENT_BATCH', '2')
+    runtime, registry, model, new = _world(tmp_path, monkeypatch, conversation, 'make', 'name', [OLD], None)
+    _write_three_files(model, new, answer)
+    visible, _ = _send(runtime, registry, model, MAKE[language], conversation, platform, turn_id='eins')
+    assert 'I prepared' in visible and '1. Bonn' not in visible, visible
+    seen, create = [], model.create
+    model.create = lambda **kwargs: seen.append(str(kwargs['messages'])) or create(**kwargs)
+    _send(runtime, registry, model, '1', conversation, platform, turn_id='zwei')
+    picked = [re.split('option 1:|selection 1:', text, maxsplit=1)[1][:150] for text in seen if re.search('option 1:|selection 1:', text)]
+    assert picked and all(asked in text and 'Bonn' not in text for text in picked), picked or 'no option was picked'
+
+
+@pytest.mark.parametrize('platform, conversation', PLACES)
+@pytest.mark.parametrize('suffix', ['.pdf', '.csv'])
+@pytest.mark.parametrize('prompt, says', [('Bericht?', 'Zwei Preise sind gefallen.'), ('レポートは？', '価格が二つ下がりました。')])
+@pytest.mark.parametrize('case', ['same', 'quoted', 'quoted_another', 'changed', 'not_sent', 'other_format', 'other_format_of_the_last_answer', 'with_a_writer'])
+def test_a_job_s_report_comes_again_with_its_file(tmp_path, monkeypatch, platform, conversation, suffix, prompt, says, case):
+    """The result arrived after the message that this question follows, and the model read its path in a program's result."""
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.cron_delivery import record_cron_delivery_chat_turn
+    from nullion.tools import create_plugin_tool_registry, register_workspace_plugin
+    from tests.e2e.test_quoted_reply_review_and_cleanup import call, isolate, text
+    from tests.workflow_provider_protocol import turn_relationship_reply, workflow_provider_reply
+
+    runtime = isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT', str(tmp_path / 'workspaces'))
+    registry = register_workspace_plugin(create_plugin_tool_registry(workspace_root=tmp_path), workspace_root=tmp_path)
+    report = artifact_root_for_principal(conversation) / f'preise{suffix}'
+    report.parent.mkdir(parents=True, exist_ok=True)
+    if suffix == '.pdf':
+        from pypdf import PdfWriter
+
+        pdf = PdfWriter()
+        pdf.add_blank_page(width=200, height=200)
+        pdf.write(report)
+    else:
+        report.write_text('Ware,Preis\nTee,3\n')
+    if platform != 'telegram' and case.startswith('quoted'):
+        pytest.skip('Slack passes no quoted message on, and the web chat has another form for it')
+    told, writer = [], ['file_write'] if case == 'with_a_writer' else []
+
+    class Model:
+        started = False
+        step = 0
+
+        def create(self, **kwargs):
+            if reply := turn_relationship_reply(kwargs, 'follow_up') or workflow_provider_reply(kwargs, completion=True):
+                return reply
+            if not kwargs.get('tools'):
+                return text('{}')
+            if not self.started:
+                return text('OK' + (f'\n\nMEDIA:{report}' if case == 'other_format_of_the_last_answer' else ''))
+            self.step += 1
+            assert self.step < 9, 'The request never ended'
+            if self.step == 1:
+                return call('request_tool_scope', {
+                    'capabilities': ['conversation_history'], 'tool_names': ['chat_history_search', *writer],
+                    'source_artifact_delivery_requested': True, 'source_artifact_request_evidence': prompt,
+                    **({'artifact_extensions': ['.docx']} if case.startswith('other_format') else {}),
+                    'required_outcomes': [{'id': 'report', 'kind': 'artifact', 'description': 'X'}]})
+            if self.step == 2:
+                # Before the lookup, as a model may attach the file right after it.
+                assert 'also give the main findings' in str(kwargs['messages'])
+                return call('chat_history_search', {'query': 'Preise', 'limit': 5})
+            if self.step == 3:
+                return {**call('request_tool_scope', {'capabilities': ['conversation_history'], 'outcome_updates': [
+                    {'id': 'report', 'status': 'verified', 'evidence': [{
+                        'invocation_id': 'code-mode-1', 'json_pointer': '/native_artifact_receipts/0/artifact/path',
+                        'value': str(report)}]}]})}
+            told.append(str(kwargs['messages']))
+            return text(says)
+
+    model = Model()
+    _send(runtime, registry, model, 'Start', conversation, platform, turn_id='eins')
+    result = record_cron_delivery_chat_turn(
+        runtime.store, SimpleNamespace(id='job-1', name='Preise', workspace_id='workspace_admin'), conversation_id=conversation,
+        delivery_channel=platform, delivered_text=f'**Preise**\n\n{says}\n\n' + (
+            f'{report.name} is not attached.' if case == 'not_sent' else f'MEDIA:{report}'))
+    if case == 'changed':
+        os.utime(report, (time.time() + 60,) * 2)
+    model.started = True
+    visible, sent = _send(runtime, registry, model, prompt, conversation, platform, turn_id='zwei', reply_context={
+        'quoted': {'reply_to_turn_id': result['turn_id']}, 'quoted_another': {'reply_to_turn_id': 'eins'}}.get(case))
+    if case not in {'same', 'quoted'}:
+        assert sent == {} and 'The runtime selected the saved file' not in told[0], told[0][-3000:]
+        return
+    assert sent == {report.name: report.read_bytes()} and says in visible, (visible, told[-1:])
+    assert model.step == 4 and 'The runtime selected the saved file' in told[0] and 'outcome_validation_error' not in told[0]

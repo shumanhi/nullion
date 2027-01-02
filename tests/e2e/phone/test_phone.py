@@ -10,7 +10,10 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import subprocess
 import time
+import wave
+from types import SimpleNamespace
 
 import pytest
 
@@ -103,7 +106,9 @@ class World:
         await self.start_server()
         await self.start_app()
         self.playwright = await async_playwright().start()
-        self.browser = await self.playwright.chromium.launch(args=["--disable-features=WebRtcHideLocalIpsWithMdns"])
+        self.browser = await self.playwright.chromium.launch(args=[
+            "--disable-features=WebRtcHideLocalIpsWithMdns", "--use-fake-device-for-media-stream",
+            "--use-fake-ui-for-media-stream"])       # This browser has no question of its own for the microphone.
 
     async def start_server(self, *options, state="wrangler"):
         copy = self.folder / "server"
@@ -486,6 +491,9 @@ async def test_nullion_notices_a_changed_page_or_weaker_protection(world, monkey
     policies = phone_own_server._policies()
     assert set(policies) == {"/", "/frame"}
     monkeypatch.setattr(phone_own_server, "_policies", lambda: policies | {"/frame": policies["/"]})
+    assert await asyncio.to_thread(phone_own_server.page_is_unchanged, SERVER) is False
+    monkeypatch.setattr(phone_own_server, "_policies", lambda: policies | {
+        "/": policies["/"] | {"Permissions-Policy": "camera=(), microphone=(), geolocation=()"}})
     assert await asyncio.to_thread(phone_own_server.page_is_unchanged, SERVER) is False
 
 
@@ -1520,6 +1528,177 @@ async def test_a_photo_and_a_place_reach_the_question(world, tmp_path, monkeypat
     await page.context.close()
 
 
+@pytest.fixture
+def ears(world, monkeypatch):
+    """What Nullion was given to hear, and what it understands."""
+    from nullion.tools import ToolRegistry, register_media_plugin
+
+    heard = SimpleNamespace(sounds=[], words="plain spoken words")
+
+    def hear(path, _language):
+        heard.sounds.append((Path(path).name, Path(path).read_bytes()))
+        if heard.words is None:
+            raise RuntimeError("The provider is down")
+        return {"text": heard.words}
+    monkeypatch.setattr(world.runtime, "active_tool_registry", register_media_plugin(ToolRegistry(), audio_transcriber=hear))
+    monkeypatch.setenv("NULLION_AUDIO_TRANSCRIBE_COMMAND", "set up")
+    return heard
+
+
+async def test_a_spoken_message_is_asked_and_only_its_words_stay(world, ears):
+    page = await world.phone()
+    await page.context.grant_permissions(["microphone"], origin=SERVER)
+    await new_chat(page)
+    button, chat = page.locator("#send"), page.locator(".msg.user")
+    await expect(button).to_have_accessible_name("Record a voice message")
+    await page.fill("#input", "a")                   # With something to send it is the button for that.
+    await expect(button).to_have_accessible_name("Send")
+    await page.fill("#input", "")
+    await button.click()
+    await expect(page.locator("#recording")).to_contain_text("0:01Recording")
+    await page.get_by_role("button", name="Throw the recording away").click()
+    await expect(page.locator("#input")).to_be_visible()
+    assert await chat.count() == 0 and not ears.sounds
+    await button.click()
+    await expect(page.locator("#recording")).to_contain_text("0:01Recording")
+    await button.click()
+    await expect(page.locator(".msg.bot strong", has_text="spoken words")).to_have_count(1, timeout=20000)
+    await expect(chat).to_have_text("Voice messageplain spoken words")
+    (name, sound), = ears.sounds
+    assert name.startswith("voice") and len(sound) > 1000
+    assert sound[:4] == b"RIFF" and not [path for path in world.folder.rglob("voice*.*") if path.name != "voice.js"]
+    assert not list(world.store.uploads.glob("*/*")) and not list(world.store.sounds.iterdir())
+    ears.words = " [BLANK_AUDIO] (wind)"
+    await button.click()
+    await expect(page.locator("#recording")).to_contain_text("0:01Recording")
+    await button.click()
+    await expect(page.locator(".msg.bot").last).to_contain_text("couldn’t turn this voice message into text", timeout=20000)
+    await expect(chat.last).to_have_text("Voice message")
+    await page.context.close()
+
+
+async def test_a_recording_that_was_not_heard_or_sent_waits_for_a_decision(world, ears, monkeypatch):
+    page = await world.phone()
+    await page.context.grant_permissions(["microphone"], origin=SERVER)
+    await new_chat(page)
+    button, chat, unsent = page.locator("#send"), page.locator(".msg.user"), page.locator(".unsent")
+
+    async def speak():
+        await button.click()
+        await expect(page.locator("#recording")).to_contain_text("0:01Recording")
+        await button.click()
+    ears.words = None
+    await speak()
+    await expect(unsent).to_contain_text("Nullion couldn’t turn this into text.", timeout=20000)
+    await world.stop_app()                           # A new connection changes nothing about it.
+    await world.start_app()
+    await expect(page.locator("#state")).to_contain_text("Connected", timeout=60000)
+    await expect(unsent).to_be_visible()
+    assert len(ears.sounds) == 1
+    ears.words = "plain spoken words"
+    await page.get_by_role("button", name="Try again").click()
+    await expect(page.locator(".msg.bot strong", has_text="spoken words")).to_have_count(1, timeout=20000)
+    await expect(chat).to_have_text("Voice messageplain spoken words")
+    assert ears.sounds[0] == ears.sounds[1] and not await unsent.count()
+    real = world.store.add_to_upload
+    monkeypatch.setattr(world.store, "add_to_upload", lambda *put: None if put[3] else real(*put[:4], b"half"))
+    await speak()
+    await expect(unsent).to_be_visible(timeout=20000)
+    assert len(list(world.store.uploads.glob("*/*"))) == 1
+    await page.get_by_role("button", name="Throw away").click()
+    await expect(chat).to_have_count(1)
+    for _ in range(50):
+        if not list(world.store.uploads.glob("*/*")):
+            break
+        await asyncio.sleep(0.1)
+    assert len(ears.sounds) == 2 and not list(world.store.uploads.glob("*/*"))
+    await page.context.close()
+
+
+async def test_a_message_that_was_not_saved_stays_in_view_and_is_answered_later(world, monkeypatch):
+    from nullion import phone_chat
+
+    page, real, broken = await world.phone(), phone_chat.save_phone_message, [True]
+    await new_chat(page)
+
+    def save(store, user_id, role, *args, **options):
+        if role == "user" and broken:
+            raise OSError("No space left")
+        return real(store, user_id, role, *args, **options)
+    monkeypatch.setattr(phone_chat, "save_phone_message", save)
+    await say(page, "plain later")
+    notice = page.locator(".msg.bot", has_text="sends it again by itself")
+    await expect(notice).to_have_count(1, timeout=20000)
+    await page.reload()
+    await expect(page.locator(".msg.user.waiting")).to_contain_text("plain later", timeout=20000)
+    await expect(notice).to_have_count(1)
+    broken.clear()
+    await page.reload()
+    await expect(page.locator(".msg.bot strong", has_text="later")).to_have_count(1, timeout=20000)
+    await expect(page.locator(".msg.user:not(.waiting)")).to_have_count(1)
+    await page.context.close()
+
+
+@pytest.mark.parametrize("name, options, seconds", [
+    ("iphone", ["-c:a", "aac", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov"], 2), ("chrome", ["-c:a", "libopus", "-f", "webm"], 2),
+    ("long", ["-c:a", "libopus", "-b:a", "8k", "-f", "ogg"], 400)])
+def test_real_sounds_are_read_up_to_five_minutes(tmp_path, name, options, seconds):
+    from nullion import phone_voice
+    from nullion.tools import ToolRegistry, register_media_plugin
+
+    sound, lengths = tmp_path / name, []
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"sine=duration={seconds}", *options, str(sound)], check=True)
+
+    def hear(path, _language):
+        with wave.open(path) as heard:
+            lengths.append(heard.getnframes() / heard.getframerate())
+        return {"text": "words"}
+    registry = register_media_plugin(ToolRegistry(), audio_transcriber=hear)
+    assert phone_voice.words_of(registry, "telegram_chat", sound, tmp_path / "sounds") == "words"
+    assert lengths == [pytest.approx(min(seconds, phone_voice.LONGEST), abs=0.2)] and not list((tmp_path / "sounds").iterdir())
+
+
+async def test_the_microphone_goes_off_when_the_app_is_left(world, ears):
+    page = await world.phone(script="""const real = MediaDevices.prototype.getUserMedia;
+        MediaDevices.prototype.getUserMedia = async function (...wishes) { return window.stream = await real.apply(this, wishes); };""")
+    live = "stream.getTracks().some(track => track.readyState === 'live')"
+    leave = """hidden => { Object.defineProperty(document, 'hidden', {value: hidden, configurable: true});
+        document.dispatchEvent(new Event('visibilitychange')); }"""
+    await page.context.grant_permissions(["microphone"], origin=SERVER)
+    await new_chat(page)
+    assert await page.evaluate("window.stream === undefined")
+    await page.click("#send")
+    await expect(page.locator("#recording")).to_contain_text("0:01")
+    assert await page.evaluate(live)
+    await page.evaluate(leave, True)
+    await expect(page.locator("#recording")).to_contain_text("Not sent yet")
+    assert not await page.evaluate(live)
+    await page.evaluate(leave, False)
+    assert not ears.sounds and "voice" not in await page.evaluate("JSON.stringify(Object.keys(localStorage))")
+    await page.click("#send")                        # What was said until then can still be sent.
+    await expect(page.locator(".msg.bot strong", has_text="spoken words")).to_have_count(1, timeout=20000)
+    await page.click("#send")
+    await expect(page.locator("#recording")).to_contain_text("0:01")
+    await page.locator("#open-history").click()
+    assert not await page.evaluate(live)
+    await page.context.close()
+
+
+async def test_without_permission_or_ears_nothing_is_recorded(world, ears, monkeypatch):
+    page = await world.phone(script="""MediaDevices.prototype.getUserMedia = async () => { throw new DOMException('', 'NotAllowedError'); };""")
+    await new_chat(page)
+    await page.click("#send")
+    await expect(page.get_by_text("Nullion may not use the microphone.")).to_be_visible()
+    await expect(page.locator("#input")).to_be_visible()
+    await page.context.close()
+    monkeypatch.delenv("NULLION_AUDIO_TRANSCRIBE_COMMAND")       # The tool is there, but nothing that could do the work.
+    page = await world.phone()
+    await new_chat(page)
+    await expect(page.locator("#send")).to_be_disabled()
+    await expect(page.locator("#send")).to_have_accessible_name("Send")
+    await page.context.close()
+
+
 async def test_a_file_chosen_without_a_connection_is_sent_later(world, tmp_path):
     (tmp_path / "notes.txt").write_text("important " * 60_000)       # More than two parts.
     page = await world.phone()
@@ -1551,14 +1730,16 @@ async def test_a_new_chat_and_the_way_back_to_the_old_one(world):
     await page.reload()
     await expect(page.locator("#state")).to_have_text("Connected", timeout=20000)
     await expect(page.locator(".msg.bot strong", has_text="purple elephants")).to_have_count(1, timeout=20000)
+    await expect(page.locator(".msg", has_text="Older note 59")).to_have_count(1, timeout=20000)     # Not the copy kept on the phone.
     # Scrolling up loads more, and what is being read stays where it is.
     moved = await page.evaluate("""async () => {
         const list = document.querySelector('#messages'), before = list.querySelectorAll('.msg').length;
+        list.dispatchEvent(new WheelEvent('wheel'));         // As a person scrolls.
         list.scrollTop = 200;
         const read = [...list.querySelectorAll('.msg')].find(node => node.getBoundingClientRect().top > 200);
-        const top = read.getBoundingClientRect().top;
+        const top = read.getBoundingClientRect().top, now = () => list.querySelector(`[data-id="${read.dataset.id}"]`);
         for (let i = 0; i < 100 && list.querySelectorAll('.msg').length === before; i++) await new Promise(done => setTimeout(done, 50));
-        return [list.querySelectorAll('.msg').length - before, read.getBoundingClientRect().top - top];
+        return [list.querySelectorAll('.msg').length - before, now().getBoundingClientRect().top - top];
     }""")
     assert moved[0] > 0 and abs(moved[1]) < 2
     await page.get_by_role("button", name="New chat").click()

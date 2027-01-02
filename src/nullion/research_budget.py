@@ -658,11 +658,9 @@ def capture_research_scope(registry):
 
 def _personal_data_allowed(registry):
     """Whether this chat may use the owner's saved chats, facts and to-do list."""
-    from nullion.conversation_history_tools import ConversationHistoryToolRegistry
+    from nullion.conversation_history_tools import chat_tools, others_can_read_this_chat
 
-    while registry is not None and not isinstance(registry, ConversationHistoryToolRegistry):
-        registry = getattr(registry, '_delegate', None)
-    return registry is not None and not registry._blocked_tools
+    return chat_tools(registry) is not None and not others_can_read_this_chat(registry)
 
 
 def suspended_research_scope(rows):

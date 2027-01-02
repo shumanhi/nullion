@@ -591,3 +591,104 @@ def test_a_page_is_told_only_when_its_chat_has_the_report(world, monkeypatch, en
     for _ in range(2):
         world.deliveries.alert_open_pages()
     assert [item["conversation_id"] for item in told] == (["web:used"] if told_once else [])
+
+
+def started_by_hand(world, came_from=SLACK, run="run-1"):
+    world.deliveries.run_goes_on(run, workspace_id="workspace_admin", came_from=came_from, text="Running: Preise")
+
+
+def close_cards(world, monkeypatch):
+    taken_back = []
+    world.runtime.app_deliveries = world.deliveries
+    world.deliveries.close_answered_cards(app_deliveries.settled_cards(world.runtime), lambda *card: taken_back.append(card) or True)
+    return [card for card in taken_back if card[1]]
+
+
+@pytest.mark.parametrize("crashed", [False, True])
+def test_a_running_job_shows_in_the_other_apps_until_it_ends(world, monkeypatch, crashed):
+    for _ in range(3):
+        started_by_hand(world)
+        world.deliveries.show_runs()
+        world.clock.now += 10
+    assert world.apps.of(TELEGRAM) == [("Running: Preise", ())], "Said once"
+    assert world.deliveries.running_in(WEB) == {"run-1": "Running: Preise"} and not world.deliveries.running_in(SLACK)
+    assert not close_cards(world, monkeypatch)
+    if crashed:
+        world.clock.now += 3600
+    else:
+        world.deliveries.run_ended("run-1")
+    world.deliveries.show_runs()
+    assert close_cards(world, monkeypatch) == [(TELEGRAM, "77", "")] and not world.deliveries.running_in(WEB)
+    assert len(world.apps.of(TELEGRAM)) == 1
+
+
+def test_a_phone_shows_the_job_it_started_itself(world, monkeypatch):
+    monkeypatch.setattr(app_deliveries, "_connected", lambda target, settings: True)
+    world.people["workspace_admin"] += (person("phone", "admin"),)
+    started_by_hand(world, came_from="phone:admin:chat:made-up")
+    assert world.deliveries.running_in("phone:admin") and world.deliveries.running_in(WEB)
+
+
+@pytest.mark.parametrize("only_the_phone", [False, True])
+def test_a_run_without_a_result_is_told_on_the_phone_that_started_it(world, monkeypatch, only_the_phone):
+    monkeypatch.setattr(app_deliveries, "_connected", lambda target, settings: True)
+    monkeypatch.setattr("nullion.chat_store.get_chat_store", lambda: SimpleNamespace(save_message=lambda *args, **kwargs: None))
+    workspace, who = ("workspace_ana", "member_ana") if only_the_phone else ("workspace_admin", "admin")
+    world.people[workspace] = (*world.people.get(workspace, ()), person(
+        "phone", who, "user:member_ana" if only_the_phone else "telegram_chat", workspace))
+    job = SimpleNamespace(id="made-up", name="Preise", workspace_id=workspace)
+    for shown, run in ((False, "run-1"), (True, "run-2")):
+        app_deliveries.share_cron_progress(world.deliveries, job, run, conversation_id=f"phone:{who}", ended=True,
+                                           note=f"Nothing new, {run}", shown=shown)
+        world.deliveries.deliver_due()
+    assert [text for text, _ in world.apps.of(f"phone:{who}")] == ["Nothing new, run-1"]
+    assert len(world.apps.of(TELEGRAM)) == (0 if only_the_phone else 2)
+
+
+def test_the_setting_for_task_cards_holds_for_running_jobs_too(world, monkeypatch):
+    started_by_hand(world)
+    monkeypatch.setenv("NULLION_TASK_PLANNER_FEED_MODE", "off")
+    world.deliveries.show_runs()
+    assert not world.deliveries.running_in(WEB) and not world.apps.of(TELEGRAM)
+
+
+def test_nobody_else_sees_a_running_job(world):
+    world.people["workspace_ana"] = (person("phone", "member_ana", "user:member_ana", "workspace_ana"),)
+    started_by_hand(world)
+    assert not world.deliveries.running_in("phone:member_ana")
+
+
+@pytest.mark.parametrize("result, last_status, told", [
+    ({"cron_delivery_status": "sent"}, "", False),
+    ({"cron_delivery_status": "failed", "cron_run_failed": True}, "Failed", True),
+    ({"cron_delivery_status": "silent"}, "Completed", True),
+    ({"cron_delivery_status": "cancelled", "cron_run_cancelled": True}, "Stopped", False)])
+def test_the_result_takes_the_place_of_the_status(world, result, last_status, told):
+    import threading
+    from functools import partial
+    from nullion.cron_delivery import start_manual_cron_background_delivery
+
+    ended, statuses = threading.Event(), []
+    job = SimpleNamespace(id="made-up", name="Preise", task="報告", workspace_id="workspace_admin")
+
+    def status(group_id, text, terminal):
+        statuses.append((text, terminal))
+        return True
+
+    def progress(*args, **options):
+        app_deliveries.share_cron_progress(world.deliveries, *args, **options)
+        if options.get("ended"):
+            ended.set()
+        else:
+            assert list(world.deliveries.running_in(WEB).values()) == [options["text"]] and "Preise" in options["text"]
+
+    start_manual_cron_background_delivery(
+        job, label="Manual run", callbacks=CronRunDeliveryCallbacks(
+            effective_channel=lambda job: "telegram", delivery_target=lambda job, channel: "100001", run_agent_turn=None,
+            record_event=None, block_reason=None, save_web_delivery=None, send_platform_delivery=None, share_progress=progress),
+        workflow_runner=lambda job, **_: dict(result), status_update_callback=status, background_start_grace_seconds=0)
+    assert ended.wait(10) and not world.deliveries.running_in(WEB)
+    [last] = [text for text, terminal in statuses if terminal]
+    assert last_status in last if last_status else last == ""
+    world.deliveries.deliver_due()
+    assert [last_status in text for text, _ in world.apps.of(WEB)] == [True] * told and not world.apps.of(TELEGRAM)

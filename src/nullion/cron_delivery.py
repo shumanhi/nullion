@@ -19,7 +19,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from contextlib import nullcontext
 from datetime import UTC, datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 import html
 import hashlib
 import json
@@ -6268,6 +6268,17 @@ def _manual_cron_terminal_card(
     )
 
 
+def _result_arrived(result: dict[str, object] | None, error: object | None) -> bool:
+    """Whether a run's result stands in the chat, so that nothing else has to say that it is over."""
+    result = result or {}
+    return (error is None and result.get("cron_delivery_status") in {"sent", "saved"}
+            and result.get("cron_web_publication_pending") is not True
+            and not any(result.get(key) for key in ("cron_report_failed", "cron_delivery_failed", "cron_run_failed",
+                                                    "cron_run_cancelled", "suspended_for_approval"))
+            and result.get("response_fulfilled") is not False
+            and (result.get("execution_outcome") or {}).get("status") != "partially_succeeded")
+
+
 def start_manual_cron_background_delivery(
     job: object,
     *,
@@ -6288,8 +6299,13 @@ def start_manual_cron_background_delivery(
 ) -> dict[str, object]:
     """Start a manual cron run once and return the platform-agnostic receipt."""
 
+    from nullion.turn_dispatch_graph import wait_for_this_answer
+
+    # A quick job would otherwise report before the chat has said that it started.
+    callbacks = replace(callbacks, wait_for_announcement=wait_for_this_answer())
     task_group_id = str(task_group_id or "").strip() or manual_cron_status_group_id(job)
     running_card = initial_status_card or _manual_cron_running_card(job, label=label)
+    shared_text = manual_cron_running_status_text(job, label=label)
     callback_accepts_card = False
     if status_update_callback is not None:
         try:
@@ -6303,7 +6319,8 @@ def start_manual_cron_background_delivery(
     terminal_status_delivered = threading.Event()
     status_animation_started = threading.Event()
 
-    def _emit_status_update(card: TaskStatusCard, *, terminal: bool) -> bool:
+    def _emit_status_update(card: TaskStatusCard | None, *, terminal: bool) -> bool:
+        """Without a card, the status goes because the result stands there."""
         if status_update_callback is None:
             return False
         if terminal:
@@ -6312,7 +6329,7 @@ def start_manual_cron_background_delivery(
             return False
         try:
             options = {"planner_card": card} if callback_accepts_card else {}
-            delivered = status_update_callback(task_group_id, card.render_text(), terminal, **options)
+            delivered = status_update_callback(task_group_id, card.render_text() if card else "", terminal, **options)
             if isinstance(delivered, bool):
                 return delivered
             return True
@@ -6320,11 +6337,40 @@ def start_manual_cron_background_delivery(
             logger.debug("Could not deliver manual cron status update", exc_info=True)
             return False
 
-    def _emit_terminal_status(card: TaskStatusCard) -> bool:
+    telling = threading.Lock()
+
+    told_in_apps = threading.Event()
+
+    def _tell_other_apps(**how) -> None:
+        if callbacks.share_progress is None:
+            return
+        try:
+            channel = callbacks.effective_channel(job)
+            conversation = cron_conversation_id(job, channel, callbacks.delivery_target(job, channel))
+            with telling:
+                # Said late, "it runs" would bring the line back after the end.
+                if how.get("ended") or not status_terminal.is_set():
+                    if callbacks.share_progress(job, task_group_id, conversation_id=conversation, **how) is True:
+                        told_in_apps.set()
+        except Exception:
+            logger.warning("Could not tell the other apps how a job goes on", exc_info=True)
+
+    def _emit_terminal_status(card: TaskStatusCard, result: dict[str, object] | None = None, error: object | None = None) -> bool:
         if terminal_status_delivered.is_set():
             return True
         terminal_status_delivered.set()
-        return _emit_status_update(card, terminal=True)
+        arrived = _result_arrived(result, error)
+        status = (result or {}).get("cron_delivery_status")
+        nowhere = not arrived and not (result or {}).get("cron_failure_notice_sent") and (
+            error is not None or status in {"silent", "failed"} or any(
+                (result or {}).get(key) for key in ("cron_report_failed", "cron_delivery_failed", "cron_run_failed")))
+        shown = arrived and _emit_status_update(None, terminal=True) or _emit_status_update(card, terminal=True)
+        if not shown and nowhere:
+            # Then a notice about the failure goes out instead, to every app.
+            failure = result or (_cron_agent_exception_result(error) if error else {})
+            nowhere = failure.get("reason") not in _CRON_TERMINAL_NOTICE_REASONS
+        _tell_other_apps(ended=True, note=card.render_text() if nowhere else "", shown=shown)
+        return shown
 
     def _cancel_background_run() -> bool:
         if completed_event.is_set() or cancel_event.is_set():
@@ -6351,10 +6397,13 @@ def start_manual_cron_background_delivery(
         interval = max(float(status_update_interval_seconds or 0), 0.0)
         if interval <= 0:
             return
-        frame_index = 1
+        frame_index, told_at = 1, time.monotonic()
         while not status_stop.wait(interval):
             if status_terminal.is_set():
                 return
+            if time.monotonic() - told_at >= 10:
+                told_at = time.monotonic()
+                _tell_other_apps(text=shared_text)
             card = _manual_cron_running_card(job, label=label, frame_index=frame_index)
             frame_index += 1
             _emit_status_update(card, terminal=False)
@@ -6375,6 +6424,7 @@ def start_manual_cron_background_delivery(
         result: dict[str, object] | None = None
         error: BaseException | None = None
         execution_started = False
+        end_shown: Callable[[bool], None] | None = None
         serial_lock = _manual_cron_background_serial_lock(origin_conversation_id)
         try:
             start_grace_seconds = max(float(background_start_grace_seconds or 0), 0.0)
@@ -6382,13 +6432,14 @@ def start_manual_cron_background_delivery(
             start_grace_seconds = 0.0
 
         def _run_once() -> None:
-            nonlocal cleanup, result, error, execution_started
+            nonlocal cleanup, result, error, execution_started, end_shown
             if cancel_event.is_set():
                 result = {"cron_delivery_status": "cancelled", "cron_run_cancelled": True}
                 return
             if start_grace_seconds and cancel_event.wait(start_grace_seconds):
                 result = {"cron_delivery_status": "cancelled", "cron_run_cancelled": True}
                 return
+            _tell_other_apps(text=shared_text)
             _start_status_animation_loop()
             if before_run is not None:
                 cleanup = before_run()
@@ -6409,6 +6460,13 @@ def start_manual_cron_background_delivery(
                     or manual_cron_background_agent_conversation_id(origin_conversation_id, task_group_id)
                 )
             execution_started = True
+            if status_update_callback is not None and callbacks.health_store_path is not None:
+                from nullion.tracker_status import run_started_by_hand
+
+                try:
+                    end_shown = run_started_by_hand(callbacks.health_store_path, job)
+                except Exception:
+                    logger.warning("Could not note a run started by hand", exc_info=True)
             result = runner(job, **runner_kwargs)
             if isinstance(result, dict) and (result.get("cron_delivery_failed") or result.get("cron_run_failed")):
                 logger.warning(
@@ -6442,7 +6500,7 @@ def start_manual_cron_background_delivery(
             status_terminal.set()
             status_stop.set()
             status_confirmed = _emit_terminal_status(
-                _manual_cron_terminal_card(job, label=label, result=result, error=error),
+                _manual_cron_terminal_card(job, label=label, result=result, error=error), result, error,
             )
             if status_update_callback and not status_confirmed and not cancel_event.is_set():
                 failure_result = result or (_cron_agent_exception_result(error) if error else {})
@@ -6452,6 +6510,12 @@ def start_manual_cron_background_delivery(
                     target = callbacks.delivery_target(job, channel)
                     _notify_cron_terminal_failure(job, channel, target, cron_conversation_id(job, channel, target),
                                                   label, failure_result, callbacks, run_id=task_group_id)
+                    status_confirmed = failure_result.get("cron_failure_notice_sent") is True
+            if end_shown is not None:
+                try:
+                    end_shown(status_confirmed or told_in_apps.is_set())
+                except Exception:
+                    logger.warning("Could not note the end of a run started by hand", exc_info=True)
             if cleanup is not None:
                 try:
                     cleanup()
@@ -8956,6 +9020,10 @@ class CronRunDeliveryCallbacks:
     performance_enabled: Callable[[str], bool] | None = None
     # Brings what this run sent, or could not send, to the person's other apps. Returns whether one of them gets it.
     share_result: Callable[..., bool] | None = None
+    # Shows in the person's other apps that a run they started by hand goes on, and how it ended if no result came.
+    share_progress: Callable[..., bool | None] | None = None
+    # Returns once the answer that announces this run is out, or as soon as the given check says that the run was stopped.
+    wait_for_announcement: Callable[[Callable[[], bool]], None] | None = None
 
 
 def _share_with_other_apps(state, text, *, outcome, files=None, digests=None) -> bool:
@@ -9151,6 +9219,8 @@ def _cron_run_agent_node(state: _CronRunDeliveryState) -> dict[str, object]:
     save_mail_memory = result_payload.pop("_save_mail_memory", None)
     if measurement is not None and (footer := measurement.visible_footer()):
         result_payload["_turn_performance_footer"] = footer
+    if (wait := state["callbacks"].wait_for_announcement) is not None:
+        wait(partial(_cron_run_was_cancelled, state))
     if _cron_run_was_cancelled(state):
         result_payload.update(_cron_run_cancelled_result())
     verified = result_payload.get("_verified_cron_alert_decision")

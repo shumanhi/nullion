@@ -795,8 +795,10 @@ def _source_observation_identities(output):
     return frozenset(identities)
 
 
-def partial_source_report_disclosures(tool_results) -> list[str]:
-    """What each report with findings names as unknown, also beside a completed one; identity order stays stable."""
+def partial_source_report_disclosures(tool_results, shown=()) -> list[str]:
+    """What each report with findings names as unknown, also beside a completed one; identity order stays stable.
+
+    ``shown`` holds the points, each with the id of its result, that the reader gets in another place."""
     from nullion.tools import normalize_tool_status
     unknowns = []
     for result in tool_results:
@@ -814,7 +816,7 @@ def partial_source_report_disclosures(tool_results) -> list[str]:
         if not isinstance(disclosures, list):
             disclosures = []
         for value in disclosures:
-            if isinstance(value, str) and value.strip() and value not in unknowns:
+            if isinstance(value, str) and value.strip() and value not in unknowns and (getattr(result, 'invocation_id', None), value) not in shown:
                 unknowns.append(value[:1000])
     return unknowns
 

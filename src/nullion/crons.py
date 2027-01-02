@@ -194,6 +194,16 @@ def _cron_display_fields(schedule: str) -> tuple[list[int], ...] | None:
     return tuple(list(values) if field == ['*'] else field for field, values in zip(fields, ranges, strict=True))
 
 
+def runs_at_most_daily(schedule: object) -> bool:
+    """Whether a schedule names one single time of day, on any days."""
+    try:
+        fields, _ = croniter.expand(schedule)
+    except (CroniterError, AttributeError, TypeError, ValueError):
+        return False
+    # Minute and hour. A sixth field holds the seconds.
+    return all(len(field) == 1 and type(field[0]) is int for field in (*fields[:2], *fields[5:6]))
+
+
 def _join_words(items: list[str]) -> str:
     if not items:
         return ""

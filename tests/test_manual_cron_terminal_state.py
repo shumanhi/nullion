@@ -68,3 +68,23 @@ def test_run_cron_does_not_start_same_pending_job_twice(tmp_path,monkeypatch):
     assert first.status=='completed' and second.status=='failed'
     assert calls==[job.id] and 'already running' in second.error
     assert crons.get_cron(job.id).last_run==stamp and crons.get_cron(job.id).last_result=='running'
+
+
+@pytest.mark.parametrize('taken,notices',[(True,0),(False,1)])
+def test_a_failed_end_that_only_the_other_apps_show_is_not_told_again(tmp_path,monkeypatch,taken,notices):
+    from dataclasses import replace
+    from nullion.cron_delivery import CronRunDeliveryCallbacks,start_manual_cron_background_delivery
+    from nullion.tracker_status import dispatch_tracker_updates,finish_check,start_check
+    path,job=stored_job(tmp_path,monkeypatch);job=replace(job,enabled=True);noted=[];sent=[];done=threading.Event()
+    callbacks=CronRunDeliveryCallbacks(effective_channel=lambda j:'web',delivery_target=lambda j,c:'web:owned',
+        run_agent_turn=lambda *a:{},record_event=lambda *a,**kw:None,block_reason=lambda *a:None,
+        save_web_delivery=lambda *a:True,send_platform_delivery=lambda *a:False,health_store_path=path,
+        share_progress=lambda *a,note='',**how:bool(note and (noted.append(note) or taken)))
+    def run(*a,**kw):
+        start_check(path,job,'run');finish_check(path,job,'run',{'cron_run_failed':True,'reason':'source_unavailable'})
+        return {'cron_run_failed':True,'reason':'source_unavailable'}
+    start_manual_cron_background_delivery(job,label='Manual',callbacks=callbacks,workflow_runner=run,background_start_grace_seconds=0,
+        before_run=lambda:done.set,status_update_callback=lambda group,text,finished:False)
+    assert done.wait(3) and len(noted)==1
+    assert dispatch_tracker_updates(path,[job],resolve_route=lambda j:('web','web:owned'),
+        send=lambda j,c,t,text,kind,notice_id:sent.append(kind) or True)==notices

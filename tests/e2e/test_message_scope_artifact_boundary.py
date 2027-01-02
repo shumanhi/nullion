@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -121,8 +122,10 @@ def test_telegram_numeric_followup_cannot_publish_unrelated_files(tmp_path, monk
     if repair in {'answer', 'inline_html'}:
         assert any('設定済みの利用者は4人です。' in reply for reply in sent)
     else:
-        assert any('verify' in reply and 'completed' in reply for reply in sent)
-    assert not any('34 files' in reply or 'prior-file-' in reply for reply in sent)
+        # No second answer came, so the first one counts, without its wrong claim.
+        assert any("I found 34 files, but didn't attach them." in reply for reply in sent)
+        assert not any('Done — attached' in reply for reply in sent)
+    assert not any('prior-file-' in reply for reply in sent)
     turn = runtime.store.list_recent_conversation_events('telegram:123', event_type='conversation.chat_turn')[-1]
     assert turn['parent_turn_id'] == 'telegram-update:51001'
     assert turn.get('response_fulfilled') is (repair in {'answer', 'inline_html'})
@@ -131,3 +134,66 @@ def test_telegram_numeric_followup_cannot_publish_unrelated_files(tmp_path, monk
     if execution == 'read_only':
         assert any(result['tool_name'] == 'code_mode' and result['status'] == 'completed'
                    for result in turn['tool_results'])
+
+
+@pytest.mark.parametrize('question,words', [('Bericht?', '**Besuche**: 23 um 2 Uhr.'), ('レポートは？', '**訪問数**：2時に23件。')])
+@pytest.mark.parametrize('asks', [False, True])
+def test_a_found_report_keeps_its_words_and_its_picture_follows_the_plan(tmp_path, monkeypatch, question, words, asks):
+    """The answer about a saved report had its picture with it, and the plan was for a message only."""
+    from PIL import Image
+    from nullion.agent_orchestrator import AgentOrchestrator
+    from nullion.artifacts import artifact_root_for_principal
+    from nullion.messaging_adapters import prepare_reply_for_platform_delivery
+    from nullion.messaging_turn_graph import PlatformChatRequest, run_platform_chat_request
+    from nullion.config import NullionSettings, TelegramSettings
+    from nullion.tools import ToolRegistry
+    from tests.e2e.test_quoted_reply_review_and_cleanup import call, isolate, text
+
+    runtime = isolate(tmp_path, monkeypatch)
+    monkeypatch.setenv('NULLION_WORKSPACE_STORAGE_ROOT', str(tmp_path / 'workspaces'))
+    conversation = 'telegram:90210'
+    picture = artifact_root_for_principal(conversation) / 'stunden.png'
+    picture.parent.mkdir(parents=True, exist_ok=True)
+    Image.new('RGB', (12, 12)).save(picture)
+    time.sleep(1.2)  # The picture was there before the request.
+    registry = ToolRegistry()
+    runtime.store.add_conversation_event({'event_type': 'conversation.chat_turn', 'conversation_id': conversation,
+        'workspace_id': 'workspace_admin', 'created_at': '2026-10-01T10:00:00Z', 'turn_id': 'report', 'user_message': 'stunden',
+        'assistant_reply': f'{words}\n\nMEDIA:{picture}'})
+
+    def scope(**extra):
+        return call('request_tool_scope', {'capabilities': ['conversation_history'], 'tool_names': ['chat_history_search'],
+                                           'artifact_extensions': [], **extra})
+
+    class Model:
+        phase = 0
+        nudges = 0
+
+        def create(self, **kwargs):
+            if (protocol := workflow_provider_reply(kwargs, completion=True)) is not None:
+                return protocol
+            nudged = 'that this request only found' in str(kwargs['messages'][-1])
+            self.nudges += nudged
+            if nudged and asks:
+                return scope(source_artifact_delivery_requested=True, source_artifact_request_evidence=question)
+            self.phase += 1
+            assert self.phase < 9, 'The request never ended'
+            return scope() if self.phase == 1 else call('chat_history_search', {'query': 'stunden'}) if self.phase == 2 \
+                else text(f'{words}\n\nMEDIA:{picture}')
+
+    model = Model()
+    runtime.active_tool_registry, runtime.model_client = registry, model
+    response = run_platform_chat_request(runtime, PlatformChatRequest(
+        text=question, conversation_id=conversation, platform='telegram', chat_id='90210',
+        settings=NullionSettings(telegram=TelegramSettings(bot_token='123456:abcdefghijklmnopqrstuvwxyz',
+                                                          operator_chat_id='90210', chat_enabled=True)),
+        agent_orchestrator=AgentOrchestrator(model_client=model), allow_mini_agents=False, append_activity_trace=False))
+    delivery = prepare_reply_for_platform_delivery(response.text, principal_id=conversation, artifact_paths=response.artifact_paths,
+        tool_results=response.tool_results, allow_attachments=bool(response.artifact_paths))
+    assert words in delivery.text and str(picture) not in delivery.text
+    assert [path.name for path in delivery.attachments] == (['stunden.png'] if asks else []), (
+        response.text, response.artifact_paths, model.nudges, model.phase, [
+            {key: value for key, value in row.output.items() if 'artifact' in key or 'message' in key or 'reason' in key}
+            for row in response.tool_results if isinstance(row.output, dict)])
+    assert ('stunden.png' in delivery.text) is not asks
+    assert model.nudges == 1, 'The report with its picture was never found'

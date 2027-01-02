@@ -212,6 +212,15 @@ def publisher_key(url):
     return _publisher_domains()(url).top_domain_under_public_suffix or urlsplit(url).hostname
 
 
+def site_label(url):
+    """The name of a site without its subdomain and ending, such as library for www.library.example."""
+    from urllib.parse import urlsplit
+
+    parts = _publisher_domains()(url)
+    labels = (urlsplit(url).hostname or '').split('.')
+    return parts.domain if parts.suffix else labels[-2] if len(labels) > 1 else ''
+
+
 def same_publisher(source, destination):
     left = publisher_key(source)
     return bool(left and left == publisher_key(destination))

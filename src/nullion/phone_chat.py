@@ -7,6 +7,7 @@ the connection, so every part of Nullion can deliver to a phone without loading 
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from dataclasses import dataclass, replace
 import logging
@@ -38,6 +39,7 @@ from nullion.messaging_turn_graph import publish_approval_review
 from nullion.operator_commands import is_stop_command_text
 from nullion.phone_history import page, shown_message
 from nullion.phone_store import PhoneStore, users_with_phones
+from nullion.phone_voice import can_take_voice, words_of
 from nullion.reply_to import quote_to_show, quoted_files, quoted_message, reply_context
 from nullion.request_progress import RequestProgressDelivery
 from nullion.shared_location import SharedLocation
@@ -45,9 +47,12 @@ from nullion.session_stop import stop_session_async, stop_session_reply
 from nullion.turn_dispatch_graph import GLOBAL_TURN_DISPATCH_TRACKER
 from nullion.turn_relationship_evidence import has_structured_turn_relationship_evidence
 from nullion.users import is_authorized_messaging_identity, parse_messaging_chat, phone_chat_id
+from nullion.voice_messages import NotHeard
 
 logger = logging.getLogger(__name__)
 NEWS_MESSAGES = 100
+_listener = ThreadPoolExecutor(1, "phone-voice")     # One voice message at a time. It can take minutes, so not in the shared pool.
+NOT_SAVED = "This message couldn’t be saved yet. Your phone sends it again by itself the next time it connects."
 INTERRUPTED = "Nullion was restarted while it worked on this. Please send it again."
 
 
@@ -228,23 +233,29 @@ def history(runtime, store: PhoneStore, user_id: str, ids=None) -> dict:
     rows = messages.load_messages(chat, limit=1)
     newest = (rows[-1].get("metadata") or {}) if rows else {}
     return {"t": "history" if ids is None else "news", "chat": chat, **shown, "approvals": approval_cards(runtime, user_id, chat),
+            "voice": can_take_voice(runtime.active_tool_registry),
             "running": [request for request, _ in store.open_requests(user_id)],
             "choices": newest.get("phone_choices") or [], "can_reply": True}
 
 
 def close_interrupted_requests(store: PhoneStore) -> None:
-    """After a restart nobody works on these any more. The person learns it instead of waiting."""
+    """After a restart nobody works on these any more. The person learns it instead of waiting.
+
+    A message that wasn't saved yet is still on the phone, which sends it again."""
+    store.forget_unsaved()
     for request, user_id in store.open_requests():
         store.finish(request)
         save_phone_message(store, user_id, "bot", INTERRUPTED, request=request, is_error=True)
 
 
 def _numbered_choices(runtime, conversation: str, request: str) -> list[str]:
-    """The options of the answer to this request, as saved with it. The phone shows them as buttons."""
-    latest = runtime.store.list_recent_conversation_events(conversation, event_type="conversation.chat_turn", limit=1)
-    if not latest or request not in (latest[0].get("turn_id"), latest[0].get("request_id"), latest[0].get("ingress_id")):
+    """The options of the answer to this request, unless a question took their numbers. The phone shows them as buttons."""
+    from nullion.turn_dispatch_choices import last_answer
+
+    latest = last_answer(runtime.store, conversation)
+    if request not in (latest.get("turn_id"), latest.get("request_id"), latest.get("ingress_id")):
         return []
-    return list(latest[0].get("numbered_choices") or [])
+    return list(latest.get("numbered_choices") or [])
 
 
 # ── A message from the phone ───────────────────────────────────────────────
@@ -271,11 +282,12 @@ def _files_again(store: PhoneStore, user_id: str, principal: str, quoted: dict) 
 
 async def handle_phone_message(service, settings: NullionSettings, store: PhoneStore, *, user_id: str, request: str,
                                text: str, uploads: tuple[Upload, ...] = (), location: SharedLocation | None = None,
-                               shown_text: str | None = None, reply: int | None = None,
-                               accepted=lambda: None, show=lambda event: None) -> None:
-    """Answer one message. ``accepted`` is called once the message is saved. ``show`` gets what only matters while the phone looks: progress and the growing answer."""
+                               shown_text: str | None = None, reply: int | None = None, voice: bool = False,
+                               accepted=lambda: None, unheard=lambda: None, show=lambda event: None) -> None:
+    """Answer one message. ``accepted`` is called once the message is saved, ``unheard`` if a voice message couldn't become words. ``show`` gets what only matters while the phone looks: progress and the growing answer."""
     if not await asyncio.to_thread(store.begin, request, user_id):
-        accepted()  # The phone sent it again because it missed the receipt.
+        if await asyncio.to_thread(store.is_saved, request):
+            accepted()  # The phone sent it again because it missed the receipt.
         return
     chat = await asyncio.to_thread(store.current_chat, user_id)
     ingress = MessagingIngress(
@@ -285,10 +297,20 @@ async def handle_phone_message(service, settings: NullionSettings, store: PhoneS
     registration = result = None
     reports = ScheduledReportPublication("phone", user_id)
     preview = progress = None
+    saved = not_heard = False
     try:
         if not require_authorized_ingress(ingress, settings):
             return
         principal = principal_id_for_messaging_identity("phone", user_id, settings)
+        if voice:
+            try:
+                text, uploads = await asyncio.get_running_loop().run_in_executor(
+                    _listener, words_of, service.runtime.active_tool_registry, principal, uploads[0].path, store.sounds) or "", ()
+            except NotHeard:
+                logger.warning("A voice message from the phone could not be turned into words", exc_info=True)
+                not_heard = True        # The phone still has it and asks the person.
+                return
+            ingress = replace(ingress, text=text)
         attachments, files = await asyncio.to_thread(_take_uploads, store, user_id, principal, uploads, chat)
         context = None
         if (quoted := await asyncio.to_thread(quoted_message, chat, reply)) is not None:
@@ -296,10 +318,15 @@ async def handle_phone_message(service, settings: NullionSettings, store: PhoneS
             attachments, context = (*attachments, *again), reply_context(quoted, "phone", has_files=bool(again))
         ingress = replace(ingress, attachments=attachments, reply_context=context)
         await asyncio.to_thread(
-            save, "user", shown_text or text or ", ".join(file["name"] for file in files), files=files,
+            save, "user", shown_text or text or ", ".join(file["name"] for file in files) or "Voice message", files=files,
             metadata={**({"phone_no_words": True} if not text else {}), **({"phone_location": True} if location else {}),
-                      **({"reply_to": quote_to_show(quoted)} if quoted else {})})
+                      **({"phone_voice": True} if voice else {}), **({"reply_to": quote_to_show(quoted)} if quoted else {})})
+        await asyncio.to_thread(store.saved, request)
+        saved = True
         accepted()
+        if voice and not text:
+            await asyncio.to_thread(save, "bot", "I couldn’t turn this voice message into text. Please try again, or type it.")
+            return
         waiting = await asyncio.to_thread(_own_approvals, service.runtime, user_id, chat)
         if is_stop_command_text(text):
             stopped = await stop_session_async(
@@ -354,9 +381,16 @@ async def handle_phone_message(service, settings: NullionSettings, store: PhoneS
             publish_approval_review(service, ingress, turn, result.publication_receipt)
     except Exception:
         logger.exception("A phone message could not be answered")
-        await asyncio.to_thread(save, "bot", "Something went wrong with this request. Please try again.", is_error=True)
+        if saved:
+            await asyncio.to_thread(save, "bot", "Something went wrong with this request. Please try again.", is_error=True)
+        elif not await asyncio.to_thread(store.is_told, request):
+            # The phone keeps it and sends it again. Asking for that here would get it done twice.
+            await asyncio.to_thread(save, "bot", NOT_SAVED, is_error=True)
+            await asyncio.to_thread(store.tell, request)
     finally:
         await asyncio.to_thread(store.finish, request)
+        if not_heard:
+            unheard()
         for part, end in ((preview, "discard"), (progress, "finish"), (registration, "finish")):
             if part is not None:
                 await getattr(part, end)()

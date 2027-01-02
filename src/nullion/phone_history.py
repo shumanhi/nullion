@@ -39,7 +39,7 @@ def shown_message(row: dict) -> dict:
     kept = row.get("metadata") or {}
     return {"id": row["id"], "role": row["role"], "text": "" if kept.get("phone_no_words") else row["text"], "error": bool(row.get("is_error")), "at": row["created_at"],
             "turn": kept.get("phone_request"), "artifacts": kept.get("phone_files") or [], "location": bool(kept.get("phone_location")),
-            "reply": kept.get("reply_to")}
+            "reply": kept.get("reply_to"), "voice": bool(kept.get("phone_voice"))}
 
 
 def page(chat: str, *, before: int | None = None, after: int | None = None) -> dict:

@@ -152,11 +152,18 @@ def build_telegram_bot(bot_cls: type[Any], token: str):
 
 
 async def close_telegram_card(token: str, chat_id: str, message_id: str, text: str) -> bool:
-    """Replace a card that was answered elsewhere, so that its buttons can't mislead. Return whether it is settled."""
+    """Replace a card that was answered elsewhere, so that its buttons can't mislead. Return whether it is settled.
+    Without a text the message goes."""
     from telegram import Bot
     from telegram.error import BadRequest, Forbidden
 
     async with build_telegram_bot(Bot, token) as bot:
+        if not text:
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=int(message_id))
+            except (BadRequest, Forbidden):
+                pass  # It is gone already, or too old.
+            return True
         try:
             await bot.edit_message_text(text=text, chat_id=chat_id, message_id=int(message_id), reply_markup=None)
         except Forbidden:

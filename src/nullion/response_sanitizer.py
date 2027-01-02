@@ -6198,7 +6198,7 @@ def _looks_like_raw_function_markup(text: str) -> bool:
 
 
 def _looks_like_raw_tool_payload(parsed: Any, results: list[ToolResult]) -> bool:
-    if results and _matches_tool_output(parsed, results):
+    if results and (_matches_tool_output(parsed, results) or _is_a_piece_of_tool_output(parsed, results)):
         return True
     if isinstance(parsed, dict):
         keys = set(parsed)
@@ -6230,6 +6230,24 @@ def _matches_tool_output(parsed: Any, results: list[ToolResult]) -> bool:
             if parsed_canonical == _canonical(candidate):
                 return True
     return False
+
+
+def _is_a_piece_of_tool_output(parsed: Any, results: list[ToolResult]) -> bool:
+    """Whether an object only repeats fields of one result, with a whole or shortened list or record among them.
+
+    An object that the model wrote itself, such as JSON the person asked for, has other fields or other values.
+    """
+    if not isinstance(parsed, dict) or not any(isinstance(value, (dict, list)) and value for value in parsed.values()):
+        return False
+
+    def repeats(value: Any, source: Any) -> bool:
+        if isinstance(value, list) and isinstance(source, list):
+            known = {_canonical(item) for item in source}
+            return all(_canonical(item) in known for item in value)
+        return _canonical(value) == _canonical(source)
+
+    return any(isinstance(result.output, dict) and parsed.keys() <= result.output.keys()
+               and all(repeats(value, result.output[key]) for key, value in parsed.items()) for result in results)
 
 
 def _canonical(value: Any) -> str:

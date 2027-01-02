@@ -339,6 +339,7 @@ class _AgentTurnGraphState(TypedDict, total=False):
     email_answer_recovery_count: int
     found_file_nudged: bool
     message_only_reply_repair: Literal["pending", "attempted"]
+    message_only_reply_draft: str
     scheduled_verified_delivery: bool
     verified_artifact_summary: bool
     terminal_recovery_code: str
@@ -358,6 +359,7 @@ class _AgentTurnGraphState(TypedDict, total=False):
     artifact_selection_versions: dict[str, str]
     artifact_selection_count: int
     artifact_selection_draft_reply: str | None
+    artifact_selection_answer: str | None
     artifact_selection_validation_nudged: bool
     artifact_packaging_request: dict[str, object]
     artifact_packaging_selection_required: bool

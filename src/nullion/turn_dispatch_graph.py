@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -765,6 +766,27 @@ def running_requests() -> int:
     return sum(tracker.running() for tracker in list(_TRACKERS))
 
 
+# The request that the current work belongs to. It reaches the tools, but no thread that outlives the request.
+_ANSWERED_NOW: ContextVar[tuple[AsyncTurnDispatchTracker, str, str] | None] = ContextVar("answered_now", default=None)
+
+
+def wait_for_this_answer(*, longest: float = 120.0):
+    """Return a wait for the answer that is being written here. Work that it announces calls it in its own thread before
+    it reports, so that the announcement comes first. Other requests in the same chat hold nothing up, and the wait ends
+    as soon as the work was stopped."""
+    answer = _ANSWERED_NOW.get()
+
+    def wait(stopped=lambda: False) -> None:
+        end = time.monotonic() + longest
+        while answer is not None and time.monotonic() < end and not stopped():
+            tracker, conversation, turn = answer
+            if not tracker.is_answering(conversation, turn):
+                return
+            time.sleep(0.05)
+
+    return wait
+
+
 class AsyncTurnDispatchTracker:
     """Tracks active turns per conversation and applies dispatch dependencies."""
 
@@ -1033,6 +1055,7 @@ class AsyncTurnDispatchTracker:
             if files or inherited:
                 self._files_by_conversation.setdefault(conversation_key, {})[turn_key] = files or {"attachments": inherited}
             self._work_by_conversation.setdefault(conversation_key, {})[turn_key] = work
+        _ANSWERED_NOW.set((self, conversation_key, turn_key))
         return ActiveTurnRegistration(
             conversation_id=conversation_key,
             turn_id=turn_key,
@@ -1134,6 +1157,12 @@ class AsyncTurnDispatchTracker:
     def active_turns(self, conversation_id: object) -> tuple[str, ...]:
         """The same as `active_turn_ids`, for a reader outside the event loop."""
         return tuple(self._order_by_conversation.get(_normalize_key(conversation_id, fallback="conversation:default"), ()))
+
+    def is_answering(self, conversation_id: object, turn_id: str) -> bool:
+        """Whether this request still has to be answered. Once its event loop has closed, nobody does that any more."""
+        key = _normalize_key(conversation_id, fallback="conversation:default")
+        task = self._tasks_by_conversation.get(key, {}).get(turn_id)
+        return turn_id in self._order_by_conversation.get(key, ()) and not (task is not None and task.get_loop().is_closed())
 
     async def active_turn_ids(self, conversation_id: object) -> tuple[str, ...]:
         conversation_key = _normalize_key(conversation_id, fallback="conversation:default")

@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS files (
     id TEXT PRIMARY KEY, user_id TEXT NOT NULL, chat TEXT NOT NULL, name TEXT NOT NULL, media_type TEXT NOT NULL, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS chats (user_id TEXT PRIMARY KEY, chat TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, open INTEGER NOT NULL, at REAL NOT NULL, approval TEXT);
+CREATE TABLE IF NOT EXISTS told (request TEXT PRIMARY KEY, at REAL NOT NULL);
 """
 # Columns that an older file doesn't have, with the value for what is already in it.
 _ADDED = (("phones", "announced", "INTEGER NOT NULL", "1"), ("files", "chat", "TEXT NOT NULL", "''"))
@@ -72,12 +73,16 @@ class Phone:
             object.__setattr__(self, "name", "Phone")
 
 
+_SOUNDS, _UPLOADS = "phone-sounds", "phone-uploads"
+
+
 class PhoneStore:
     def __init__(self, home: Path | None = None):
         self.home = home or nullion_runtime_home()
         self.path = self.home / "phone.db"
         self.files = self.home / "phone-files"
-        self.uploads = self.home / "phone-uploads"
+        self.uploads = self.home / _UPLOADS
+        self.sounds = self.home / _SOUNDS      # Voice messages while they become words.
         if not self.path.exists():
             self.home.mkdir(parents=True, exist_ok=True)
             os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o600))
@@ -268,11 +273,37 @@ class PhoneStore:
 
     def begin(self, request: str, user_id: str) -> bool:
         with self._db() as db:
-            db.execute("DELETE FROM requests WHERE at < ?", (time.time() - 30 * 86400,))
-            return db.execute("INSERT OR IGNORE INTO requests VALUES (?, ?, 1, ?, NULL)", (request, user_id, time.time())).rowcount > 0
+            for table in ("requests", "told"):
+                db.execute(f"DELETE FROM {table} WHERE at < ?", (time.time() - 30 * 86400,))
+            return db.execute("INSERT OR IGNORE INTO requests VALUES (?, ?, 2, ?, NULL)", (request, user_id, time.time())).rowcount > 0
+
+    # Until its message is saved (2), only the phone has it. Then it is open (1), and in the end done (0).
+    def saved(self, request: str) -> None:
+        with self._db() as db:
+            db.execute("UPDATE requests SET open = 1 WHERE id = ? AND open = 2", (request,))
+
+    def is_saved(self, request: str) -> bool:
+        with self._db() as db:
+            return db.execute("SELECT 1 FROM requests WHERE id = ? AND open < 2", (request,)).fetchone() is not None
+
+    # A message that can't be saved comes again with every connection. The person hears of it once.
+    def is_told(self, request: str) -> bool:
+        with self._db() as db:
+            return db.execute("SELECT 1 FROM told WHERE request = ?", (request,)).fetchone() is not None
+
+    def tell(self, request: str) -> None:
+        with self._db() as db:
+            db.execute("INSERT OR IGNORE INTO told VALUES (?, ?)", (request, time.time()))
+
+    def forget_unsaved(self) -> None:
+        """At the start: nobody works on these any more. The phone sends its messages again, and the sounds were only copies."""
+        with self._db() as db:
+            db.execute("DELETE FROM requests WHERE open = 2")
+        shutil.rmtree(self.sounds, ignore_errors=True)
 
     def finish(self, request: str) -> None:
         with self._db() as db:
+            db.execute("DELETE FROM requests WHERE id = ? AND open = 2", (request,))
             db.execute("UPDATE requests SET open = 0 WHERE id = ?", (request,))
 
     def wait_for_approval(self, request: str, approval: str) -> None:
@@ -288,7 +319,7 @@ class PhoneStore:
     def open_requests(self, user_id: str | None = None) -> list[tuple[str, str]]:
         with self._db() as db:
             return [tuple(row) for row in db.execute(
-                "SELECT id, user_id FROM requests WHERE open = 1 AND (? IS NULL OR user_id = ?) ORDER BY at", (user_id, user_id))]
+                "SELECT id, user_id FROM requests WHERE open > 0 AND (? IS NULL OR user_id = ?) ORDER BY at", (user_id, user_id))]
 
     # ── Files ──────────────────────────────────────────────────────────────
     def keep_file(self, user_id: str, source: Path, chat: str | None = None) -> dict[str, str]:
@@ -370,9 +401,7 @@ class PhoneStore:
             # A new copy is there before its name is.
             if path.name not in named and (path.stat().st_mtime < now - 3600 or not user_ids):
                 path.unlink(missing_ok=True)
-        for path in self.uploads.glob("*/*"):
-            if path.stat().st_mtime < now - 86400 or not user_ids:       # Its message never came.
-                path.unlink(missing_ok=True)
+        _clear_uploads(self.uploads, 86400 if user_ids else None)
 
 
 def _code_id(secret: str) -> str:
@@ -404,6 +433,27 @@ def forget_files_of_chats(belongs: Callable[[datetime], bool], conversation_ids:
     """For deleted chats, whichever app they are from."""
     if _database_exists():
         PhoneStore().forget_files(belongs, conversation_ids)
+
+
+def _clear_uploads(uploads: Path, older_than: float | None) -> None:
+    """Files whose message never came."""
+    for path in uploads.glob("*/*"):
+        try:
+            if older_than is None or path.stat().st_mtime < time.time() - older_than:
+                path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass            # Its message came just now.
+
+
+def clear_leftovers() -> None:
+    """What a crash or an unfinished message left behind, also while the phone app is off. Something newer may still be in use."""
+    _clear_uploads(nullion_runtime_home() / _UPLOADS, 86400)
+    for place in (nullion_runtime_home() / _SOUNDS).glob("*"):
+        try:
+            if place.stat().st_mtime < time.time() - 3600:
+                shutil.rmtree(place, ignore_errors=True)
+        except FileNotFoundError:
+            pass            # It was finished just now.
 
 
 def own_server_address() -> str:

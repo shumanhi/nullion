@@ -22,7 +22,8 @@ logger = logging.getLogger(__name__)
 
 # Rows that exist only for the words of a message. What Nullion did for it is recorded elsewhere and stays.
 _MESSAGE_EVENTS = ("conversation.chat_turn", "conversation.message_received", "conversation.turn_recorded",
-                   "conversation.attachment_received", "conversation.source_attachments")
+                   "conversation.attachment_received", "conversation.source_attachments",
+                   "conversation.reply_shown")
 _IS_MESSAGE = f"IN ({', '.join(repr(name) for name in _MESSAGE_EVENTS)})"
 # What a scheduled job sent. The job still reads it, so that it does not report the same thing again.
 DELETED_DELIVERY = "conversation.deleted_delivery"
@@ -37,9 +38,10 @@ class DeletedMessages(NamedTuple):
     kept: frozenset[tuple[str, str]] = frozenset()  # Those looked at that stay.
 
 
-def _refused(name: str, table: str, condition: str) -> str:
-    return (f"CREATE TRIGGER IF NOT EXISTS {name} BEFORE INSERT ON {table} WHEN {condition} "
-            "BEGIN SELECT RAISE(IGNORE); END")
+def _refused(name: str, table: str, condition: str) -> tuple[str, str]:
+    # Made anew each time, because one from an earlier version knows fewer kinds of messages.
+    return f"DROP TRIGGER IF EXISTS {name}", (f"CREATE TRIGGER {name} BEFORE INSERT ON {table} WHEN {condition} "
+                                              "BEGIN SELECT RAISE(IGNORE); END")
 
 
 def _schema() -> list[str]:
@@ -50,17 +52,16 @@ def _schema() -> list[str]:
     return [
         "CREATE TABLE IF NOT EXISTS deleted_messages "
         "(conversation_id TEXT NOT NULL, mark TEXT NOT NULL, PRIMARY KEY (conversation_id, mark))",
-        _refused("refuse_deleted_messages", "conversation_events",
+        *_refused("refuse_deleted_messages", "conversation_events",
                  f"NEW.collection = 'conversation_events' AND json_extract(NEW.payload, '$.event_type') {_IS_MESSAGE} "
                  f"AND {deleted('$', 'created_at')}"),
-        _refused("refuse_deleted_questions", "conversation_events",
+        *_refused("refuse_deleted_questions", "conversation_events",
                  "NEW.collection = 'conversation_turns' AND json_extract(NEW.payload, '$.user_message') <> '' "
                  f"AND {deleted('$', 'turn_id')}"),
-        *(_refused(f"refuse_deleted_text_in_{table}", table,
+        *(statement for table, kind, facts in _RECORDS for statement in _refused(f"refuse_deleted_text_in_{table}", table,
                    f"json_extract(NEW.payload, '$.{kind}') {_IS_MESSAGE} AND ("
                    + " OR ".join(f"json_extract(NEW.payload, '$.{facts}.{field}') IS NOT NULL" for field in _TEXT_FIELDS)
-                   + f") AND {deleted(f'$.{facts}', 'turn_id')}")
-          for table, kind, facts in _RECORDS),
+                   + f") AND {deleted(f'$.{facts}', 'turn_id')}")),
     ]
 
 
